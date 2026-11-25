@@ -235,7 +235,7 @@ class YawConfig:
     http_path: str = "/mcp"
 
     # Prompt optimization settings ([optimization])
-    optimize_datasets: tuple[str, ...] = ("enterprise_rag_bench",)
+    optimize_datasets: tuple[str, ...] = ("enterprise_rag_bench_dev",)
     optimize_max_queries: int = 162
     optimize_query_offset: int = 0
     optimize_auto: Literal["light", "medium", "heavy"] = "light"
@@ -252,7 +252,7 @@ class YawConfig:
         _validate_str_and_bounds(self)
 
         for attr, default in (
-            ("optimize_datasets", ("enterprise_rag_bench",)),
+            ("optimize_datasets", ("enterprise_rag_bench_dev",)),
             ("included_patterns", DEFAULT_INCLUDED_PATTERNS),
             ("excluded_patterns", DEFAULT_EXCLUDED_PATTERNS),
         ):
@@ -266,7 +266,7 @@ class YawConfig:
         """Derive an isolated configuration for DSPy prompt optimization."""
         base_dir = (Path(self.db_path) if self.db_path else Path(".yaw/yaw.db")).parent
         if db_override is None:
-            opt_db, status_name, prog_name = base_dir / "optimize_yaw.db", "dspy_status.json", "qa_program.json"
+            opt_db, status_name, prog_name = base_dir / "optimize_yaw.db", "dspy_status.json", "optimize_program.json"
         else:
             if not (raw_path := str(db_override).strip()):
                 raise _invalid("for_optimization(): Optimization database path cannot be empty.")
@@ -274,7 +274,7 @@ class YawConfig:
             base_dir = opt_db.parent
             suffix = opt_db.stem.removeprefix("optimize_yaw").removeprefix("yaw_optimize").lstrip("_")
             status_name = f"optimize_status_{suffix}.json" if suffix else "dspy_status.json"
-            prog_name = f"optimize_program_{suffix}.json" if suffix else "qa_program.json"
+            prog_name = f"optimize_program_{suffix}.json" if suffix else "optimize_program.json"
         return replace(
             self,
             corpus_root=self.workspace_root,

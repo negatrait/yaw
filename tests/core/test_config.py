@@ -55,7 +55,7 @@ def test_yaw_config_defaults() -> None:
     assert cfg.http_host == "127.0.0.1"
     assert cfg.http_port == 13306
     assert cfg.http_path == "/mcp"
-    assert cfg.optimize_datasets == ("enterprise_rag_bench",)
+    assert cfg.optimize_datasets == ("enterprise_rag_bench_dev",)
     assert cfg.optimize_max_queries == 162
     assert cfg.optimize_query_offset == 0
     assert cfg.optimize_auto == "light"
@@ -152,11 +152,15 @@ def test_yaw_config_for_optimization(tmp_path: Path) -> None:
     assert opt.lock_path is not None and opt.lock_path.name == "optimize_yaw.db.lock"
     assert opt.status_path is not None and opt.status_path.name == "dspy_status.json"
     assert opt.state_dir is not None and opt.state_dir.name == "coco_lmdb"
-    assert opt.compiled_program_path is not None and opt.compiled_program_path.name == "qa_program.json"
+    assert opt.compiled_program_path is not None and opt.compiled_program_path.name == "optimize_program.json"
     assert opt.embedding_model == cfg.embedding_model
     assert opt.qa_model == cfg.qa_model
     assert opt.optimize_auto == cfg.optimize_auto
     assert opt.react_max_iters == cfg.react_max_iters
+
+    unsuffixed = cfg.for_optimization(tmp_path / "custom" / "optimize_yaw.db")
+    assert unsuffixed.status_path == (tmp_path / "custom" / "dspy_status.json").resolve()
+    assert unsuffixed.compiled_program_path == (tmp_path / "custom" / "optimize_program.json").resolve()
 
     custom = cfg.for_optimization(tmp_path / "custom" / "optimize_yaw_custom.db")
     assert custom.db_path == (tmp_path / "custom" / "optimize_yaw_custom.db").resolve()

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 import sqlite3
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -222,9 +223,9 @@ def iter_tool_observations(history_msgs: Sequence[Any]) -> Iterator[str]:
             yield val
 
 
-def _extract_seen_chunks(history_msgs: Sequence[Any]) -> dict[int, tuple[float, int]]:
+def _seen_chunks_from_observations(observations: Iterable[str]) -> dict[int, tuple[float, int]]:
     seen: dict[int, tuple[float, int]] = {}
-    for value in iter_tool_observations(history_msgs):
+    for value in observations:
         for m in _PASSAGE_HEAD_RE.finditer(value):
             cid, score = int(m.group(1)), float(m.group(2))
             prev = seen.get(cid, (score, len(seen)))
@@ -254,8 +255,20 @@ def collect_tool_history(pred: Any) -> tuple[list[str], int, dict[int, tuple[flo
         for call in _field(tc, "tool_calls") or ():
             if (name := _field(call, "name", "")) and name != "submit":
                 tool_calls += 1
-    seen = _extract_seen_chunks(history_msgs)
-    return obs_blocks, tool_calls, seen
+    return obs_blocks, tool_calls, _seen_chunks_from_observations(obs_blocks)
+
+
+def _validate_compiled_program_schema(artifact_path: Path) -> None:
+    try:
+        payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise YawRuntimeError("INVALID_INPUT", f"Invalid compiled QA program JSON at {artifact_path}: {exc}") from exc
+    if not isinstance(payload, dict) or "react" not in payload or "generate_action" in payload:
+        raise YawRuntimeError(
+            "INVALID_INPUT",
+            f"Compiled QA program at {artifact_path} has incompatible predictor schema "
+            "(expected 'react' without 'generate_action').",
+        )
 
 
 def build_qa_agent(
@@ -265,10 +278,24 @@ def build_qa_agent(
         raise YawRuntimeError("INVALID_INPUT", "max_iters must be >= 1.")
     agent = dspy.ReAct(QASignature, tools=list(tools), max_iters=max_iters)
     if artifact_path is not None and artifact_path.is_file():
+        _validate_compiled_program_schema(artifact_path)
         agent.load(str(artifact_path))
         agent.set_lm(None)
     agent.react.update_config(tool_choice="required")
     return agent
+
+
+def _select_grounded_citations(
+    answer: str, seen_scores: Mapping[int, tuple[float, int]], index: RetrievalIndex, max_citations: int
+) -> list[int]:
+    inline_ids = extract_inline_chunk_ids(answer)
+    for cid in inline_ids:
+        if cid not in seen_scores or cid not in index.id_to_pos:
+            raise YawRuntimeError("MODEL_ERROR", f"Answer cites ungrounded chunk_id={cid}.")
+    chosen = inline_ids or [
+        cid for cid, _ in sorted(seen_scores.items(), key=lambda x: (-x[1][0], x[1][1])) if cid in index.id_to_pos
+    ]
+    return chosen[:max_citations]
 
 
 def ask_question(
@@ -302,16 +329,8 @@ def ask_question(
 
     # Verify inline [chunk_id] citations against tool-seen IDs and disk fingerprint hashes.
     history_msgs = _field(_field(pred, "history"), "messages") or ()
-    seen_scores = _extract_seen_chunks(history_msgs)
-    inline_ids = extract_inline_chunk_ids(answer)
-    for cid in inline_ids:
-        if cid not in seen_scores or cid not in index.id_to_pos:
-            raise YawRuntimeError("MODEL_ERROR", f"Answer cites ungrounded chunk_id={cid}.")
-
-    chosen_ids = (
-        inline_ids
-        or [cid for cid, _ in sorted(seen_scores.items(), key=lambda x: (-x[1][0], x[1][1])) if cid in index.id_to_pos]
-    )[:max_citations]
+    _, _, seen_scores = collect_tool_history(pred)
+    chosen_ids = _select_grounded_citations(answer, seen_scores, index, max_citations)
     citations = _hydrate_ids(
         index, [(cid, seen_scores[cid][0]) for cid in chosen_ids], corpus_root, wiki_root=wiki_root
     )

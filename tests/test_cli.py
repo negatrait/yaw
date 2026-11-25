@@ -644,9 +644,10 @@ def test_cli_qa_and_program_loading_over_loopback_http(tmp_path: Path, capsys: p
             opt_agent = build_qa_agent(tools, max_iters=cfg.react_max_iters)
             assert opt_agent.react.signature is not None
             opt_agent.react.signature = opt_agent.react.signature.with_instructions("CLI_OPT_PROG_MARKER")
-            opt_prog = cfg.workspace_root / ".yaw" / "qa_program.json"
-            opt_prog.parent.mkdir(parents=True, exist_ok=True)
-            opt_agent.save(str(opt_prog), save_program=False)
+            for implicit_name in ("qa_program.json", "optimize_program.json"):
+                opt_prog = cfg.workspace_root / ".yaw" / implicit_name
+                opt_prog.parent.mkdir(parents=True, exist_ok=True)
+                opt_agent.save(str(opt_prog), save_program=False)
 
             assert main(["qa", "Who commanded Apollo 11?", "--config", str(toml_path), "--json"]) == 0
             qa_out = json.loads(capsys.readouterr().out)
@@ -654,7 +655,7 @@ def test_cli_qa_and_program_loading_over_loopback_http(tmp_path: Path, capsys: p
             assert qa_out["turns"] >= 1
             assert len(qa_out["citations"]) == 1
             assert qa_out["citations"][0]["chunk_id"] in idx.id_to_pos
-            assert any("CLI_OPT_PROG_MARKER" in m for m in seen_messages)
+            assert not any("CLI_OPT_PROG_MARKER" in m for m in seen_messages)
 
             seen_messages.clear()
             comp_agent = build_qa_agent(tools, max_iters=cfg.react_max_iters)

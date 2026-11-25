@@ -88,7 +88,7 @@ def _populate_workspace(ws: Path, base_url: str, api_key: str) -> None:
     (yaw_dir / "dspy_gepa_audit.json").write_text(
         json.dumps(
             {
-                "datasets": ["enterprise_rag_bench"],
+                "datasets": ["enterprise_rag_bench_dev"],
                 "train_size": 10,
                 "val_size": 5,
                 "num_candidates": 3,

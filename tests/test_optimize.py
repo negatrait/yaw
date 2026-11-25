@@ -217,6 +217,15 @@ def test_optimizers_reject_held_out_overlap_before_indexing(tmp_path):
     cfg = YawConfig(workspace_root=tmp_path)
     with pytest.raises(YawRuntimeError, match="held-out"):
         optimize_dspy(cfg, datasets="2wikimultihopqa", query_offset=0)
+    for held_ds in ("enterprise_rag_bench_bench", "nq"):
+        for off in (0, 10):
+            with pytest.raises(YawRuntimeError, match="held-out") as exc_held:
+                optimize_dspy(cfg, datasets=held_ds, query_offset=off)
+            assert exc_held.value.code == "INVALID_INPUT"
+    for bad_off, bad_max in ((162, 1), (150, 20)):
+        with pytest.raises(YawRuntimeError, match="162") as exc_erb:
+            optimize_dspy(cfg, datasets="enterprise_rag_bench_dev", query_offset=bad_off, max_queries=bad_max)
+        assert exc_erb.value.code == "INVALID_INPUT"
     with pytest.raises(
         YawRuntimeError, match=r"Prepared dataset bundle not found.*scripts\.download_datasets --dataset"
     ) as exc_missing:
@@ -240,6 +249,11 @@ def test_optimizers_reject_held_out_overlap_before_indexing(tmp_path):
         with pytest.raises(YawRuntimeError, match="max_metric_calls") as exc_mc:
             optimize_dspy(guard_cfg, datasets="sample", max_metric_calls=bad_mc)
         assert exc_mc.value.code == "INVALID_INPUT"
+    bad_wikis: tuple[Any, ...] = ("", "   ", True, 123, guard_cfg.workspace_root)
+    for bad_wiki in bad_wikis:
+        with pytest.raises(YawRuntimeError, match="wiki_root") as exc_wiki:
+            optimize_dspy(guard_cfg, datasets="sample", wiki_root=bad_wiki)
+        assert exc_wiki.value.code == "INVALID_INPUT"
 
     assert not (tmp_path / "int_guard" / ".yaw").exists()
     assert not list(tmp_path.rglob("*.db"))
@@ -687,7 +701,102 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
     assert opt_db is not None
     opt_dir = opt_db.parent
     assert not (opt_dir / "dspy_corpus").exists()
-    assert (opt_dir / "qa_program.json").is_file()
-    assert (opt_dir / "dspy_gepa_audit.json").is_file()
+    assert (opt_dir / "optimize_program.json").is_file()
+    audit_path = opt_dir / "dspy_gepa_audit.json"
+    assert audit_path.is_file()
+    audit_disk = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert audit_disk["agent_mode"] == "react"
+    assert audit_disk["max_iters"] == lm_cfg.react_max_iters
+    assert audit_disk["wiki_root"] is None
     status_data = json.loads((opt_dir / "dspy_status.json").read_text(encoding="utf-8"))
     assert status_data["state"] == "completed"
+
+
+def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_path: Path) -> None:
+    corpus = [{"idx": f"d{i}", "title": f"Doc {i}", "text": f"Fact {i} in document {i}."} for i in range(6)]
+    questions = [
+        {
+            "question": f"What is fact {i}?",
+            "answer": f"Fact {i}",
+            "gold_docs": [f"Doc {i % 6}\nFact {i % 6} in document {i % 6}."],
+        }
+        for i in range(162)
+    ]
+    cp, qp = tmp_path / "erb_c.json", tmp_path / "erb_q.json"
+    cp.write_text(json.dumps(corpus), encoding="utf-8")
+    qp.write_text(json.dumps(questions), encoding="utf-8")
+    bundle = prepare_dataset_bundle("enterprise_rag_bench_dev", cp, qp, tmp_path / "bundles")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    wiki_dir = tmp_path / "wiki_cards"
+    wiki_dir.mkdir()
+    (wiki_dir / "note.md").write_text("# Note Card\nWikiCardUniqueToken42 helps answer questions.\n", encoding="utf-8")
+    custom_db = ws / "custom_opt" / "optimize_yaw_exp1.db"
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        rows = np.zeros((len(texts), 8), dtype=np.float32)
+        for idx, text in enumerate(texts):
+            digest = hashlib.sha256(text.encode("utf-8")).digest()
+            vec = (np.frombuffer(digest, dtype=np.uint8)[:8].astype(np.float32) - 127.5) * 0.1
+            rows[idx] = vec / max(float(np.linalg.norm(vec)), 1e-12)
+        return rows
+
+    wiki_hits: list[str] = []
+
+    def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
+        has_tool_obs = any(m.get("role") == "tool" for m in msgs)
+        if "list_examples" in tool_names:
+            if not has_tool_obs:
+                return 200, _tool_reply("List", [{"name": "list_examples", "args": {}}])
+            return 200, _tool_reply("Submit", [{"name": "submit", "args": {"improved_instruction": "Cite chunks."}}])
+        if not has_tool_obs:
+            return 200, _tool_reply(
+                "Grep wiki card", [{"name": "lexical_grep", "args": {"query": "WikiCardUniqueToken42", "top_k": 1}}]
+            )
+        blob = json.dumps(msgs)
+        if "WikiCardUniqueToken42" in blob:
+            wiki_hits.append(blob)
+        cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
+        cite = f" [chunk_id={cids[0]}]" if cids else ""
+        return 200, _tool_reply("Answer", [{"name": "submit", "args": {"answer": f"Fact 0{cite}"}}])
+
+    srv, _ = _start_loopback_chat_server(_responder)
+    try:
+        lm_cfg = YawConfig(
+            workspace_root=ws,
+            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            chunk_size=240,
+            chunk_overlap=0,
+            min_chunk_size=20,
+            react_max_iters=3,
+        )
+        audit = optimize_dspy(
+            lm_cfg,
+            datasets=str(bundle.root),
+            max_metric_calls=2,
+            max_queries=162,
+            query_offset=0,
+            threads=4,
+            fresh=True,
+            db_override=custom_db,
+            wiki_root=wiki_dir,
+            embed_fn=_embed,
+            student_lm=create_lm(lm_cfg, temperature=1.0),
+        )
+    finally:
+        srv.shutdown()
+
+    assert audit["train_size"] == 135
+    assert audit["val_size"] == 27
+    assert audit["agent_mode"] == "react"
+    assert audit["max_iters"] == 3
+    assert audit["wiki_root"] == str(wiki_dir.resolve())
+    assert wiki_hits
+    assert custom_db.is_file()
+    assert (custom_db.parent / "optimize_program_exp1.json").is_file()
+    assert (custom_db.parent / "optimize_status_exp1.json").is_file()
+    disk_audit = json.loads((custom_db.parent / "dspy_gepa_audit.json").read_text(encoding="utf-8"))
+    assert disk_audit == audit

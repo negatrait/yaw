@@ -26,7 +26,6 @@ from yaw.core import EmbedFn, YawConfig, YawRuntimeError, format_query_for_embed
 from yaw.pipeline import close_pipeline, start_pipeline, update_pipeline_once
 from yaw.qa import (
     QASignature,
-    _extract_seen_chunks,
     build_qa_agent,
     collect_tool_history,
     create_lm,
@@ -231,7 +230,7 @@ def test_qa_module_isolation_and_zero_wrappers() -> None:
 
     tree = ast.parse(src, filename=str(qa_path))
     class_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
-    assert class_names <= {"QASignature"}
+    assert class_names == {"QASignature"}
     assert issubclass(QASignature, dspy.Signature)
     assert not issubclass(QASignature, dspy.Module)
 
@@ -952,7 +951,7 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
         assert "certainty:" not in plain_out and "\nnext: " not in plain_out and "\nlinks: " not in plain_out
 
         # 2. format_recall_text(build_recall_payload(..., index, search_result)) emits certainty/next/links;
-        #    _extract_seen_chunks and ask_question reject bare IDs from next/links with MODEL_ERROR
+        #    collect_tool_history and ask_question reject bare IDs from next/links with MODEL_ERROR
         slip_obs = format_recall_text(build_recall_payload(slip_passages, index=idx, search_result=slip_res))
         assert slip_obs.startswith("certainty: log_bf=") and "\nnext: " in slip_obs and "\nlinks: " in slip_obs
         seen_headers = {int(c) for c in _CID_IN_PROMPT_RE.findall(slip_obs)}
@@ -970,7 +969,6 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
                 }
             }
         ]
-        assert set(_extract_seen_chunks(history_msgs)) == seen_headers
         _, _, seen_map = collect_tool_history(dspy.Prediction(history=dspy.History(messages=history_msgs)))
         assert set(seen_map) == seen_headers
 
@@ -995,7 +993,8 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
                 }
             }
         ]
-        assert set(_extract_seen_chunks(pmi_msgs)) == seen_headers
+        _, _, pmi_seen = collect_tool_history(dspy.Prediction(history=dspy.History(messages=pmi_msgs)))
+        assert set(pmi_seen) == seen_headers
 
         def slip_search(query: str, top_k: int = 1) -> str:
             """Return sparse slip output for bare-ID grounding boundary test."""
@@ -1067,3 +1066,144 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
         assert re.search(
             rf"\[chunk_id={alpha_cid}\] \([^)]+\) score=[^:\n]+:\n\[STALE ON DISK\] alpha\.md", stale_obs[0]
         )
+
+
+def test_build_qa_agent_rejects_mismatched_predictor_schema(tmp_path: Path) -> None:
+    def _dummy_tool(query: str) -> str:
+        return query
+
+    rlm_like = tmp_path / "rlm_legacy.json"
+    rlm_like.write_text(json.dumps({"generate_action": {"signature": {}}, "react": {}}), encoding="utf-8")
+    with pytest.raises(YawRuntimeError, match="incompatible predictor schema") as exc_rlm:
+        build_qa_agent([_dummy_tool], artifact_path=rlm_like)
+    assert exc_rlm.value.code == "INVALID_INPUT"
+
+    missing_react = tmp_path / "missing_react.json"
+    missing_react.write_text(json.dumps({"predict": {}}), encoding="utf-8")
+    with pytest.raises(YawRuntimeError, match="incompatible predictor schema") as exc_missing:
+        build_qa_agent([_dummy_tool], artifact_path=missing_react)
+    assert exc_missing.value.code == "INVALID_INPUT"
+
+    non_dict = tmp_path / "list.json"
+    non_dict.write_text(json.dumps(["react"]), encoding="utf-8")
+    with pytest.raises(YawRuntimeError, match="incompatible predictor schema") as exc_list:
+        build_qa_agent([_dummy_tool], artifact_path=non_dict)
+    assert exc_list.value.code == "INVALID_INPUT"
+
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(YawRuntimeError, match="Invalid compiled QA program JSON") as exc_bad:
+        build_qa_agent([_dummy_tool], artifact_path=corrupt)
+    assert exc_bad.value.code == "INVALID_INPUT"
+
+
+def test_collect_tool_history_and_concurrent_qa_isolation(tmp_path: Path) -> None:
+    # 1. History-only extraction handles unhashable predictions, ignores errors & submit, and keeps max score + order
+    pred_unhashable = dspy.Prediction(
+        answer="Alpha [chunk_id=7]",
+        items=[1, 2, {"nested": True}],
+        history=dspy.History(
+            messages=[
+                {
+                    "tool_calls": {
+                        "tool_calls": [
+                            {"id": "t-ok-1", "name": "search_passages"},
+                            {"id": "t-err", "name": "read_chunk"},
+                            {"id": "t-ok-2", "name": "search_passages"},
+                        ],
+                        "tool_call_results": [
+                            {
+                                "tool_call_id": "t-ok-1",
+                                "value": (
+                                    "[chunk_id=7] (doc.md:1-2) score=0.450:\nEvidence 1\n"
+                                    "[chunk_id=9] (b.md:1-1) score=0.800:\nEvidence 2"
+                                ),
+                            },
+                            {
+                                "tool_call_id": "t-err",
+                                "is_error": True,
+                                "value": "[chunk_id=99] (err.md:1-1) score=1.000:\nError",
+                            },
+                            {
+                                "tool_call_id": "t-ok-2",
+                                "value": "[chunk_id=7] (doc.md:1-2) score=0.950:\nEvidence 1 stronger",
+                            },
+                        ],
+                    }
+                },
+                {
+                    "tool_calls": {
+                        "tool_calls": [{"id": "t-submit", "name": "submit"}],
+                        "tool_call_results": [{"tool_call_id": "t-submit", "value": {"answer": "Alpha [chunk_id=7]"}}],
+                    }
+                },
+            ]
+        ),
+    )
+    with pytest.raises(TypeError):
+        hash(pred_unhashable)
+
+    obs, call_count, seen = collect_tool_history(pred_unhashable)
+    assert call_count == 3
+    assert len(obs) == 2 and "Evidence 1" in obs[0] and "Error" not in "".join(obs)
+    assert seen == {7: (0.95, 0), 9: (0.8, 1)}
+    assert collect_tool_history(dspy.Prediction(answer="No history")) == ([], 0, {})
+
+    # 2. Multi-threaded isolation under concurrent ReAct executions + outer callback preservation
+    cfg = _index_qa_corpus(tmp_path / "mt")
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    mt_corpus_root = cfg.corpus_root
+    mt_db_path = cfg.db_path
+
+    def responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
+        msgs = payload.get("messages", [])
+        cids = [int(m) for m in _CID_IN_PROMPT_RE.findall(json.dumps(msgs))]
+        if not cids:
+            q_text = json.dumps(msgs)
+            q_arg = "bad" if "THREAD_0" in q_text else "Apollo 11 commander"
+            calls = (
+                [
+                    {"name": "read_chunk", "args": {"chunk_id": 999999}},
+                    {"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 1}},
+                ]
+                if q_arg == "bad"
+                else [{"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 1}}]
+            )
+            return 200, _xml_tool_reply("Search", calls)
+        return 200, _xml_tool_reply(
+            "Submit", [{"name": "submit", "args": {"answer": f"Armstrong [chunk_id={cids[0]}]"}}]
+        )
+
+    outer_events: list[str] = []
+
+    class _OuterCB(BaseCallback):
+        @override
+        def on_module_end(self, call_id: str, outputs: Any | None, exception: BaseException | None = None) -> None:
+            _ = (call_id, exception)
+            if isinstance(outputs, dspy.Prediction) and hasattr(outputs, "answer"):
+                outer_events.append(str(outputs.answer))
+
+    srv, _, _ = _start_loopback_chat_server(responder)
+    try:
+        lm = _make_loopback_lm(srv)
+        with open_readonly_db(mt_db_path) as conn:
+            idx = build_retrieval_index(conn)
+            tools = make_qa_tools(idx, mt_corpus_root, lambda ts: _topic_embed(ts, dim=64), mt_db_path)
+            mt_agent = build_qa_agent(tools, max_iters=3)
+
+            def _run_one(i: int):
+                with dspy.context(lm=lm, callbacks=[_OuterCB()]):
+                    return run_qa(
+                        f"THREAD_{i}: Who commanded Apollo 11?",
+                        index=idx,
+                        corpus_root=mt_corpus_root,
+                        agent=mt_agent,
+                    )
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                res_list = [f.result() for f in [pool.submit(_run_one, i) for i in range(4)]]
+        assert len(res_list) == 4
+        assert len(outer_events) == 4
+        assert all("Armstrong" in r.answer for r in res_list)
+    finally:
+        srv.shutdown()

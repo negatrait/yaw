@@ -1087,11 +1087,10 @@ def recall_once_payload(cfg: YawConfig, query: str, *, top_k: int = 5) -> dict[s
 
 
 def resolve_program_path(cfg: YawConfig) -> Path | None:
-    """Resolve the configured compiled program or the optimizer's artifact."""
+    """Resolve the configured compiled program path when present on disk."""
     if cfg.compiled_program_path is not None and Path(cfg.compiled_program_path).is_file():
         return Path(cfg.compiled_program_path)
-    fallback = require_path(cfg.for_optimization().compiled_program_path, "optimization compiled_program_path")
-    return fallback if fallback.is_file() else None
+    return None
 
 
 def _run_qa(

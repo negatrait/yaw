@@ -72,7 +72,7 @@ http_path = "/mcp"
 
 [optimization]
 # Default dataset name(s) or bundle paths targeted by `yaw optimize`.
-datasets = ["enterprise_rag_bench"]
+datasets = ["enterprise_rag_bench_dev"]
 # Total question count sliced per optimization run.
 max_queries = 162
 # Starting question offset within the selected dataset slice.

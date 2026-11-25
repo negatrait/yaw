@@ -145,3 +145,30 @@ Full uncontended offline verification, live multi-section AST ingestion/hydratio
 | **Macro Mean (`7/7`)** | `28,682` / `45,138` | **`0.3881 / 0.6399 / 0.8290`** | `0.5042` *(5-DS `0.7059`)* | `0.8808` | `0.3714` (`0.4608`) | `0.4885` (`0.6170`) | `559.93` | `1,205.08` | `1,804.60` | **`FAIL`** (`1/7`) |
 
 - **Interpretation & Explicit Non-Claims:** Total runtime across all `7` corpora (`28,682` docs / `45,138` chunks) is `559.93s` indexing / `1,205.08s` eval (`1,804.60s` total elapsed), with `0` errors (`lveval` and `narrativeqa` lack `gold_docs` labels so retrieval recalls are `null` while `dpr_mean['Recall@5'] = 0.5042` reflects `evaluate_benchmark_gate`'s 7-dataset zero-fill vs `0.7059` across the `5` retrieval-scorable datasets). On multi-hop and entity retrieval, `U4.5` `M_FINAL_1B` clears or leads both DPR and historical HippoRAG 2 on `2wikimultihopqa` (`R@5 = 0.9600`, `EM = 0.7200`, `F1 = 0.8033` `PASS`), `hotpotqa` (`R@5 = 1.0000`), `musique` (`R@5 = 0.7000`), `nq` (`R@5 = 0.6051` vs DPR `0.5997`, `EM = 0.5600`, `F1 = 0.6882`), and `popqa` (`R@5 = 0.8800` vs DPR `0.5600` and Paper `0.5170`), while uncompiled bare `ReAct` drives the QA parity deficit (`popqa EM = 0.2000 / F1 = 0.5273` despite `R@5 = 0.8800`, `narrativeqa EM = 0.0800 / F1 = 0.1209`), confirming that `dspy.GEPA` prompt compilation remains parked until `U6`. Does not constitute compiled `GEPA` parity or post-`U5` dual-root `wiki_root` evaluation.
+
+---
+
+## 2026-11-25: Sprint 3.3 U6 Dev GEPA (ReAct @ 6) & Compiled [0, 25) Parity Gate
+
+- **`ReAct @ 6` `dev` GEPA (`outputs/u6_gepa/react_6/dspy_gepa_audit.json`, `optimize_program_react_6.json` -> `.yaw/compiled_program.json`, `sha256: d8cf4446477a4455b86872b17172aa19535f9b76aa4b84ef7304cae7cec449db`):**
+  - **Dataset & Setup:** `enterprise_rag_bench_dev` (`901` docs under `--max-distractors 2000`: all `254` dev gold docs + `647` `source_type`-stratified distractors; `162` questions split `135` train / `27` val, `wiki_root = None`, `auto = "light"`, `threads = 1`, `max_iters = 6`; `yaw.toml` keeps `react_max_iters = 6`).
+  - **Trajectory:** `14` candidates (`P0..P13`), seed `P0 = 0.3472` (`0.34719249386631185`) -> best `P8 = 0.4703` (`0.4702711161231204`, `+0.1231`); cumulative Pareto frontier across `P0..P10` reached `0.5380`.
+  - **Scope Decision (`2026-11-25`):** `ReAct @ 20` GEPA compile, `5,755`-query `bench` shootout (`Holm m = 2` + Pareto gate), and `--wiki-root` lift deferred post-`E3-P8` ([epic-3-streaming-scale-plan.md](reviews/epic-3-streaming-scale-plan.md)); `dspy.RLM` permanently retired (`G6` Stop Rule).
+- **Compiled `[0, 25)` 7-Dataset Paper Parity Gate (`outputs/benchmarks/paper_parity_gate.json`, `updated_at: 2026-11-25T15:54:37.541833+00:00`, `config_fingerprint: 1750e6ae4e9468c2d35226d32fc3c6e99c89e476a489e7c705508c059eaeca20`, `.yaw/compiled_program.json` `sha256: d8cf4446477a4455b86872b17172aa19535f9b76aa4b84ef7304cae7cec449db`):**
+  - **Run Totals:** `7/7` `integrity.passed = True`, `0` errors, `0.0%` DPR fallback, `num_wiki_docs = 0`, `28,682` docs / `45,138` chunks, `1,416,386` total episode tokens, `488.66s` idx / `1,349.59s` eval / `1,839.09s` elapsed (`0/7 PASS`; details in [evaluation-inference.md §50](evaluation-inference.md#50-sprint-33-u6-dev-gepa-react--6--compiled-0-25-parity-gate-2026-11-25)).
+
+| Dataset | Docs / Chunks | YAW `R@1 / R@2 / R@5 / R@10 / R@20` | DPR `R@5` | YAW `EM` | YAW `F1` | Tokens | Turns | Idx / Eval / Elapsed (s) | Gate |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | :--- | :---: |
+| `popqa` | `70` / `100` | `0.5000 / 0.6800 / 0.8800 / 0.9800 / 0.9800` | `0.5600` | `0.0800` | `0.2877` | `107,461` | `2.32` | `1.67 / 82.70 / 84.39` | `FAIL` |
+| `lveval` | `22,849` / `39,154` | `—` | `—` | `0.1200` | `0.2163` | `219,114` | `3.44` | `424.11 / 225.58 / 650.36` | `FAIL` |
+| `narrativeqa` | `4,111` / `4,112` | `—` | `—` | `0.0400` | `0.1079` | `327,088` | `4.04` | `42.45 / 316.40 / 358.92` | `FAIL` |
+| `2wikimultihopqa` | `307` / `347` | `0.4500 / 0.8100 / 0.9600 / 0.9900 / 0.9900` | `0.8600` | `0.5600` | `0.6415` | `187,304` | `3.00` | `3.90 / 139.84 / 143.76` | `FAIL` |
+| `hotpotqa` | `344` / `376` | `0.4800 / 0.8800 / 1.0000 / 1.0000 / 1.0000` | `0.9200` | `0.4000` | `0.5088` | `104,779` | `2.36` | `4.42 / 112.71 / 117.15` | `FAIL` |
+| `nq` | `349` / `349` | `0.1604 / 0.2695 / 0.6051 / 0.9619 / 1.0000` | `0.5997` | `0.2000` | `0.3541` | `154,402` | `2.68` | `4.21 / 166.23 / 170.46` | `FAIL` |
+| `musique` | `652` / `700` | `0.3300 / 0.5600 / 0.6900 / 0.8233 / 0.9200` | `0.5800` | `0.1600` | `0.3089` | `316,238` | `4.24` | `7.90 / 306.13 / 314.05` | `FAIL` |
+| **Macro Mean (`7/7`)** | `28,682` / `45,138` | `0.3841 / 0.6399 / 0.8270` (`R@1/2/5`) | `0.5028` (`0.7039` 5-DS) | `0.2229` *(vs `U4.5` `0.3714`, `-0.1485`)* | `0.3465` *(vs `U4.5` `0.4885`, `-0.1420`)* | `1,416,386` | — | `488.66 / 1,349.59 / 1,839.09` | **`FAIL`** (`0/7`) |
+
+- **Findings & Explicit Non-Claims:**
+  1. Compiling strictly on verbose `enterprise_rag_bench_dev` improved `ERB` val (`+0.1231`), but regressed short-span `HippoRAG_2` `EM`/`F1` on `7/7` datasets.
+  2. `M_FINAL_1B` leads HippoRAG 2 `R@5` on `hotpotqa` (`1.0000`), `2wikimultihopqa` (`0.9600`), and `musique` (`0.6900`), while `nq` (`R@5 = 0.6051` vs `R@10 = 0.9619` / `R@20 = 1.0000`) pinpoints a top-20 -> top-5 reranking opportunity for post-`U6` Epic 4 ([epic-4-retrieval-refinements.md](epic-4-retrieval-refinements.md)).
+  3. Does not constitute `ReAct @ 20` compilation, full `5,755`-query `bench` evaluation, or `--wiki-root` lift (all deferred post-`E3-P8`).

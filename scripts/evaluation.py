@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+import random
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 import numpy as np
+from numpy.typing import NDArray
 
 from yaw.datasets import compute_qa_em_f1, doc_matches_gold, score_qa_em_f1, score_retrieval_recalls
 
@@ -16,6 +18,10 @@ __all__ = [
     "RetrievalRecall",
     "check_benchmark_integrity",
     "evaluate_benchmark_gate",
+    "evaluate_pareto_promotion_gate",
+    "holm_bonferroni",
+    "paired_bootstrap_ci",
+    "run_b5_random_controls",
 ]
 
 
@@ -533,6 +539,223 @@ def evaluate_benchmark_gate(
     }
 
 
+def _validate_paired_scores(
+    cand_scores: Sequence[float],
+    ctrl_scores: Sequence[float],
+    *,
+    n_resamples: int,
+    confidence: float,
+) -> tuple[NDArray[np.float64], int]:
+    if len(cand_scores) != len(ctrl_scores):
+        raise ValueError("cand_scores and ctrl_scores must have the same length.")
+    n = len(cand_scores)
+    if n == 0:
+        raise ValueError("cand_scores and ctrl_scores must not be empty.")
+    if isinstance(n_resamples, bool) or not isinstance(n_resamples, int) or n_resamples < 1:
+        raise ValueError("n_resamples must be a positive integer.")
+    if isinstance(confidence, bool) or not (0.0 < float(confidence) < 1.0):
+        raise ValueError("confidence must be strictly between 0 and 1.")
+    cand = np.asarray(cand_scores, dtype=np.float64)
+    ctrl = np.asarray(ctrl_scores, dtype=np.float64)
+    if not np.all(np.isfinite(cand)) or not np.all(np.isfinite(ctrl)):
+        raise ValueError("cand_scores and ctrl_scores must contain only finite numbers.")
+    return cand - ctrl, n
+
+
+def paired_bootstrap_ci(
+    cand_scores: Sequence[float],
+    ctrl_scores: Sequence[float],
+    *,
+    n_resamples: int = 10_000,
+    seed: int = 42,
+    confidence: float = 0.95,
+) -> dict[str, float]:
+    """Compute paired delta mean, percentile bootstrap CI, and two-sided sign-flip p-value."""
+    diffs, n = _validate_paired_scores(cand_scores, ctrl_scores, n_resamples=n_resamples, confidence=confidence)
+    delta_mean = float(np.mean(diffs))
+    if np.all(diffs == 0.0):
+        return {"delta_mean": 0.0, "ci_low": 0.0, "ci_high": 0.0, "p_value": 1.0}
+
+    rng = np.random.default_rng(seed)
+    chunk = max(1, min(n_resamples, 4_000_000 // max(1, n)))
+    boot_means = np.empty(n_resamples, dtype=np.float64)
+    exceed = 0
+    abs_obs = abs(delta_mean)
+    for start in range(0, n_resamples, chunk):
+        size = min(chunk, n_resamples - start)
+        idx = rng.integers(0, n, size=(size, n))
+        boot_means[start : start + size] = diffs[idx].mean(axis=1)
+        signs = (rng.integers(0, 2, size=(size, n), dtype=np.int8) * 2) - 1
+        perm_means = (diffs * signs).mean(axis=1)
+        exceed += int(np.sum(np.abs(perm_means) >= abs_obs - 1e-12))
+
+    alpha = 1.0 - float(confidence)
+    return {
+        "delta_mean": delta_mean,
+        "ci_low": float(np.quantile(boot_means, alpha / 2.0)),
+        "ci_high": float(np.quantile(boot_means, 1.0 - alpha / 2.0)),
+        "p_value": float((exceed + 1) / (n_resamples + 1)),
+    }
+
+
+def holm_bonferroni(
+    p_values: Sequence[float],
+    *,
+    m: int | None = None,
+    alpha: float = 0.05,
+) -> list[dict[str, Any]]:
+    """Step-down Holm-Bonferroni adjustment supporting explicit family size `m`."""
+    if isinstance(alpha, bool) or not (0.0 < float(alpha) < 1.0):
+        raise ValueError("alpha must be strictly between 0 and 1.")
+    eff_m = len(p_values) if m is None else m
+    if isinstance(eff_m, bool) or not isinstance(eff_m, int) or eff_m < 0:
+        raise ValueError("m must be a non-negative integer.")
+    if p_values and eff_m < len(p_values):
+        raise ValueError("m must be >= len(p_values).")
+
+    cleaned: list[tuple[float, int]] = []
+    for idx, raw_p in enumerate(p_values):
+        p_val = float(raw_p)
+        if not math.isfinite(p_val) or not (0.0 <= p_val <= 1.0):
+            raise ValueError(f"p_values[{idx}] must be finite in [0, 1], got {raw_p!r}.")
+        cleaned.append((p_val, idx))
+
+    results: list[dict[str, Any]] = [{} for _ in cleaned]
+    prev = 0.0
+    for rank, (raw_p, orig_idx) in enumerate(sorted(cleaned)):
+        p_holm = min(1.0, max(prev, raw_p * (eff_m - rank)))
+        prev = p_holm
+        results[orig_idx] = {
+            "index": orig_idx,
+            "p_raw": raw_p,
+            "p_holm": p_holm,
+            "rejected": p_holm < alpha,
+        }
+    return results
+
+
+def evaluate_pareto_promotion_gate(
+    cand_em: Sequence[float],
+    cand_f1: Sequence[float],
+    ctrl_em: Sequence[float],
+    ctrl_f1: Sequence[float],
+    *,
+    cand_tokens: float,
+    ctrl_tokens: float,
+    m: int = 2,
+    n_resamples: int = 10_000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Evaluate Holm-corrected paired EM/F1 quality and Pareto token-cost promotion gate."""
+    c_tok = float(cand_tokens)
+    b_tok = float(ctrl_tokens)
+    if not math.isfinite(c_tok) or c_tok < 0.0 or not math.isfinite(b_tok) or b_tok <= 0.0:
+        raise ValueError("cand_tokens must be >= 0 and ctrl_tokens must be > 0 (both finite).")
+
+    em_stats = paired_bootstrap_ci(cand_em, ctrl_em, n_resamples=n_resamples, seed=seed)
+    f1_stats = paired_bootstrap_ci(cand_f1, ctrl_f1, n_resamples=n_resamples, seed=seed)
+    em_holm, f1_holm = holm_bonferroni([em_stats["p_value"], f1_stats["p_value"]], m=m, alpha=0.05)
+
+    em_wins = em_holm["p_holm"] < 0.05 and em_stats["ci_low"] > 0.0 and f1_stats["ci_low"] >= -0.02
+    f1_wins = f1_holm["p_holm"] < 0.05 and f1_stats["ci_low"] > 0.0 and em_stats["ci_low"] >= -0.02
+    quality_passed = em_wins or f1_wins
+
+    gain = max(
+        (s["delta_mean"] for won, s in ((em_wins, em_stats), (f1_wins, f1_stats)) if won),
+        default=max(em_stats["delta_mean"], f1_stats["delta_mean"]),
+    )
+    token_ratio = c_tok / b_tok
+    token_passed = token_ratio <= 1.00 or (gain >= 0.05 and token_ratio <= 1.25)
+
+    return {
+        "passed": quality_passed and token_passed,
+        "quality_passed": quality_passed,
+        "token_passed": token_passed,
+        "winning_metrics": [name for name, won in (("ExactMatch", em_wins), ("F1", f1_wins)) if won],
+        "m": m,
+        "ExactMatch": {**em_stats, "p_holm": em_holm["p_holm"], "rejected": em_holm["rejected"], "won": em_wins},
+        "F1": {**f1_stats, "p_holm": f1_holm["p_holm"], "rejected": f1_holm["rejected"], "won": f1_wins},
+        "cand_tokens": c_tok,
+        "ctrl_tokens": b_tok,
+        "token_ratio": token_ratio,
+        "gain": gain,
+    }
+
+
+def _build_query_pool_hit_masks(
+    pool_ids: Sequence[str],
+    golds: Sequence[str],
+    doc_lookup: Mapping[str, str],
+) -> tuple[list[int], int]:
+    unique_gold = list(dict.fromkeys(golds))
+    dedup_pool = list(dict.fromkeys(pool_ids))
+    if not unique_gold or not dedup_pool:
+        return [], len(unique_gold)
+    masks: list[int] = []
+    for did in dedup_pool:
+        if did not in doc_lookup:
+            raise KeyError(f"Document ID {did!r} missing from doc_lookup.")
+        text = doc_lookup[did]
+        mask = 0
+        for g_idx, gold in enumerate(unique_gold):
+            if doc_matches_gold(text, gold):
+                mask |= 1 << g_idx
+        masks.append(mask)
+    return masks, len(unique_gold)
+
+
+def run_b5_random_controls(
+    pool_doc_ids_per_query: Sequence[Sequence[str]],
+    gold_docs: Sequence[Sequence[str]],
+    doc_lookup: Mapping[str, str],
+    *,
+    top_k: int = 5,
+    n_draws: int = 20,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run uniform random-without-replacement (`B5-S`) Recall@k controls over each query's pool."""
+    if len(pool_doc_ids_per_query) != len(gold_docs):
+        raise ValueError("pool_doc_ids_per_query and gold_docs must have the same length.")
+    if not pool_doc_ids_per_query:
+        raise ValueError("pool_doc_ids_per_query must not be empty.")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise ValueError("top_k must be a positive integer.")
+    if isinstance(n_draws, bool) or not isinstance(n_draws, int) or n_draws < 1:
+        raise ValueError("n_draws must be a positive integer.")
+
+    query_masks = [
+        _build_query_pool_hit_masks(pool, golds, doc_lookup)
+        for pool, golds in zip(pool_doc_ids_per_query, gold_docs, strict=True)
+    ]
+    rng = random.Random(seed)
+    n_queries = len(query_masks)
+    per_draw_recall: list[float] = []
+    for _ in range(n_draws):
+        total = 0.0
+        for masks, n_gold in query_masks:
+            if not masks or n_gold == 0:
+                continue
+            picked = rng.sample(masks, min(top_k, len(masks)))
+            union_mask = 0
+            for m_val in picked:
+                union_mask |= m_val
+            total += union_mask.bit_count() / n_gold
+        per_draw_recall.append(total / n_queries)
+
+    arr = np.asarray(per_draw_recall, dtype=np.float64)
+    span_low = float(np.quantile(arr, 0.025))
+    span_high = float(np.quantile(arr, 0.975))
+    return {
+        "top_k": top_k,
+        "n_draws": n_draws,
+        "per_draw_recall": per_draw_recall,
+        "mean_recall": float(np.mean(arr)),
+        "span_95": [span_low, span_high],
+        "ci_low": span_low,
+        "ci_high": span_high,
+    }
+
+
 def check_benchmark_integrity(
     records: Sequence[Mapping[str, Any]],
     graph_info: Mapping[str, Any],
@@ -550,6 +773,9 @@ def check_benchmark_integrity(
     num_indexed = graph_info.get("num_indexed_docs", graph_info.get("num_passage_nodes"))
     if expected_doc_count is not None and num_indexed != expected_doc_count:
         errors.append(f"Index passage count mismatch: {num_indexed} != {expected_doc_count}")
+    raw_wiki = graph_info.get("num_wiki_docs")
+    if raw_wiki is not None and (isinstance(raw_wiki, bool) or not isinstance(raw_wiki, int) or raw_wiki < 0):
+        errors.append(f"Invalid num_wiki_docs count: {raw_wiki!r}")
     raw_chunks = graph_info.get("num_passage_nodes", 0)
     num_chunks = int(raw_chunks) if isinstance(raw_chunks, (int, float)) and not isinstance(raw_chunks, bool) else 0
     if (bool(expected_doc_count) or bool(records)) and num_chunks <= 0:

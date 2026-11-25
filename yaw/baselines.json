@@ -164,9 +164,9 @@
       "held_out": false,
       "allow_upstream_github_fallback": true
     },
-    "enterprise_rag_bench": {
-      "questions_file": "enterprise_rag_bench_questions.json",
-      "corpus_file": "enterprise_rag_bench_corpus.json",
+    "enterprise_rag_bench_dev": {
+      "questions_file": "enterprise_rag_bench_dev_questions.json",
+      "corpus_file": "enterprise_rag_bench_dev_corpus.json",
       "source_fields": {
         "id_key": "idx",
         "title_key": "title",
@@ -179,7 +179,8 @@
       "default_parity": false,
       "tier2": false,
       "held_out": false,
-      "allow_upstream_github_fallback": true,
+      "allow_upstream_github_fallback": false,
+      "hf_repo": "onyx-dot-app/EnterpriseRAG-Bench",
       "category_quotas": {
         "Basic": [33, 5],
         "Semantic": [25, 4],
@@ -192,7 +193,26 @@
         "Info Not Found": [8, 2],
         "High Level": [4, 2]
       },
-      "train_partition_size": 135
+      "train_partition_size": 135,
+      "seed": 42
+    },
+    "enterprise_rag_bench_bench": {
+      "questions_file": "enterprise_rag_bench_bench_questions.json",
+      "corpus_file": "enterprise_rag_bench_bench_corpus.json",
+      "source_fields": {
+        "id_key": "idx",
+        "title_key": "title",
+        "body_key": "text"
+      },
+      "qa_only": false,
+      "sentence_separator": " ",
+      "full_corpus_slice": true,
+      "min_docs_per_query": 0,
+      "default_parity": false,
+      "tier2": false,
+      "held_out": true,
+      "allow_upstream_github_fallback": false,
+      "hf_repo": "onyx-dot-app/EnterpriseRAG-Bench"
     }
   },
   "baselines": {

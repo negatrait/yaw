@@ -27,10 +27,12 @@ from yaw.core import (
 )
 from yaw.datasets import (
     DEFAULT_PARITY_DATASETS,
+    HELD_OUT_DATASETS,
     TIER2_CORPORA,
     DatasetBundle,
-    build_benchmark_slice,
+    build_bundle_benchmark_slice,
     compute_qa_em_f1,
+    dataset_spec,
     load_dataset_bundle,
     resolve_dataset_bundle,
     resolve_dataset_name,
@@ -263,7 +265,18 @@ class _DatasetSpecRef:
     bundle: DatasetBundle
 
 
-def _guard_optimization_slice(canonicals: Sequence[str], offset: int) -> None:
+def _guard_optimization_slice(canonicals: Sequence[str], offset: int, max_queries: int) -> None:
+    if held_out := [c for c in canonicals if c in HELD_OUT_DATASETS]:
+        raise YawRuntimeError(
+            "INVALID_INPUT",
+            f"Optimization cannot run on held-out evaluation dataset(s): {', '.join(held_out)}.",
+        )
+    if "enterprise_rag_bench_dev" in canonicals and (offset >= 162 or offset + max_queries > 162):
+        raise YawRuntimeError(
+            "INVALID_INPUT",
+            "enterprise_rag_bench_dev has 162 queries; "
+            "require query_offset < 162 and query_offset + max_queries <= 162.",
+        )
     if offset < 10 and any(c in TIER2_CORPORA or c in DEFAULT_PARITY_DATASETS for c in canonicals):
         raise YawRuntimeError(
             "INVALID_INPUT",
@@ -272,7 +285,9 @@ def _guard_optimization_slice(canonicals: Sequence[str], offset: int) -> None:
         )
 
 
-def _resolve_dataset_refs(ws: Path, names: Sequence[str], *, query_offset: int) -> list[_DatasetSpecRef]:
+def _resolve_dataset_refs(
+    ws: Path, names: Sequence[str], *, query_offset: int, max_queries: int
+) -> list[_DatasetSpecRef]:
     if not names:
         raise YawRuntimeError("INVALID_INPUT", "At least one dataset must be specified for optimization.")
     specs: list[tuple[str, DatasetBundle | Path]] = []
@@ -284,7 +299,7 @@ def _resolve_dataset_refs(ws: Path, names: Sequence[str], *, query_offset: int) 
         else:
             canonical = resolve_dataset_name(raw)
             specs.append((canonical, ws / "outputs" / "datasets" / canonical))
-    _guard_optimization_slice([c for c, _ in specs], query_offset)
+    _guard_optimization_slice([c for c, _ in specs], query_offset, max_queries)
     out: list[_DatasetSpecRef] = []
     for canonical, src in specs:
         if isinstance(src, DatasetBundle):
@@ -303,9 +318,8 @@ def _resolve_dataset_refs(ws: Path, names: Sequence[str], *, query_offset: int) 
 def _load_slice(
     ref: _DatasetSpecRef, *, max_queries: int, query_offset: int
 ) -> tuple[list[str], list[str], list[list[str]] | None, list[list[str]]]:
-    samples, corpus = ref.bundle.read_inputs()
-    doc_ids, questions, gold_docs, gold_answers = build_benchmark_slice(
-        ref.canonical, samples, corpus, max_queries=max_queries, query_offset=query_offset
+    doc_ids, questions, gold_docs, gold_answers, _ = build_bundle_benchmark_slice(
+        ref.bundle, max_queries=max_queries, query_offset=query_offset
     )
     if len(questions) < 2:
         raise YawRuntimeError("INVALID_INPUT", f"Dataset {ref.canonical!r} yielded < 2 questions.")
@@ -325,9 +339,16 @@ def _index_bundle_slices(
     embed_fn: EmbedFn,
     *,
     fresh: bool,
+    wiki_root: Path | None = None,
     extra_wipe: Sequence[Path] = (),
 ) -> None:
-    idx_cfg = replace(cfg, db_path=db_file, corpus_root=corpus_root, included_patterns=slice_patterns)
+    idx_cfg = replace(
+        cfg,
+        db_path=db_file,
+        corpus_root=corpus_root,
+        wiki_root=wiki_root,
+        included_patterns=slice_patterns,
+    )
     if fresh:
         if cfg.state_dir is not None and resolve_coco_state_root(cfg.state_dir).exists():
             drop_session = start_pipeline(idx_cfg, live=False, embed_fn=embed_fn)
@@ -374,6 +395,36 @@ def _require_int_param(val: int | None, default: int, *, name: str, min_value: i
     return val
 
 
+def _build_train_val_splits(
+    refs: Sequence[_DatasetSpecRef],
+    loaded: Sequence[tuple[list[str], list[str], list[list[str]] | None, list[list[str]]]],
+    *,
+    query_offset: int,
+) -> tuple[list[dspy.Example], list[dspy.Example]]:
+    trainset: list[dspy.Example] = []
+    valset: list[dspy.Example] = []
+    for ref, (_, questions, gold_docs, gold_answers) in zip(refs, loaded, strict=True):
+        examples: list[dspy.Example] = []
+        for idx, q in enumerate(questions):
+            ga = gold_answers[idx] if idx < len(gold_answers) else []
+            gd = gold_docs[idx] if gold_docs is not None and idx < len(gold_docs) else None
+            ex = dspy.Example(
+                question=q,
+                answer=ga[0] if ga else "",
+                gold_answers=ga,
+                gold_docs=gd,
+            ).with_inputs("question")
+            examples.append(ex)
+        train_part = dataset_spec(ref.canonical).get("train_partition_size")
+        if query_offset == 0 and train_part is not None and len(examples) > int(train_part) > 0:
+            split_at = int(train_part)
+        else:
+            split_at = max(1, min(len(examples) - 1, int(round(len(examples) * 0.7))))
+        trainset.extend(examples[:split_at])
+        valset.extend(examples[split_at:])
+    return trainset, valset
+
+
 def optimize_dspy(
     cfg: YawConfig,
     *,
@@ -384,6 +435,8 @@ def optimize_dspy(
     query_offset: int | None = None,
     threads: int | None = None,
     fresh: bool = False,
+    db_override: Path | str | None = None,
+    wiki_root: Path | str | None = None,
     embed_fn: EmbedFn | None = None,
     student_lm: Any = None,
     reflection_lm: Any = None,
@@ -400,7 +453,7 @@ def optimize_dspy(
     )
     eff_max_q = _require_int_param(max_queries, cfg.optimize_max_queries, name="max_queries", min_value=1)
     eff_offset = _require_int_param(query_offset, cfg.optimize_query_offset, name="query_offset", min_value=0)
-    opt_cfg = cfg.for_optimization()
+    opt_cfg = cfg.for_optimization(db_override=db_override, wiki_root=wiki_root)
     assert opt_cfg.lock_path is not None and opt_cfg.db_path is not None
     opt_cfg.lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock = FileLock(str(opt_cfg.lock_path), timeout=0)
@@ -452,12 +505,13 @@ def _compile_dspy(
     telem_dir = opt_dir / "gepa_logs"
 
     ds_names = parse_dataset_list(datasets) if datasets is not None else list(opt_cfg.optimize_datasets)
-    refs = _resolve_dataset_refs(ws, ds_names, query_offset=query_offset)
+    refs = _resolve_dataset_refs(ws, ds_names, query_offset=query_offset, max_queries=max_queries)
     loaded = [_load_slice(r, max_queries=max_queries, query_offset=query_offset) for r in refs]
     corpus_root, slice_patterns = resolve_slice_corpus_scope(
         [(ref.bundle, doc_ids) for ref, (doc_ids, _, _, _) in zip(refs, loaded, strict=True)]
     )
     active_embed = embed_fn or make_dspy_embed_fn(opt_cfg)
+    opt_wiki_root = Path(opt_cfg.wiki_root) if opt_cfg.wiki_root is not None else None
 
     with _optimization_status(status_path, opt_cfg.api_key):
         _index_bundle_slices(
@@ -467,29 +521,11 @@ def _compile_dspy(
             db_path,
             active_embed,
             fresh=fresh,
+            wiki_root=opt_wiki_root,
             extra_wipe=(prog_path, audit_path, telem_dir),
         )
         telem_dir.mkdir(parents=True, exist_ok=True)
-
-        trainset: list[dspy.Example] = []
-        valset: list[dspy.Example] = []
-        for _, questions, gold_docs, gold_answers in loaded:
-            examples: list[dspy.Example] = []
-            for idx, q in enumerate(questions):
-                ga = gold_answers[idx] if idx < len(gold_answers) else []
-                gd = gold_docs[idx] if gold_docs is not None and idx < len(gold_docs) else None
-                ex = dspy.Example(
-                    question=q,
-                    answer=ga[0] if ga else "",
-                    gold_answers=ga,
-                    gold_docs=gd,
-                ).with_inputs("question")
-                examples.append(ex)
-            split_at = max(1, int(round(len(examples) * 0.7)))
-            if split_at >= len(examples):
-                split_at = len(examples) - 1
-            trainset.extend(examples[:split_at])
-            valset.extend(examples[split_at:])
+        trainset, valset = _build_train_val_splits(refs, loaded, query_offset=query_offset)
 
         s_lm = student_lm or create_lm(opt_cfg, temperature=1.0)
         r_lm = reflection_lm or create_lm(opt_cfg, temperature=1.0)
@@ -507,8 +543,7 @@ def _compile_dspy(
         if max_metric_calls is not None:
             gepa_kwargs["max_metric_calls"] = max_metric_calls
         else:
-            eff_auto = auto if auto is not None else opt_cfg.optimize_auto
-            gepa_kwargs["auto"] = eff_auto
+            gepa_kwargs["auto"] = auto if auto is not None else opt_cfg.optimize_auto
 
         with contextlib.closing(open_readonly_db(db_path)) as init_conn:
             index = build_retrieval_index(
@@ -522,6 +557,7 @@ def _compile_dspy(
             active_embed,
             db_path,
             task_mode=opt_cfg.embedding_task_mode,
+            wiki_root=opt_wiki_root,
         )
         student = build_qa_agent(tools, max_iters=opt_cfg.react_max_iters)
         optimizer = dspy.GEPA(**gepa_kwargs)
@@ -540,6 +576,9 @@ def _compile_dspy(
             "num_candidates": len(val_scores),
             "best_val_score": best_score,
             "val_aggregate_scores": [float(s) for s in val_scores],
+            "agent_mode": "react",
+            "max_iters": int(opt_cfg.react_max_iters),
+            "wiki_root": str(opt_wiki_root) if opt_wiki_root is not None else None,
         }
         write_text_atomic(audit_path, json.dumps(audit, indent=2) + "\n")
         write_text_atomic(

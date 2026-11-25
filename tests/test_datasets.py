@@ -3,24 +3,32 @@
 import ast
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
+from cocoindex.resources.file import PatternFilePathMatcher
 
 from yaw.datasets import (
     DATASET_REGISTRY,
+    HELD_OUT_DATASETS,
     allow_upstream_github_fallback,
     build_benchmark_slice,
+    build_bundle_benchmark_slice,
     compute_qa_em_f1,
+    dataset_spec,
     doc_matches_gold,
     document_filename,
     document_identity,
+    document_shard_path,
     extract_gold_answers,
     get_gold_docs,
     load_dataset_bundle,
     load_dataset_files,
     normalize_answer,
+    normalize_category_key,
+    partition_enterprise_rag_bench,
     prepare_dataset_bundle,
+    prepare_sharded_dataset_bundle,
     render_document_markdown,
     resolve_dataset_bundle,
     resolve_dataset_name,
@@ -175,7 +183,7 @@ def test_markdown_helpers_scope_and_fallback_metadata(tmp_path: Path) -> None:
 
     assert resolve_slice_corpus_scope([(b1, [b1.documents[0].document_id, b1.documents[1].document_id])]) == (
         b1.documents_root.resolve(),
-        ("*.md",),
+        ("**/*.md",),
     )
     assert resolve_slice_corpus_scope([(b1, [expected_alpha_id])]) == (
         b1.documents_root.resolve(),
@@ -293,9 +301,16 @@ def test_load_dataset_files(tmp_path: Path) -> None:
     samples = [{"question": "Q1?", "answer": "A1"}]
     corpus = [{"title": "T1", "text": "Body 1."}]
     q_file, c_file = DATASET_REGISTRY["sample"]
-    (tmp_path / q_file).write_text(json.dumps(samples), encoding="utf-8")
-    (tmp_path / c_file).write_text(json.dumps(corpus), encoding="utf-8")
+    q_path = tmp_path / q_file
+    c_path = tmp_path / c_file
+    q_path.write_text(json.dumps(samples), encoding="utf-8")
+    c_path.write_text(json.dumps(corpus), encoding="utf-8")
 
+    # Legacy raw-JSON fallback is retired; missing prepared bundle raises FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        load_dataset_files("sample", dataset_dir=tmp_path)
+
+    prepare_dataset_bundle("sample", c_path, q_path, tmp_path)
     loaded_s, loaded_c = load_dataset_files("sample", dataset_dir=tmp_path)
     assert len(loaded_s) == 1
     assert len(loaded_c) == 1
@@ -450,3 +465,294 @@ def test_imports_and_no_oop_metric_wrappers() -> None:
                 "QAExactMatch",
                 "QAF1Score",
             ), f"Forbidden OOP wrapper class: {node.name}"
+
+
+def test_erb_catalog_specs_and_category_normalization() -> None:
+    assert "enterprise_rag_bench" not in DATASET_REGISTRY
+    assert "enterprise_rag_bench_dev" in DATASET_REGISTRY
+    assert "enterprise_rag_bench_bench" in DATASET_REGISTRY
+    assert frozenset({"nq", "enterprise_rag_bench_bench"}) == HELD_OUT_DATASETS
+    assert "enterprise_rag_bench_dev" not in HELD_OUT_DATASETS
+
+    dev_spec = dataset_spec("enterprise_rag_bench_dev")
+    bench_spec = dataset_spec("enterprise_rag_bench_bench")
+    assert dev_spec["held_out"] is False
+    assert bench_spec["held_out"] is True
+    assert dev_spec["train_partition_size"] == 135
+    assert sum(v[0] for v in dev_spec["category_quotas"].values()) == 135
+    assert sum(v[1] for v in dev_spec["category_quotas"].values()) == 27
+
+    assert normalize_category_key("basic") == "Basic"
+    assert normalize_category_key("intra_document_reasoning") == "Intra-Document Reasoning"
+    assert normalize_category_key("project_related") == "Project Related"
+    assert normalize_category_key("conflicting_info") == "Conflicting Info"
+    assert normalize_category_key("info_not_found") == "Info Not Found"
+    assert normalize_category_key("high_level") == "High Level"
+    assert normalize_category_key("Intra-Document Reasoning") == "Intra-Document Reasoning"
+
+    flat_path = document_shard_path("doc_1", sharded=False)
+    sharded_path = document_shard_path("doc_1", sharded=True)
+    expected_shard = hashlib.sha256(b"doc_1").hexdigest()[:2]
+    assert flat_path == "documents/doc_1.md"
+    assert sharded_path == f"documents/{expected_shard}/doc_1.md"
+
+
+def test_partition_enterprise_rag_bench_invariants() -> None:
+    # Duplicate doc_id (first-seen wins), multi-question connected component, snake_case question_type
+    documents = [
+        {"doc_id": "g1", "title": "Gold 1 First", "content": "Gold 1 body.", "source_type": "wiki"},
+        {"doc_id": "g1", "title": "Gold 1 Dup", "content": "Duplicate ignored.", "source_type": "wiki"},
+        {"doc_id": "g2", "title": "Gold 2", "content": "Gold 2 body.", "source_type": "pdf"},
+        {"doc_id": "g3", "title": "Gold 3", "content": "Gold 3 body.", "source_type": "wiki"},
+        {"doc_id": "g4", "title": "Gold 4", "content": "Gold 4 body.", "source_type": "pdf"},
+        *[
+            {"doc_id": f"d_wiki_{i}", "title": f"DW {i}", "content": f"Body {i}.", "source_type": "wiki"}
+            for i in range(6)
+        ],
+        *[
+            {"doc_id": f"d_pdf_{i}", "title": f"DP {i}", "content": f"Body {i}.", "source_type": "pdf"}
+            for i in range(4)
+        ],
+    ]
+    questions = [
+        {
+            "question_id": "q0",
+            "question": "Q0?",
+            "gold_answer": "A0",
+            "question_type": "intra_document_reasoning",
+            "expected_doc_ids": ["g1"],
+            "answer_facts": ["fact0"],
+            "source_types": ["wiki"],
+        },
+        {
+            "question_id": "q1",
+            "question": "Q1?",
+            "gold_answer": "A1",
+            "question_type": "intra_document_reasoning",
+            "expected_doc_ids": ["g1", "g2"],
+            "answer_facts": ["fact1"],
+            "source_types": ["wiki", "pdf"],
+        },
+        {
+            "question_id": "q2",
+            "question": "Q2?",
+            "gold_answer": "A2",
+            "question_type": "basic",
+            "expected_doc_ids": ["g3"],
+            "answer_facts": ["fact2"],
+            "source_types": ["wiki"],
+        },
+        {
+            "question_id": "q3",
+            "question": "Q3?",
+            "gold_answer": "A3",
+            "question_type": "basic",
+            "expected_doc_ids": ["g4"],
+            "answer_facts": ["fact3"],
+            "source_types": ["pdf"],
+        },
+        {
+            "question_id": "q4",
+            "question": "Q4?",
+            "gold_answer": "A4",
+            "question_type": "basic",
+            "expected_doc_ids": ["g4"],
+            "answer_facts": ["fact4"],
+            "source_types": ["pdf"],
+        },
+    ]
+    quotas = {"Intra-Document Reasoning": [2, 0], "Basic": [0, 1]}
+    dev_docs, dev_qs, bench_docs, bench_qs = partition_enterprise_rag_bench(
+        documents, questions, category_quotas=quotas, seed=42
+    )
+    # First-seen dedup kept "Gold 1 First"
+    all_docs_by_id = {d["idx"]: d for d in [*dev_docs, *bench_docs]}
+    assert len(all_docs_by_id) == 14
+    assert all_docs_by_id["g1"]["title"] == "Gold 1 First"
+    assert all_docs_by_id["g1"]["text"] == "Gold 1 body."
+
+    # Connected component {q0, q1} stayed together in train; q2 (Basic) went to val; {q3, q4} went to bench
+    assert [q["split"] for q in dev_qs] == ["train", "train", "val"]
+    assert all(q["split"] == "bench" for q in bench_qs)
+    assert dev_qs[0]["id"] == "q0"
+    assert dev_qs[0]["answer"] == "A0"
+    assert dev_qs[0]["question_type"] == "Intra-Document Reasoning"
+    assert dev_qs[0]["answer_facts"] == ["fact0"]
+    assert dev_qs[0]["source_types"] == ["wiki"]
+
+    gold_dev = {did for q in dev_qs for did in q["expected_doc_ids"]}
+    gold_bench = {did for q in bench_qs for did in q["expected_doc_ids"]}
+    assert gold_dev.isdisjoint(gold_bench)
+
+    dev_ids = {d["idx"] for d in dev_docs}
+    bench_ids = {d["idx"] for d in bench_docs}
+    assert dev_ids.isdisjoint(bench_ids)
+    assert dev_ids | bench_ids == set(all_docs_by_id)
+
+    # max_distractors=0 retains ONLY gold docs per split
+    d0_docs, _, b0_docs, _ = partition_enterprise_rag_bench(
+        documents, questions, category_quotas=quotas, seed=42, max_distractors=0
+    )
+    assert {d["idx"] for d in d0_docs} == gold_dev
+    assert {d["idx"] for d in b0_docs} == gold_bench
+
+    # max_distractors=4 keeps ALL gold docs + 4 source_type-stratified non-gold distractors
+    d4_docs, _, b4_docs, _ = partition_enterprise_rag_bench(
+        documents, questions, category_quotas=quotas, seed=42, max_distractors=4
+    )
+    non_gold_kept = ({d["idx"] for d in d4_docs} | {d["idx"] for d in b4_docs}) - gold_dev - gold_bench
+    assert len(non_gold_kept) == 4
+    assert {d["idx"] for d in d4_docs}.isdisjoint({d["idx"] for d in b4_docs})
+
+
+def test_sharded_bundle_validation_cleanup_and_cocoindex_scope(tmp_path: Path) -> None:
+    docs = [
+        {"idx": "doc_1", "title": "Title 1", "text": "Body 1."},
+        {"idx": "doc_2", "title": "Title 2", "text": "Body 2."},
+    ]
+    qs = [{"id": "q1", "question": "Q1?", "answer": "A1", "expected_doc_ids": ["doc_1"]}]
+    bundle = prepare_sharded_dataset_bundle("enterprise_rag_bench_dev", docs, qs, tmp_path)
+    for doc in bundle.documents:
+        assert doc.path == document_shard_path(doc.document_id, sharded=True)
+        assert (bundle.root / doc.path).is_file()
+    validate_dataset_bundle(bundle)
+
+    # Reject unmanaged file inside a shard directory
+    rogue = bundle.documents_root / "ff" / "rogue.md"
+    rogue.parent.mkdir(parents=True, exist_ok=True)
+    rogue.write_text("# Rogue\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="inventory"):
+        validate_dataset_bundle(bundle)
+    rogue.unlink()
+    rogue.parent.rmdir()
+
+    # Reject path escaping documents_root or equal to documents_root
+    manifest = json.loads(bundle.manifest_path.read_text(encoding="utf-8"))
+    manifest["documents"][0]["path"] = "evaluation/questions.json"
+    bad_bundle = load_dataset_bundle(bundle.root)
+    bundle.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid document path|changed"):
+        load_dataset_bundle(bundle.root)
+    # Restore valid bundle and re-prepare with only doc_1: doc_2 + its empty shard dir are removed
+    prepare_sharded_dataset_bundle("enterprise_rag_bench_dev", docs[:1], qs, tmp_path)
+    doc2_shard_dir = bundle.root / Path(document_shard_path("doc_2", sharded=True)).parent
+    assert not doc2_shard_dir.exists()
+    reloaded = load_dataset_bundle(bad_bundle.root)
+    assert len(reloaded.documents) == 1
+
+    # Full-scope returns **/*.md; sliced returns relative shard paths; verify CocoIndex PatternFilePathMatcher
+    bundle_two = prepare_sharded_dataset_bundle("enterprise_rag_bench_dev", docs, qs, tmp_path / "two")
+    root_full, pat_full = resolve_slice_corpus_scope([(bundle_two, [d.document_id for d in bundle_two.documents])])
+    assert root_full == bundle_two.documents_root.resolve()
+    assert pat_full == ("**/*.md",)
+    matcher_full = PatternFilePathMatcher(
+        included_patterns=list(pat_full), excluded_patterns=[".*", "*/.*", "__pycache__/*"]
+    )
+    assert matcher_full.is_file_included(PurePosixPath("flat.md"))
+    sharded_rel = Path(bundle_two.documents[0].path).relative_to("documents").as_posix()
+    assert matcher_full.is_file_included(PurePosixPath(sharded_rel))
+
+    root_sliced, pat_sliced = resolve_slice_corpus_scope([(bundle_two, ["doc_1"])])
+    assert root_sliced == bundle_two.documents_root.resolve()
+    rel_doc1 = Path(document_shard_path("doc_1", sharded=True)).relative_to("documents").as_posix()
+    rel_doc2 = Path(document_shard_path("doc_2", sharded=True)).relative_to("documents").as_posix()
+    assert pat_sliced == (rel_doc1,)
+    matcher_sliced = PatternFilePathMatcher(
+        included_patterns=list(pat_sliced), excluded_patterns=[".*", "*/.*", "__pycache__/*"]
+    )
+    assert matcher_sliced.is_file_included(PurePosixPath(rel_doc1))
+    assert not matcher_sliced.is_file_included(PurePosixPath(rel_doc2))
+
+
+def test_manifest_direct_bundle_slice_zero_distractor_opens_and_quotas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docs = [
+        {"idx": "gold_1", "title": "Gold 1", "text": "Gold 1 body."},
+        {"idx": "gold_2", "title": "Gold 2", "text": "Gold 2 body."},
+        *[{"idx": f"dist_{i}", "title": f"Dist {i}", "text": f"Distractor {i} body."} for i in range(10)],
+    ]
+    qs = [
+        {"id": "q1", "question": "Q1?", "answer": "A1", "question_type": "Basic", "expected_doc_ids": ["gold_1"]},
+        {"id": "q2", "question": "Q2?", "answer": "A2", "question_type": "Semantic", "expected_doc_ids": ["gold_2"]},
+        {"id": "q3", "question": "Q3?", "answer": "A3", "question_type": "Basic", "expected_doc_ids": ["gold_1"]},
+        {"id": "q4", "question": "Q4?", "answer": "A4", "question_type": "High Level", "expected_doc_ids": ["gold_2"]},
+    ]
+    bundle = prepare_sharded_dataset_bundle("enterprise_rag_bench_dev", docs, qs, tmp_path)
+
+    assert len(bundle.read_questions()) == 4
+    assert set(bundle.read_docs_by_ids(["gold_1", "gold_1", "missing"])) == {"gold_1"}
+    assert bundle.corpus_texts_by_ids(["gold_1"]) == {"gold_1": "Gold 1\nGold 1 body."}
+
+    # Track file reads during build_bundle_benchmark_slice: dist_1..dist_9 must NEVER be opened!
+    opened: list[Path] = []
+    orig_read_text = Path.read_text
+
+    def spy_read_text(
+        self: Path, encoding: str | None = None, errors: str | None = None, newline: str | None = None
+    ) -> str:
+        opened.append(self)
+        return orig_read_text(self, encoding=encoding, errors=errors, newline=newline)
+
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    doc_ids, queries, gold_docs, gold_answers, probe_docs = build_bundle_benchmark_slice(bundle, max_queries=2)
+    assert len(doc_ids) == 12
+    assert len(queries) == 2
+    assert gold_docs is not None and len(gold_docs) == 2
+    assert len(gold_answers) == 2
+    assert len(probe_docs) == 3
+    # Only gold_1, gold_2, and bundle.documents[:3] (gold_1, gold_2, dist_0) could be read
+    read_names = {p.name for p in opened}
+    assert all(f"dist_{i}.md" not in read_names for i in range(1, 10))
+
+    # max_queries >= len(samples) preserves exact question order
+    _, all_queries, _, _, _ = build_bundle_benchmark_slice(bundle, max_queries=4)
+    assert all_queries == ["Q1?", "Q2?", "Q3?", "Q4?"]
+
+
+def test_manifest_direct_bundle_slice_custom_title_and_body_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docs = [
+        {"idx": "g1", "heading": "Heading 1", "body": "Body 1."},
+        {"idx": "g2", "heading": "Heading 2", "body": "Body 2."},
+        {"idx": "d0", "heading": "Distractor 0", "body": "Dist body 0."},
+        *[{"idx": f"dist_{i}", "heading": f"Dist {i}", "body": f"Dist body {i}."} for i in range(1, 6)],
+    ]
+    qs = [
+        {"id": "q1", "question": "Q1?", "answer": "A1", "question_type": "Basic", "expected_doc_ids": ["g1"]},
+        {"id": "q2", "question": "Q2?", "answer": "A2", "question_type": "Basic", "expected_doc_ids": ["g2"]},
+        {"id": "q3", "question": "Q3?", "answer": "A3", "question_type": "High Level", "expected_doc_ids": ["dist_5"]},
+    ]
+    bundle = prepare_sharded_dataset_bundle(
+        "enterprise_rag_bench_dev",
+        docs,
+        qs,
+        tmp_path,
+        title_key="heading",
+        body_key="body",
+    )
+    assert bundle.corpus_texts_by_ids(["g1"]) == {"g1": "Heading 1\nBody 1."}
+
+    opened: list[Path] = []
+    orig_read_text = Path.read_text
+
+    def spy_read_text(
+        self: Path, encoding: str | None = None, errors: str | None = None, newline: str | None = None
+    ) -> str:
+        opened.append(self)
+        return orig_read_text(self, encoding=encoding, errors=errors, newline=newline)
+
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    doc_ids, queries, gold_docs, gold_answers, probe_docs = build_bundle_benchmark_slice(bundle, max_queries=2)
+    assert len(doc_ids) == 8
+    assert queries == ["Q1?", "Q2?"]
+    assert gold_docs == [["Heading 1\nBody 1."], ["Heading 2\nBody 2."]]
+    assert gold_answers == [["A1"], ["A2"]]
+    assert probe_docs == [
+        "Heading 1\nBody 1.",
+        "Heading 2\nBody 2.",
+        "Distractor 0\nDist body 0.",
+    ]
+    read_names = {p.name for p in opened}
+    assert all(f"dist_{i}.md" not in read_names for i in range(1, 6))

@@ -495,20 +495,21 @@ def test_bounded_semaphore_busy_program_load_redaction_and_control_token(tmp_pat
         opt_agent = build_qa_agent([_dummy_tool], max_iters=cfg.react_max_iters)
         assert opt_agent.react.signature is not None
         opt_agent.react.signature = opt_agent.react.signature.with_instructions("CUSTOM_OPT_INSTR_MARKER")
-        opt_prog_path = cfg.workspace_root / ".yaw" / "qa_program.json"
-        opt_agent.save(str(opt_prog_path), save_program=False)
-        assert resolve_program_path(cfg) == opt_prog_path
+        for implicit_name in ("qa_program.json", "optimize_program.json"):
+            opt_prog_path = cfg.workspace_root / ".yaw" / implicit_name
+            opt_agent.save(str(opt_prog_path), save_program=False)
+            assert resolve_program_path(cfg) is None
 
         alt_dir = cfg.workspace_root / "custom_rt"
         alt_dir.mkdir()
         alt_prog = alt_dir / "qa_program.json"
         opt_agent.save(str(alt_prog), save_program=False)
         alt_cfg = replace(cfg, compiled_program_path=None, db_path=alt_dir / "yaw.db")
-        assert resolve_program_path(alt_cfg) == alt_prog
+        assert resolve_program_path(alt_cfg) is None
 
-        qa_res_opt = ask(rt, "What instrument?")
-        assert qa_res_opt.answer == "XylophoneZither"
-        assert "CUSTOM_OPT_INSTR_MARKER" in json.dumps(seen_reqs[-1]["messages"])
+        qa_res_no_fallback = ask(rt, "What instrument?")
+        assert qa_res_no_fallback.answer == "XylophoneZither"
+        assert "CUSTOM_OPT_INSTR_MARKER" not in json.dumps(seen_reqs[-1]["messages"])
 
         assert cfg.compiled_program_path is not None
         comp_agent = build_qa_agent([_dummy_tool], max_iters=cfg.react_max_iters)

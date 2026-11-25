@@ -9,6 +9,10 @@ from scripts.evaluation import (
     RetrievalRecall,
     check_benchmark_integrity,
     evaluate_benchmark_gate,
+    evaluate_pareto_promotion_gate,
+    holm_bonferroni,
+    paired_bootstrap_ci,
+    run_b5_random_controls,
 )
 from yaw.core import format_doc_for_embedding, format_query_for_embedding
 
@@ -194,3 +198,121 @@ def test_evaluate_benchmark_gate_preserves_null_qa_and_fails_fast_in_eval_mode()
     assert eval_ds["delta_yaw_vs_hipporag"]["F1"] is None
     assert "Missing QA F1 metric in eval mode" in eval_ds["failure_reasons"]
     assert "Missing QA ExactMatch metric in eval mode" in eval_ds["failure_reasons"]
+
+
+def test_check_benchmark_integrity_tolerates_num_wiki_docs() -> None:
+    graph_info = {"num_passage_nodes": 8, "num_indexed_docs": 5, "num_wiki_docs": 3}
+    records = [{"answer": "Ada", "retrieved_chunk_ids": [1]}]
+    assert check_benchmark_integrity(records, graph_info, expected_doc_count=5) == []
+
+    # Wiki doc count cannot mask a missing corpus document
+    drop_errs = check_benchmark_integrity(
+        records,
+        {"num_passage_nodes": 5, "num_indexed_docs": 2, "num_wiki_docs": 3},
+        expected_doc_count=5,
+    )
+    assert drop_errs == ["Index passage count mismatch: 2 != 5"]
+
+    bad_wiki = check_benchmark_integrity(
+        records,
+        {"num_passage_nodes": 5, "num_indexed_docs": 5, "num_wiki_docs": -1},
+        expected_doc_count=5,
+    )
+    assert bad_wiki == ["Invalid num_wiki_docs count: -1"]
+
+
+def test_paired_bootstrap_ci_contracts_and_edge_cases() -> None:
+    cand = [1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0] * 3
+    ctrl = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] * 3
+    res = paired_bootstrap_ci(cand, ctrl, n_resamples=2000, seed=42)
+    assert res["delta_mean"] == pytest.approx(0.5)
+    assert 0.0 < res["ci_low"] <= res["delta_mean"] <= res["ci_high"] <= 1.0
+    assert 0.0 < res["p_value"] < 0.05
+    assert res == paired_bootstrap_ci(cand, ctrl, n_resamples=2000, seed=42)
+
+    identical = paired_bootstrap_ci(ctrl, ctrl, n_resamples=500, seed=42)
+    assert identical == {"delta_mean": 0.0, "ci_low": 0.0, "ci_high": 0.0, "p_value": 1.0}
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        paired_bootstrap_ci([], [])
+    with pytest.raises(ValueError, match="same length"):
+        paired_bootstrap_ci([1.0], [1.0, 0.0])
+    with pytest.raises(ValueError, match="finite"):
+        paired_bootstrap_ci([float("nan")], [0.0])
+
+
+def test_holm_bonferroni_step_down_and_explicit_m() -> None:
+    out = holm_bonferroni([0.04, 0.01, 0.03], alpha=0.05)
+    assert [row["index"] for row in out] == [0, 1, 2]
+    assert out[1] == {"index": 1, "p_raw": 0.01, "p_holm": pytest.approx(0.03), "rejected": True}
+    assert out[2] == {"index": 2, "p_raw": 0.03, "p_holm": pytest.approx(0.06), "rejected": False}
+    assert out[0] == {"index": 0, "p_raw": 0.04, "p_holm": pytest.approx(0.06), "rejected": False}
+
+    out_m4 = holm_bonferroni([0.015, 0.03], m=4, alpha=0.05)
+    assert out_m4[0]["p_holm"] == pytest.approx(0.06)
+    assert out_m4[0]["rejected"] is False
+    assert out_m4[1]["p_holm"] == pytest.approx(0.09)
+    assert out_m4[1]["rejected"] is False
+
+    assert holm_bonferroni([]) == []
+    with pytest.raises(ValueError, match="m must be >="):
+        holm_bonferroni([0.01, 0.02], m=1)
+
+
+def test_evaluate_pareto_promotion_gate_quality_and_token_cost() -> None:
+    ctrl_em = [0.0, 1.0, 0.0, 0.0, 1.0] * 10
+    cand_em = [1.0, 1.0, 0.0, 1.0, 1.0] * 10  # +0.40 EM
+    ctrl_f1 = [0.2, 1.0, 0.1, 0.2, 1.0] * 10
+    cand_f1 = [0.9, 1.0, 0.1, 0.9, 1.0] * 10  # +0.28 F1
+
+    cheap = evaluate_pareto_promotion_gate(
+        cand_em, cand_f1, ctrl_em, ctrl_f1, cand_tokens=950.0, ctrl_tokens=1000.0, n_resamples=1000
+    )
+    assert cheap["passed"] is True
+    assert cheap["quality_passed"] is True
+    assert cheap["token_passed"] is True
+    assert cheap["token_ratio"] == pytest.approx(0.95)
+    assert "ExactMatch" in cheap["winning_metrics"]
+
+    pareto_ok = evaluate_pareto_promotion_gate(
+        cand_em, cand_f1, ctrl_em, ctrl_f1, cand_tokens=1200.0, ctrl_tokens=1000.0, n_resamples=1000
+    )
+    assert pareto_ok["passed"] is True
+    assert pareto_ok["token_ratio"] == pytest.approx(1.20)
+
+    too_costly = evaluate_pareto_promotion_gate(
+        cand_em, cand_f1, ctrl_em, ctrl_f1, cand_tokens=1300.0, ctrl_tokens=1000.0, n_resamples=1000
+    )
+    assert too_costly["quality_passed"] is True
+    assert too_costly["token_passed"] is False
+    assert too_costly["passed"] is False
+
+    small_gain = [0.01 if i == 0 else 0.0 for i in range(50)]
+    small_ctrl = [0.0] * 50
+    small_res = evaluate_pareto_promotion_gate(
+        small_gain, small_gain, small_ctrl, small_ctrl, cand_tokens=1100.0, ctrl_tokens=1000.0, n_resamples=500
+    )
+    assert small_res["passed"] is False
+
+    with pytest.raises(ValueError, match="ctrl_tokens"):
+        evaluate_pareto_promotion_gate(
+            cand_em, cand_f1, ctrl_em, ctrl_f1, cand_tokens=100.0, ctrl_tokens=0.0, n_resamples=100
+        )
+
+
+def test_run_b5_random_controls_without_replacement_and_empirical_span() -> None:
+    doc_lookup = {f"d{i}": f"Title {i}\nBody passage number {i} with distinct content." for i in range(10)}
+    pools = [[f"d{i}" for i in range(10)] for _ in range(40)]
+    gold_docs = [[doc_lookup["d0"]] for _ in range(40)]
+    res = run_b5_random_controls(pools, gold_docs, doc_lookup, top_k=5, n_draws=20, seed=42)
+    assert res["top_k"] == 5
+    assert res["n_draws"] == 20
+    assert len(res["per_draw_recall"]) == 20
+    assert 0.30 <= res["mean_recall"] <= 0.70
+    assert res["span_95"][0] <= res["mean_recall"] <= res["span_95"][1]
+    assert res == run_b5_random_controls(pools, gold_docs, doc_lookup, top_k=5, n_draws=20, seed=42)
+
+    with pytest.raises(ValueError, match="same length"):
+        run_b5_random_controls([["d0"]], [], doc_lookup)
+    with pytest.raises(KeyError):
+        run_b5_random_controls([["missing"]], [[doc_lookup["d0"]]], doc_lookup)

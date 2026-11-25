@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import string
 import unicodedata
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
@@ -31,6 +32,7 @@ DATASETS: tuple[str, ...] = tuple(_DATASET_SPECS.keys())
 DEFAULT_PARITY_DATASETS: tuple[str, ...] = tuple(k for k, v in _DATASET_SPECS.items() if v.get("default_parity"))
 TIER2_CORPORA: frozenset[str] = frozenset(k for k, v in _DATASET_SPECS.items() if v.get("tier2"))
 QA_ONLY_DATASETS: frozenset[str] = frozenset(k for k, v in _DATASET_SPECS.items() if v.get("qa_only"))
+HELD_OUT_DATASETS: frozenset[str] = frozenset(k for k, v in _DATASET_SPECS.items() if v.get("held_out"))
 DATASET_REGISTRY: dict[str, tuple[str, str]] = {
     k: (str(v["questions_file"]), str(v["corpus_file"])) for k, v in _DATASET_SPECS.items()
 }
@@ -39,9 +41,15 @@ DATASET_SOURCE_FIELDS: dict[str, dict[str, Any]] = {k: dict(v["source_fields"]) 
 _PUNCT_TABLE = str.maketrans("", "", string.punctuation)
 _ARTICLE_RE = re.compile(r"\b(a|an|the)\b", re.IGNORECASE)
 _OMITTED_LINES_RE = re.compile(r"\n?\[\.\.\.\s*lines\s+\d+-\d+\s+omitted\s*\.\.\.\]\n?")
+_CATEGORY_KEY_MAP: dict[str, str] = {
+    re.sub(r"[^a-z0-9]+", " ", key.lower()).strip(): key
+    for spec in _DATASET_SPECS.values()
+    for key in spec.get("category_quotas", {})
+}
 
 
-def _dataset_spec(name: str | Path | None) -> dict[str, Any]:
+def dataset_spec(name: str | Path | None) -> dict[str, Any]:
+    """Return the catalog specification mapping for a dataset name or file path."""
     if name is None or not bool(name) or not (raw := str(name).strip()):
         return {}
     lowered = raw.lower()
@@ -59,6 +67,14 @@ def _dataset_spec(name: str | Path | None) -> dict[str, Any]:
     return {}
 
 
+def normalize_category_key(raw: str) -> str:
+    """Normalize a raw question_type/category string to canonical Title Case quota keys."""
+    cleaned = re.sub(r"[^a-z0-9]+", " ", raw.strip().lower()).strip()
+    if cleaned in _CATEGORY_KEY_MAP:
+        return _CATEGORY_KEY_MAP[cleaned]
+    return cleaned.title()
+
+
 _WIN_RESERVED_NAMES: frozenset[str] = frozenset(
     {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
 )
@@ -67,7 +83,7 @@ _SAFE_DOC_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 def allow_upstream_github_fallback(name: str | Path | None) -> bool:
     """Return whether raw dataset downloads may fall back to upstream GitHub URLs."""
-    return bool(_dataset_spec(name).get("allow_upstream_github_fallback", True))
+    return bool(dataset_spec(name).get("allow_upstream_github_fallback", True))
 
 
 def document_filename(doc_id: str) -> str:
@@ -82,6 +98,15 @@ def document_filename(doc_id: str) -> str:
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "_", doc_id).strip("._") or "doc"
     digest = hashlib.sha256(doc_id.encode("utf-8")).hexdigest()[:12]
     return f"{sanitized[:80]}_{digest}.md"
+
+
+def document_shard_path(doc_id: str, *, sharded: bool = False) -> str:
+    """Return relative bundle path inside `documents/`, optionally 2-char SHA-256 sharded."""
+    filename = document_filename(doc_id)
+    if not sharded:
+        return f"documents/{filename}"
+    shard = hashlib.sha256(doc_id.encode("utf-8")).hexdigest()[:2]
+    return f"documents/{shard}/{filename}"
 
 
 def render_document_markdown(title: str, body: str) -> str:
@@ -146,15 +171,31 @@ class DatasetBundle:
         return row
 
     def read_documents(self) -> list[dict[str, Any]]:
-        """Validate manifest and return all prepared corpus document dicts."""
+        """Return all prepared corpus document dicts."""
         with FileLock(str(self.root / "bundle.lock")):
-            validate_dataset_bundle(self)
             return [self._doc_row(doc) for doc in self.documents]
 
-    def read_inputs(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Validate manifest and return `(evaluation_questions, corpus_documents)`."""
+    def read_questions(self) -> list[dict[str, Any]]:
+        """Read evaluation questions directly without scanning corpus `.md` files."""
         with FileLock(str(self.root / "bundle.lock")):
-            validate_dataset_bundle(self)
+            return json.loads(self.evaluation_path.read_bytes())
+
+    def read_docs_by_ids(self, doc_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Read only the requested document rows directly from their manifest paths."""
+        if not doc_ids:
+            return {}
+        by_id = {doc.document_id: doc for doc in self.documents}
+        with FileLock(str(self.root / "bundle.lock")):
+            return {did: self._doc_row(by_id[did]) for did in dict.fromkeys(map(str, doc_ids)) if did in by_id}
+
+    def corpus_texts_by_ids(self, doc_ids: Sequence[str]) -> dict[str, str]:
+        """Return `{doc_id: document_text(row, title_key, body_key)}` for requested IDs."""
+        rows = self.read_docs_by_ids(doc_ids)
+        return {did: document_text(row, self.title_key, self.body_key) for did, row in rows.items()}
+
+    def read_inputs(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return `(evaluation_questions, corpus_documents)`."""
+        with FileLock(str(self.root / "bundle.lock")):
             questions = json.loads(self.evaluation_path.read_bytes())
             documents = [self._doc_row(doc) for doc in self.documents]
             return questions, documents
@@ -162,7 +203,6 @@ class DatasetBundle:
     def corpus_by_id(self) -> dict[str, str]:
         """Return `{document_id: markdown_text}` across the bundle."""
         with FileLock(str(self.root / "bundle.lock")):
-            validate_dataset_bundle(self)
             return {
                 doc.document_id: (self.root / doc.path).read_text(encoding="utf-8").rstrip("\n")
                 for doc in self.documents
@@ -193,74 +233,147 @@ def document_identity(
     return hashlib.sha256(md.encode("utf-8")).hexdigest()[:16]
 
 
-def _collect_bundle_documents(
-    corpus_path: Path,
-    corpus: list[Any],
+def _prepare_single_document(
+    index: int,
+    row: Mapping[str, Any],
     *,
+    source_label: str,
     id_key: str | None,
     title_key: str,
     body_key: str,
-) -> dict[str, tuple[DatasetDocument, str]]:
-    prepared: dict[str, tuple[DatasetDocument, str]] = {}
+    sharded: bool,
+) -> tuple[DatasetDocument, str, bytes]:
+    if not isinstance(row, Mapping):
+        raise ValueError(f"Corpus record {index} must be an object")
+    if missing := ({title_key, body_key} - row.keys()):
+        raise ValueError(f"{source_label}: record {index} missing document fields {sorted(missing)}")
+    title_val, body_val = row[title_key], row[body_key]
+    if not isinstance(title_val, str) or not isinstance(body_val, str):
+        raise ValueError(f"Document fields {title_key!r}/{body_key!r} must be strings")
+    rendered = render_document_markdown(title_val, body_val)
+    rendered_bytes = rendered.encode("utf-8")
+    digest = hashlib.sha256(rendered_bytes).hexdigest()
+    raw_id = row.get(id_key) if id_key is not None and bool(id_key) else None
+    doc_id = str(raw_id) if raw_id is not None else digest[:16]
+    if not doc_id:
+        raise ValueError(f"Empty document ID in corpus record {index}")
+    rel_path = document_shard_path(doc_id, sharded=sharded)
+    return DatasetDocument(doc_id, rel_path, digest, title_val), rendered, rendered_bytes
+
+
+def _cleanup_stale_bundle_files(documents_root: Path, live_paths: set[Path]) -> None:
+    for stale in documents_root.rglob("*"):
+        if stale.is_file() and stale.resolve() not in live_paths:
+            stale.unlink()
+    for stale_dir in sorted(
+        (d for d in documents_root.rglob("*") if d.is_dir()),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    ):
+        if not any(stale_dir.iterdir()):
+            stale_dir.rmdir()
+
+
+def _stream_bundle_documents(
+    root: Path,
+    documents: Iterable[Mapping[str, Any]],
+    *,
+    source_label: str,
+    id_key: str | None,
+    title_key: str,
+    body_key: str,
+    sharded: bool,
+) -> tuple[list[DatasetDocument], str]:
+    seen_docs: dict[str, DatasetDocument] = {}
     seen_lower_paths: dict[str, str] = {}
-    for index, row in enumerate(corpus):
-        if not isinstance(row, dict):
-            raise ValueError(f"Corpus record {index} must be an object")
-        if missing := ({title_key, body_key} - row.keys()):
-            raise ValueError(f"{corpus_path}: record {index} missing document fields {sorted(missing)}")
-        title_val, body_val = row[title_key], row[body_key]
-        if not isinstance(title_val, str) or not isinstance(body_val, str):
-            raise ValueError(f"Document fields {title_key!r}/{body_key!r} must be strings")
-        rendered = render_document_markdown(title_val, body_val)
-        digest = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
-        raw_id = row.get(id_key) if id_key is not None and bool(id_key) else None
-        doc_id = str(raw_id) if raw_id is not None else digest[:16]
-        if not doc_id:
-            raise ValueError(f"Empty document ID in corpus record {index}")
-        rel_path = f"documents/{document_filename(doc_id)}"
-        if (owner := seen_lower_paths.get(rel_path.lower())) is not None and owner != doc_id:
-            raise ValueError(f"Case-insensitive filename collision between {owner!r} and {doc_id!r}: {rel_path}")
-        seen_lower_paths[rel_path.lower()] = doc_id
-        doc = DatasetDocument(doc_id, rel_path, digest, title_val)
-        previous = prepared.get(doc_id)
-        if previous is not None and previous[0].content_hash != digest:
-            raise ValueError(f"Conflicting duplicate document ID {doc_id!r}")
-        prepared[doc_id] = (doc, rendered)
-    return prepared
+    stream_hash = hashlib.sha256()
+    for index, row in enumerate(documents):
+        doc, rendered, rendered_bytes = _prepare_single_document(
+            index,
+            row,
+            source_label=source_label,
+            id_key=id_key,
+            title_key=title_key,
+            body_key=body_key,
+            sharded=sharded,
+        )
+        if (owner := seen_lower_paths.get(doc.path.lower())) is not None and owner != doc.document_id:
+            raise ValueError(
+                f"Case-insensitive filename collision between {owner!r} and {doc.document_id!r}: {doc.path}"
+            )
+        seen_lower_paths[doc.path.lower()] = doc.document_id
+        previous = seen_docs.get(doc.document_id)
+        if previous is not None:
+            if previous.content_hash != doc.content_hash:
+                raise ValueError(f"Conflicting duplicate document ID {doc.document_id!r}")
+            continue
+        seen_docs[doc.document_id] = doc
+        stream_hash.update(f"{doc.document_id}:{doc.content_hash}\n".encode())
+        target = root / doc.path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists() or target.read_bytes() != rendered_bytes:
+            write_text_atomic(target, rendered, newline="")
+    return list(seen_docs.values()), stream_hash.hexdigest()
 
 
 def _sync_bundle_files(
-    bundle: DatasetBundle,
-    prepared: Mapping[str, tuple[DatasetDocument, str]],
+    dataset: str,
+    documents: Iterable[Mapping[str, Any]],
     question_bytes: bytes,
-    manifest: Mapping[str, Any],
-) -> None:
-    root = bundle.root
+    output_root: Path,
+    *,
+    source_label: str,
+    id_key: str | None = "idx",
+    title_key: str = "title",
+    body_key: str = "text",
+    sharded: bool = False,
+    source_corpus_sha256: str | None = None,
+) -> DatasetBundle:
+    if not dataset or Path(dataset).name != dataset or dataset in (".", ".."):
+        raise ValueError("Dataset identity must be a single directory name")
+    root = output_root.resolve() / dataset
+    root.mkdir(parents=True, exist_ok=True)
+    docs_root = root / "documents"
+    docs_root.mkdir(exist_ok=True)
+    eval_path = root / "evaluation" / "questions.json"
+    manifest_path = root / "manifest.json"
     with FileLock(str(root / "bundle.lock")):
-        if bundle.documents_root.is_symlink() or bundle.evaluation_path.parent.is_symlink():
+        if docs_root.is_symlink() or eval_path.parent.is_symlink():
             raise ValueError("Bundle directories must not be symlinks")
         previous_paths: set[str] = set()
-        if bundle.manifest_path.is_file():
-            previous_paths = {
-                str(doc["path"]) for doc in json.loads(bundle.manifest_path.read_text("utf-8"))["documents"]
-            }
-        desired_paths = {doc.path for doc in bundle.documents}
-        actual_paths = {p.relative_to(root).as_posix() for p in bundle.documents_root.iterdir() if p.is_file()}
+        if manifest_path.is_file():
+            previous_paths = {str(doc["path"]) for doc in json.loads(manifest_path.read_text("utf-8"))["documents"]}
+        actual_paths = {p.relative_to(root).as_posix() for p in docs_root.rglob("*") if p.is_file()}
+        doc_entries, stream_sha = _stream_bundle_documents(
+            root,
+            documents,
+            source_label=source_label,
+            id_key=id_key,
+            title_key=title_key,
+            body_key=body_key,
+            sharded=sharded,
+        )
+        desired_paths = {doc.path for doc in doc_entries}
         if actual_paths - previous_paths - desired_paths:
             raise ValueError("Unmanaged files in prepared documents directory; choose a fresh destination")
-        for doc, rendered in prepared.values():
-            target = root / doc.path
-            if not target.exists() or target.read_bytes() != rendered.encode("utf-8"):
-                write_text_atomic(target, rendered, newline="")
-        if not bundle.evaluation_path.exists() or bundle.evaluation_path.read_bytes() != question_bytes:
-            write_text_atomic(bundle.evaluation_path, question_bytes.decode("utf-8"), newline="")
-        live_paths = {(root / doc.path).resolve() for doc in bundle.documents}
-        for stale in bundle.documents_root.iterdir():
-            if stale.is_file() and stale.resolve() not in live_paths:
-                stale.unlink()
-        rendered_manifest = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
-        write_text_atomic(bundle.manifest_path, rendered_manifest, newline="")
+        if not eval_path.exists() or eval_path.read_bytes() != question_bytes:
+            write_text_atomic(eval_path, question_bytes.decode("utf-8"), newline="")
+        live_paths = {(root / doc.path).resolve() for doc in doc_entries}
+        _cleanup_stale_bundle_files(docs_root, live_paths)
+        bundle = DatasetBundle(dataset, root, tuple(doc_entries), title_key, body_key, id_key)
+        manifest = {
+            "version": 2,
+            "dataset": dataset,
+            "title_key": title_key,
+            "body_key": body_key,
+            "id_key": id_key,
+            "source_corpus_sha256": source_corpus_sha256 if source_corpus_sha256 is not None else stream_sha,
+            "documents": [asdict(d) for d in bundle.documents],
+            "evaluation_sha256": hashlib.sha256(question_bytes).hexdigest(),
+        }
+        write_text_atomic(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", newline="")
         validate_dataset_bundle(bundle)
+        return bundle
 
 
 def prepare_dataset_bundle(
@@ -272,10 +385,9 @@ def prepare_dataset_bundle(
     id_key: str | None = "idx",
     title_key: str = "title",
     body_key: str = "text",
+    sharded: bool = False,
 ) -> DatasetBundle:
     """Write an atomic content-verified v2 Markdown dataset bundle under `output_root / dataset`."""
-    if not dataset or Path(dataset).name != dataset or dataset in (".", ".."):
-        raise ValueError("Dataset identity must be a single directory name")
     corpus_bytes, question_bytes = corpus_path.read_bytes(), questions_path.read_bytes()
     corpus, questions = json.loads(corpus_bytes), json.loads(question_bytes)
     if (
@@ -284,24 +396,49 @@ def prepare_dataset_bundle(
         or not all(isinstance(q, dict) for q in questions)
     ):
         raise ValueError("Corpus and evaluation inputs must be JSON arrays of objects")
+    return _sync_bundle_files(
+        dataset,
+        corpus,
+        question_bytes,
+        output_root,
+        source_label=str(corpus_path),
+        id_key=id_key,
+        title_key=title_key,
+        body_key=body_key,
+        sharded=sharded,
+        source_corpus_sha256=hashlib.sha256(corpus_bytes).hexdigest(),
+    )
 
-    prepared = _collect_bundle_documents(corpus_path, corpus, id_key=id_key, title_key=title_key, body_key=body_key)
-    root = output_root.resolve() / dataset
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "documents").mkdir(exist_ok=True)
-    bundle = DatasetBundle(dataset, root, tuple(doc for doc, _ in prepared.values()), title_key, body_key, id_key)
-    manifest = {
-        "version": 2,
-        "dataset": dataset,
-        "title_key": title_key,
-        "body_key": body_key,
-        "id_key": id_key,
-        "source_corpus_sha256": hashlib.sha256(corpus_bytes).hexdigest(),
-        "documents": [asdict(d) for d in bundle.documents],
-        "evaluation_sha256": hashlib.sha256(question_bytes).hexdigest(),
-    }
-    _sync_bundle_files(bundle, prepared, question_bytes, manifest)
-    return bundle
+
+def prepare_sharded_dataset_bundle(
+    dataset: str,
+    documents: Iterable[Mapping[str, Any]],
+    questions: Sequence[Mapping[str, Any]],
+    output_root: Path,
+    *,
+    id_key: str | None = "idx",
+    title_key: str = "title",
+    body_key: str = "text",
+    sharded: bool = True,
+) -> DatasetBundle:
+    """Stream document rows directly into 2-char hash-sharded `.md` files + evaluation + manifest."""
+    if not isinstance(questions, Sequence) or isinstance(questions, (str, bytes)):
+        raise ValueError("Evaluation questions must be a sequence of objects")
+    question_rows = [dict(q) for q in questions]
+    if not all(isinstance(q, Mapping) for q in questions):
+        raise ValueError("Evaluation questions must be objects")
+    question_bytes = (json.dumps(question_rows, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    return _sync_bundle_files(
+        dataset,
+        documents,
+        question_bytes,
+        output_root,
+        source_label=dataset,
+        id_key=id_key,
+        title_key=title_key,
+        body_key=body_key,
+        sharded=sharded,
+    )
 
 
 def load_dataset_bundle(root: Path | str) -> DatasetBundle:
@@ -343,14 +480,14 @@ def validate_dataset_bundle(bundle: DatasetBundle) -> None:
     docs_root = bundle.documents_root.resolve()
     for doc in bundle.documents:
         path = (bundle.root / doc.path).resolve()
-        if path.parent != docs_root or path.suffix != ".md":
+        if not path.is_relative_to(docs_root) or path == docs_root or path.suffix != ".md":
             raise ValueError(f"Invalid document path: {doc.path}")
         if doc.document_id in seen_ids:
             raise ValueError(f"Duplicate document ID: {doc.document_id}")
         seen_ids.add(doc.document_id)
         if hashlib.sha256(path.read_bytes()).hexdigest() != doc.content_hash:
             raise ValueError(f"Corrupt or incomplete document export: {path}")
-    actual = {p.resolve() for p in bundle.documents_root.iterdir() if p.is_file()}
+    actual = {p.resolve() for p in bundle.documents_root.rglob("*") if p.is_file()}
     if actual != {(bundle.root / doc.path).resolve() for doc in bundle.documents}:
         raise ValueError("Dataset document inventory does not match manifest")
 
@@ -387,25 +524,22 @@ def load_dataset_files(
     include_corpus: bool = True,
     project_root: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load `(samples, corpus)` from prepared bundle directories or local raw benchmark files."""
+    """Load `(samples, corpus)` from prepared v2 Markdown dataset bundles."""
     if max_queries is not None and max_queries < 1:
         raise ValueError("max_queries must be positive")
     canonical = resolve_dataset_name(dataset_name)
-    bundle: DatasetBundle | None = None
-    if dataset_dir is not None and (dataset_dir / canonical / "manifest.json").is_file():
+    if dataset_dir is not None:
         bundle = load_dataset_bundle(dataset_dir / canonical)
-    elif dataset_dir is None:
+    else:
         bundle = resolve_dataset_bundle(canonical, workspace_root=project_root)
-    if bundle is not None:
+    if include_corpus:
         samples, corpus_rows = bundle.read_inputs()
     else:
-        assert dataset_dir is not None
-        q_file, c_file = DATASET_REGISTRY[canonical]
-        samples = json.loads((dataset_dir / q_file).read_text(encoding="utf-8"))
-        corpus_rows = json.loads((dataset_dir / c_file).read_text(encoding="utf-8")) if include_corpus else []
+        samples = bundle.read_questions()
+        corpus_rows = []
     if max_queries is not None:
         samples = samples[:max_queries]
-    return samples, (corpus_rows if include_corpus else [])
+    return samples, corpus_rows
 
 
 def extract_gold_answers(sample: Mapping[str, Any]) -> list[str]:
@@ -525,7 +659,7 @@ def get_gold_docs(
     corpus_by_id: Mapping[str, str] | None = None,
 ) -> list[list[str]] | None:
     """Extract deduplicated supporting gold passages, or `None` for QA-only datasets."""
-    spec = _dataset_spec(dataset_name)
+    spec = dataset_spec(dataset_name)
     if spec.get("qa_only"):
         return None
     separator = str(spec.get("sentence_separator", " "))
@@ -536,6 +670,258 @@ def get_gold_docs(
         list(dict.fromkeys(_extract_sample_passages(s, separator=separator, supporting_only=True, corpus_by_id=id_map)))
         for s in samples
     ]
+
+
+def _weighted_largest_remainder(weights: Sequence[float], caps: Sequence[int], target: int) -> list[int]:
+    if target <= 0 or not weights:
+        return [0] * len(weights)
+    alloc = [0] * len(weights)
+    active = [i for i, (w, cap) in enumerate(zip(weights, caps, strict=True)) if w > 0 and cap > 0]
+    remaining = min(target, sum(caps[i] for i in active))
+    while remaining > 0 and active:
+        total_w = sum(weights[i] for i in active)
+        remainders: list[tuple[float, int]] = []
+        added = 0
+        for i in active:
+            exact = weights[i] * remaining / total_w
+            give = min(caps[i] - alloc[i], int(exact))
+            alloc[i] += give
+            added += give
+            if alloc[i] < caps[i]:
+                remainders.append((exact - int(exact), i))
+        leftover = remaining - added
+        if added == 0:
+            remainders.sort(key=lambda pair: (-pair[0], pair[1]))
+            for _, i in remainders[:leftover]:
+                alloc[i] += 1
+            break
+        remaining = leftover
+        active = [i for i in active if alloc[i] < caps[i]]
+    return alloc
+
+
+def _select_slice_samples(
+    samples: Sequence[Mapping[str, Any]],
+    spec: Mapping[str, Any],
+    *,
+    max_queries: int | None,
+    query_offset: int,
+) -> list[Mapping[str, Any]]:
+    quotas = spec.get("category_quotas")
+    if (
+        not isinstance(quotas, Mapping)
+        or not quotas
+        or query_offset != 0
+        or max_queries is None
+        or max_queries >= len(samples)
+    ):
+        return list(samples[query_offset : None if max_queries is None else query_offset + max_queries])
+
+    by_cat: dict[str, list[int]] = {}
+    for idx, sample in enumerate(samples):
+        raw_cat = sample.get("question_type") if sample.get("question_type") is not None else sample.get("category")
+        if raw_cat is not None:
+            by_cat.setdefault(normalize_category_key(str(raw_cat)), []).append(idx)
+    matched_cats = [cat for cat in quotas if cat in by_cat]
+    if not matched_cats:
+        return list(samples[:max_queries])
+
+    rng = random.Random(int(spec.get("seed", 42)))
+    weights = [float(sum(int(x) for x in quotas[cat])) for cat in matched_cats]
+    caps = [len(by_cat[cat]) for cat in matched_cats]
+    counts = _weighted_largest_remainder(weights, caps, max_queries)
+    picked: list[int] = []
+    for cat, count in zip(matched_cats, counts, strict=True):
+        if count > 0:
+            picked.extend(rng.sample(by_cat[cat], count))
+    if len(picked) < max_queries:
+        picked_set = set(picked)
+        remaining = [i for i in range(len(samples)) if i not in picked_set]
+        picked.extend(rng.sample(remaining, min(max_queries - len(picked), len(remaining))))
+    picked.sort()
+    return [samples[i] for i in picked]
+
+
+def _normalize_erb_question(q: Mapping[str, Any]) -> dict[str, Any]:
+    raw_id = q.get("id") if "id" in q else q.get("question_id")
+    raw_ans = q["answer"] if "answer" in q else q["gold_answer"]
+    raw_type = q.get("question_type") if q.get("question_type") is not None else q.get("category")
+    if raw_type is None:
+        raise ValueError("EnterpriseRAG-Bench question missing question_type")
+    expected = q.get("expected_doc_ids") or ()
+    facts = q.get("answer_facts")
+    sources = q.get("source_types")
+    return {
+        "id": "" if raw_id is None else str(raw_id),
+        "question": str(q["question"]),
+        "answer": raw_ans if isinstance(raw_ans, list) else str(raw_ans),
+        "question_type": normalize_category_key(str(raw_type)),
+        "expected_doc_ids": [str(d) for d in expected],
+        "answer_facts": list(facts) if facts is not None else [],
+        "source_types": list(sources) if sources is not None else [],
+    }
+
+
+def _dedup_erb_documents(documents: Iterable[Mapping[str, Any]]) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    doc_order: list[str] = []
+    docs_by_id: dict[str, dict[str, Any]] = {}
+    for row in documents:
+        doc_id = str(row.get("doc_id") or row.get("idx") or row.get("id") or "")
+        if not doc_id:
+            raise ValueError("EnterpriseRAG-Bench document missing doc_id")
+        if doc_id in docs_by_id:
+            continue
+        body = row["text"] if "text" in row else row.get("content", "")
+        doc_order.append(doc_id)
+        docs_by_id[doc_id] = {
+            "idx": doc_id,
+            "title": str(row.get("title") or ""),
+            "text": str(body or ""),
+            "source_type": str(row.get("source_type") or ""),
+        }
+    return doc_order, docs_by_id
+
+
+def _bipartite_question_components(questions: Sequence[Mapping[str, Any]]) -> list[list[int]]:
+    doc_to_qs: dict[str, list[int]] = {}
+    for q_idx, q in enumerate(questions):
+        for did in q["expected_doc_ids"]:
+            doc_to_qs.setdefault(str(did), []).append(q_idx)
+    visited = [False] * len(questions)
+    components: list[list[int]] = []
+    for start in range(len(questions)):
+        if visited[start]:
+            continue
+        visited[start] = True
+        stack = [start]
+        comp: list[int] = []
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for did in questions[cur]["expected_doc_ids"]:
+                for nbr in doc_to_qs.get(str(did), ()):
+                    if not visited[nbr]:
+                        visited[nbr] = True
+                        stack.append(nbr)
+        comp.sort()
+        components.append(comp)
+    return components
+
+
+def _assign_erb_components(
+    components: list[list[int]],
+    questions: Sequence[Mapping[str, Any]],
+    quotas: Mapping[str, Sequence[int]],
+    seed: int,
+) -> tuple[list[int], list[int], list[int]]:
+    train_rem = {k: int(v[0]) for k, v in quotas.items()}
+    val_rem = {k: int(v[1]) for k, v in quotas.items()}
+    rng = random.Random(seed)
+    ordered = list(components)
+    rng.shuffle(ordered)
+    ordered.sort(key=lambda comp: -len(comp))
+    train_idx: list[int] = []
+    val_idx: list[int] = []
+    bench_idx: list[int] = []
+    for comp in ordered:
+        cats = Counter(questions[i]["question_type"] for i in comp)
+        if all(train_rem.get(c, 0) >= n for c, n in cats.items()):
+            for c, n in cats.items():
+                train_rem[c] -= n
+            train_idx.extend(comp)
+        elif all(val_rem.get(c, 0) >= n for c, n in cats.items()):
+            for c, n in cats.items():
+                val_rem[c] -= n
+            val_idx.extend(comp)
+        else:
+            bench_idx.extend(comp)
+    if any(v != 0 for v in train_rem.values()) or any(v != 0 for v in val_rem.values()):
+        raise ValueError("Questions cannot satisfy category_quotas across connected components")
+    return sorted(train_idx), sorted(val_idx), sorted(bench_idx)
+
+
+def _split_non_gold_doc_ids(
+    non_gold_meta: Sequence[tuple[str, str]],
+    dev_ratio: float,
+    seed: int,
+    max_distractors: int | None,
+) -> tuple[set[str], set[str]]:
+    if max_distractors is not None and max_distractors < 0:
+        raise ValueError("max_distractors must be non-negative")
+    by_source: dict[str, list[str]] = {}
+    for did, stype in non_gold_meta:
+        by_source.setdefault(stype, []).append(did)
+    rng = random.Random(seed)
+    strata = [by_source[key] for key in sorted(by_source)]
+    for group in strata:
+        rng.shuffle(group)
+    if max_distractors is not None:
+        caps = [len(g) for g in strata]
+        kept = _weighted_largest_remainder([float(c) for c in caps], caps, max_distractors)
+        strata = [g[:k] for g, k in zip(strata, kept, strict=True)]
+    caps = [len(g) for g in strata]
+    dev_target = round(sum(caps) * dev_ratio)
+    dev_counts = _weighted_largest_remainder([float(c) for c in caps], caps, dev_target)
+    dev_ids: set[str] = set()
+    bench_ids: set[str] = set()
+    for group, k in zip(strata, dev_counts, strict=True):
+        dev_ids.update(group[:k])
+        bench_ids.update(group[k:])
+    return dev_ids, bench_ids
+
+
+def partition_enterprise_rag_bench(
+    documents: Iterable[Mapping[str, Any]],
+    questions: Sequence[Mapping[str, Any]],
+    category_quotas: Mapping[str, Sequence[int]] | None = None,
+    seed: int = 42,
+    max_distractors: int | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition EnterpriseRAG-Bench into disjoint `(dev_docs, dev_questions, bench_docs, bench_questions)`."""
+    if not questions:
+        raise ValueError("questions must not be empty")
+    quotas = (
+        category_quotas
+        if category_quotas is not None
+        else dataset_spec("enterprise_rag_bench_dev").get("category_quotas", {})
+    )
+    norm_qs = [_normalize_erb_question(q) for q in questions]
+    doc_order, docs_by_id = _dedup_erb_documents(documents)
+    components = _bipartite_question_components(norm_qs)
+    train_idx, val_idx, bench_idx = _assign_erb_components(components, norm_qs, quotas, seed)
+
+    dev_questions: list[dict[str, Any]] = [
+        *({**norm_qs[idx], "split": "train"} for idx in train_idx),
+        *({**norm_qs[idx], "split": "val"} for idx in val_idx),
+    ]
+    bench_questions = [{**norm_qs[idx], "split": "bench"} for idx in bench_idx]
+
+    gold_dev_ids = {did for q in dev_questions for did in q["expected_doc_ids"]}
+    gold_bench_ids = {did for q in bench_questions for did in q["expected_doc_ids"]}
+    if not gold_dev_ids.isdisjoint(gold_bench_ids):
+        raise ValueError("Connected-component invariant violated: shared gold document between dev and bench")
+    all_gold_ids = gold_dev_ids | gold_bench_ids
+    if missing_gold := all_gold_ids - docs_by_id.keys():
+        raise ValueError(f"Questions reference missing document IDs: {sorted(missing_gold)[:5]}")
+
+    non_gold_meta = [(did, str(docs_by_id[did]["source_type"])) for did in doc_order if did not in all_gold_ids]
+    dev_non_gold, bench_non_gold = _split_non_gold_doc_ids(
+        non_gold_meta,
+        len(dev_questions) / len(norm_qs),
+        seed,
+        max_distractors,
+    )
+    dev_id_set = gold_dev_ids | dev_non_gold
+    bench_id_set = gold_bench_ids | bench_non_gold
+    dev_docs: list[dict[str, Any]] = []
+    bench_docs: list[dict[str, Any]] = []
+    for did in doc_order:
+        row = docs_by_id.pop(did)
+        if did in dev_id_set:
+            dev_docs.append(row)
+        elif did in bench_id_set:
+            bench_docs.append(row)
+    return dev_docs, dev_questions, bench_docs, bench_questions
 
 
 def _collect_slice_texts(
@@ -620,9 +1006,9 @@ def build_benchmark_slice(
         raise ValueError("query_offset must be non-negative.")
 
     start = max(0, query_offset)
-    selected = list(samples[start : None if max_queries is None else start + max_queries])
+    spec = dataset_spec(dataset_name)
+    selected = _select_slice_samples(samples, spec, max_queries=max_queries, query_offset=start)
     queries = [str(sample["question"]) for sample in selected]
-    spec = _dataset_spec(dataset_name)
     id_map = _corpus_lookup(corpus)
     gold_docs = get_gold_docs(selected, dataset_name, corpus=corpus, corpus_by_id=id_map)
     gold_answers = get_gold_answers(selected)
@@ -644,6 +1030,52 @@ def build_benchmark_slice(
     return document_ids, queries, gold_docs, gold_answers
 
 
+def build_bundle_benchmark_slice(
+    bundle: DatasetBundle,
+    *,
+    max_queries: int | None = None,
+    query_offset: int = 0,
+    full_corpus: bool = False,
+    index_queries: int | None = None,
+) -> tuple[list[str], list[str], list[list[str]] | None, list[list[str]], list[str]]:
+    """Select slice document IDs, queries, gold passages, gold answers, and probe docs directly from a bundle."""
+    if (max_queries is not None and max_queries < 1) or (index_queries is not None and index_queries < 1):
+        raise ValueError("max_queries and index_queries must be positive integers when specified.")
+    if query_offset < 0:
+        raise ValueError("query_offset must be non-negative.")
+
+    samples = bundle.read_questions()
+    spec = dataset_spec(bundle.dataset)
+    if full_corpus or bool(spec.get("full_corpus_slice")):
+        selected = _select_slice_samples(samples, spec, max_queries=max_queries, query_offset=query_offset)
+        queries = [str(sample["question"]) for sample in selected]
+        document_ids = [doc.document_id for doc in bundle.documents]
+        probe_ids = document_ids[:3]
+        needed_ids = list(
+            dict.fromkeys([*(str(did) for s in selected for did in s.get("expected_doc_ids", ())), *probe_ids])
+        )
+        id_map = bundle.corpus_texts_by_ids(needed_ids)
+        gold_docs = get_gold_docs(selected, bundle.dataset, corpus_by_id=id_map)
+        gold_answers = get_gold_answers(selected)
+        probe_docs = [id_map[did] for did in probe_ids if did in id_map]
+        return document_ids, queries, gold_docs, gold_answers, probe_docs
+
+    corpus = bundle.read_documents()
+    document_ids, queries, gold_docs, gold_answers = build_benchmark_slice(
+        bundle.dataset,
+        samples,
+        corpus,
+        max_queries=max_queries,
+        query_offset=query_offset,
+        full_corpus=full_corpus,
+        index_queries=index_queries,
+    )
+    probe_ids = document_ids[:3]
+    probe_map = bundle.corpus_texts_by_ids(probe_ids)
+    probe_docs = [probe_map[did] for did in probe_ids if did in probe_map]
+    return document_ids, queries, gold_docs, gold_answers, probe_docs
+
+
 def resolve_slice_corpus_scope(
     bundle_slices: Sequence[tuple[DatasetBundle, Sequence[str]]],
 ) -> tuple[Path, tuple[str, ...]]:
@@ -658,7 +1090,11 @@ def resolve_slice_corpus_scope(
         bundle, matched = selected[0]
         if not matched:
             raise ValueError(f"Dataset slice {bundle.dataset!r} matched zero bundle documents.")
-        patterns = ("*.md",) if len(matched) == len(bundle.documents) else tuple(Path(d.path).name for d in matched)
+        patterns = (
+            ("**/*.md",)
+            if len(matched) == len(bundle.documents)
+            else tuple(Path(d.path).relative_to("documents").as_posix() for d in matched)
+        )
         return bundle.documents_root.resolve(), patterns
     common_root = Path(os.path.commonpath([str(b.documents_root.resolve()) for b, _ in selected])).resolve()
     patterns = tuple(

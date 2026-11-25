@@ -164,7 +164,7 @@ def test_empty_last_section_can_receive_a_setting_and_plain_keys_return_native_v
     assert set_config_value("queue_maxsize", "8", path) == ("runtime.queue_maxsize", 8)
     assert get_config_value(path, "queue_maxsize") == 8
     assert get_config_value(path, "workspace_root") == str(tmp_path)
-    assert get_config_value(path, "optimize_datasets") == ["enterprise_rag_bench"]
+    assert get_config_value(path, "optimize_datasets") == ["enterprise_rag_bench_dev"]
 
 
 @pytest.mark.parametrize(
@@ -181,7 +181,7 @@ def test_set_config_value_rejects_non_string_and_empty_sequence_literals_without
     tmp_path, key: str, literal: str
 ) -> None:
     path = tmp_path / "yaw.toml"
-    original = b'[optimization]\ndatasets = ["enterprise_rag_bench"]\n'
+    original = b'[optimization]\ndatasets = ["enterprise_rag_bench_dev"]\n'
     path.write_bytes(original)
     with pytest.raises(YawRuntimeError) as exc_info:
         set_config_value(key, literal, path)

@@ -198,6 +198,7 @@ class DatasetSliceTests(unittest.TestCase):
             "nq_rear",
             "narrative",
             "enterprise",
+            "enterprise_rag_bench",
         )
         for alias in rejected_aliases:
             with self.assertRaises(ValueError):
@@ -216,9 +217,13 @@ class DatasetSliceTests(unittest.TestCase):
                 "case_study_university.json",
                 "case_study_university_corpus.json",
             ),
-            "enterprise_rag_bench": (
-                "enterprise_rag_bench_questions.json",
-                "enterprise_rag_bench_corpus.json",
+            "enterprise_rag_bench_dev": (
+                "enterprise_rag_bench_dev_questions.json",
+                "enterprise_rag_bench_dev_corpus.json",
+            ),
+            "enterprise_rag_bench_bench": (
+                "enterprise_rag_bench_bench_questions.json",
+                "enterprise_rag_bench_bench_corpus.json",
             ),
         }
         for name, files in expected_registry.items():
@@ -441,10 +446,10 @@ class DatasetSliceTests(unittest.TestCase):
             cp, qp = root / "corpus.json", root / "questions.json"
             cp.write_text(json.dumps(documents), encoding="utf-8")
             qp.write_text(json.dumps(questions), encoding="utf-8")
-            bundle = prepare_dataset_bundle("enterprise_rag_bench", cp, qp, root / "outputs/datasets")
-            loaded_q, loaded_c = load_dataset_files("enterprise_rag_bench", dataset_dir=root / "outputs/datasets")
+            bundle = prepare_dataset_bundle("enterprise_rag_bench_dev", cp, qp, root / "outputs/datasets")
+            loaded_q, loaded_c = load_dataset_files("enterprise_rag_bench_dev", dataset_dir=root / "outputs/datasets")
             doc_ids, queries, gold_docs, gold_answers = build_benchmark_slice(
-                "enterprise_rag_bench", loaded_q, loaded_c, max_queries=1
+                "enterprise_rag_bench_dev", loaded_q, loaded_c, max_queries=1
             )
             self.assertEqual(len(bundle.documents), 3)
             self.assertEqual(doc_ids, ["doc-a", "doc-b", "distractor"])
