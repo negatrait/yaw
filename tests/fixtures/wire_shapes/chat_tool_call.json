@@ -1,0 +1,49 @@
+{
+  "choices": [
+    {
+      "finish_reason": "tool_calls",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "reasoning_content": "1. **Identify the user's intent:** The user wants to \"call search_passages\" with the query \"lunar rover\".\n\n2. **Analyze available tools:** I have a `search_passages` tool.\n\n3. **Examine tool requirements:** The `search_passages` function requires a `query` parameter, which is a string.\n\n4. **Determine the arguments:** The user explicitly provided the query: \"lunar rover\".\n\n5. **Construct the tool call:**\n   ```json\n   {\n     \"tool_name\": \"search_passages\",\n     \"arguments\": {\n       \"query\": \"lunar rover\"\n     }\n   }\n   ```\n\n6. **Final Output Generation:** Format the tool call as required.",
+        "tool_calls": [
+          {
+            "type": "function",
+            "function": {
+              "name": "search_passages",
+              "arguments": "{\"query\":\"lunar rover\"}"
+            },
+            "id": "OxFlUb7t1YtvogkGwuPSgq0dD1hYkbZl"
+          }
+        ]
+      }
+    }
+  ],
+  "created": 1795721212,
+  "model": "gemma-4-e4b",
+  "system_fingerprint": "recorded-fp",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 188,
+    "prompt_tokens": 65,
+    "total_tokens": 253,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "id": "chatcmpl-WEfMfuQ0w4kuB5otv7M0XYj0xYOaFcBW",
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 65,
+    "prompt_ms": 119.129,
+    "prompt_per_token_ms": 1.8327538461538462,
+    "prompt_per_second": 545.6270093763903,
+    "predicted_n": 188,
+    "predicted_ms": 1022.825,
+    "predicted_per_token_ms": 5.469652406417112,
+    "predicted_per_second": 182.82697431134358,
+    "draft_n": 195,
+    "draft_n_accepted": 123
+  }
+}

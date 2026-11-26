@@ -38,6 +38,7 @@ yaw = "yaw.cli:cli_entrypoint"
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
+    "pytest-xdist>=3.6.1",
     "pytest-testmon>=2.2.0",
     "ruff>=0.17.1",
     "coverage>=7.17.0",
