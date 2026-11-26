@@ -25,12 +25,14 @@ from .retrieval import (
     RetrievalIndex,
     build_recall_payload,
     expand_citation_neighbors,
+    fetch_chunk_pointers,
     format_recall_text,
     hydrate_passage,
     hydrate_ranked_passages,
     lexical_search,
     open_readonly_db,
     search_index,
+    snapshot_tx,
 )
 
 _MAX_TOP_K = 25
@@ -107,7 +109,7 @@ def _require_top_k(top_k: int) -> int:
 def _require_chunk_pos(index: RetrievalIndex, chunk_id: int) -> int:
     if isinstance(chunk_id, bool) or not isinstance(chunk_id, int):
         raise ValueError("chunk_id must be an integer.")
-    if (pos := index.id_to_pos.get(chunk_id)) is None:
+    if (pos := index.pos_of(chunk_id)) is None:
         raise ValueError(f"Unknown chunk_id={chunk_id}.")
     return pos
 
@@ -117,12 +119,24 @@ def _hydrate_ids(
     ranked: Sequence[tuple[int, float]],
     corpus_root: Path,
     *,
+    conn: sqlite3.Connection | Path,
     wiki_root: Path | None = None,
 ) -> tuple[HydratedPassage, ...]:
     """Hydrate exactly the requested chunk ids from disk, in order and without span deduplication."""
+    if not ranked:
+        return ()
+    entries = [(pos, sc) for cid, sc in ranked if (pos := index.pos_of(int(cid))) is not None]
+    if not entries:
+        return ()
+    positions = [pos for pos, _ in entries]
+    if isinstance(conn, Path):
+        with contextlib.closing(open_readonly_db(conn)) as local_conn, snapshot_tx(local_conn, require_fts=False):
+            ptr_by_pos = fetch_chunk_pointers(local_conn, index, positions)
+    else:
+        with snapshot_tx(conn, require_fts=False):
+            ptr_by_pos = fetch_chunk_pointers(conn, index, positions)
     return tuple(
-        hydrate_passage(index.pointers[index.id_to_pos[cid]], corpus_root, score=score, wiki_root=wiki_root)
-        for cid, score in ranked
+        hydrate_passage(ptr_by_pos[pos], corpus_root, score=score, wiki_root=wiki_root) for pos, score in entries
     )
 
 
@@ -152,7 +166,7 @@ def make_qa_tools(
             return format_recall_text(build_recall_payload(()))
         raw_emb = np.asarray(embed_fn([format_query_for_embedding(q, task_mode)]), dtype=np.float32)
         q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
-        with _tool_conn() as db_conn:
+        with _tool_conn() as db_conn, snapshot_tx(db_conn, require_fts=True):
             res = search_index(
                 index,
                 q_vec,
@@ -165,9 +179,9 @@ def make_qa_tools(
                 wiki_root=wiki_root,
                 embedding_task_mode=task_mode,
             )
-        passages = hydrate_ranked_passages(
-            index, res.ranked, corpus_root, top_k=k, include_island=True, wiki_root=wiki_root
-        )
+            passages = hydrate_ranked_passages(
+                index, res.ranked, corpus_root, conn=db_conn, top_k=k, include_island=True, wiki_root=wiki_root
+            )
         return format_recall_text(build_recall_payload(passages))
 
     def lexical_grep(query: str, top_k: int = 10) -> str:
@@ -176,13 +190,12 @@ def make_qa_tools(
         if index.size == 0:
             return format_recall_text(build_recall_payload(()))
         # Over-fetch pool_k = max(k * 4, 50) to prevent sub-chunk starvation during MaxP span dedup.
-        with _tool_conn() as db_conn:
+        with _tool_conn() as db_conn, snapshot_tx(db_conn, require_fts=True):
             ranked = lexical_search(index, q, db_conn, top_k=max(k * 4, 50))
-        return format_recall_text(
-            build_recall_payload(
-                hydrate_ranked_passages(index, ranked, corpus_root, top_k=k, include_island=True, wiki_root=wiki_root)
+            passages = hydrate_ranked_passages(
+                index, ranked, corpus_root, conn=db_conn, top_k=k, include_island=True, wiki_root=wiki_root
             )
-        )
+        return format_recall_text(build_recall_payload(passages))
 
     def expand_neighbors(chunk_id: int, top_k: int = 6) -> str:
         """Expand isotropic, lexical, citation-diffusion, and same-AST-island neighbor passages for chunk_id."""
@@ -190,22 +203,21 @@ def make_qa_tools(
         k = _require_top_k(top_k)
         if index.size <= 1:
             return format_recall_text(build_recall_payload(()))
-        with _tool_conn() as db_conn:
+        with _tool_conn() as db_conn, snapshot_tx(db_conn, require_fts=True):
             ranked = expand_citation_neighbors(
                 index, chunk_id, corpus_root=corpus_root, wiki_root=wiki_root, conn=db_conn, top_k=max(k * 4, 50)
             )
-        return format_recall_text(
-            build_recall_payload(
-                hydrate_ranked_passages(index, ranked, corpus_root, top_k=k, include_island=True, wiki_root=wiki_root)
+            passages = hydrate_ranked_passages(
+                index, ranked, corpus_root, conn=db_conn, top_k=k, include_island=True, wiki_root=wiki_root
             )
-        )
+        return format_recall_text(build_recall_payload(passages))
 
     def read_chunk(chunk_id: int) -> str:
         """Read the exact hydrated passage for a single chunk_id."""
         _require_chunk_pos(index, chunk_id)
-        return format_recall_text(
-            build_recall_payload(_hydrate_ids(index, [(chunk_id, 1.0)], corpus_root, wiki_root=wiki_root))
-        )
+        with _tool_conn() as db_conn:
+            passages = _hydrate_ids(index, [(chunk_id, 1.0)], corpus_root, conn=db_conn, wiki_root=wiki_root)
+        return format_recall_text(build_recall_payload(passages))
 
     return [
         dspy.Tool(search_passages, arg_desc=_QUERY_DESC),
@@ -301,10 +313,12 @@ def _select_grounded_citations(
 ) -> list[int]:
     inline_ids = extract_inline_chunk_ids(answer)
     for cid in inline_ids:
-        if cid not in seen_scores or cid not in index.id_to_pos:
+        if cid not in seen_scores or index.pos_of(cid) is None:
             raise YawRuntimeError("MODEL_ERROR", f"Answer cites ungrounded chunk_id={cid}.")
     chosen = inline_ids or [
-        cid for cid, _ in sorted(seen_scores.items(), key=lambda x: (-x[1][0], x[1][1])) if cid in index.id_to_pos
+        cid
+        for cid, _ in sorted(seen_scores.items(), key=lambda x: (-x[1][0], x[1][1]))
+        if index.pos_of(cid) is not None
     ]
     return chosen[:max_citations]
 
@@ -315,6 +329,7 @@ def ask_question(
     index: RetrievalIndex,
     corpus_root: Path,
     agent: dspy.Module,
+    conn: sqlite3.Connection | Path | None = None,
     max_citations: int = 5,
     wiki_root: Path | None = None,
 ) -> QAResult:
@@ -342,8 +357,18 @@ def ask_question(
     history_msgs = _field(_field(pred, "history"), "messages") or ()
     _, _, seen_scores = collect_tool_history(pred)
     chosen_ids = _select_grounded_citations(answer, seen_scores, index, max_citations)
-    citations = _hydrate_ids(
-        index, [(cid, seen_scores[cid][0]) for cid in chosen_ids], corpus_root, wiki_root=wiki_root
+    if chosen_ids and conn is None:
+        raise YawRuntimeError("CONSISTENCY_ERROR", "ask_question requires an active SQLite connection for citations.")
+    citations = (
+        _hydrate_ids(
+            index,
+            [(cid, seen_scores[cid][0]) for cid in chosen_ids],
+            corpus_root,
+            conn=conn,
+            wiki_root=wiki_root,
+        )
+        if conn is not None
+        else ()
     )
     if any(hp.stale_on_disk for hp in citations):
         raise YawRuntimeError("CONSISTENCY_ERROR", "Cited passage failed disk fingerprint verification.")

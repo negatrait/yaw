@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from importlib import resources
 from pathlib import Path
 from typing import Any, override
@@ -18,6 +20,7 @@ from scripts.benchmark import (
     BASELINES,
     DATASET_REGISTRY,
     DATASETS,
+    _score_dpr_batched,
     build_benchmark_slice,
     check_benchmark_integrity,
     get_gold_answers,
@@ -30,6 +33,7 @@ from yaw.datasets import document_identity, prepare_dataset_bundle, resolve_data
 from yaw.pipeline import chunk_file_content, close_pipeline, start_pipeline, update_pipeline_once
 from yaw.retrieval import (
     build_retrieval_index,
+    empty_retrieval_index,
     hydrate_passage,
     hydrate_ranked_passages,
     open_readonly_db,
@@ -727,7 +731,7 @@ class PaperParityGateTests(unittest.TestCase):
                 ranked_legacy = search_index(idx, q_vec, query_text=q_text, conn=conn, top_k=50).ranked
                 self.assertEqual(res_pool.ranked, ranked_legacy)
                 ranked = res_pool.ranked
-                hits = hydrate_ranked_passages(idx, ranked, corpus_dir, top_k=5)
+                hits = hydrate_ranked_passages(idx, ranked, corpus_dir, conn=conn, top_k=5)
                 self.assertEqual([hp.pointer.rel_posix_path for hp in hits], ["montebello.md", "albany.md"])
                 mont_lines = (corpus_dir / "montebello.md").read_text(encoding="utf-8").splitlines()
                 self.assertEqual(hits[0].resolved_start_line, 1)
@@ -782,6 +786,67 @@ class PaperParityGateTests(unittest.TestCase):
             )
             self.assertIn("/documents/", ptr.rel_posix_path)
             self.assertEqual(hydrate_passage(ptr, bundle.root.parent).text, piece.body)
+
+    def test_score_dpr_batched_multiblock_tile_parity_and_errors(self) -> None:
+        rng = np.random.default_rng(123)
+        n_rows, dim, n_queries, pool_k = 210, 64, 15, 12
+        raw = rng.standard_normal((n_rows, dim)).astype(np.float32)
+        f16 = raw.astype("<f2")
+        f32 = f16.astype(np.float32)
+        ref_mat = f32 / np.linalg.norm(f32, axis=1, keepdims=True)
+        q_vecs = rng.standard_normal((n_queries, dim)).astype(np.float32)
+        q_vecs /= np.linalg.norm(q_vecs, axis=1, keepdims=True)
+        cids = np.arange(100, 100 + n_rows * 2, 2, dtype=np.int64)
+        idx = replace(empty_retrieval_index(), chunk_ids=cids, dim=dim)
+
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            conn.execute("CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY, embedding_f16 BLOB NOT NULL)")
+            conn.executemany(
+                "INSERT INTO chunks VALUES (?, ?)",
+                [(int(cids[i]), f16[i].tobytes()) for i in range(n_rows)],
+            )
+            got = _score_dpr_batched(conn, idx, q_vecs, pool_k, batch_size=37, query_tile=4)
+            self.assertEqual(len(got), n_queries)
+            full_scores = (ref_mat @ q_vecs.T).T
+            for qi in range(n_queries):
+                order = np.lexsort((np.arange(n_rows, dtype=np.int64), -full_scores[qi]))[:pool_k]
+                exp_ids = [int(cids[int(p)]) for p in order]
+                exp_sc = [float(full_scores[qi, int(p)]) for p in order]
+                self.assertEqual([c for c, _ in got[qi]], exp_ids)
+                self.assertTrue(np.allclose([s for _, s in got[qi]], exp_sc, atol=1e-6))
+
+            # Tied scores spanning > k_blk rows inside a block preserve lowest-chunk_id order
+            with contextlib.closing(sqlite3.connect(":memory:")) as tie_conn:
+                tie_conn.execute("CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY, embedding_f16 BLOB)")
+                tie_f16 = f16.copy()
+                # Make 20 rows inside block 0 (batch_size=37) and 5 rows in block 1 identical to row 0
+                for p in (2, 7, 11, 14, 19, 25, 29, 33, 36, 40, 44):
+                    tie_f16[p] = tie_f16[0]
+                tie_f32 = tie_f16.astype(np.float32)
+                tie_ref = tie_f32 / np.linalg.norm(tie_f32, axis=1, keepdims=True)
+                tie_q = tie_ref[[0, 1]].copy()
+                tie_conn.executemany(
+                    "INSERT INTO chunks VALUES (?, ?)",
+                    [(int(cids[i]), tie_f16[i].tobytes()) for i in range(n_rows)],
+                )
+                tie_got = _score_dpr_batched(tie_conn, idx, tie_q, 6, batch_size=37, query_tile=4)
+                tie_full = (tie_ref @ tie_q.T).T
+                for qi in range(2):
+                    order = np.lexsort((np.arange(n_rows, dtype=np.int64), -tie_full[qi]))[:6]
+                    self.assertEqual([c for c, _ in tie_got[qi]], [int(cids[int(p)]) for p in order])
+
+                # NULL embedding BLOB fails fast with RuntimeError
+                tie_conn.execute("UPDATE chunks SET embedding_f16 = NULL WHERE chunk_id = ?", (int(cids[3]),))
+                with self.assertRaises(RuntimeError):
+                    _score_dpr_batched(tie_conn, idx, tie_q, 6, batch_size=37, query_tile=4)
+
+            # NaN vector fails fast with RuntimeError
+            conn.execute(
+                "UPDATE chunks SET embedding_f16 = ? WHERE chunk_id = ?",
+                (np.full(dim, np.nan, dtype="<f2").tobytes(), int(cids[5])),
+            )
+            with self.assertRaises(RuntimeError):
+                _score_dpr_batched(conn, idx, q_vecs, pool_k, batch_size=37, query_tile=4)
 
 
 if __name__ == "__main__":

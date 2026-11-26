@@ -50,10 +50,11 @@ def _serialize_result_item(rank: int, hp: HydratedPassage) -> dict[str, Any]:
     return item
 
 
-def _resolve_next_label(cid: int, index: RetrievalIndex | None) -> str:
-    if index is not None and (pos := index.id_to_pos.get(cid)) is not None:
-        ptr = index.pointers[pos]
-        for candidate in (ptr.title, index.doc_titles.get(ptr.rel_posix_path, ""), ptr.rel_posix_path):
+def _resolve_next_label(cid: int, index: RetrievalIndex | None, next_titles: Mapping[int, str] | None = None) -> str:
+    if index is not None and (pos := index.pos_of(cid)) is not None:
+        rel_path = index.rel_path_at(pos)
+        chunk_title = next_titles.get(cid, "") if next_titles is not None else ""
+        for candidate in (chunk_title, index.doc_titles.get(rel_path, ""), rel_path):
             if candidate and (cleaned := sanitize_slip_label(candidate)):
                 return cleaned
     return str(cid)
@@ -81,10 +82,11 @@ def build_recall_payload(
     log_bf: float | None = None,
     coverage: float | None = None,
     next_candidates: Sequence[tuple[int, float]] | None = None,
+    next_titles: Mapping[int, str] | None = None,
     links: Sequence[tuple[str, int, int, str]] | None = None,
     card_queued: bool = False,
 ) -> dict[str, Any]:
-    """Assemble the canonical sparse-by-truth recall payload with strictly in-RAM next labels."""
+    """Assemble the canonical sparse-by-truth recall payload with strictly in-RAM/SQLite-prefetched next labels."""
     results = [_serialize_result_item(rank, hp) for rank, hp in enumerate(passages, start=1)]
     payload: dict[str, Any] = {"results": results}
 
@@ -106,7 +108,7 @@ def build_recall_payload(
             {
                 "chunk_id": int(cid),
                 "score": float(sc),
-                "label": _resolve_next_label(int(cid), index),
+                "label": _resolve_next_label(int(cid), index, next_titles),
             }
             for cid, sc in eff_next
         ]

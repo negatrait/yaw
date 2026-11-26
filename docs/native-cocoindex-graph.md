@@ -29,19 +29,19 @@ Non-goals: Persistent writes to `yaw.db` or `.yaw/coco_lmdb` (owned by `yaw/pipe
 ## 2. Read-Only SQLite Artifacts & Index Materialization
 
 - **`?mode=ro` WAL Snapshots (`open_readonly_db`, `_snapshot_tx`):** Opens SQLite in URI read-only mode (`?mode=ro`, `check_same_thread=False`, `isolation_level=None`) with `PRAGMA busy_timeout=30000`, `cache_size=-65536`, `temp_store=MEMORY`, `query_only=ON`, and zero extensions. `_snapshot_tx` acquires a per-connection `RLock` and wraps reads in a single `BEGIN` ... `ROLLBACK` snapshot transaction, validating `chunk_fts` and `chunk_vocab` presence (`CONSISTENCY_ERROR` when `require_fts=True` and absent).
-- **Deterministic SHA-256 Fingerprints (`compute_db_fingerprints`):** Queries `chunks ORDER BY chunk_id ASC` (`chunk_id, embedding_f16, rel_path, source_hash, start_line, end_line, char_start, char_end, ast_island_start, ast_island_end, title`), verifying even/uniform IEEE `<f2>` `float16` LE byte lengths (`CONSISTENCY_ERROR` on null or mismatched rows) and retaining incremental streaming SHA-256 over ordered `(chunk_id, embedding_f16)` into `vec_sha256` and chunk coordinates/titles into `source_sha256` (avoiding large 512k-row Python tuple allocations).
-- **Single-Pass Disk Hydration & `# Heading` Document Title Extraction (`compute_index_artifacts`, `hydrate_corpus_chunks`, `build_citation_graph`):**
-  - Materializes `IndexArtifacts` for `yaw/pipeline/`: `reconcile_index_tables` iterates sequentially over distinct `rel_posix_path` (`0` `concurrent.futures` pools in `yaw/retrieval/`), normalizing CRLF/CR to `\n`, decoding UTF-8 strictly, verifying line bounds and `cocoindex.connectorkits.fingerprint.fingerprint_str` `source_hash` (`strict=True` raises `CONSISTENCY_ERROR`), and resolving canonical Markdown H1 `doc_titles` across coordinate-ordered chunks (`_resolve_chunk_doc_h1`: `# <title>` or Setext `===` outside fenced blocks, preferring matching `ptr.title`; `0` extra opens) while passing `prepend_title=False` so `CitationGraph` analyzes strictly raw disk bytes. `build_title_index` keys strictly on canonical `doc_titles` (never subsection/declaration `ptr.title`), and `corpus_root: Path | str` is mandatory across `reconcile_index_tables`, `compute_index_artifacts`, and `build_citation_graph` (raising `CONSISTENCY_ERROR` on missing or non-directory `corpus_root`).
+- **Deterministic Streaming SHA-256 Fingerprints (`compute_db_fingerprints`):** Streams `chunks ORDER BY chunk_id ASC` via `cursor.fetchmany(batch_size=16_384)`, verifying even/uniform IEEE `<f2>` `float16` LE byte lengths (`CONSISTENCY_ERROR` on null or mismatched rows) and returning compact `ChunkColumns` + incremental streaming SHA-256 `vec_sha256` and `source_sha256` without retaining raw blobs or `title`/`source_hash` strings in RAM.
+- **Bounded-RAM 2-Pass Graph & Streaming RaBitQ (`compute_index_artifacts`, `compute_rabitq_streaming`, `hydrate_doc_chunks_iter`, `build_citation_graph`):**
+  - Materializes `IndexArtifacts` directly from `conn` (`compute_rabitq_streaming` 2-pass `B = 16_384` `float64` sum/`mean_vec` + pre-allocated SoA `codes`/`ip_norm` + exact Gram `eigvalsh` `d_eff`, followed by 2-pass `hydrate_doc_chunks_iter` streaming one document file at a time with `< 1 MiB` active text and 64-way `256 KiB`-buffered binary PMI spill inside `tempfile.TemporaryDirectory`, `int64` PMI support/lift evaluation, stable `np.argsort` `cpmi_*`, and Pass-2 COO `np.lexsort` CSR assembly), validating CRLF/CR normalization, UTF-8 decoding, line bounds, and `fingerprint_str` (`strict=True` -> `CONSISTENCY_ERROR`), resolving canonical Markdown H1 `doc_titles` across coordinate-ordered chunks (`_resolve_chunk_doc_h1`: `# <title>` or Setext `===` outside fenced blocks), and enforcing a `<= 512 MiB` pre-flight `validate_sqlite_blob_size` guard on every persisted BLOB (`CONSISTENCY_ERROR` above `512 MiB`). `build_title_index` keys strictly on canonical `doc_titles` (never subsection/declaration `title`), and `corpus_root: Path | str` is mandatory across `reconcile_index_tables`, `compute_index_artifacts`, and `build_citation_graph`.
   - Persists two single-row (`id = 1`) plain SQLite tables:
     1. `rabitq_index`: `n_chunks`, `dim`, `embedding_model`, `task_mode`, `vec_sha256`, `source_sha256`, `n_words`, `codes_blob`, `ip_norm_blob`, `mean_blob`, `d_eff_shannon`.
     2. `citation_graph`: `n_chunks`, `vec_sha256`, `source_sha256`, `doc_titles_blob` (zlib-compressed JSON map), `graph_blob` (`YCG1` binary header + little-endian `<i4` CSR arrays + UTF-8 `[pmi_terms, prop_nouns, doc_titles]` metadata under zlib compression).
 
 ## 3. 1-Bit Extended SoA RaBitQ & Tangent-Steered Cyclic Citation Diffusion
 
-1. **1-Bit Extended SoA RaBitQ (`_Rotator`, `_pack_rabitq_soa`, `_rabitq_dot_lut`):**
-   - Decodes `<f2>` embeddings to `float32`, subtracts corpus `mean_vec` (`n >= 2`), L2-normalizes (`_transform_vectors`), and computes Shannon spectral entropy effective dimension $d_{\text{eff}} = \max(2.0, \exp(-\sum p_i \ln p_i))$ over singular values sampled up to `_SPECTRUM_SAMPLE_CAP = 2048`.
-   - Applies a deterministic 3-round orthogonal rotator (`_RABITQ_SEED + dim`): random `{-1, +1}` sign flips, coordinate permutations, `64`-dim Hadamard block transforms (`_make_hadamard(64)`), plus a QR orthogonal tail block when `dim % 64 != 0`.
-   - Packs signs into Structure-of-Arrays `uint8[n_words * 8, N]` (`bitorder="little"`, `n_words = (dim + 63) // 64`) and stores `ip_norm = max(<rotated, signed_vertex>, 0.5 / sqrt(dim))`. Query dot products evaluate via vectorized 256-entry byte LUTs (`_rabitq_dot_lut`) divided by `ip_norm`, supporting QR orthogonal subspace deflation when `exclude_chunk_ids` are supplied (`_prepare_query_vector`).
+1. **1-Bit Extended SoA RaBitQ (`Rotator`, `pack_rabitq_soa`, `rabitq_dot_lut`, `compute_rabitq_streaming`):**
+   - Decodes `<f2>` embeddings to `float32` in `16,384`-row batches, subtracts corpus `mean_vec` (`n >= 2`), L2-normalizes (`transform_vectors`), and computes exact full-corpus Shannon spectral entropy effective dimension $d_{\text{eff}} = \max(2.0, \exp(-\sum p_i \ln p_i))$ via Gram `np.linalg.eigvalsh(gram / n)` (`compute_shannon_d_eff_from_gram`, zero `_SPECTRUM_SAMPLE_CAP` striding).
+   - Applies a deterministic 3-round orthogonal rotator (`_RABITQ_SEED + dim`): random `{-1, +1}` sign flips, coordinate permutations, `64`-dim Hadamard block transforms (`make_hadamard(64)`), plus a QR orthogonal tail block when `dim % 64 != 0`.
+   - Packs signs into Structure-of-Arrays `uint8[n_words * 8, N]` (`bitorder="little"`, `n_words = (dim + 63) // 64`) and stores `ip_norm = max(<rotated, signed_vertex>, 0.5 / sqrt(dim))`. `build_retrieval_index` maps `codes_blob` as a zero-copy read-only `uint8` view and precomputes `sem_beta_lut` (`16,384`-bin `eval_pos_beta_nats_lut`). Query dot products accumulate via L1-blocked (`block = 8192`) zero-2D-allocation 256-entry byte LUTs (`rabitq_dot_lut`) divided by `ip_norm`, supporting QR orthogonal subspace deflation when `exclude_chunk_ids` are supplied (`prepare_query_vector`).
 2. **Title-Reference & 1-Bit PMI Citation Graph (`_build_citation_graph`, `_build_diffusion_operators`):**
    - Extracts document title keys (`_extract_title_keys`, supporting parenthetical base acronyms when `prop_nouns` or multi-word) and matches title mentions in chunk prose (`df <= ceil(sqrt(n))`) to build forward (`fi`, `fx`) and reverse (`ri`, `rx`) chunk-to-document CSR adjacency alongside document ownership (`dc_indptr`, `dc_indices`).
    - Collects adjacent word and CJK bigram pairs satisfying Positive-PMI (`len(cl) * n >= 2 * w_df[a] * w_df[b]`, `2 <= len(cl) <= db`, cross-document `>= 2` paths) into symmetric chunk-term CSR matrices (`pmi_indptr`, `pmi_indices`, `cpmi_indptr`, `cpmi_indices`).
@@ -72,7 +72,7 @@ Non-goals: Persistent writes to `yaw.db` or `.yaw/coco_lmdb` (owned by `yaw/pipe
 - **Bounded `RetrievalIndex` Caches (`CACHE_MAX_ENTRIES = 4_096`):** `vocab_doc_cache` (`fetch_vocab_docs`) and `resolved_path_cache` (`_resolve_cached_path`) enforce FIFO eviction capped at `4,096` entries under `CACHE_LOCK`.
 - **Canonical Sparse Slip (`yaw/retrieval/slip.py`):**
   - `sanitize_slip_label(raw)`: strips `"`, collapses C0/C1 control characters and whitespace (`[\x00-\x1f\x7f-\x9f\s]+ -> " "`), and truncates labels/PMI terms to `64` chars.
-  - `build_recall_payload(...)`: returns sparse `{"results": [...]}` omitting empty/false/non-finite optional keys (`log_bf`, `coverage` omitted when `results == []`, `next: [{"chunk_id", "score", "label"}]` resolved strictly in RAM via `ptr.title or idx.doc_titles.get(ptr.rel_posix_path, "") or ptr.rel_posix_path`, `links: [{"kind": "cite", "src", "dst"} | {"kind": "pmi", "src", "dst", "term"}]`, `card_queued: True`), with item `"stale": True` (omitted if `False`), `source: {"rel_posix_path", "start_line": hp.resolved_start_line, "end_line": hp.resolved_end_line}` (adding `"title"` iff non-empty), and `"sha256:"` `content_hash`.
+  - `build_recall_payload(...)`: returns sparse `{"results": [...]}` omitting empty/false/non-finite optional keys (`log_bf`, `coverage` omitted when `results == []`, `next: [{"chunk_id", "score", "label"}]` resolved via `fetch_chunk_titles` (`strict=False` SQLite batch lookup -> `next_titles`) with snapshot `idx.doc_titles.get(rel_posix_path, "") or rel_posix_path` fallback, `links: [{"kind": "cite", "src", "dst"} | {"kind": "pmi", "src", "dst", "term"}]`, `card_queued: True`), with item `"stale": True` (omitted if `False`), `source: {"rel_posix_path", "start_line": hp.resolved_start_line, "end_line": hp.resolved_end_line}` (adding `"title"` iff non-empty), and `"sha256:"` `content_hash`. `hydrate_ranked_passages` queries `fetch_chunk_pointers(..., strict=False)` so a prior live `RetrievalIndex` snapshot outliving replaced `chunks` rows degrades cleanly to `stale_on_disk=True` (`text=""`) while direct `fetch_chunk_pointers(..., strict=True)` still raises `CONSISTENCY_ERROR`.
   - `format_recall_text(payload)` & `dump_recall_json(payload)`: `format_recall_text` renders `NO_MATCHES_TEXT` when empty, or optional `certainty: log_bf=... coverage=...`, `[chunk_id=<int>] (path:es-ee) score=...:` blocks (`[STALE ON DISK] <rel_posix_path>` on drift), optional `next: <id> "<label>" (<score>)`, and `links: <src>-><dst>, <src>~pmi("<term>")~<dst>` with bare integer IDs; `dump_recall_json` serializes strictly per RFC 8259 via `json.dumps(..., allow_nan=False)`.
 - **Explicit `INDEX_NOT_READY` vs `CONSISTENCY_ERROR` Semantics (`build_retrieval_index`, `search_index`, `expand_citation_neighbors`):**
   - `INDEX_NOT_READY`: missing DB file (`open_readonly_db`), missing `rabitq_index` or `citation_graph` table/row `id = 1`, `vec_sha256` / `source_sha256` / `n_chunks` / `dim` drift against `chunks`, or `embedding_model` / `task_mode` mismatch (allowing live `YawRuntime.get_retrieval_index` to keep serving its prior `RetrievalIndex` snapshot while indexing catches up, or failing immediately in one-shot `recall`/`qa`).
@@ -85,15 +85,33 @@ Non-goals: Persistent writes to `yaw.db` or `.yaw/coco_lmdb` (owned by `yaw/pipe
 ```python
 CACHE_MAX_ENTRIES = 4_096
 
-@dataclass(slots=True)
-class RetrievalIndex:
-    """Read-only M_FINAL_1B retrieval index with 1-bit SoA RaBitQ codes, citation graph, and caches."""
+@dataclass(frozen=True, slots=True)
+class ChunkColumns:
+    """Compact columnar chunk metadata arrays retained without raw blobs or per-chunk strings."""
 
-    chunk_ids: tuple[int, ...]
-    id_to_pos: dict[int, int]
-    pointers: tuple[ChunkPointer, ...]
+    chunk_ids: NDArray[np.int64]
     path_idx: NDArray[np.uint32]
     distinct_paths: tuple[str, ...]
+    start_line: NDArray[np.int32]
+    end_line: NDArray[np.int32]
+    char_start: NDArray[np.int32]
+    char_end: NDArray[np.int32]
+    ast_island_start: NDArray[np.int32]
+    ast_island_end: NDArray[np.int32]
+
+@dataclass(slots=True)
+class RetrievalIndex:
+    """Read-only M_EPIC4_KEFF retrieval index with columnar pointers, 1-bit SoA RaBitQ codes, and caches."""
+
+    chunk_ids: NDArray[np.int64]
+    path_idx: NDArray[np.uint32]
+    distinct_paths: tuple[str, ...]
+    start_line: NDArray[np.int32]
+    end_line: NDArray[np.int32]
+    char_start: NDArray[np.int32]
+    char_end: NDArray[np.int32]
+    ast_island_start: NDArray[np.int32]
+    ast_island_end: NDArray[np.int32]
     dim: int
     mean_vec: NDArray[np.float32]
     d_eff: float
@@ -104,6 +122,9 @@ class RetrievalIndex:
     title_by_first_word: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]]
     citation_graph: CitationGraph | None
     diffusion_ops: DiffusionOperators | None
+    sem_beta_lut: NDArray[np.float64] | None = None
+    sem_beta_lut_diff: NDArray[np.float64] | None = None
+    sem_beta_scale: float = 0.0
     vocab_doc_cache: dict[str, int] = field(default_factory=dict)
     resolved_path_cache: dict[tuple[Path, str], Path] = field(default_factory=dict)
 
@@ -143,7 +164,7 @@ class SentenceRescorePlan:
     log_bf: float
 ```
 
-Primary public exports in `yaw/retrieval/__init__.py` (`_PUBLIC_API`): `empty_retrieval_index()`, `open_readonly_db(db_path)`, `normalize_fts_unicode61(text)`, `compute_db_fingerprints(conn)`, `compute_index_artifacts(rows, corpus_root)`, `build_retrieval_index(conn, *, expected_embedding_model=None, expected_task_mode=None)`, `lexical_search(...)`, `search_index(..., top_k=10, pool_k=None, embed_fn=None, corpus_root=None, wiki_root=None, embedding_task_mode="distinct-titled") -> SearchResult`, `prepare_search_rescore(...) -> SearchResult | SentenceRescorePlan`, `finalize_search_rescore(idx, plan, sentence_embeddings) -> SearchResult`, `split_chunk_sentences(raw_text)`, `expand_citation_neighbors(...)`, `dedup_ranked_positions(...)`, `hydrate_passage(...) -> HydratedPassage`, `hydrate_ranked_passages(...) -> tuple[HydratedPassage, ...]`, `format_evidence_route(passages)`, `NO_MATCHES_TEXT`, `sanitize_slip_label(raw)`, `build_recall_payload(...)`, `format_recall_text(payload)`, `dump_recall_json(payload)`.
+Primary public exports in `yaw/retrieval/__init__.py` (`_PUBLIC_API`): `ChunkColumns`, `empty_retrieval_index()`, `open_readonly_db(db_path)`, `normalize_fts_unicode61(text)`, `compute_db_fingerprints(conn)`, `compute_rabitq_streaming(conn)`, `compute_index_artifacts(conn, corpus_root)`, `build_retrieval_index(conn, *, expected_embedding_model=None, expected_task_mode=None)`, `fetch_chunk_pointers(conn, idx, positions)`, `fetch_chunk_titles(conn, idx, chunk_ids)`, `lexical_search(...)`, `search_index(..., top_k=10, pool_k=None, embed_fn=None, corpus_root=None, wiki_root=None, embedding_task_mode="distinct-titled") -> SearchResult`, `prepare_search_rescore(...) -> SearchResult | SentenceRescorePlan`, `finalize_search_rescore(idx, plan, sentence_embeddings) -> SearchResult`, `split_chunk_sentences(raw_text)`, `expand_citation_neighbors(...)`, `dedup_ranked_positions(...)`, `hydrate_passage(...) -> HydratedPassage`, `hydrate_ranked_passages(..., conn=..., top_k=5) -> tuple[HydratedPassage, ...]`, `format_evidence_route(passages)`, `NO_MATCHES_TEXT`, `sanitize_slip_label(raw)`, `build_recall_payload(...)`, `format_recall_text(payload)`, `dump_recall_json(payload)`.
 
 ## 6. Capability Gates (`M_FINAL_1B` & `M_EPIC4_KEFF` Confirmatory Proof)
 

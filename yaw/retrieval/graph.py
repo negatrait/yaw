@@ -2,37 +2,39 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+import sqlite3
 import struct
+import tempfile
 import zlib
+from array import array
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import BinaryIO
 
 import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
 
-from yaw.core import DASH_RE, ChunkPointer, YawRuntimeError, require_corpus_dir
+from yaw.core import DASH_RE, YawRuntimeError, require_corpus_dir
 
-from .db import fingerprint_rows, norm_entity_text
-from .hydration import build_chunk_pointers, hydrate_corpus_chunks, is_markdown_path, pack_doc_titles_blob
+from .db import norm_entity_text, snapshot_tx
+from .hydration import hydrate_doc_chunks_iter, is_markdown_path, pack_doc_titles_blob
 from .rabitq import (
     build_beta_nats_lut,
-    build_rotator,
     compute_edge_ham_cos,
-    compute_shannon_d_eff,
+    compute_rabitq_streaming,
     pack_doc_1bit_codes,
-    pack_rabitq_soa,
-    transform_vectors,
 )
 from .types import (
     CJK_RUN_RE,
     SENT_SPLIT_RE,
     TANGENT_RHO_CLIP,
     WORD_TOK_RE,
+    ChunkColumns,
     CitationGraph,
     DiffusionOperators,
     IndexArtifacts,
@@ -40,6 +42,11 @@ from .types import (
 
 _CITATION_GRAPH_MAGIC = b"YCG1"
 _CITATION_GRAPH_HDR_FMT = "<4s11I"
+_RADIX_BUCKETS = 64
+_RADIX_BUF_BYTES = 262_144
+_REC_STRUCT = struct.Struct("<III")
+_REC_DTYPE = np.dtype([("a", "<u4"), ("b", "<u4"), ("u", "<u4")])
+_MAX_SQLITE_BLOB_BYTES = 512 * 1024 * 1024
 
 
 def build_dc_csr(path_idx: NDArray[np.uint32], nd: int) -> tuple[NDArray[np.int32], NDArray[np.int32]]:
@@ -51,22 +58,6 @@ def build_dc_csr(path_idx: NDArray[np.uint32], nd: int) -> tuple[NDArray[np.int3
     indptr[0] = 0
     np.cumsum(counts, dtype=np.int32, out=indptr[1:])
     indices = np.argsort(path_idx, kind="stable").astype(np.int32, copy=False)
-    return indptr, indices
-
-
-def lists_to_csr(postings: Sequence[Sequence[int]], n_rows: int) -> tuple[NDArray[np.int32], NDArray[np.int32]]:
-    """Convert adjacency posting lists into compact int32 CSR `(indptr, indices)` arrays."""
-    counts = np.fromiter((len(lst) for lst in postings), dtype=np.int32, count=n_rows)
-    indptr = np.empty(n_rows + 1, dtype=np.int32)
-    indptr[0] = 0
-    if n_rows > 0:
-        np.cumsum(counts, dtype=np.int32, out=indptr[1:])
-    total = int(indptr[-1])
-    indices = (
-        np.fromiter((x for lst in postings for x in lst), dtype=np.int32, count=total)
-        if total
-        else np.zeros(0, dtype=np.int32)
-    )
     return indptr, indices
 
 
@@ -102,18 +93,29 @@ def extract_title_keys(
     return keys
 
 
+def validate_sqlite_blob_size(name: str, blob: bytes) -> bytes:
+    """Reject serialized artifacts exceeding the 512 MiB SQLITE_MAX_LENGTH safety ceiling."""
+    if len(blob) > _MAX_SQLITE_BLOB_BYTES:
+        raise YawRuntimeError(
+            "CONSISTENCY_ERROR",
+            f"{name} exceeds 512 MiB SQLite BLOB safety limit ({len(blob)} bytes > {_MAX_SQLITE_BLOB_BYTES}).",
+        )
+    return blob
+
+
 def build_title_index(
-    pointers: Sequence[ChunkPointer],
+    path_idx_arr: NDArray[np.uint32],
+    distinct_paths: Sequence[str],
     doc_titles: Mapping[str, str],
     *,
     prop_nouns: Collection[str] | None = None,
 ) -> dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]]:
     """Index title key sequences by leading token for longest-span title matching."""
+    keys_by_doc = [extract_title_keys(doc_titles.get(dp, ""), prop_nouns=prop_nouns) for dp in distinct_paths]
     raw_by_first: dict[str, dict[tuple[str, ...], list[int]]] = {}
     max_len_by_first: dict[str, int] = {}
-    for pos, ptr in enumerate(pointers):
-        eff_title = doc_titles.get(ptr.rel_posix_path, "")
-        for tk in extract_title_keys(eff_title, prop_nouns=prop_nouns):
+    for pos, doc_i in enumerate(path_idx_arr.tolist()):
+        for tk in keys_by_doc[doc_i]:
             first = tk[0]
             tbl = raw_by_first.setdefault(first, {})
             lst = tbl.get(tk)
@@ -129,21 +131,33 @@ def build_title_index(
     }
 
 
-def _resolve_doc_titles_and_chunks(
-    pointers: Sequence[ChunkPointer],
-    distinct_paths: Sequence[str],
-    corpus_root: Path,
-    *,
-    wiki_root: Path | None = None,
-) -> tuple[list[str], tuple[str, ...], dict[str, str]]:
-    md_paths = [dp for dp in distinct_paths if is_markdown_path(dp)]
-    ct, disk_titles = hydrate_corpus_chunks(pointers, corpus_root, extract_titles_for=md_paths, wiki_root=wiki_root)
-    doc_titles_tup = tuple(DASH_RE.sub("-", disk_titles.get(dp, "")) for dp in distinct_paths)
-    doc_titles_norm = {dp: dt for dp, dt in zip(distinct_paths, doc_titles_tup, strict=True) if dt}
-    return ct, doc_titles_tup, doc_titles_norm
+def _intern_token(
+    tok: str,
+    token_to_id: dict[str, int],
+    id_to_token: list[str],
+    tot_cnt: array[int],
+    cap_cnt: array[int],
+    w_df: array[int],
+) -> int:
+    wid = token_to_id.get(tok)
+    if wid is None:
+        wid = len(id_to_token)
+        token_to_id[tok] = wid
+        id_to_token.append(tok)
+        tot_cnt.append(0)
+        cap_cnt.append(0)
+        w_df.append(0)
+    return wid
 
 
-def _accum_sentence_cap_stats(raw_t: str, tot_cnt: dict[str, int], cap_cnt: dict[str, int]) -> None:
+def _accum_sentence_cap_stats(
+    raw_t: str,
+    token_to_id: dict[str, int],
+    id_to_token: list[str],
+    tot_cnt: array[int],
+    cap_cnt: array[int],
+    w_df: array[int],
+) -> None:
     for sent in SENT_SPLIT_RE.split(raw_t):
         for ti, tok in enumerate(WORD_TOK_RE.findall(sent)):
             w = tok.casefold()
@@ -152,44 +166,114 @@ def _accum_sentence_cap_stats(raw_t: str, tot_cnt: dict[str, int], cap_cnt: dict
             if (len(w) >= 3 or (len(w) >= 2 and CJK_RUN_RE.fullmatch(w) is not None)) and (
                 ti > 0 or is_acronym or is_cjk
             ):
-                tot_cnt[w] = tot_cnt.get(w, 0) + 1
+                wid = _intern_token(w, token_to_id, id_to_token, tot_cnt, cap_cnt, w_df)
+                tot_cnt[wid] += 1
                 if tok[0].isupper() or is_acronym or is_cjk:
-                    cap_cnt[w] = cap_cnt.get(w, 0) + 1
+                    cap_cnt[wid] += 1
 
 
-def _collect_corpus_vocab_stats(
-    ct: Sequence[str],
-) -> tuple[frozenset[str], dict[str, int], dict[tuple[str, str], list[int]]]:
-    cap_cnt: dict[str, int] = {}
-    tot_cnt: dict[str, int] = {}
-    w_df: dict[str, int] = {}
-    bg_post: dict[tuple[str, str], list[int]] = {}
+def _spill_pair(wa: int, wb: int, u: int, seen_bg: set[int], writers: Sequence[BinaryIO]) -> None:
+    key = (wa << 32) | wb
+    if key not in seen_bg:
+        seen_bg.add(key)
+        bucket = ((wa * 0x9E3779B1) ^ wb) & (_RADIX_BUCKETS - 1)
+        writers[bucket].write(_REC_STRUCT.pack(wa, wb, u))
 
-    for u, raw_chunk in enumerate(ct):
-        raw_t = norm_entity_text(raw_chunk)
-        _accum_sentence_cap_stats(raw_t, tot_cnt, cap_cnt)
-        raw_cf = raw_t.casefold()
-        cf_toks = WORD_TOK_RE.findall(raw_cf)
-        for w in set(cf_toks):
-            w_df[w] = w_df.get(w, 0) + 1
-        seen_bg: set[tuple[str, str]] = set()
-        for j in range(len(cf_toks) - 1):
-            bg = (cf_toks[j], cf_toks[j + 1])
-            if bg not in seen_bg:
-                seen_bg.add(bg)
-                bg_post.setdefault(bg, []).append(u)
-        for run in CJK_RUN_RE.findall(raw_cf):
-            if len(run) >= 2:
-                for bg in {run[k : k + 2] for k in range(len(run) - 1)}:
-                    w_df[bg] = w_df.get(bg, 0) + 1
-                for k in range(len(run) - 3):
-                    pair = (run[k : k + 2], run[k + 2 : k + 4])
-                    if pair not in seen_bg:
-                        seen_bg.add(pair)
-                        bg_post.setdefault(pair, []).append(u)
 
-    prop_nouns = frozenset(w for w, tot in tot_cnt.items() if 2 * cap_cnt.get(w, 0) > tot)
-    return prop_nouns, w_df, bg_post
+def _process_pass1_chunk(
+    u: int,
+    raw_chunk: str,
+    token_to_id: dict[str, int],
+    id_to_token: list[str],
+    tot_cnt: array[int],
+    cap_cnt: array[int],
+    w_df: array[int],
+    writers: Sequence[BinaryIO],
+) -> None:
+    raw_t = norm_entity_text(raw_chunk)
+    _accum_sentence_cap_stats(raw_t, token_to_id, id_to_token, tot_cnt, cap_cnt, w_df)
+    raw_cf = raw_t.casefold()
+    cf_toks = WORD_TOK_RE.findall(raw_cf)
+    for w in set(cf_toks):
+        wid = _intern_token(w, token_to_id, id_to_token, tot_cnt, cap_cnt, w_df)
+        w_df[wid] += 1
+    seen_bg: set[int] = set()
+    for j in range(len(cf_toks) - 1):
+        _spill_pair(token_to_id[cf_toks[j]], token_to_id[cf_toks[j + 1]], u, seen_bg, writers)
+    for run in CJK_RUN_RE.findall(raw_cf):
+        if len(run) >= 2:
+            for bg in {run[k : k + 2] for k in range(len(run) - 1)}:
+                wid = _intern_token(bg, token_to_id, id_to_token, tot_cnt, cap_cnt, w_df)
+                w_df[wid] += 1
+            for k in range(len(run) - 3):
+                wa = token_to_id[run[k : k + 2]]
+                wb = token_to_id[run[k + 2 : k + 4]]
+                _spill_pair(wa, wb, u, seen_bg, writers)
+
+
+def _aggregate_pmi_bucket(
+    bpath: Path,
+    id_to_token: Sequence[str],
+    w_df_arr: NDArray[np.int64],
+    path_idx_arr: NDArray[np.uint32],
+    n64: np.int64,
+    db: int,
+    surviving: list[tuple[int, str, NDArray[np.int32]]],
+) -> None:
+    if not bpath.is_file() or bpath.stat().st_size == 0:
+        bpath.unlink(missing_ok=True)
+        return
+    recs = np.fromfile(bpath, dtype=_REC_DTYPE)
+    bpath.unlink()
+    if recs.size < 2:
+        return
+    recs.sort(order=("a", "b", "u"))
+    a_col = recs["a"]
+    b_col = recs["b"]
+    u_col = recs["u"]
+    diff_ab = np.empty(recs.size, dtype=bool)
+    diff_ab[0] = True
+    diff_ab[1:] = (a_col[1:] != a_col[:-1]) | (b_col[1:] != b_col[:-1])
+    starts = np.flatnonzero(diff_ab)
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:]
+    ends[-1] = recs.size
+    counts = (ends - starts).astype(np.int64)
+    run_a = a_col[starts].astype(np.intp)
+    run_b = b_col[starts].astype(np.intp)
+    keep = (counts >= 2) & (counts <= db) & (counts * n64 >= np.int64(2) * w_df_arr[run_a] * w_df_arr[run_b])
+    for r_idx in np.flatnonzero(keep).tolist():
+        s_i, e_i = int(starts[r_idx]), int(ends[r_idx])
+        u_slice = u_col[s_i:e_i].astype(np.int32, copy=False)
+        d_slice = path_idx_arr[u_slice]
+        if bool(np.any(d_slice[1:] != d_slice[0])):
+            term = f"{id_to_token[int(run_a[r_idx])]} {id_to_token[int(run_b[r_idx])]}"
+            surviving.append((int(u_slice.size), term, u_slice.copy()))
+
+
+def _finalize_pmi_csr(
+    surviving: list[tuple[int, str, NDArray[np.int32]]],
+    n: int,
+) -> tuple[NDArray[np.int32], NDArray[np.int32], NDArray[np.int32], NDArray[np.int32], tuple[str, ...]]:
+    if not surviving:
+        empty = np.zeros(0, dtype=np.int32)
+        return np.zeros(1, dtype=np.int32), empty, np.zeros(n + 1, dtype=np.int32), empty, ()
+    surviving.sort(key=lambda item: (item[0], item[1]))
+    n_terms = len(surviving)
+    pmi_terms = tuple(item[1] for item in surviving)
+    counts = np.fromiter((item[0] for item in surviving), dtype=np.int32, count=n_terms)
+    pmi_indptr = np.zeros(n_terms + 1, dtype=np.int32)
+    np.cumsum(counts, dtype=np.int32, out=pmi_indptr[1:])
+    pmi_indices = np.concatenate([item[2] for item in surviving]).astype(np.int32, copy=False)
+    surviving.clear()
+
+    eid_per_edge = np.repeat(np.arange(n_terms, dtype=np.int32), counts)
+    order = np.argsort(pmi_indices, kind="stable")
+    cpmi_indices = eid_per_edge[order].astype(np.int32, copy=False)
+    c_counts = np.bincount(pmi_indices, minlength=n).astype(np.int32, copy=False)
+    cpmi_indptr = np.zeros(n + 1, dtype=np.int32)
+    np.cumsum(c_counts, dtype=np.int32, out=cpmi_indptr[1:])
+    return pmi_indptr, pmi_indices, cpmi_indptr, cpmi_indices, pmi_terms
 
 
 def _match_sent_title_targets(
@@ -227,93 +311,114 @@ def _match_sent_title_targets(
                     break
 
 
-def _build_citation_csr(
-    ct: Sequence[str],
-    path_idx_arr: NDArray[np.uint32],
-    pointers: Sequence[ChunkPointer],
+def _build_citation_csr_streaming(
+    conn: sqlite3.Connection,
+    cols: ChunkColumns,
+    dc_indptr: NDArray[np.int32],
+    dc_indices: NDArray[np.int32],
+    c_root: Path,
+    w_root: Path | None,
     doc_titles_norm: Mapping[str, str],
     prop_nouns: frozenset[str],
-    n: int,
-    nd: int,
     db: int,
 ) -> tuple[NDArray[np.int32], NDArray[np.int32], NDArray[np.int32], NDArray[np.int32]]:
-    tbfw_clean = build_title_index(pointers, doc_titles_norm, prop_nouns=prop_nouns)
+    n = int(cols.chunk_ids.size)
+    nd = len(cols.distinct_paths)
+    tbfw_clean = build_title_index(cols.path_idx, cols.distinct_paths, doc_titles_norm, prop_nouns=prop_nouns)
     tk_to_docs: dict[tuple[str, ...], tuple[int, ...]] = {}
     for _, sub_tbl in tbfw_clean.values():
         for tk, pos_tup in sub_tbl.items():
             if len(pos_tup) <= db:
-                tk_to_docs[tk] = tuple(sorted({int(path_idx_arr[p]) for p in pos_tup}))
+                tk_to_docs[tk] = tuple(sorted({int(cols.path_idx[p]) for p in pos_tup}))
 
-    fwd_post: list[list[int]] = [[] for _ in range(n)]
-    rev_adj: list[list[int]] = [[] for _ in range(nd)]
-    for u, raw_chunk in enumerate(ct):
-        du = int(path_idx_arr[u])
-        targets: set[int] = set()
-        for sent in SENT_SPLIT_RE.split(norm_entity_text(raw_chunk)):
-            _match_sent_title_targets(sent.casefold(), du, tbfw_clean, tk_to_docs, targets)
-        if targets:
-            sorted_t = sorted(targets)
-            fwd_post[u] = sorted_t
-            for di in sorted_t:
-                rev_adj[di].append(u)
+    fwd_u: array[int] = array("i")
+    fwd_d: array[int] = array("i")
+    if tk_to_docs:
+        for doc_pos, _rel, _title, chunk_texts in hydrate_doc_chunks_iter(
+            conn, cols, dc_indptr, dc_indices, c_root, wiki_root=w_root
+        ):
+            for u, raw_chunk in chunk_texts:
+                targets: set[int] = set()
+                for sent in SENT_SPLIT_RE.split(norm_entity_text(raw_chunk)):
+                    _match_sent_title_targets(sent.casefold(), doc_pos, tbfw_clean, tk_to_docs, targets)
+                for di in targets:
+                    fwd_u.append(u)
+                    fwd_d.append(di)
 
-    fi, fx = lists_to_csr(fwd_post, n)
-    ri, rx = lists_to_csr(rev_adj, nd)
+    if not fwd_u:
+        empty = np.zeros(0, dtype=np.int32)
+        return np.zeros(n + 1, dtype=np.int32), empty, np.zeros(nd + 1, dtype=np.int32), empty
+
+    u_arr = np.asarray(fwd_u, dtype=np.int32)
+    d_arr = np.asarray(fwd_d, dtype=np.int32)
+    fwd_ord = np.lexsort((d_arr, u_arr))
+    fx = d_arr[fwd_ord].astype(np.int32, copy=False)
+    fi = np.zeros(n + 1, dtype=np.int32)
+    np.cumsum(np.bincount(u_arr, minlength=n), dtype=np.int32, out=fi[1:])
+
+    rev_ord = np.lexsort((u_arr, d_arr))
+    rx = u_arr[rev_ord].astype(np.int32, copy=False)
+    ri = np.zeros(nd + 1, dtype=np.int32)
+    np.cumsum(np.bincount(d_arr, minlength=nd), dtype=np.int32, out=ri[1:])
     return fi, fx, ri, rx
 
 
-def _build_pmi_csr(
-    bg_post: dict[tuple[str, str], list[int]],
-    w_df: dict[str, int],
-    path_idx_arr: NDArray[np.uint32],
-    n: int,
-    db: int,
-) -> tuple[NDArray[np.int32], NDArray[np.int32], NDArray[np.int32], NDArray[np.int32], tuple[str, ...]]:
-    pmi_items = sorted(
-        (
-            (f"{a} {b}", cl)
-            for (a, b), cl in bg_post.items()
-            if 2 <= len(cl) <= db
-            and len(cl) * n >= 2 * w_df[a] * w_df[b]
-            and len({int(path_idx_arr[u]) for u in cl}) >= 2
-        ),
-        key=lambda item: (len(item[1]), item[0]),
-    )
-    pmi_terms = tuple(term for term, _ in pmi_items)
-    pmi_lists = [cl for _, cl in pmi_items]
-    c_pmis: list[list[int]] = [[] for _ in range(n)]
-    for eid, cl in enumerate(pmi_lists):
-        for u in cl:
-            c_pmis[u].append(eid)
-    for u in range(n):
-        if len(c_pmis[u]) > 1:
-            c_pmis[u].sort(key=lambda e: (len(pmi_lists[e]), pmi_terms[e]))
-    pmi_indptr, pmi_indices = lists_to_csr(pmi_lists, len(pmi_items))
-    cpmi_indptr, cpmi_indices = lists_to_csr(c_pmis, n)
-    return pmi_indptr, pmi_indices, cpmi_indptr, cpmi_indices, pmi_terms
-
-
 def build_citation_graph(
-    pointers: Sequence[ChunkPointer],
-    distinct_paths: Sequence[str],
-    path_idx_arr: NDArray[np.uint32],
+    conn: sqlite3.Connection,
+    cols: ChunkColumns,
     corpus_root: Path | str,
     *,
     wiki_root: Path | str | None = None,
 ) -> CitationGraph:
-    """Hydrate corpus chunks once and build CSR title-reference and 1-bit PMI graphs."""
+    """Stream chunks one file at a time and build CSR title-reference and 64-way radix PMI graphs."""
     c_root = require_corpus_dir(corpus_root)
     w_root = require_corpus_dir(wiki_root) if wiki_root is not None else None
-    n = len(pointers)
-    nd = len(distinct_paths)
-    dc_indptr, dc_indices = build_dc_csr(path_idx_arr, nd)
-    ct, doc_titles_tup, doc_titles_norm = _resolve_doc_titles_and_chunks(
-        pointers, distinct_paths, c_root, wiki_root=w_root
-    )
+    n = int(cols.chunk_ids.size)
+    nd = len(cols.distinct_paths)
+    dc_indptr, dc_indices = build_dc_csr(cols.path_idx, nd)
     db = max(4, math.ceil(math.sqrt(max(1, n))))
-    prop_nouns, w_df, bg_post = _collect_corpus_vocab_stats(ct)
-    fi, fx, ri, rx = _build_citation_csr(ct, path_idx_arr, pointers, doc_titles_norm, prop_nouns, n, nd, db)
-    pmi_indptr, pmi_indices, cpmi_indptr, cpmi_indices, pmi_terms = _build_pmi_csr(bg_post, w_df, path_idx_arr, n, db)
+
+    token_to_id: dict[str, int] = {}
+    id_to_token: list[str] = []
+    tot_cnt: array[int] = array("I")
+    cap_cnt: array[int] = array("I")
+    w_df: array[int] = array("I")
+    doc_titles_list = [""] * nd
+    md_targets = {i for i, dp in enumerate(cols.distinct_paths) if is_markdown_path(dp)}
+    surviving: list[tuple[int, str, NDArray[np.int32]]] = []
+
+    with snapshot_tx(conn, require_fts=False):
+        with tempfile.TemporaryDirectory(prefix="yaw_pmi_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            bucket_paths = [tmp_path / f"b_{k:02d}.bin" for k in range(_RADIX_BUCKETS)]
+            with contextlib.ExitStack() as stack:
+                writers = [stack.enter_context(p.open("wb", buffering=_RADIX_BUF_BYTES)) for p in bucket_paths]
+                for doc_pos, _rel, doc_title, chunk_texts in hydrate_doc_chunks_iter(
+                    conn, cols, dc_indptr, dc_indices, c_root, extract_titles_for=md_targets, wiki_root=w_root
+                ):
+                    if doc_title:
+                        doc_titles_list[doc_pos] = DASH_RE.sub("-", doc_title)
+                    for u, raw_chunk in chunk_texts:
+                        _process_pass1_chunk(u, raw_chunk, token_to_id, id_to_token, tot_cnt, cap_cnt, w_df, writers)
+
+            prop_nouns = frozenset(
+                id_to_token[wid] for wid in range(len(id_to_token)) if 2 * cap_cnt[wid] > tot_cnt[wid]
+            )
+            del tot_cnt, cap_cnt
+            token_to_id.clear()
+            w_df_arr = np.asarray(w_df, dtype=np.int64)
+            n64 = np.int64(n)
+            for bpath in bucket_paths:
+                _aggregate_pmi_bucket(bpath, id_to_token, w_df_arr, cols.path_idx, n64, db, surviving)
+            del id_to_token, w_df, w_df_arr
+
+        pmi_indptr, pmi_indices, cpmi_indptr, cpmi_indices, pmi_terms = _finalize_pmi_csr(surviving, n)
+        del surviving
+        doc_titles_tup = tuple(doc_titles_list)
+        doc_titles_norm = {dp: dt for dp, dt in zip(cols.distinct_paths, doc_titles_tup, strict=True) if dt}
+        fi, fx, ri, rx = _build_citation_csr_streaming(
+            conn, cols, dc_indptr, dc_indices, c_root, w_root, doc_titles_norm, prop_nouns, db
+        )
     return CitationGraph(
         fi=fi,
         fx=fx,
@@ -366,7 +471,7 @@ def pack_citation_graph_blob(cg: CitationGraph) -> bytes:
         cg.cpmi_indices,
     )
     payload = b"".join([hdr, *(np.ascontiguousarray(a, dtype="<i4").tobytes() for a in arrays), meta_bytes])
-    return zlib.compress(payload, level=6)
+    return validate_sqlite_blob_size("citation_graph.graph_blob", zlib.compress(payload, level=6))
 
 
 def _decompress_and_parse_cg_header(
@@ -478,31 +583,40 @@ def unpack_citation_graph_blob(blob: bytes, path_idx: NDArray[np.uint32], nd_exp
 
 
 def compute_index_artifacts(
-    rows: Sequence[Any],
+    conn: sqlite3.Connection,
     corpus_root: Path | str,
     *,
     wiki_root: Path | str | None = None,
+    batch_size: int = 16_384,
+    pass1: tuple[int, int, str, str, NDArray[np.float32]] | None = None,
 ) -> IndexArtifacts:
-    """Compute 1-bit SoA RaBitQ codes, Shannon d_eff, and compressed CitationGraph blobs from chunk rows."""
+    """Stream RaBitQ packing and 64-way radix CitationGraph materialization under bounded RAM."""
     c_root = require_corpus_dir(corpus_root)
     w_root = require_corpus_dir(wiki_root) if wiki_root is not None else None
-    if not rows:
-        empty = hashlib.sha256(b"").hexdigest()
-        return IndexArtifacts(0, 0, empty, empty, 0, b"", b"", b"", 0.0, b"", b"")
-    n, dim, vec_sha, src_sha = fingerprint_rows(rows)
-    raw = np.vstack([np.frombuffer(bytes(r[1]), dtype="<f2").astype(np.float32) for r in rows])
-    if not np.all(np.isfinite(raw)):
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite embedding_f16 value in chunks table.")
-    mean_vec = raw.mean(axis=0).astype(np.float32) if n >= 2 else np.zeros(dim, dtype=np.float32)
-    unit = transform_vectors(raw, mean_vec)
-    d_shannon = compute_shannon_d_eff(unit)
-    rot = build_rotator(dim)
-    codes, ip_norm = pack_rabitq_soa(unit, rot)
-    w = (dim + 63) // 64
-    _cids, pointers, distinct_paths, path_idx_arr = build_chunk_pointers(rows)
-    cg = build_citation_graph(pointers, distinct_paths, path_idx_arr, c_root, wiki_root=w_root)
-    doc_titles_map = {dp: dt for dp, dt in zip(distinct_paths, cg.doc_titles, strict=True) if dt}
-    doc_titles_blob = pack_doc_titles_blob(doc_titles_map)
+    with snapshot_tx(conn, require_fts=False):
+        n, dim, vec_sha, src_sha, cols, mean_vec, codes, ip_norm, d_shannon = compute_rabitq_streaming(
+            conn, batch_size=batch_size, pass1=pass1
+        )
+        if n == 0:
+            empty = hashlib.sha256(b"").hexdigest()
+            return IndexArtifacts(0, 0, empty, empty, 0, b"", b"", b"", 0.0, b"", b"")
+        w = (dim + 63) // 64
+        codes_raw = (
+            codes.tobytes()
+            if (codes.dtype == np.uint8 and codes.flags.c_contiguous)
+            else np.ascontiguousarray(codes, dtype=np.uint8).tobytes()
+        )
+        codes_blob = validate_sqlite_blob_size("rabitq_index.codes_blob", codes_raw)
+        ip_norm_blob = validate_sqlite_blob_size(
+            "rabitq_index.ip_norm_blob", np.ascontiguousarray(ip_norm, dtype="<f4").tobytes()
+        )
+        mean_blob = validate_sqlite_blob_size(
+            "rabitq_index.mean_blob", np.ascontiguousarray(mean_vec, dtype="<f4").tobytes()
+        )
+        del codes, codes_raw, ip_norm, mean_vec
+        cg = build_citation_graph(conn, cols, c_root, wiki_root=w_root)
+    doc_titles_map = {dp: dt for dp, dt in zip(cols.distinct_paths, cg.doc_titles, strict=True) if dt}
+    doc_titles_blob = validate_sqlite_blob_size("citation_graph.doc_titles_blob", pack_doc_titles_blob(doc_titles_map))
     graph_blob = pack_citation_graph_blob(cg)
     return IndexArtifacts(
         n_chunks=n,
@@ -510,9 +624,9 @@ def compute_index_artifacts(
         vec_sha256=vec_sha,
         source_sha256=src_sha,
         n_words=w,
-        codes_blob=np.ascontiguousarray(codes, dtype=np.uint8).tobytes(),
-        ip_norm_blob=np.ascontiguousarray(ip_norm, dtype="<f4").tobytes(),
-        mean_blob=np.ascontiguousarray(mean_vec, dtype="<f4").tobytes(),
+        codes_blob=codes_blob,
+        ip_norm_blob=ip_norm_blob,
+        mean_blob=mean_blob,
         d_eff_shannon=float(d_shannon),
         doc_titles_blob=doc_titles_blob,
         graph_blob=graph_blob,

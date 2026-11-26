@@ -4,10 +4,18 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .db import compute_db_fingerprints, normalize_fts_unicode61, open_readonly_db
+    from .db import (
+        compute_db_fingerprints,
+        compute_db_fingerprints_and_mean,
+        normalize_fts_unicode61,
+        open_readonly_db,
+        snapshot_tx,
+    )
     from .graph import compute_index_artifacts
     from .hydration import (
         dedup_ranked_positions,
+        fetch_chunk_pointers,
+        fetch_chunk_titles,
         format_evidence_route,
         hydrate_passage,
         hydrate_ranked_passages,
@@ -16,6 +24,7 @@ if TYPE_CHECKING:
     )
     from .index import build_retrieval_index
     from .lexical import lexical_search
+    from .rabitq import compute_rabitq_streaming
     from .search import (
         expand_citation_neighbors,
         finalize_search_rescore,
@@ -31,6 +40,7 @@ if TYPE_CHECKING:
         sanitize_slip_label,
     )
     from .types import (
+        ChunkColumns,
         CitationGraph,
         DiffusionOperators,
         IndexArtifacts,
@@ -42,6 +52,7 @@ if TYPE_CHECKING:
 
 _PUBLIC_API: dict[str, str] = {
     "NO_MATCHES_TEXT": ".slip",
+    "ChunkColumns": ".types",
     "CitationGraph": ".types",
     "DiffusionOperators": ".types",
     "IndexArtifacts": ".types",
@@ -51,11 +62,15 @@ _PUBLIC_API: dict[str, str] = {
     "build_recall_payload": ".slip",
     "build_retrieval_index": ".index",
     "compute_db_fingerprints": ".db",
+    "compute_db_fingerprints_and_mean": ".db",
     "compute_index_artifacts": ".graph",
+    "compute_rabitq_streaming": ".rabitq",
     "dedup_ranked_positions": ".hydration",
     "dump_recall_json": ".slip",
     "empty_retrieval_index": ".types",
     "expand_citation_neighbors": ".search",
+    "fetch_chunk_pointers": ".hydration",
+    "fetch_chunk_titles": ".hydration",
     "finalize_search_rescore": ".search",
     "format_evidence_route": ".hydration",
     "format_recall_text": ".slip",
@@ -68,12 +83,14 @@ _PUBLIC_API: dict[str, str] = {
     "resolve_hydrated_line_span": ".hydration",
     "sanitize_slip_label": ".slip",
     "search_index": ".search",
+    "snapshot_tx": ".db",
     "split_chunk_sentences": ".search",
     "verify_source_fingerprint": ".hydration",
 }
 
 __all__ = [
     "NO_MATCHES_TEXT",
+    "ChunkColumns",
     "CitationGraph",
     "DiffusionOperators",
     "IndexArtifacts",
@@ -83,11 +100,15 @@ __all__ = [
     "build_recall_payload",
     "build_retrieval_index",
     "compute_db_fingerprints",
+    "compute_db_fingerprints_and_mean",
     "compute_index_artifacts",
+    "compute_rabitq_streaming",
     "dedup_ranked_positions",
     "dump_recall_json",
     "empty_retrieval_index",
     "expand_citation_neighbors",
+    "fetch_chunk_pointers",
+    "fetch_chunk_titles",
     "finalize_search_rescore",
     "format_evidence_route",
     "format_recall_text",
@@ -100,6 +121,7 @@ __all__ = [
     "resolve_hydrated_line_span",
     "sanitize_slip_label",
     "search_index",
+    "snapshot_tx",
     "split_chunk_sentences",
     "verify_source_fingerprint",
 ]

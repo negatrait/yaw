@@ -13,18 +13,17 @@ from yaw.core import YawRuntimeError
 
 from .db import compute_db_fingerprints, snapshot_tx
 from .graph import build_diffusion_operators, build_title_index, unpack_citation_graph_blob
-from .hydration import build_chunk_pointers
-from .rabitq import build_rotator
-from .types import RetrievalIndex, empty_retrieval_index
+from .rabitq import build_beta_nats_lut, build_rotator
+from .types import ChunkColumns, RetrievalIndex, empty_retrieval_index
 
 
 def _fetch_index_rows(
     conn: sqlite3.Connection,
-) -> tuple[int, int, str, str, list[tuple[Any, ...]], tuple[Any, ...], tuple[Any, ...]] | None:
+) -> tuple[int, int, str, str, ChunkColumns, tuple[Any, ...], tuple[Any, ...]] | None:
     with snapshot_tx(conn, require_fts=False):
         if conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='chunks'").fetchone() is None:
             return None
-        n, dim, vec_sha, src_sha, rows = compute_db_fingerprints(conn)
+        n, dim, vec_sha, src_sha, cols = compute_db_fingerprints(conn)
         if n == 0:
             return None
         if (
@@ -50,7 +49,7 @@ def _fetch_index_rows(
         ).fetchone()
         if g_row is None:
             raise YawRuntimeError("INDEX_NOT_READY", "Missing persisted row id=1 in citation_graph.")
-    return n, dim, vec_sha, src_sha, rows, tuple(r_row), tuple(g_row)
+    return n, dim, vec_sha, src_sha, cols, tuple(r_row), tuple(g_row)
 
 
 def _validate_rabitq_blobs(
@@ -79,10 +78,10 @@ def _validate_rabitq_blobs(
         raise YawRuntimeError(
             "CONSISTENCY_ERROR", f"Invalid n_words={n_words} in rabitq_index (expected {expected_words})."
         )
-    codes_bytes = bytes(r_row[7])
-    ip_norm_bytes = bytes(r_row[8])
-    mean_bytes = bytes(r_row[9])
-    if len(codes_bytes) != n_words * 8 * n:
+    codes_raw = bytes(r_row[7]) if not isinstance(r_row[7], bytes) else r_row[7]
+    ip_norm_bytes = memoryview(r_row[8])
+    mean_bytes = memoryview(r_row[9])
+    if len(codes_raw) != n_words * 8 * n:
         raise YawRuntimeError("CONSISTENCY_ERROR", "Corrupt codes_blob length in rabitq_index.")
     if len(ip_norm_bytes) != n * 4:
         raise YawRuntimeError("CONSISTENCY_ERROR", "Corrupt ip_norm_blob length in rabitq_index.")
@@ -92,7 +91,8 @@ def _validate_rabitq_blobs(
     if not math.isfinite(d_eff) or d_eff < 2.0:
         raise YawRuntimeError("CONSISTENCY_ERROR", f"Invalid d_eff_shannon={d_eff!r} in rabitq_index.")
 
-    codes = np.frombuffer(codes_bytes, dtype=np.uint8).reshape(n_words * 8, n).copy()
+    # Zero-copy read-only view over SQLite bytes buffer avoids duplicating 191+ MiB at 2M scale.
+    codes = np.frombuffer(codes_raw, dtype=np.uint8).reshape(n_words * 8, n)
     ip_norm = np.frombuffer(ip_norm_bytes, dtype="<f4").astype(np.float32, copy=True)
     mean_vec = np.frombuffer(mean_bytes, dtype="<f4").astype(np.float32, copy=True)
     if not np.all(np.isfinite(ip_norm)) or not np.all(ip_norm > 0.0) or not np.all(np.isfinite(mean_vec)):
@@ -106,11 +106,11 @@ def build_retrieval_index(
     expected_embedding_model: str | None = None,
     expected_task_mode: str | None = None,
 ) -> RetrievalIndex:
-    """Load persisted 1-bit SoA RaBitQ codes and CitationGraph from SQLite into a RetrievalIndex."""
+    """Load persisted 1-bit SoA RaBitQ codes and CitationGraph from SQLite into a columnar RetrievalIndex."""
     fetched = _fetch_index_rows(conn)
     if fetched is None:
         return empty_retrieval_index()
-    n, dim, vec_sha, src_sha, rows, r_row, g_row = fetched
+    n, dim, vec_sha, src_sha, cols, r_row, g_row = fetched
 
     codes, ip_norm, mean_vec, d_eff = _validate_rabitq_blobs(
         r_row, n, dim, vec_sha, src_sha, expected_embedding_model, expected_task_mode
@@ -121,18 +121,22 @@ def build_retrieval_index(
     if int(g_row[3]) <= 0:
         raise YawRuntimeError("CONSISTENCY_ERROR", "Empty doc_titles_blob in citation_graph.")
 
-    chunk_ids, pointers, distinct_paths, path_idx_arr = build_chunk_pointers(rows)
-    cg = unpack_citation_graph_blob(bytes(g_row[4]), path_idx_arr, len(distinct_paths))
-    doc_titles = {dp: dt for dp, dt in zip(distinct_paths, cg.doc_titles, strict=True) if dt}
-    title_idx = build_title_index(pointers, doc_titles, prop_nouns=cg.prop_nouns)
-    diffusion_ops = build_diffusion_operators(cg, path_idx_arr, codes=codes, dim=dim, d_eff=d_eff)
+    cg = unpack_citation_graph_blob(bytes(g_row[4]), cols.path_idx, len(cols.distinct_paths))
+    doc_titles = {dp: dt for dp, dt in zip(cols.distinct_paths, cg.doc_titles, strict=True) if dt}
+    title_idx = build_title_index(cols.path_idx, cols.distinct_paths, doc_titles, prop_nouns=cg.prop_nouns)
+    diffusion_ops = build_diffusion_operators(cg, cols.path_idx, codes=codes, dim=dim, d_eff=d_eff)
+    sem_beta_lut, sem_beta_lut_diff, sem_beta_scale = build_beta_nats_lut(d_eff)
 
     return RetrievalIndex(
-        chunk_ids=tuple(chunk_ids),
-        id_to_pos={cid: i for i, cid in enumerate(chunk_ids)},
-        pointers=tuple(pointers),
-        path_idx=path_idx_arr,
-        distinct_paths=tuple(distinct_paths),
+        chunk_ids=cols.chunk_ids,
+        path_idx=cols.path_idx,
+        distinct_paths=cols.distinct_paths,
+        start_line=cols.start_line,
+        end_line=cols.end_line,
+        char_start=cols.char_start,
+        char_end=cols.char_end,
+        ast_island_start=cols.ast_island_start,
+        ast_island_end=cols.ast_island_end,
         dim=dim,
         mean_vec=mean_vec,
         d_eff=d_eff,
@@ -143,4 +147,7 @@ def build_retrieval_index(
         title_by_first_word=title_idx,
         citation_graph=cg,
         diffusion_ops=diffusion_ops,
+        sem_beta_lut=sem_beta_lut,
+        sem_beta_lut_diff=sem_beta_lut_diff,
+        sem_beta_scale=sem_beta_scale,
     )

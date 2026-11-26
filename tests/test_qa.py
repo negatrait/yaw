@@ -409,7 +409,7 @@ def test_qa_tools_contracts_caps_and_maxp_pooling(tmp_path: Path) -> None:
             corpus_root=cfg.corpus_root,
             embedding_task_mode="distinct-titled",
         )
-        exp_passages = hydrate_ranked_passages(idx, exp_res.ranked, cfg.corpus_root, top_k=2)
+        exp_passages = hydrate_ranked_passages(idx, exp_res.ranked, cfg.corpus_root, conn=conn, top_k=2)
         assert booster_out == format_recall_text(build_recall_payload(exp_passages))
         assert "multi.json" in booster_out
         assert len(set(_CID_IN_PROMPT_RE.findall(booster_out))) == 2
@@ -440,7 +440,8 @@ def test_qa_tools_contracts_caps_and_maxp_pooling(tmp_path: Path) -> None:
         assert len(_CID_IN_PROMPT_RE.findall(grep_long)) >= 1
 
         # Identify chunk 1 and chunk 2 of bridge.md to verify expand_neighbors and read_chunk
-        bridge_cids = [int(p.chunk_id) for p in idx.pointers if p.rel_posix_path == "bridge.md"]
+        bridge_di = idx.distinct_paths.index("bridge.md")
+        bridge_cids = [int(idx.chunk_ids[i]) for i in np.flatnonzero(idx.path_idx == bridge_di)]
         assert len(bridge_cids) >= 2
         long_cid = int(_CID_IN_PROMPT_RE.findall(grep_long)[0])
 
@@ -564,6 +565,7 @@ def test_ask_question_multihop_submit_and_zero_db_writes(tmp_path: Path) -> None
                     "What unusual instrument did the Apollo 11 commander play?",
                     corpus_root=cfg.corpus_root,
                     index=idx,
+                    conn=conn,
                     lm=lm,
                     lm_sem=threading.Semaphore(1),
                 )
@@ -618,6 +620,7 @@ def test_forced_submit_unannotated_citations_and_semaphore_serialization(tmp_pat
                 "What instrument did he play?",
                 corpus_root=cfg.corpus_root,
                 index=idx,
+                conn=conn,
                 lm=_make_loopback_lm(srv1),
                 lm_sem=threading.Semaphore(1),
                 max_citations=2,
@@ -721,6 +724,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                     "Who commanded?",
                     corpus_root=cfg.corpus_root,
                     index=idx,
+                    conn=conn,
                     lm=_make_loopback_lm(srv_bad_id),
                     lm_sem=threading.Semaphore(1),
                 )
@@ -728,7 +732,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
         finally:
             srv_bad_id.shutdown()
 
-        # Real chunk_id present in idx.id_to_pos & next_thought, but NEVER returned by a tool -> MODEL_ERROR
+        # Real chunk_id present in idx.pos_of & next_thought, but NEVER returned by a tool -> MODEL_ERROR
         real_unseen_cid = int(idx.chunk_ids[0])
 
         def hallucinated_real_id(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
@@ -750,6 +754,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                     "Test ungrounded real id",
                     corpus_root=cfg.corpus_root,
                     index=idx,
+                    conn=conn,
                     lm=_make_loopback_lm(srv_unseen),
                     lm_sem=threading.Semaphore(1),
                 )
@@ -776,6 +781,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                     "Test comma-joined ungrounded citation",
                     corpus_root=cfg.corpus_root,
                     index=idx,
+                    conn=conn,
                     lm=_make_loopback_lm(srv_comma),
                     lm_sem=threading.Semaphore(1),
                 )
@@ -794,6 +800,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                     "Empty answer test?",
                     corpus_root=cfg.corpus_root,
                     index=idx,
+                    conn=conn,
                     lm=_make_loopback_lm(srv_ws),
                     lm_sem=threading.Semaphore(1),
                 )
@@ -810,6 +817,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                     "Malformed output test?",
                     corpus_root=cfg.corpus_root,
                     index=idx,
+                    conn=conn,
                     lm=_make_loopback_lm(srv_garbage),
                     lm_sem=threading.Semaphore(1),
                 )
@@ -818,7 +826,8 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
             srv_garbage.shutdown()
 
         # Stale/mutated cited file -> CONSISTENCY_ERROR
-        alpha_cid = next(int(p.chunk_id) for p in idx.pointers if p.rel_posix_path == "alpha.md")
+        alpha_di = idx.distinct_paths.index("alpha.md")
+        alpha_cid = int(idx.chunk_ids[int(np.flatnonzero(idx.path_idx == alpha_di)[0])])
         corpus_root = cfg.corpus_root
 
         def stale_responder(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
@@ -837,6 +846,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                     "Who commanded Apollo 11?",
                     corpus_root=cfg.corpus_root,
                     index=idx,
+                    conn=conn,
                     lm=_make_loopback_lm(srv_stale),
                     lm_sem=threading.Semaphore(1),
                 )
@@ -954,7 +964,7 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
         # 1. search_passages emits plain passage blocks via shared format_recall_text(build_recall_payload(passages))
         q_vec = _topic_embed([format_query_for_embedding("orbital booster", "distinct-titled")], dim=64)[0]
         slip_res = search_index(idx, q_vec, query_text="orbital booster", conn=conn, top_k=1, pool_k=50)
-        slip_passages = hydrate_ranked_passages(idx, slip_res.ranked, corpus_root, top_k=1)
+        slip_passages = hydrate_ranked_passages(idx, slip_res.ranked, corpus_root, conn=conn, top_k=1)
         plain_out = tools[0].func("orbital booster", top_k=1)
         assert plain_out == format_recall_text(build_recall_payload(slip_passages))
         assert plain_out.startswith("[chunk_id=")
@@ -1033,6 +1043,7 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
                     "Which backup valve spec?",
                     corpus_root=corpus_root,
                     index=idx,
+                    conn=conn,
                     lm=_make_loopback_lm(srv_bare),
                     lm_sem=threading.Semaphore(1),
                 )
@@ -1041,7 +1052,8 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
             srv_bare.shutdown()
 
         # 3. Mutated disk file returned by search_passages emits [STALE ON DISK] after score=...: -> CONSISTENCY_ERROR
-        alpha_cid = next(int(p.chunk_id) for p in idx.pointers if p.rel_posix_path == "alpha.md")
+        alpha_di = idx.distinct_paths.index("alpha.md")
+        alpha_cid = int(idx.chunk_ids[int(np.flatnonzero(idx.path_idx == alpha_di)[0])])
         (corpus_root / "alpha.md").write_text("# Mutated\nChanged before search_passages!\n", encoding="utf-8")
         stale_obs: list[str] = []
 
@@ -1065,6 +1077,7 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
                     "Who commanded Apollo 11?",
                     corpus_root=corpus_root,
                     index=idx,
+                    conn=conn,
                     lm=_make_loopback_lm(srv_stale),
                     lm_sem=threading.Semaphore(1),
                 )
@@ -1208,6 +1221,7 @@ def test_collect_tool_history_and_concurrent_qa_isolation(tmp_path: Path) -> Non
                         index=idx,
                         corpus_root=mt_corpus_root,
                         agent=mt_agent,
+                        conn=mt_db_path,
                     )
 
             with ThreadPoolExecutor(max_workers=4) as pool:

@@ -32,7 +32,7 @@ from yaw.core import YawConfig, load_config, write_text_atomic
 from yaw.datasets import prepare_dataset_bundle
 from yaw.pipeline import close_pipeline, make_dspy_embed_fn, start_pipeline, update_pipeline_once
 from yaw.qa import build_qa_agent
-from yaw.retrieval import build_retrieval_index, open_readonly_db
+from yaw.retrieval import build_retrieval_index, fetch_chunk_pointers, open_readonly_db
 from yaw.runtime import control_token_path
 from yaw.wiki import WikiCardSource, parse_wiki_card, write_wiki_card
 
@@ -654,7 +654,7 @@ def test_cli_qa_and_program_loading_over_loopback_http(tmp_path: Path, capsys: p
             assert "Neil Armstrong" in qa_out["answer"]
             assert qa_out["turns"] >= 1
             assert len(qa_out["citations"]) == 1
-            assert qa_out["citations"][0]["chunk_id"] in idx.id_to_pos
+            assert idx.pos_of(qa_out["citations"][0]["chunk_id"]) is not None
             assert not any("CLI_OPT_PROG_MARKER" in m for m in seen_messages)
 
             seen_messages.clear()
@@ -1282,7 +1282,7 @@ def test_cli_lint_empty_clean_and_stale_drift(tmp_path: Path, capsys: pytest.Cap
 
         with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
             idx = build_retrieval_index(conn, expected_embedding_model=cfg.embedding_model)
-        ptr = idx.pointers[0]
+            ptr = fetch_chunk_pointers(conn, idx, [0])[0]
         write_wiki_card(
             cfg.wiki_root,
             slug="alpha-note",

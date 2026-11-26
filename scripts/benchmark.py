@@ -278,43 +278,111 @@ def print_benchmark_summary(
     print(f"{'=' * 72}\n", flush=True)
 
 
-def _load_normalized_dpr_embeddings(conn: sqlite3.Connection, num_chunks: int, dim: int) -> NDArray[np.float32]:
-    if num_chunks <= 0:
-        return np.zeros((0, 0), dtype=np.float32)
-    emb_rows = conn.execute("SELECT embedding_f16 FROM chunks ORDER BY chunk_id ASC").fetchall()
-    if len(emb_rows) != num_chunks:
-        raise RuntimeError(f"Chunk embedding row count mismatch: {len(emb_rows)} != {num_chunks}")
-    dpr_raw = np.frombuffer(b"".join(bytes(r[0]) for r in emb_rows), dtype="<f2").reshape(num_chunks, dim)
-    dpr_f32 = dpr_raw.astype(np.float32)
-    dpr_norms = np.linalg.norm(dpr_f32, axis=1, keepdims=True)
-    if np.any(dpr_norms <= 1e-12) or not np.all(np.isfinite(dpr_f32)):
+def _decode_dpr_block(rows: Sequence[Any], dim: int, expected_bytes: int) -> NDArray[np.float32]:
+    buf = bytearray()
+    for (raw_emb,) in rows:
+        if raw_emb is None:
+            raise RuntimeError("NULL embedding_f16 BLOB in chunks table.")
+        ebytes = bytes(raw_emb)
+        if len(ebytes) != expected_bytes:
+            raise RuntimeError(f"Chunk embedding byte length mismatch: {len(ebytes)} != {expected_bytes}")
+        buf.extend(ebytes)
+    block_f32 = np.frombuffer(buf, dtype="<f2").reshape(len(rows), dim).astype(np.float32)
+    block_norms = np.linalg.norm(block_f32, axis=1, keepdims=True)
+    if np.any(block_norms <= 1e-12) or not np.all(np.isfinite(block_f32)):
         raise RuntimeError("Indexed float16 embeddings contain zero-norm or non-finite vectors")
-    return (dpr_f32 / dpr_norms).astype(np.float32, copy=False)
+    block_f32 /= block_norms
+    return block_f32
 
 
-def _dpr_retrieve_passages(
+def _block_top_k_tile(scores_q: NDArray[np.float32], k_blk: int) -> tuple[NDArray[np.int64], NDArray[np.float32]]:
+    nq_t, m = scores_q.shape
+    if k_blk >= m:
+        return np.broadcast_to(np.arange(m, dtype=np.int64), (nq_t, m)).copy(), scores_q
+    idx_blk = np.argpartition(-scores_q, k_blk - 1, axis=1)[:, :k_blk]
+    sc_blk = np.take_along_axis(scores_q, idx_blk, axis=1)
+    cuts = sc_blk.min(axis=1)
+    tie_mask = (scores_q >= cuts[:, None]).sum(axis=1) > k_blk
+    if np.any(tie_mask):
+        cols = np.arange(m, dtype=np.int64)
+        for qi in np.flatnonzero(tie_mask):
+            row_sc = scores_q[qi]
+            elig = np.flatnonzero(row_sc >= cuts[qi])
+            order = elig[np.lexsort((cols[elig], -row_sc[elig]))[:k_blk]]
+            idx_blk[qi] = order
+            sc_blk[qi] = row_sc[order]
+    return idx_blk, sc_blk
+
+
+def _merge_dpr_top_k(
+    top_pos_all: NDArray[np.int64],
+    top_sc_all: NDArray[np.float32],
+    cand_pos: NDArray[np.int64],
+    cand_sc: NDArray[np.float32],
+    dpr_k: int,
+) -> tuple[NDArray[np.int64], NDArray[np.float32]]:
+    merged_pos = np.concatenate((top_pos_all, cand_pos), axis=1)
+    merged_sc = np.concatenate((top_sc_all, cand_sc), axis=1)
+    if merged_pos.shape[1] <= dpr_k:
+        return merged_pos, merged_sc
+    n_q = merged_pos.shape[0]
+    keep_pos = np.empty((n_q, dpr_k), dtype=np.int64)
+    keep_sc = np.empty((n_q, dpr_k), dtype=np.float32)
+    for qi in range(n_q):
+        order = np.lexsort((merged_pos[qi], -merged_sc[qi]))[:dpr_k]
+        keep_pos[qi] = merged_pos[qi, order]
+        keep_sc[qi] = merged_sc[qi, order]
+    return keep_pos, keep_sc
+
+
+def _score_dpr_batched(
+    conn: sqlite3.Connection,
     index: RetrievalIndex,
-    dpr_embeddings: NDArray[np.float32],
-    q_unit: NDArray[np.float32],
-    corpus_dir: Path,
+    q_vecs: NDArray[np.float32],
     pool_k: int,
     *,
-    wiki_root: Path | None = None,
-) -> list[str]:
-    if index.size <= 0:
-        return []
-    dpr_scores = (dpr_embeddings @ q_unit).astype(np.float32, copy=False)
+    batch_size: int = 65_536,
+    query_tile: int = 256,
+) -> list[list[tuple[int, float]]]:
+    """Stream normalized float16 DPR scoring across all chunks without full-matrix stacking."""
+    n_q = int(q_vecs.shape[0])
+    if n_q == 0 or index.size <= 0:
+        return [[] for _ in range(n_q)]
+    if isinstance(batch_size, bool) or batch_size <= 0:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+    if isinstance(query_tile, bool) or query_tile <= 0:
+        raise ValueError(f"query_tile must be a positive integer, got {query_tile!r}")
+
     dpr_k = min(index.size, pool_k)
-    if dpr_k < index.size:
-        top_pos = np.argpartition(-dpr_scores, dpr_k - 1)[:dpr_k]
-        top_pos = top_pos[np.argsort(-dpr_scores[top_pos], kind="stable")]
-    else:
-        top_pos = np.argsort(-dpr_scores, kind="stable")
-    dpr_ranked = [(index.chunk_ids[int(i)], float(dpr_scores[int(i)])) for i in top_pos]
-    dpr_hydrated = hydrate_ranked_passages(
-        index, dpr_ranked, corpus_dir, top_k=RETRIEVAL_TOP_K, include_island=True, wiki_root=wiki_root
-    )
-    return [hp.text for hp in dpr_hydrated if not hp.stale_on_disk]
+    expected_bytes = index.dim * 2
+    top_pos_all = np.empty((n_q, 0), dtype=np.int64)
+    top_sc_all = np.full((n_q, 0), -np.inf, dtype=np.float32)
+
+    cur = conn.execute("SELECT embedding_f16 FROM chunks ORDER BY chunk_id ASC")
+    off = 0
+    while rows := cur.fetchmany(batch_size):
+        m = len(rows)
+        block_f32 = _decode_dpr_block(rows, index.dim, expected_bytes)
+        k_blk = min(m, dpr_k)
+        cand_pos = np.empty((n_q, k_blk), dtype=np.int64)
+        cand_sc = np.empty((n_q, k_blk), dtype=np.float32)
+        for q0 in range(0, n_q, query_tile):
+            q1 = min(n_q, q0 + query_tile)
+            scores_q = (block_f32 @ q_vecs[q0:q1].T).T
+            idx_blk, sc_blk = _block_top_k_tile(scores_q, k_blk)
+            cand_pos[q0:q1] = idx_blk + off
+            cand_sc[q0:q1] = sc_blk
+        top_pos_all, top_sc_all = _merge_dpr_top_k(top_pos_all, top_sc_all, cand_pos, cand_sc, dpr_k)
+        off += m
+
+    if off != index.size:
+        raise RuntimeError(f"Chunk embedding row count mismatch: {off} != {index.size}")
+
+    out: list[list[tuple[int, float]]] = []
+    for qi in range(n_q):
+        order = np.lexsort((top_pos_all[qi], -top_sc_all[qi]))
+        out.append([(int(index.chunk_ids[int(top_pos_all[qi, j])]), float(top_sc_all[qi, j])) for j in order])
+    return out
 
 
 _RECALL_KS = (1, 2, 5, 10, 20)
@@ -471,7 +539,7 @@ def _run_single_query(
     corpus_dir: Path,
     wiki_root: Path | None,
     conn: sqlite3.Connection,
-    dpr_embeddings: NDArray[np.float32],
+    dpr_ranked: Sequence[tuple[int, float]],
     pool_k: int,
     include_qa: bool,
     agent: Any,
@@ -493,12 +561,15 @@ def _run_single_query(
         embedding_task_mode=embedding_task_mode,
     ).ranked
     hydrated = hydrate_ranked_passages(
-        index, ranked, corpus_dir, top_k=RETRIEVAL_TOP_K, include_island=True, wiki_root=wiki_root
+        index, ranked, corpus_dir, conn=conn, top_k=RETRIEVAL_TOP_K, include_island=True, wiki_root=wiki_root
     )
     retrieval_elapsed = perf_counter() - t_q0
 
     ret_passages = [hp.text for hp in hydrated if not hp.stale_on_disk]
-    dpr_passages = _dpr_retrieve_passages(index, dpr_embeddings, q_unit, corpus_dir, pool_k, wiki_root=wiki_root)
+    dpr_hydrated = hydrate_ranked_passages(
+        index, dpr_ranked, corpus_dir, conn=conn, top_k=RETRIEVAL_TOP_K, include_island=True, wiki_root=wiki_root
+    )
+    dpr_passages = [hp.text for hp in dpr_hydrated if not hp.stale_on_disk]
     recall_map, dpr_recall_map = _score_single_query_recall(gold_doc, ret_passages, dpr_passages)
 
     record: dict[str, Any] = {
@@ -520,7 +591,9 @@ def _run_single_query(
     if include_qa and agent is not None and qa_lm is not None:
         t_qa0 = perf_counter()
         with dspy.context(lm=qa_lm), dspy.track_usage() as usage_tracker:
-            qa_res = ask_question(query, index=index, corpus_root=corpus_dir, agent=agent, wiki_root=wiki_root)
+            qa_res = ask_question(
+                query, index=index, corpus_root=corpus_dir, agent=agent, conn=conn, wiki_root=wiki_root
+            )
         qa_elapsed = perf_counter() - t_qa0
         p_tok, c_tok, t_tok = _sum_tracked_usage(usage_tracker.get_total_tokens())
         answer = clean_qa_answer(strip_inline_citations(qa_res.answer))
@@ -630,11 +703,12 @@ def run_yaw_benchmark(
 
         eval_start = perf_counter()
         if pending_indices:
-            dpr_embeddings = _load_normalized_dpr_embeddings(conn, index.size, index.dim)
             pending_texts = [
                 format_query_for_embedding(queries[i], task_mode=config.embedding_task_mode) for i in pending_indices
             ]
             pending_vecs = _encode_normalized(active_embed, pending_texts)
+            pool_k = max(RETRIEVAL_TOP_K * 4, 50)
+            dpr_ranked_all = _score_dpr_batched(conn, index, pending_vecs, pool_k)
 
             agent = None
             qa_lm = None
@@ -653,7 +727,6 @@ def run_yaw_benchmark(
                 )
                 agent = build_qa_agent(tools, max_iters=config.react_max_iters, artifact_path=compiled_path)
 
-            pool_k = max(RETRIEVAL_TOP_K * 4, 50)
             total_queries = len(queries)
             if resume_path is not None:
                 resume_path.parent.mkdir(parents=True, exist_ok=True)
@@ -673,7 +746,7 @@ def run_yaw_benchmark(
                         corpus_dir=corpus_dir,
                         wiki_root=config.wiki_root,
                         conn=conn,
-                        dpr_embeddings=dpr_embeddings,
+                        dpr_ranked=dpr_ranked_all[vec_pos],
                         pool_k=pool_k,
                         include_qa=include_qa,
                         agent=agent,

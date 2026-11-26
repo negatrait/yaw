@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 from collections.abc import Sequence
 
 import numpy as np
@@ -10,12 +11,24 @@ import scipy.sparse as sp
 from numpy.typing import NDArray
 from scipy import special
 
-from .types import TANGENT_RHO_CLIP, Rotator
+from yaw.core import YawRuntimeError
 
-_SPECTRUM_SAMPLE_CAP = 2048
+from .db import (
+    append_column_row,
+    compute_db_fingerprints_and_mean,
+    decode_f16_batch,
+    empty_chunk_columns,
+    freeze_column_buffers,
+    new_column_buffers,
+    snapshot_tx,
+    validate_chunk_embedding_bytes,
+)
+from .types import TANGENT_RHO_CLIP, ChunkColumns, Rotator
+
 _RABITQ_SEED = 0x594157  # Fixed deterministic orthogonal rotator seed ("YAW").
 _TANGENT_Z_MAX = math.sqrt(-math.log1p(-TANGENT_RHO_CLIP * TANGENT_RHO_CLIP))
 _TANGENT_LUT_BINS = 16384
+_STREAM_BATCH_SIZE = 16_384
 
 _BYTE_BITS_TBL: NDArray[np.float32] = (
     np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1, bitorder="little").astype(np.float32) * 2.0 - 1.0
@@ -69,18 +82,11 @@ def transform_vectors(raw_vecs: NDArray[np.float32], mean_vec: NDArray[np.float3
     return np.where(norms > 1e-12, centered / safe_norms, np.float32(0.0)).astype(np.float32, copy=False)
 
 
-def compute_shannon_d_eff(centered_unit: NDArray[np.float32]) -> float:
-    """Compute Shannon spectral entropy effective dimension over centered unit embeddings."""
-    n, d = centered_unit.shape
+def compute_shannon_d_eff_from_gram(gram: NDArray[np.float64], n: int, d: int) -> float:
+    """Compute exact Shannon spectral entropy effective dimension from a centered-unit Gram matrix."""
     if n < 2:
         return float(max(2, d))
-    sample = centered_unit
-    if n > _SPECTRUM_SAMPLE_CAP:
-        stride_idx = np.linspace(0, n - 1, _SPECTRUM_SAMPLE_CAP, dtype=np.int64)
-        sample = centered_unit[stride_idx]
-    m = sample.shape[0]
-    _, svals, _ = np.linalg.svd(sample.astype(np.float64), full_matrices=False)
-    eigvals = (svals * svals) / float(m)
+    eigvals = np.linalg.eigvalsh(gram) / float(n)
     pos = eigvals[eigvals > 1e-12]
     total = float(pos.sum())
     if pos.size == 0 or total <= 1e-12:
@@ -88,6 +94,16 @@ def compute_shannon_d_eff(centered_unit: NDArray[np.float32]) -> float:
     probs = pos / total
     ent = -float(np.sum(probs * np.log(probs)))
     return max(2.0, math.exp(ent))
+
+
+def compute_shannon_d_eff(centered_unit: NDArray[np.float32]) -> float:
+    """Compute exact full-sample Shannon spectral entropy effective dimension via Gram eigvalsh."""
+    n, d = centered_unit.shape
+    if n < 2:
+        return float(max(2, d))
+    x64 = centered_unit.astype(np.float64)
+    gram = (x64 @ x64.T) if n < d else (x64.T @ x64)
+    return compute_shannon_d_eff_from_gram(gram, n, d)
 
 
 def pack_rabitq_soa(unit_vecs: NDArray[np.float32], rot: Rotator) -> tuple[NDArray[np.uint8], NDArray[np.float32]]:
@@ -109,7 +125,7 @@ def pack_rabitq_soa(unit_vecs: NDArray[np.float32], rot: Rotator) -> tuple[NDArr
 
 
 def rabitq_dot_lut(codes: NDArray[np.uint8], rotated_q: NDArray[np.float32], dim: int) -> NDArray[np.float32]:
-    """Compute <x_bar_i, rotated_q> using vectorized byte-level 256-entry LUT indexing."""
+    """Compute <x_bar_i, rotated_q> using L1-blocked zero-2D-allocation byte-LUT accumulation."""
     n = codes.shape[1]
     if n == 0:
         return np.zeros(0, dtype=np.float32)
@@ -119,11 +135,16 @@ def rabitq_dot_lut(codes: NDArray[np.uint8], rotated_q: NDArray[np.float32], dim
     q_scaled[:dim] = rotated_q * inv_sqrt_d
     lut = (q_scaled.reshape(active_bytes, 8) @ _BYTE_BITS_TBL.T).astype(np.float32, copy=False)
     acc = np.empty(n, dtype=np.float32)
-    row_idx = np.arange(active_bytes)[:, None]
-    block = 4096
+    block = 8192
+    scratch = np.empty(block, dtype=np.float32)
+    row_range = range(active_bytes)
     for s in range(0, n, block):
         e = min(n, s + block)
-        acc[s:e] = lut[row_idx, codes[:active_bytes, s:e]].sum(axis=0)
+        buf = scratch[: e - s]
+        buf.fill(0.0)
+        for b in row_range:
+            buf += lut[b, codes[b, s:e]]
+        acc[s:e] = buf
     return acc
 
 
@@ -241,6 +262,19 @@ def build_beta_nats_lut(
     return lut, np.diff(lut), float(n_bins) / _TANGENT_Z_MAX
 
 
+def _interp_beta_lut(
+    vals: NDArray[np.float64],
+    lut: NDArray[np.float64],
+    lut_diff: NDArray[np.float64],
+    scale: float,
+) -> NDArray[np.float64]:
+    z = np.sqrt(-np.log1p(-vals * vals))
+    n_bins = lut_diff.size
+    pos = np.minimum(z * scale, float(n_bins))
+    idx = np.minimum(pos.astype(np.int32), n_bins - 1)
+    return lut[idx] + (pos - idx) * lut_diff[idx]
+
+
 def eval_signed_beta_nats_lut(
     rho: NDArray[np.float64],
     lut: NDArray[np.float64],
@@ -249,12 +283,95 @@ def eval_signed_beta_nats_lut(
     inv_t_path: float,
 ) -> NDArray[np.float64]:
     """Interpolate signed Beta-tail surprisal logits from the precomputed LUT."""
-    z = np.sqrt(-np.log1p(-rho * rho))
-    n_bins = lut_diff.size
-    pos = np.minimum(z * scale, float(n_bins))
-    idx = np.minimum(pos.astype(np.int32), n_bins - 1)
-    val = (lut[idx] + (pos - idx) * lut_diff[idx]) * inv_t_path
+    val = _interp_beta_lut(rho, lut, lut_diff, scale) * inv_t_path
     return np.copysign(val, rho)
+
+
+def eval_pos_beta_nats_lut(
+    cos_vals: NDArray[np.float64],
+    d_eff: float,
+    lut: NDArray[np.float64] | None,
+    lut_diff: NDArray[np.float64] | None,
+    scale: float,
+) -> NDArray[np.float64]:
+    """Evaluate spherical-null surprisal nats via cached LUT on `[0, TANGENT_RHO_CLIP]`, exact above."""
+    if lut is None or lut_diff is None or scale <= 0.0:
+        return parametric_null_nats_vec(cos_vals, d_eff)
+    out = np.zeros_like(cos_vals, dtype=np.float64)
+    tail = cos_vals > TANGENT_RHO_CLIP
+    mid = (cos_vals > 0.0) & (~tail)
+    if np.any(mid):
+        out[mid] = _interp_beta_lut(cos_vals[mid], lut, lut_diff, scale)
+    if np.any(tail):
+        out[tail] = parametric_null_nats_vec(cos_vals[tail], d_eff)
+    return out
+
+
+def compute_rabitq_streaming(
+    conn: sqlite3.Connection,
+    *,
+    batch_size: int = _STREAM_BATCH_SIZE,
+    pass1: tuple[int, int, str, str, NDArray[np.float32]] | None = None,
+) -> tuple[int, int, str, str, ChunkColumns, NDArray[np.float32], NDArray[np.uint8], NDArray[np.float32], float]:
+    """2-pass bounded-RAM streaming SHA-256 fingerprinting, SoA RaBitQ packing, and exact Gram d_eff."""
+    if isinstance(batch_size, bool) or batch_size <= 0:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+    with snapshot_tx(conn, require_fts=False):
+        if pass1 is None:
+            n, dim, vec_sha, src_sha, _cols, mean_vec_any = compute_db_fingerprints_and_mean(
+                conn, batch_size=batch_size, collect_columns=False, compute_mean=True
+            )
+            assert mean_vec_any is not None
+            mean_vec: NDArray[np.float32] = mean_vec_any
+        else:
+            n, dim, vec_sha, src_sha, mean_vec = pass1
+        if n == 0:
+            return (
+                0,
+                0,
+                vec_sha,
+                src_sha,
+                empty_chunk_columns(),
+                mean_vec,
+                np.zeros((0, 0), dtype=np.uint8),
+                np.zeros(0, dtype=np.float32),
+                0.0,
+            )
+
+        w = (dim + 63) // 64
+        codes = np.empty((w * 8, n), dtype=np.uint8)
+        ip_norm = np.empty(n, dtype=np.float32)
+        gram = np.zeros((dim, dim), dtype=np.float64)
+        rot = build_rotator(dim)
+        col_bufs = new_column_buffers()
+        cur = conn.execute(
+            "SELECT chunk_id, embedding_f16, rel_path, start_line, end_line, "
+            "char_start, char_end, ast_island_start, ast_island_end "
+            "FROM chunks ORDER BY chunk_id ASC"
+        )
+        off = 0
+        while rows := cur.fetchmany(batch_size):
+            buf = bytearray()
+            for cid_val, raw_emb, rel_val, sl, el, cs, ce, is_, ie in rows:
+                cid = int(cid_val)
+                _, ebytes = validate_chunk_embedding_bytes(raw_emb, cid, dim)
+                buf.extend(ebytes)
+                append_column_row(col_bufs, cid, str(rel_val), int(sl), int(el), int(cs), int(ce), int(is_), int(ie))
+            m = len(rows)
+            batch_f32 = decode_f16_batch(buf, m, dim)
+            unit_b = transform_vectors(batch_f32, mean_vec)
+            u64 = unit_b.astype(np.float64)
+            gram += u64.T @ u64
+            codes_b, ip_b = pack_rabitq_soa(unit_b, rot)
+            codes[:, off : off + m] = codes_b
+            ip_norm[off : off + m] = ip_b
+            off += m
+        if off != n:
+            raise YawRuntimeError(
+                "CONSISTENCY_ERROR", f"Chunk row count drifted between pass 1 ({n}) and pass 2 ({off})."
+            )
+    d_eff = compute_shannon_d_eff_from_gram(gram, n, dim)
+    return n, dim, vec_sha, src_sha, freeze_column_buffers(col_bufs), mean_vec, codes, ip_norm, d_eff
 
 
 def sigmoid(x: float) -> float:

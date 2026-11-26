@@ -57,12 +57,15 @@ from yaw.retrieval import (
     build_retrieval_index,
     empty_retrieval_index,
     expand_citation_neighbors,
+    fetch_chunk_pointers,
+    fetch_chunk_titles,
     finalize_search_rescore,
     hydrate_passage,
     hydrate_ranked_passages,
     open_readonly_db,
     prepare_search_rescore,
     search_index,
+    snapshot_tx,
     verify_source_fingerprint,
 )
 from yaw.retrieval import (
@@ -735,8 +738,8 @@ def _prepare_recall_search(
     *,
     wiki_root: Path | None = None,
     embedding_task_mode: str = "distinct-titled",
-) -> tuple[SearchResult | SentenceRescorePlan, tuple[HydratedPassage, ...] | None]:
-    with contextlib.closing(open_readonly_db(db_path)) as conn:
+) -> tuple[SearchResult | SentenceRescorePlan, tuple[HydratedPassage, ...] | None, dict[int, str]]:
+    with contextlib.closing(open_readonly_db(db_path)) as conn, snapshot_tx(conn, require_fts=True):
         prepared = prepare_search_rescore(
             index,
             q_vec,
@@ -748,15 +751,17 @@ def _prepare_recall_search(
             wiki_root=wiki_root,
             embedding_task_mode=embedding_task_mode,
         )
-    if isinstance(prepared, SentenceRescorePlan):
-        return prepared, None
-    passages = hydrate_ranked_passages(
-        index, prepared.ranked, corpus_root, top_k=top_k, include_island=True, wiki_root=wiki_root
-    )
-    return prepared, passages
+        if isinstance(prepared, SentenceRescorePlan):
+            return prepared, None, {}
+        passages = hydrate_ranked_passages(
+            index, prepared.ranked, corpus_root, conn=conn, top_k=top_k, include_island=True, wiki_root=wiki_root
+        )
+        next_titles = fetch_chunk_titles(conn, index, [cid for cid, _ in prepared.next_candidates])
+        return prepared, passages, next_titles
 
 
 def _finalize_and_hydrate_recall(
+    db_path: Path,
     index: RetrievalIndex,
     plan: SentenceRescorePlan,
     sent_vecs: NDArray[np.float32],
@@ -764,12 +769,14 @@ def _finalize_and_hydrate_recall(
     top_k: int,
     *,
     wiki_root: Path | None = None,
-) -> tuple[SearchResult, tuple[HydratedPassage, ...]]:
+) -> tuple[SearchResult, tuple[HydratedPassage, ...], dict[int, str]]:
     res = finalize_search_rescore(index, plan, sent_vecs)
-    passages = hydrate_ranked_passages(
-        index, res.ranked, corpus_root, top_k=top_k, include_island=True, wiki_root=wiki_root
-    )
-    return res, passages
+    with contextlib.closing(open_readonly_db(db_path)) as conn, snapshot_tx(conn, require_fts=False):
+        passages = hydrate_ranked_passages(
+            index, res.ranked, corpus_root, conn=conn, top_k=top_k, include_island=True, wiki_root=wiki_root
+        )
+        next_titles = fetch_chunk_titles(conn, index, [cid for cid, _ in res.next_candidates])
+    return res, passages, next_titles
 
 
 def _run_recall_with_result(
@@ -780,29 +787,32 @@ def _run_recall_with_result(
     embed_fn: EmbedFn | None,
     query: str,
     top_k: int,
-) -> tuple[SearchResult | None, tuple[HydratedPassage, ...]]:
+) -> tuple[SearchResult | None, tuple[HydratedPassage, ...], dict[int, str]]:
     if index.size == 0:
-        return None, ()
+        return None, (), {}
     active_embed = embed_fn or make_dspy_embed_fn(cfg)
     wiki_root = _resolve_wiki_root(cfg)
     formatted = format_query_for_embedding(query, cfg.embedding_task_mode)
     raw_emb = np.asarray(active_embed([formatted]), dtype=np.float32)
     q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
-    res = search_index(
-        index,
-        q_vec,
-        query_text=query,
-        conn=conn,
-        top_k=top_k,
-        pool_k=max(top_k * 4, 50),
-        embed_fn=active_embed,
-        corpus_root=corpus_root,
-        wiki_root=wiki_root,
-        embedding_task_mode=cfg.embedding_task_mode,
-    )
-    return res, hydrate_ranked_passages(
-        index, res.ranked, corpus_root, top_k=top_k, include_island=True, wiki_root=wiki_root
-    )
+    with snapshot_tx(conn, require_fts=True):
+        res = search_index(
+            index,
+            q_vec,
+            query_text=query,
+            conn=conn,
+            top_k=top_k,
+            pool_k=max(top_k * 4, 50),
+            embed_fn=active_embed,
+            corpus_root=corpus_root,
+            wiki_root=wiki_root,
+            embedding_task_mode=cfg.embedding_task_mode,
+        )
+        passages = hydrate_ranked_passages(
+            index, res.ranked, corpus_root, conn=conn, top_k=top_k, include_island=True, wiki_root=wiki_root
+        )
+        next_titles = fetch_chunk_titles(conn, index, [cid for cid, _ in res.next_candidates])
+    return res, passages, next_titles
 
 
 async def _arecall_core(
@@ -810,7 +820,7 @@ async def _arecall_core(
     query: str,
     *,
     top_k: int = 5,
-) -> tuple[RetrievalIndex, SearchResult | None, tuple[HydratedPassage, ...]]:
+) -> tuple[RetrievalIndex, SearchResult | None, tuple[HydratedPassage, ...], dict[int, str]]:
     q = _validate_recall_args(query, top_k)
     _ensure_ready(rt)
     db_path = require_path(rt.config.db_path, "db_path")
@@ -820,12 +830,12 @@ async def _arecall_core(
     async with _admit_query_async(rt, "recall"):
         index = get_retrieval_index(rt)
         if index.size == 0:
-            return index, None, ()
+            return index, None, (), {}
         _, embed_sem, _ = _ensure_async_primitives(rt)
         formatted = format_query_for_embedding(q, task_mode)
         raw_emb = await _aembed_texts(rt, embed_sem, [formatted])
         q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
-        prepared, passages = await asyncio.to_thread(
+        prepared, passages, next_titles = await asyncio.to_thread(
             _prepare_recall_search,
             db_path,
             index,
@@ -838,8 +848,9 @@ async def _arecall_core(
         )
         if isinstance(prepared, SentenceRescorePlan):
             sent_vecs = await _aembed_texts(rt, embed_sem, list(prepared.formatted_sentences))
-            res, hydrated = await asyncio.to_thread(
+            res, hydrated, final_next_titles = await asyncio.to_thread(
                 _finalize_and_hydrate_recall,
+                db_path,
                 index,
                 prepared,
                 sent_vecs,
@@ -847,26 +858,28 @@ async def _arecall_core(
                 top_k,
                 wiki_root=wiki_root,
             )
-            return index, res, hydrated
+            return index, res, hydrated, final_next_titles
         assert passages is not None
-        return index, prepared, passages
+        return index, prepared, passages, next_titles
 
 
 async def arecall(rt: YawRuntime, query: str, *, top_k: int = 5) -> tuple[HydratedPassage, ...]:
     """Execute zero-LLM hybrid RetrievalIndex search asynchronously using DspyBatchEmbedder.acall or clamped offload."""
-    _, _, passages = await _arecall_core(rt, query, top_k=top_k)
+    _, _, passages, _ = await _arecall_core(rt, query, top_k=top_k)
     return passages
 
 
 async def arecall_payload(rt: YawRuntime, query: str, *, top_k: int = 5) -> dict[str, Any]:
     """Execute asynchronous zero-LLM recall and assemble the canonical sparse slip payload."""
-    index, res, passages = await _arecall_core(rt, query, top_k=top_k)
+    index, res, passages, next_titles = await _arecall_core(rt, query, top_k=top_k)
     card_queued = False
     if rt.scout_queue is not None and should_queue_scout(res, passages):
         with contextlib.suppress(asyncio.QueueFull):
             rt.scout_queue.put_nowait((query.strip(), passages))
             card_queued = True
-    return build_recall_payload(passages, index=index, search_result=res, card_queued=card_queued)
+    return build_recall_payload(
+        passages, index=index, search_result=res, next_titles=next_titles, card_queued=card_queued
+    )
 
 
 def _expand_and_hydrate(
@@ -879,7 +892,7 @@ def _expand_and_hydrate(
 ) -> tuple[HydratedPassage, ...]:
     if index.size <= 1:
         return ()
-    with contextlib.closing(open_readonly_db(db_path)) as conn:
+    with contextlib.closing(open_readonly_db(db_path)) as conn, snapshot_tx(conn, require_fts=True):
         ranked = expand_citation_neighbors(
             index,
             chunk_id,
@@ -888,7 +901,9 @@ def _expand_and_hydrate(
             conn=conn,
             top_k=max(top_k * 4, 50),
         )
-    return hydrate_ranked_passages(index, ranked, corpus_root, top_k=top_k, include_island=True, wiki_root=wiki_root)
+        return hydrate_ranked_passages(
+            index, ranked, corpus_root, conn=conn, top_k=top_k, include_island=True, wiki_root=wiki_root
+        )
 
 
 async def aexpand_neighbors_payload(rt: YawRuntime, chunk_id: int, *, top_k: int = 6) -> dict[str, Any]:
@@ -901,48 +916,63 @@ async def aexpand_neighbors_payload(rt: YawRuntime, chunk_id: int, *, top_k: int
     wiki_root = _resolve_wiki_root(rt.config)
     async with _admit_query_async(rt, "expand_neighbors"):
         index = get_retrieval_index(rt)
-        if cid not in index.id_to_pos:
+        if index.pos_of(cid) is None:
             raise YawRuntimeError("INVALID_INPUT", f"Unknown chunk_id={cid}.")
         passages = await asyncio.to_thread(_expand_and_hydrate, db_path, index, corpus_root, wiki_root, cid, k)
         return build_recall_payload(passages)
+
+
+def _hydrate_single_chunk(
+    db_path: Path,
+    index: RetrievalIndex,
+    pos: int,
+    corpus_root: Path,
+    wiki_root: Path | None,
+) -> HydratedPassage:
+    with contextlib.closing(open_readonly_db(db_path)) as conn, snapshot_tx(conn, require_fts=False):
+        ptr = fetch_chunk_pointers(conn, index, [pos])[pos]
+    return hydrate_passage(ptr, corpus_root, score=1.0, include_island=False, wiki_root=wiki_root)
 
 
 async def aread_chunk_payload(rt: YawRuntime, chunk_id: int) -> dict[str, Any]:
     """Hydrate the exact verified disk span for `chunk_id` and return the canonical sparse slip payload."""
     cid = _validate_int_id(chunk_id, "chunk_id")
     _ensure_ready(rt)
+    db_path = require_path(rt.config.db_path, "db_path")
     corpus_root = require_path(rt.config.corpus_root, "corpus_root")
     wiki_root = _resolve_wiki_root(rt.config)
     async with _admit_query_async(rt, "read_chunk"):
         index = get_retrieval_index(rt)
-        if (pos := index.id_to_pos.get(cid)) is None:
+        if (pos := index.pos_of(cid)) is None:
             raise YawRuntimeError("INVALID_INPUT", f"Unknown chunk_id={cid}.")
-        hp = await asyncio.to_thread(
-            hydrate_passage,
-            index.pointers[pos],
-            corpus_root,
-            score=1.0,
-            include_island=False,
-            wiki_root=wiki_root,
-        )
+        hp = await asyncio.to_thread(_hydrate_single_chunk, db_path, index, pos, corpus_root, wiki_root)
         return build_recall_payload((hp,))
 
 
 def _resolve_wiki_sources(
+    db_path: Path,
     index: RetrievalIndex,
     source_chunk_ids: Sequence[int],
     corpus_root: Path,
     wiki_root: Path,
 ) -> tuple[WikiCardSource, ...]:
-    sources: list[WikiCardSource] = []
-    seen: set[int] = set()
+    uniq_positions: list[int] = []
+    seen_cids: set[int] = set()
     for cid in source_chunk_ids:
-        if cid in seen:
+        if cid in seen_cids:
             continue
-        seen.add(cid)
-        if (pos := index.id_to_pos.get(cid)) is None:
+        seen_cids.add(cid)
+        if (pos := index.pos_of(cid)) is None:
             raise YawRuntimeError("INVALID_INPUT", f"Unknown source chunk_id={cid}.")
-        hp = hydrate_passage(index.pointers[pos], corpus_root, include_island=False, wiki_root=wiki_root)
+        uniq_positions.append(pos)
+    if not uniq_positions:
+        return ()
+    with contextlib.closing(open_readonly_db(db_path)) as conn, snapshot_tx(conn, require_fts=False):
+        ptr_by_pos = fetch_chunk_pointers(conn, index, uniq_positions)
+    sources: list[WikiCardSource] = []
+    for pos in uniq_positions:
+        cid = int(index.chunk_ids[pos])
+        hp = hydrate_passage(ptr_by_pos[pos], corpus_root, include_island=False, wiki_root=wiki_root)
         if hp.stale_on_disk:
             raise YawRuntimeError("CONSISTENCY_ERROR", f"Source chunk_id={cid} failed disk fingerprint verification.")
         sources.append(
@@ -989,26 +1019,40 @@ def _validate_write_wiki_args(
     return clean_slug, clean_title, clean_body, clean_kind, validated_source_ids
 
 
-def _is_wiki_card_synced(index: RetrievalIndex, expected_rel: str, corpus_root: Path, wiki_root: Path) -> bool:
-    ptrs = [p for p in index.pointers if p.rel_posix_path == expected_rel]
-    if not ptrs:
+def _is_wiki_card_synced(
+    db_path: Path, index: RetrievalIndex, expected_rel: str, corpus_root: Path, wiki_root: Path
+) -> bool:
+    if expected_rel not in index.distinct_paths:
+        return False
+    rel_di = index.distinct_paths.index(expected_rel)
+    positions = np.flatnonzero(index.path_idx == rel_di).tolist()
+    if not positions:
+        return False
+    expected_cids = [int(index.chunk_ids[p]) for p in positions]
+    with contextlib.closing(open_readonly_db(db_path)) as conn, snapshot_tx(conn, require_fts=False):
+        rows = conn.execute(
+            "SELECT chunk_id, start_line, end_line, source_hash FROM chunks WHERE rel_path = ? ORDER BY chunk_id ASC",
+            (expected_rel,),
+        ).fetchall()
+    if [int(r[0]) for r in rows] != expected_cids:
         return False
     return all(
         verify_source_fingerprint(
             corpus_root,
-            p.rel_posix_path,
-            p.start_line,
-            p.end_line,
-            p.source_hash,
+            expected_rel,
+            int(r[1]),
+            int(r[2]),
+            str(r[3] or ""),
             wiki_root=wiki_root,
         )[0]
-        for p in ptrs
+        for r in rows
     )
 
 
 async def _await_wiki_card_sync(
     rt: YawRuntime,
     *,
+    db_path: Path,
     corpus_root: Path,
     wiki_root: Path,
     expected_rel: str,
@@ -1018,7 +1062,9 @@ async def _await_wiki_card_sync(
     deadline = time.monotonic() + sync_timeout
     while True:
         wait_evt.clear()
-        if await asyncio.to_thread(_is_wiki_card_synced, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root):
+        if await asyncio.to_thread(
+            _is_wiki_card_synced, db_path, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
+        ):
             return True
         if rt.stop_event.is_set() or rt.pipeline.error is not None or rt.lifecycle in ("error", "stopping", "stopped"):
             return False
@@ -1029,7 +1075,7 @@ async def _await_wiki_card_sync(
             await asyncio.wait_for(wait_evt.wait(), timeout=remaining)
         except TimeoutError:
             return await asyncio.to_thread(
-                _is_wiki_card_synced, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
+                _is_wiki_card_synced, db_path, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
             )
 
 
@@ -1052,9 +1098,10 @@ async def write_wiki_and_sync(
     _ensure_ready(rt)
     if (wiki_root := _resolve_wiki_root(rt.config)) is None:
         raise YawRuntimeError("INVALID_INPUT", "write_wiki_and_sync(): YawConfig.wiki_root must be configured.")
+    db_path = require_path(rt.config.db_path, "db_path")
     corpus_root = require_path(rt.config.corpus_root, "corpus_root")
     sources = await asyncio.to_thread(
-        _resolve_wiki_sources, get_retrieval_index(rt), validated_source_ids, corpus_root, wiki_root
+        _resolve_wiki_sources, db_path, get_retrieval_index(rt), validated_source_ids, corpus_root, wiki_root
     )
 
     expected_rel = make_wiki_rel_path(f"{clean_slug}.md")
@@ -1075,15 +1122,16 @@ async def write_wiki_and_sync(
                 await aupdate_pipeline_once(rt.pipeline)
                 await asyncio.to_thread(reload_retrieval_index, rt)
             synced = await asyncio.to_thread(
-                _is_wiki_card_synced, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
+                _is_wiki_card_synced, db_path, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
             )
         elif not wait_for_sync:
             synced = await asyncio.to_thread(
-                _is_wiki_card_synced, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
+                _is_wiki_card_synced, db_path, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
             )
         else:
             synced = await _await_wiki_card_sync(
                 rt,
+                db_path=db_path,
                 corpus_root=corpus_root,
                 wiki_root=wiki_root,
                 expected_rel=expected_rel,
@@ -1136,7 +1184,7 @@ def recall(rt: YawRuntime, query: str, *, top_k: int = 5) -> tuple[HydratedPassa
     corpus_root = require_path(rt.config.corpus_root, "corpus_root")
     with _admit_query(rt, "recall"), contextlib.closing(open_readonly_db(db_path)) as conn:
         index = get_retrieval_index(rt)
-        _, passages = _run_recall_with_result(rt.config, conn, index, corpus_root, rt.embed_fn, q, top_k)
+        _, passages, _ = _run_recall_with_result(rt.config, conn, index, corpus_root, rt.embed_fn, q, top_k)
         return passages
 
 
@@ -1144,7 +1192,7 @@ def recall_once(cfg: YawConfig, query: str, *, top_k: int = 5) -> tuple[Hydrated
     """Execute standalone read-only zero-LLM recall without acquiring the daemon lock."""
     q = _validate_recall_args(query, top_k)
     with _open_indexed_search(cfg) as (conn, index, corpus_root):
-        _, passages = _run_recall_with_result(cfg, conn, index, corpus_root, None, q, top_k)
+        _, passages, _ = _run_recall_with_result(cfg, conn, index, corpus_root, None, q, top_k)
         return passages
 
 
@@ -1152,8 +1200,8 @@ def recall_once_payload(cfg: YawConfig, query: str, *, top_k: int = 5) -> dict[s
     """Execute standalone read-only zero-LLM recall and return the canonical sparse slip payload."""
     q = _validate_recall_args(query, top_k)
     with _open_indexed_search(cfg) as (conn, index, corpus_root):
-        res, passages = _run_recall_with_result(cfg, conn, index, corpus_root, None, q, top_k)
-        return build_recall_payload(passages, index=index, search_result=res)
+        res, passages, next_titles = _run_recall_with_result(cfg, conn, index, corpus_root, None, q, top_k)
+        return build_recall_payload(passages, index=index, search_result=res, next_titles=next_titles)
 
 
 def resolve_program_path(cfg: YawConfig) -> Path | None:
@@ -1183,7 +1231,7 @@ def _run_qa(
     agent = build_qa_agent(tools, max_iters=cfg.react_max_iters, artifact_path=resolve_program_path(cfg))
     lock_ctx = lm_lock if lm_lock is not None else contextlib.nullcontext()
     with lock_ctx, dspy.context(lm=lm):
-        return ask_question(question, corpus_root=corpus_root, index=index, agent=agent, wiki_root=wiki_root)
+        return ask_question(question, corpus_root=corpus_root, index=index, agent=agent, conn=conn, wiki_root=wiki_root)
 
 
 def _ask_with_index(rt: YawRuntime, db_path: Path, corpus_root: Path, index: RetrievalIndex, q: str) -> QAResult:

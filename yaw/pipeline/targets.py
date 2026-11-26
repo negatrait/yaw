@@ -16,7 +16,7 @@ from cocoindex.connectorkits.fingerprint import fingerprint_object
 from cocoindex.connectors import sqlite
 
 from yaw.core import require_corpus_dir
-from yaw.retrieval import compute_db_fingerprints, compute_index_artifacts
+from yaw.retrieval import compute_db_fingerprints_and_mean, compute_index_artifacts, snapshot_tx
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 FTS_MODE = "chunk_fts_u61_vocab"
@@ -293,6 +293,39 @@ def _create_index_tables(conn: sqlite3.Connection) -> None:
     )
 
 
+def _persisted_artifact_state(
+    conn: sqlite3.Connection, n_chunks: int, embedding_model: str, task_mode: str
+) -> tuple[bool, tuple[int, str, str] | None]:
+    r_cols = {str(r[1]) for r in conn.execute('PRAGMA table_info("rabitq_index")').fetchall()}
+    g_cols = {str(r[1]) for r in conn.execute('PRAGMA table_info("citation_graph")').fetchall()}
+    if not (_RABITQ_COLS.issubset(r_cols) and _CITATION_GRAPH_COLS.issubset(g_cols)):
+        return False, None
+    if n_chunks == 0:
+        has_r = conn.execute('SELECT 1 FROM "rabitq_index" WHERE id = 1').fetchone() is not None
+        has_g = conn.execute('SELECT 1 FROM "citation_graph" WHERE id = 1').fetchone() is not None
+        return (not has_r and not has_g), None
+    r_row = conn.execute(
+        "SELECT n_chunks, dim, embedding_model, task_mode, vec_sha256, source_sha256, "
+        'length(codes_blob), length(ip_norm_blob), length(mean_blob) FROM "rabitq_index" WHERE id = 1'
+    ).fetchone()
+    g_row = conn.execute(
+        "SELECT n_chunks, vec_sha256, source_sha256, length(doc_titles_blob), length(graph_blob) "
+        'FROM "citation_graph" WHERE id = 1'
+    ).fetchone()
+    if (
+        r_row is None
+        or g_row is None
+        or int(r_row[1]) <= 0
+        or tuple(r_row[:4]) != (n_chunks, int(r_row[1]), embedding_model, task_mode)
+        or int(g_row[0]) != n_chunks
+        or str(g_row[1]) != str(r_row[4])
+        or str(g_row[2]) != str(r_row[5])
+        or min(int(r_row[6]), int(r_row[7]), int(r_row[8]), int(g_row[3]), int(g_row[4])) <= 0
+    ):
+        return False, None
+    return False, (int(r_row[1]), str(r_row[4]), str(r_row[5]))
+
+
 def reconcile_index_tables(
     conn_mgr: sqlite.ManagedConnection,
     *,
@@ -304,36 +337,26 @@ def reconcile_index_tables(
     """Optimize FTS5 and materialize single-row `rabitq_index` + `citation_graph` when chunks change."""
     resolved_root = require_corpus_dir(corpus_root)
     resolved_wiki = require_corpus_dir(wiki_root) if wiki_root is not None else None
-    with conn_mgr.readonly() as conn:
+    artifacts = None
+    with conn_mgr.readonly() as conn, snapshot_tx(conn, require_fts=False):
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'").fetchone() is None:
             return False
-        n, dim, vec_sha, src_sha, rows = compute_db_fingerprints(conn)
-        r_cols = {str(r[1]) for r in conn.execute('PRAGMA table_info("rabitq_index")').fetchall()}
-        g_cols = {str(r[1]) for r in conn.execute('PRAGMA table_info("citation_graph")').fetchall()}
-        schema_ok = _RABITQ_COLS.issubset(r_cols) and _CITATION_GRAPH_COLS.issubset(g_cols)
-        if schema_ok:
-            if n == 0:
-                has_r = conn.execute('SELECT 1 FROM "rabitq_index" WHERE id = 1').fetchone() is not None
-                has_g = conn.execute('SELECT 1 FROM "citation_graph" WHERE id = 1').fetchone() is not None
-                if not has_r and not has_g:
+        n = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        empty_clean, persisted = _persisted_artifact_state(conn, n, embedding_model, task_mode)
+        if n == 0:
+            if empty_clean:
+                return False
+        else:
+            pass1 = None
+            if persisted is not None:
+                p1_n, p1_dim, p1_vsha, p1_ssha, _cols, mean_vec = compute_db_fingerprints_and_mean(
+                    conn, collect_columns=False, compute_mean=True
+                )
+                assert mean_vec is not None
+                if (p1_dim, p1_vsha, p1_ssha) == persisted:
                     return False
-            else:
-                r_row = conn.execute(
-                    "SELECT n_chunks, dim, embedding_model, task_mode, vec_sha256, source_sha256, "
-                    'length(codes_blob), length(ip_norm_blob), length(mean_blob) FROM "rabitq_index" WHERE id = 1'
-                ).fetchone()
-                g_row = conn.execute(
-                    "SELECT n_chunks, vec_sha256, source_sha256, length(doc_titles_blob), length(graph_blob) "
-                    'FROM "citation_graph" WHERE id = 1'
-                ).fetchone()
-                if (
-                    r_row is not None
-                    and g_row is not None
-                    and tuple(r_row[:6]) == (n, dim, embedding_model, task_mode, vec_sha, src_sha)
-                    and tuple(g_row[:3]) == (n, vec_sha, src_sha)
-                    and min(int(r_row[6]), int(r_row[7]), int(r_row[8]), int(g_row[3]), int(g_row[4])) > 0
-                ):
-                    return False
+                pass1 = (p1_n, p1_dim, p1_vsha, p1_ssha, mean_vec)
+            artifacts = compute_index_artifacts(conn, resolved_root, wiki_root=resolved_wiki, pass1=pass1)
 
     if n == 0:
         with conn_mgr.transaction() as conn:
@@ -342,7 +365,7 @@ def reconcile_index_tables(
             g_del = conn.execute('DELETE FROM "citation_graph" WHERE id = 1').rowcount
         return bool((r_del or 0) + (g_del or 0))
 
-    artifacts = compute_index_artifacts(rows, resolved_root, wiki_root=resolved_wiki)
+    assert artifacts is not None
     with conn_mgr.transaction() as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_fts'").fetchone() is not None:
             conn.execute("INSERT INTO chunk_fts(chunk_fts) VALUES('optimize')")

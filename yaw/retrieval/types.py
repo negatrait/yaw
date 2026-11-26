@@ -12,8 +12,6 @@ import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
 
-from yaw.core import ChunkPointer
-
 CACHE_LOCK = threading.Lock()
 CACHE_MAX_ENTRIES = 4_096
 
@@ -86,15 +84,34 @@ class DiffusionOperators:
     edge_nd: int = 0
 
 
-@dataclass(slots=True)
-class RetrievalIndex:
-    """Read-only M_FINAL_1B retrieval index with 1-bit SoA RaBitQ codes, citation graph, and caches."""
+@dataclass(frozen=True, slots=True)
+class ChunkColumns:
+    """Compact columnar chunk metadata arrays retained without raw blobs or per-chunk strings."""
 
-    chunk_ids: tuple[int, ...]
-    id_to_pos: dict[int, int]
-    pointers: tuple[ChunkPointer, ...]
+    chunk_ids: NDArray[np.int64]
     path_idx: NDArray[np.uint32]
     distinct_paths: tuple[str, ...]
+    start_line: NDArray[np.int32]
+    end_line: NDArray[np.int32]
+    char_start: NDArray[np.int32]
+    char_end: NDArray[np.int32]
+    ast_island_start: NDArray[np.int32]
+    ast_island_end: NDArray[np.int32]
+
+
+@dataclass(slots=True)
+class RetrievalIndex:
+    """Read-only M_EPIC4_KEFF retrieval index with columnar pointers, 1-bit SoA RaBitQ codes, and caches."""
+
+    chunk_ids: NDArray[np.int64]
+    path_idx: NDArray[np.uint32]
+    distinct_paths: tuple[str, ...]
+    start_line: NDArray[np.int32]
+    end_line: NDArray[np.int32]
+    char_start: NDArray[np.int32]
+    char_end: NDArray[np.int32]
+    ast_island_start: NDArray[np.int32]
+    ast_island_end: NDArray[np.int32]
     dim: int
     mean_vec: NDArray[np.float32]
     d_eff: float
@@ -105,12 +122,29 @@ class RetrievalIndex:
     title_by_first_word: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]]
     citation_graph: CitationGraph | None
     diffusion_ops: DiffusionOperators | None
+    sem_beta_lut: NDArray[np.float64] | None = None
+    sem_beta_lut_diff: NDArray[np.float64] | None = None
+    sem_beta_scale: float = 0.0
     vocab_doc_cache: dict[str, int] = field(default_factory=dict)
     resolved_path_cache: dict[tuple[Path, str], Path] = field(default_factory=dict)
 
     @property
     def size(self) -> int:
-        return len(self.chunk_ids)
+        return int(self.chunk_ids.size)
+
+    def pos_of(self, chunk_id: int) -> int | None:
+        """Return the sorted array position for `chunk_id` via O(log N) binary search, or None."""
+        if self.chunk_ids.size == 0:
+            return None
+        cid = int(chunk_id)
+        pos = int(np.searchsorted(self.chunk_ids, cid))
+        if pos < int(self.chunk_ids.size) and int(self.chunk_ids[pos]) == cid:
+            return pos
+        return None
+
+    def rel_path_at(self, pos: int) -> str:
+        """Return the canonical POSIX relative path for chunk position `pos`."""
+        return self.distinct_paths[int(self.path_idx[pos])]
 
     @property
     def num_pmi_terms(self) -> int:
@@ -178,12 +212,17 @@ class IndexArtifacts:
 
 def empty_retrieval_index() -> RetrievalIndex:
     """Return an empty zero-chunk RetrievalIndex."""
+    empty_i32 = np.zeros(0, dtype=np.int32)
     return RetrievalIndex(
-        chunk_ids=(),
-        id_to_pos={},
-        pointers=(),
+        chunk_ids=np.zeros(0, dtype=np.int64),
         path_idx=np.zeros(0, dtype=np.uint32),
         distinct_paths=(),
+        start_line=empty_i32,
+        end_line=empty_i32,
+        char_start=empty_i32,
+        char_end=empty_i32,
+        ast_island_start=empty_i32,
+        ast_island_end=empty_i32,
         dim=0,
         mean_vec=np.zeros(0, dtype=np.float32),
         d_eff=0.0,

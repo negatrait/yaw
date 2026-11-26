@@ -257,7 +257,7 @@ def test_dual_root_indexing_colliding_names_and_corpus_memo_isolation(tmp_path: 
             0
         ]
         res = search_index(idx, q_emb, query_text="obsidian synthesis notes bridge", conn=conn, top_k=5)
-        passages = hydrate_ranked_passages(idx, res.ranked, corpus_dir, wiki_root=wiki_dir, top_k=5)
+        passages = hydrate_ranked_passages(idx, res.ranked, corpus_dir, conn=conn, wiki_root=wiki_dir, top_k=5)
         by_rel = {hp.pointer.rel_posix_path: hp for hp in passages}
         assert "notes.md" in by_rel
         assert "wiki:notes.md" in by_rel
@@ -676,3 +676,41 @@ def test_multiline_setext_h1_parse_and_write_no_orphan_underline(tmp_path: Path)
         "First Line\nSecond Line\n===\n\nBody text.",
     )
     assert wrote_again is False
+
+
+def test_wiki_card_synced_returns_false_during_chunk_id_reload_race(tmp_path: Path) -> None:
+    import contextlib
+
+    import yaw.runtime as rt_mod
+
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+    (corpus_dir / "note.md").write_text("# Source Note\nInitial source line.\n", encoding="utf-8")
+    write_wiki_card(wiki_dir, "sync-note", "Sync Note", "Initial wiki card body text.")
+
+    cfg = _make_cfg(tmp_path, wiki_root=wiki_dir)
+    assert cfg.db_path is not None
+    session = start_pipeline(cfg, embed_fn=_topic_embed, live=False)
+    try:
+        update_pipeline_once(session)
+    finally:
+        close_pipeline(session)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        stale_index = build_retrieval_index(ro)
+    assert rt_mod._is_wiki_card_synced(cfg.db_path, stale_index, "wiki:sync-note.md", corpus_dir, wiki_dir) is True
+
+    # Rewrite wiki card so SQLite chunks get new chunk_ids while stale_index still holds the old ones.
+    write_wiki_card(wiki_dir, "sync-note", "Sync Note", "Updated wiki card body with new calibration details.")
+    session2 = start_pipeline(cfg, embed_fn=_topic_embed, live=False)
+    try:
+        update_pipeline_once(session2)
+    finally:
+        close_pipeline(session2)
+
+    assert rt_mod._is_wiki_card_synced(cfg.db_path, stale_index, "wiki:sync-note.md", corpus_dir, wiki_dir) is False
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro2:
+        fresh_index = build_retrieval_index(ro2)
+    assert rt_mod._is_wiki_card_synced(cfg.db_path, fresh_index, "wiki:sync-note.md", corpus_dir, wiki_dir) is True

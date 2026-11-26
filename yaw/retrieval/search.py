@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -17,11 +17,12 @@ from yaw.core import EmbedFn, YawRuntimeError, format_doc_for_embedding
 
 from .db import norm_entity_text, snapshot_tx
 from .graph import build_diffusion_operators
-from .hydration import dedup_ranked_positions, hydrate_one
+from .hydration import dedup_ranked_positions, fetch_chunk_pointers, hydrate_one
 from .lexical import eligible_mask, extract_multilingual_anchors, extract_title_references, lexical_search
 from .rabitq import (
     build_beta_nats_lut,
     compute_shannon_d_eff,
+    eval_pos_beta_nats_lut,
     eval_signed_beta_nats_lut,
     grouped_softmax,
     parametric_null_nats_vec,
@@ -55,7 +56,7 @@ def fetch_point_vectors(
     if not missing:
         return
     expected_bytes = idx.dim * 2
-    missing_cids = [idx.chunk_ids[p] for p in missing]
+    missing_cids = [int(idx.chunk_ids[p]) for p in missing]
     fetched: dict[int, NDArray[np.float32]] = {}
     for start in range(0, len(missing_cids), 500):
         batch = missing_cids[start : start + 500]
@@ -272,7 +273,7 @@ def rerank_dpp_1bit(
                 (i for i in range(m) if avail[i]),
                 key=lambda i: (
                     math.log1p(float(w[i]) * min(1.0, max(0.0, float(diags[i])))),
-                    -idx.chunk_ids[pool[i]],
+                    -int(idx.chunk_ids[pool[i]]),
                 ),
             )
         avail[best] = False
@@ -320,7 +321,7 @@ def _validate_search_inputs(
     excl_pos: list[int] = []
     if exclude_chunk_ids is not None:
         for cid in exclude_chunk_ids:
-            if (p := idx.id_to_pos.get(int(cid))) is not None:
+            if (p := idx.pos_of(int(cid))) is not None:
                 eligible[p] = False
                 excl_pos.append(p)
 
@@ -378,11 +379,11 @@ def _select_frontier_positions(
         sub_e = np.argpartition(-a0_e, m_f - 1)[:m_f]
         cut = float(a0_e[sub_e].min())
         above = elig_pos[a0_e > cut]
-        tied = sorted(elig_pos[a0_e == cut].tolist(), key=lambda p: idx.chunk_ids[p])
+        tied = sorted(elig_pos[a0_e == cut].tolist(), key=lambda p: int(idx.chunk_ids[p]))
         cand_e = np.concatenate((above, np.asarray(tied[: m_f - int(above.size)], dtype=elig_pos.dtype)))
     else:
         cand_e = elig_pos
-    cids_e = np.fromiter((idx.chunk_ids[int(p)] for p in cand_e), dtype=np.int64, count=int(cand_e.size))
+    cids_e = idx.chunk_ids[cand_e]
     return [int(cand_e[i]) for i in np.lexsort((cids_e, -a0[cand_e]))]
 
 
@@ -422,6 +423,24 @@ def _sharpen_hop0_frontier(
     a0_sharp = a0.copy()
     a0_sharp[pos_arr] = (ex_f / max(float(ex_f.sum()), 1e-12)).astype(np.float32) * mass_f
     return a0_sharp
+
+
+def _accumulate_lexical_nats(
+    size: int,
+    n_eff: int,
+    q_anchors: Sequence[tuple[str, set[int]]],
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+) -> NDArray[np.float64]:
+    lex_n = np.zeros(size, dtype=np.float64)
+    for _, pts in q_anchors:
+        if pts:
+            idf_w = math.log((float(n_eff) + 1.0) / (float(len(pts)) + 0.5))
+            lex_n[np.fromiter(pts, dtype=np.intp, count=len(pts))] += idf_w
+    for _, pt, _, _ in q_trefs:
+        if pt:
+            w_t = math.log((float(n_eff) + 1.0) / (float(len(pt)) + 0.5))
+            lex_n[np.asarray(pt, dtype=np.intp)] += w_t
+    return lex_n
 
 
 def _score_query_evidence(
@@ -471,32 +490,40 @@ def _score_query_evidence(
             elig_list=elig_list,
         )
 
-        sem_n = parametric_null_nats_vec(
-            np.maximum(0.0, np.where(eligible, all_q_cos.astype(np.float64), 0.0)), idx.d_eff
+        pos_cos = (
+            np.maximum(0.0, all_q_cos.astype(np.float64))
+            if all_elig
+            else np.maximum(0.0, np.where(eligible, all_q_cos.astype(np.float64), 0.0))
         )
-        lex_n = np.zeros(idx.size, dtype=np.float64)
-        for _, pts in q_anchors:
-            idf_w = math.log((float(n_eff) + 1.0) / (float(len(pts)) + 0.5))
-            for p in pts:
-                lex_n[p] += idf_w
-        for _, pt, _, _ in q_trefs:
-            w_t = math.log((float(n_eff) + 1.0) / (float(len(pt)) + 0.5))
-            for p in pt:
-                lex_n[p] += w_t
+        sem_n = eval_pos_beta_nats_lut(pos_cos, idx.d_eff, idx.sem_beta_lut, idx.sem_beta_lut_diff, idx.sem_beta_scale)
+        lex_n = _accumulate_lexical_nats(idx.size, n_eff, q_anchors, q_trefs)
 
-        ev = np.where(eligible, (sem_n + lex_n) / t_path, -np.inf)
-        ev_max = float(ev[eligible].max())
-        ex = np.where(eligible, np.exp(ev - ev_max), 0.0)
+        if all_elig:
+            ev = (sem_n + lex_n) / t_path
+            ev_max = float(ev.max())
+            ex = np.exp(ev - ev_max)
+        else:
+            ev = np.where(eligible, (sem_n + lex_n) / t_path, -np.inf)
+            ev_max = float(ev[eligible].max())
+            ex = np.where(eligible, np.exp(ev - ev_max), 0.0)
         ex_sum = max(float(ex.sum()), 1e-12)
         a0 = (ex / ex_sum).astype(np.float32)
         a0 = _sharpen_hop0_frontier(conn, idx, a0, q_hat, lex_n, eligible, n_eff, t_path, vec_cache)
 
     steered_ops = apply_tangent_steer_ops(
-        ops, np.where(eligible, all_q_cos, np.float32(0.0)), idx.d_eff, idx.size, t_path
+        ops,
+        all_q_cos if all_elig else np.where(eligible, all_q_cos, np.float32(0.0)),
+        idx.d_eff,
+        idx.size,
+        t_path,
     )
-    el_f = eligible.astype(np.float32)
-    mx_sem = float((sem_n[eligible] / t_path).max())
-    l_vec = np.where(eligible, np.exp((sem_n / t_path) - mx_sem), 0.0).astype(np.float32)
+    el_f = np.ones(idx.size, dtype=np.float32) if all_elig else eligible.astype(np.float32)
+    mx_sem = float((sem_n / t_path).max()) if all_elig else float((sem_n[eligible] / t_path).max())
+    l_vec = (
+        np.exp((sem_n / t_path) - mx_sem).astype(np.float32)
+        if all_elig
+        else np.where(eligible, np.exp((sem_n / t_path) - mx_sem), 0.0).astype(np.float32)
+    )
     post = diffuse_citation(steered_ops, a0, l_vec, el_f, n_eff)
     post = _apply_title_ref_noisy_or(idx, steered_ops, post, q_trefs, sem_n, l_vec, el_f, eligible, n_eff, t_path)
     return q_hat, a0, post, all_q_cos, ev_max, ex_sum, vec_cache
@@ -508,14 +535,14 @@ def _order_candidates_distinct_first(
     all_q_cos: NDArray[np.float32],
     pos_list: Sequence[int],
 ) -> tuple[list[int], int]:
-    ordered = sorted(pos_list, key=lambda p: (-float(post[p]), -float(all_q_cos[p]), idx.chunk_ids[p]))
-    seen_rels: set[str] = set()
+    ordered = sorted(pos_list, key=lambda p: (-float(post[p]), -float(all_q_cos[p]), int(idx.chunk_ids[p])))
+    seen_docs: set[int] = set()
     first_pass: list[int] = []
     rest_pass: list[int] = []
     for p in ordered:
-        rel_p = idx.pointers[p].rel_posix_path
-        if rel_p not in seen_rels:
-            seen_rels.add(rel_p)
+        doc_id = int(idx.path_idx[p])
+        if doc_id not in seen_docs:
+            seen_docs.add(doc_id)
             first_pass.append(p)
         else:
             rest_pass.append(p)
@@ -573,7 +600,7 @@ def _select_ranked_positions(
         raw_sc = float(post[p])
         sc = raw_sc if not ranked_list else min(prev_sc - 1e-9, raw_sc)
         prev_sc = sc
-        ranked_list.append((idx.chunk_ids[p], sc))
+        ranked_list.append((int(idx.chunk_ids[p]), sc))
     return tuple(ranked_list), len(selected_pos)
 
 
@@ -639,6 +666,7 @@ def _resolve_roots(corpus_root: Path | str, wiki_root: Path | str | None) -> tup
 def _hydrate_keff_sentences(
     idx: RetrievalIndex,
     sub: Sequence[int],
+    ptr_by_pos: dict[int, Any],
     corpus_root: Path | str,
     wiki_root: Path | str | None,
     embedding_task_mode: str,
@@ -648,7 +676,7 @@ def _hydrate_keff_sentences(
     formatted: list[str] = []
     offsets: list[int] = [0]
     for p in sub:
-        ptr = idx.pointers[p]
+        ptr = ptr_by_pos[p]
         hp = hydrate_one(
             c_root,
             ptr,
@@ -731,23 +759,24 @@ def _build_search_result(
 
 
 def _collect_cite_links(
-    idx: RetrievalIndex,
     cg: CitationGraph,
     cand_pos: Sequence[int],
+    pos_to_cid: Mapping[int, int],
+    pos_to_doc: Mapping[int, int],
 ) -> list[tuple[Literal["cite", "pmi"], int, int, str]]:
     doc_best_pos: dict[int, int] = {}
     for p in cand_pos:
-        doc_best_pos.setdefault(int(idx.path_idx[p]), p)
+        doc_best_pos.setdefault(pos_to_doc[p], p)
     seen_cites: set[tuple[int, int]] = set()
     cite_links: list[tuple[Literal["cite", "pmi"], int, int, str]] = []
     for u in cand_pos:
-        src_doc = int(idx.path_idx[u])
-        src_cid = int(idx.chunk_ids[u])
-        for di in cg.fx[int(cg.fi[u]) : int(cg.fi[u + 1])]:
-            v = doc_best_pos.get(int(di))
-            if int(di) == src_doc or v is None or v == u:
+        src_doc = pos_to_doc[u]
+        src_cid = pos_to_cid[u]
+        for di in cg.fx[int(cg.fi[u]) : int(cg.fi[u + 1])].tolist():
+            v = doc_best_pos.get(di)
+            if di == src_doc or v is None or v == u:
                 continue
-            dst_cid = int(idx.chunk_ids[v])
+            dst_cid = pos_to_cid[v]
             if (src_cid, dst_cid) not in seen_cites:
                 seen_cites.add((src_cid, dst_cid))
                 cite_links.append(("cite", src_cid, dst_cid, ""))
@@ -755,14 +784,15 @@ def _collect_cite_links(
 
 
 def _find_rarest_pmi_link(
-    idx: RetrievalIndex,
     cg: CitationGraph,
     cand_pos: Sequence[int],
+    pos_to_cid: Mapping[int, int],
+    pos_to_doc: Mapping[int, int],
 ) -> tuple[Literal["cite", "pmi"], int, int, str] | None:
     if not cg.pmi_terms or cg.cpmi_indices.size == 0:
         return None
     terms_by_rank = [
-        {int(e) for e in cg.cpmi_indices[int(cg.cpmi_indptr[u]) : int(cg.cpmi_indptr[u + 1])]} for u in cand_pos
+        set(cg.cpmi_indices[int(cg.cpmi_indptr[u]) : int(cg.cpmi_indptr[u + 1])].tolist()) for u in cand_pos
     ]
     best_key: tuple[int, str, int, int] | None = None
     best_link: tuple[Literal["cite", "pmi"], int, int, str] | None = None
@@ -770,10 +800,10 @@ def _find_rarest_pmi_link(
         terms_u = terms_by_rank[rank_u]
         if not terms_u:
             continue
-        doc_u = int(idx.path_idx[u])
+        doc_u = pos_to_doc[u]
         for rank_v in range(rank_u + 1, len(cand_pos)):
             v = cand_pos[rank_v]
-            if int(idx.path_idx[v]) == doc_u:
+            if pos_to_doc[v] == doc_u:
                 continue
             for eid in terms_u & terms_by_rank[rank_v]:
                 clean_term = sanitize_slip_label(cg.pmi_terms[eid])
@@ -782,7 +812,7 @@ def _find_rarest_pmi_link(
                 cand_key = (int(cg.pmi_indptr[eid + 1] - cg.pmi_indptr[eid]), clean_term, rank_u, rank_v)
                 if best_key is None or cand_key < best_key:
                     best_key = cand_key
-                    best_link = ("pmi", int(idx.chunk_ids[u]), int(idx.chunk_ids[v]), clean_term)
+                    best_link = ("pmi", pos_to_cid[u], pos_to_cid[v], clean_term)
     return best_link
 
 
@@ -794,8 +824,10 @@ def _extract_candidate_links(
     cand_pos = [*top_k_pos, *next_pos]
     if len(cand_pos) < 2 or idx.citation_graph is None:
         return ()
-    links = _collect_cite_links(idx, idx.citation_graph, cand_pos)
-    if (pmi_link := _find_rarest_pmi_link(idx, idx.citation_graph, cand_pos)) is not None:
+    pos_to_cid = {p: int(idx.chunk_ids[p]) for p in cand_pos}
+    pos_to_doc = {p: int(idx.path_idx[p]) for p in cand_pos}
+    links = _collect_cite_links(idx.citation_graph, cand_pos, pos_to_cid, pos_to_doc)
+    if (pmi_link := _find_rarest_pmi_link(idx.citation_graph, cand_pos, pos_to_cid, pos_to_doc)) is not None:
         links.append(pmi_link)
     return tuple(links)
 
@@ -848,11 +880,16 @@ def prepare_search_rescore(
         sub = cand[:k_eff] if k_eff > 1 else []
         if sub:
             fetch_point_vectors(conn, idx, sub, vec_cache)
+            ptr_by_pos = fetch_chunk_pointers(conn, idx, sub)
+        else:
+            ptr_by_pos = {}
     if not sub or corpus_root is None:
         return _build_search_result(
             idx, post, all_q_cos, eligible, order, m_pool, top_k=top_k, dpp_k=dpp_k, n_eff=n_eff, log_bf=log_bf
         )
-    sent_offsets, formatted_sentences = _hydrate_keff_sentences(idx, sub, corpus_root, wiki_root, embedding_task_mode)
+    sent_offsets, formatted_sentences = _hydrate_keff_sentences(
+        idx, sub, ptr_by_pos, corpus_root, wiki_root, embedding_task_mode
+    )
     if not formatted_sentences:
         return _build_search_result(
             idx, post, all_q_cos, eligible, order, m_pool, top_k=top_k, dpp_k=dpp_k, n_eff=n_eff, log_bf=log_bf
@@ -977,7 +1014,7 @@ def _validate_neighbor_inputs(
 ) -> tuple[int, NDArray[np.bool_], NDArray[np.intp]] | None:
     if isinstance(chunk_id, bool) or not isinstance(chunk_id, int):
         raise YawRuntimeError("INVALID_INPUT", f"chunk_id must be an integer, got {chunk_id!r}")
-    if (pos := idx.id_to_pos.get(chunk_id)) is None:
+    if (pos := idx.pos_of(chunk_id)) is None:
         raise YawRuntimeError("INVALID_INPUT", f"Unknown chunk_id={chunk_id}.")
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
         raise YawRuntimeError("INVALID_INPUT", f"top_k must be a positive integer, got {top_k!r}")
@@ -1001,14 +1038,14 @@ def _add_ast_island_nats(
     n_elig_total: int,
     score_by_pos: dict[int, float],
 ) -> None:
-    ptr = idx.pointers[pos]
-    if (ptr.ast_island_start, ptr.ast_island_end) == (1, 1):
+    is_pos, ie_pos = int(idx.ast_island_start[pos]), int(idx.ast_island_end[pos])
+    if (is_pos, ie_pos) == (1, 1):
         return
-    island = (ptr.rel_posix_path, ptr.ast_island_start, ptr.ast_island_end)
+    island = (int(idx.path_idx[pos]), is_pos, ie_pos)
     same_island_pos = [
         p
         for p in score_by_pos
-        if (idx.pointers[p].rel_posix_path, idx.pointers[p].ast_island_start, idx.pointers[p].ast_island_end) == island
+        if (int(idx.path_idx[p]), int(idx.ast_island_start[p]), int(idx.ast_island_end[p])) == island
     ]
     if same_island_pos:
         island_nats = math.log(max(1.0, float(n_elig_total) / float(len(same_island_pos) + 1)))
@@ -1035,9 +1072,13 @@ def expand_citation_neighbors(
     pos, eligible, elig_pos = validated
 
     c_root, w_root = _resolve_roots(corpus_root, wiki_root)
+    vec_cache: dict[int, NDArray[np.float32]] = {}
+    with snapshot_tx(conn, require_fts=True):
+        src_ptr = fetch_chunk_pointers(conn, idx, [pos])[pos]
+        fetch_point_vectors(conn, idx, [pos], vec_cache)
     src_hp = hydrate_one(
         c_root,
-        idx.pointers[pos],
+        src_ptr,
         0.0,
         None,
         False,
@@ -1046,18 +1087,18 @@ def expand_citation_neighbors(
         path_cache=idx.resolved_path_cache,
         wiki_root=w_root,
     )
-    vec_cache: dict[int, NDArray[np.float32]] = {}
     n_elig_total = int(elig_pos.size) + 1
     lex_cap = min(int(elig_pos.size), max(top_k, math.ceil(2.0 * math.log(float(n_elig_total) + 1.0))))
     with snapshot_tx(conn, require_fts=True):
-        fetch_point_vectors(conn, idx, [pos], vec_cache)
         all_u_cos = compute_all_query_cosines(idx, vec_cache[pos])
         cos_scores = all_u_cos[elig_pos].astype(np.float64)
         lex_hits = lexical_search(
             idx, src_hp.text, conn, top_k=lex_cap, path_glob=path_glob, masked_rel_paths=masked_rel_paths
         )
 
-    sem_nats = parametric_null_nats_vec(np.maximum(0.0, cos_scores), idx.d_eff)
+    sem_nats = eval_pos_beta_nats_lut(
+        np.maximum(0.0, cos_scores), idx.d_eff, idx.sem_beta_lut, idx.sem_beta_lut_diff, idx.sem_beta_scale
+    )
     cos_by_pos: dict[int, float] = {}
     score_by_pos: dict[int, float] = {}
     for i, ep in enumerate(elig_pos):
@@ -1065,7 +1106,7 @@ def expand_citation_neighbors(
         cos_by_pos[p_int] = float(cos_scores[i])
         score_by_pos[p_int] = float(sem_nats[i])
     for cid, lv in lex_hits:
-        if (p := idx.id_to_pos.get(cid)) is not None and p in score_by_pos:
+        if (p := idx.pos_of(cid)) is not None and p in score_by_pos:
             score_by_pos[p] += float(lv)
 
     elig_with_src = eligible.copy()
@@ -1100,6 +1141,6 @@ def expand_citation_neighbors(
     _add_ast_island_nats(idx, pos, n_elig_total, score_by_pos)
     ordered = sorted(
         score_by_pos.items(),
-        key=lambda kv: (-kv[1], -cos_by_pos[kv[0]], idx.chunk_ids[kv[0]]),
+        key=lambda kv: (-kv[1], -cos_by_pos[kv[0]], int(idx.chunk_ids[kv[0]])),
     )[:top_k]
-    return [(idx.chunk_ids[p], sc) for p, sc in ordered]
+    return [(int(idx.chunk_ids[p]), sc) for p, sc in ordered]

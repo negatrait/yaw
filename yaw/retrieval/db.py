@@ -6,14 +6,17 @@ import hashlib
 import re
 import sqlite3
 import threading
-from collections.abc import Generator, Sequence
+from array import array
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from yaw.core import DASH_RE, YawRuntimeError
 
-from .types import CJK_RUN_RE, POSS_RE, WS_RUN_RE
+from .types import CJK_RUN_RE, POSS_RE, WS_RUN_RE, ChunkColumns
 
 _CONN_LOCKS_GUARD = threading.Lock()
 _CONN_LOCKS: dict[int, threading.RLock] = {}
@@ -91,50 +94,202 @@ def norm_entity_text(text: str) -> str:
     return POSS_RE.sub("", DASH_RE.sub("-", text))
 
 
-def fingerprint_rows(rows: Sequence[Any]) -> tuple[int, int, str, str]:
-    """Compute deterministic SHA-256 fingerprints over ordered chunk embeddings and metadata."""
-    n = len(rows)
-    if n == 0:
-        empty = hashlib.sha256(b"").hexdigest()
-        return 0, 0, empty, empty
-    first_raw = rows[0][1]
-    if first_raw is None:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Missing embedding_f16 blob in chunks table.")
-    first_bytes = bytes(first_raw)
-    if len(first_bytes) == 0 or (len(first_bytes) % 2) != 0:
+def empty_chunk_columns() -> ChunkColumns:
+    """Return empty zero-row ChunkColumns."""
+    empty_i32 = np.zeros(0, dtype=np.int32)
+    return ChunkColumns(
+        chunk_ids=np.zeros(0, dtype=np.int64),
+        path_idx=np.zeros(0, dtype=np.uint32),
+        distinct_paths=(),
+        start_line=empty_i32,
+        end_line=empty_i32,
+        char_start=empty_i32,
+        char_end=empty_i32,
+        ast_island_start=empty_i32,
+        ast_island_end=empty_i32,
+    )
+
+
+def validate_chunk_embedding_bytes(raw_emb: Any, cid: int, expected_dim: int | None) -> tuple[int, bytes]:
+    """Validate float16 blob presence and byte alignment, returning `(dim, bytes)`."""
+    if raw_emb is None:
+        raise YawRuntimeError("CONSISTENCY_ERROR", f"Missing embedding_f16 blob for chunk_id={cid}.")
+    ebytes = bytes(raw_emb)
+    nbytes = len(ebytes)
+    if nbytes == 0 or (nbytes % 2) != 0:
         raise YawRuntimeError(
-            "CONSISTENCY_ERROR", f"Invalid float16 embedding byte length {len(first_bytes)} in chunks table."
+            "CONSISTENCY_ERROR", f"Invalid float16 embedding byte length {nbytes} for chunk_id={cid}."
         )
-    dim = len(first_bytes) // 2
-    if dim <= 0:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Embedding dimension must be positive.")
-
-    vec_h = hashlib.sha256()
-    src_h = hashlib.sha256()
-    for r in rows:
-        cid = int(r[0])
-        raw_emb = r[1]
-        if raw_emb is None:
-            raise YawRuntimeError("CONSISTENCY_ERROR", f"Missing embedding_f16 blob for chunk_id={cid}.")
-        ebytes = bytes(raw_emb)
-        if len(ebytes) == 0 or (len(ebytes) % 2) != 0 or (len(ebytes) // 2) != dim:
-            raise YawRuntimeError(
-                "CONSISTENCY_ERROR",
-                f"Mismatched float16 embedding byte length {len(ebytes)} for chunk_id={cid} (expected {dim * 2}).",
-            )
-        vec_h.update(cid.to_bytes(8, "little", signed=True))
-        vec_h.update(ebytes)
-        meta_str = f"{cid}|{r[2]}|{r[3]}|{r[4]}|{r[5]}|{r[6]}|{r[7]}|{r[8]}|{r[9]}|{r[10]}\n"
-        src_h.update(meta_str.encode("utf-8"))
-    return n, dim, vec_h.hexdigest(), src_h.hexdigest()
+    dim = nbytes // 2
+    if expected_dim is not None and dim != expected_dim:
+        raise YawRuntimeError(
+            "CONSISTENCY_ERROR",
+            f"Mismatched float16 embedding byte length {nbytes} for chunk_id={cid} (expected {expected_dim * 2}).",
+        )
+    return dim, ebytes
 
 
-def compute_db_fingerprints(conn: sqlite3.Connection) -> tuple[int, int, str, str, list[tuple[Any, ...]]]:
-    """Query ordered chunk rows and compute deterministic vector and metadata SHA-256 fingerprints."""
-    rows = conn.execute(
+def hash_chunk_metadata(row: Any, cid: int, ebytes: bytes, vec_h: Any, src_h: Any) -> None:
+    """Update incremental vector and metadata SHA-256 digests for one ordered chunk row."""
+    vec_h.update(cid.to_bytes(8, "little", signed=True))
+    vec_h.update(ebytes)
+    meta_str = f"{cid}|{row[2]}|{row[3]}|{row[4]}|{row[5]}|{row[6]}|{row[7]}|{row[8]}|{row[9]}|{row[10]}\n"
+    src_h.update(meta_str.encode("utf-8"))
+
+
+def decode_f16_batch(chunks_bytes: bytearray | bytes, m: int, dim: int) -> Any:
+    """Decode `m * dim` little-endian float16 bytes and reject non-finite values."""
+    batch_f32 = np.frombuffer(chunks_bytes, dtype="<f2").reshape(m, dim).astype(np.float32)
+    if not np.all(np.isfinite(batch_f32)):
+        raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite embedding_f16 value in chunks table.")
+    return batch_f32
+
+
+type ColumnBuffers = tuple[
+    array[int],
+    array[int],
+    list[str],
+    dict[str, int],
+    array[int],
+    array[int],
+    array[int],
+    array[int],
+    array[int],
+    array[int],
+]
+
+
+def new_column_buffers() -> ColumnBuffers:
+    """Allocate growable typed-array accumulators for streaming ChunkColumns construction."""
+    return (
+        array("q"),
+        array("I"),
+        [],
+        {},
+        array("i"),
+        array("i"),
+        array("i"),
+        array("i"),
+        array("i"),
+        array("i"),
+    )
+
+
+def append_column_row(
+    bufs: ColumnBuffers,
+    cid: int,
+    raw_rel: str,
+    sl: int,
+    el: int,
+    cs: int,
+    ce: int,
+    is_: int,
+    ie: int,
+) -> None:
+    """Append one normalized metadata row into streaming ColumnBuffers."""
+    chunk_ids, path_idx, distinct_paths, path_to_idx, start_line, end_line, char_start, char_end, isl_s, isl_e = bufs
+    rel = raw_rel.replace("\\", "/")
+    if (p_idx := path_to_idx.get(rel)) is None:
+        p_idx = len(distinct_paths)
+        path_to_idx[rel] = p_idx
+        distinct_paths.append(rel)
+    chunk_ids.append(cid)
+    path_idx.append(p_idx)
+    start_line.append(sl)
+    end_line.append(el)
+    char_start.append(cs)
+    char_end.append(ce)
+    isl_s.append(is_)
+    isl_e.append(ie)
+
+
+def freeze_column_buffers(bufs: ColumnBuffers) -> ChunkColumns:
+    """Freeze streaming ColumnBuffers into an immutable ChunkColumns container."""
+    chunk_ids, path_idx, distinct_paths, _, start_line, end_line, char_start, char_end, isl_s, isl_e = bufs
+    return ChunkColumns(
+        chunk_ids=np.asarray(chunk_ids, dtype=np.int64),
+        path_idx=np.asarray(path_idx, dtype=np.uint32),
+        distinct_paths=tuple(distinct_paths),
+        start_line=np.asarray(start_line, dtype=np.int32),
+        end_line=np.asarray(end_line, dtype=np.int32),
+        char_start=np.asarray(char_start, dtype=np.int32),
+        char_end=np.asarray(char_end, dtype=np.int32),
+        ast_island_start=np.asarray(isl_s, dtype=np.int32),
+        ast_island_end=np.asarray(isl_e, dtype=np.int32),
+    )
+
+
+def compute_db_fingerprints_and_mean(
+    conn: sqlite3.Connection,
+    *,
+    batch_size: int = 16_384,
+    collect_columns: bool = True,
+    compute_mean: bool = False,
+) -> tuple[int, int, str, str, ChunkColumns, Any]:
+    """Stream ordered chunk rows via `fetchmany`, returning digests, optional columns, and optional mean."""
+    if isinstance(batch_size, bool) or batch_size <= 0:
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
+    cur = conn.execute(
         "SELECT chunk_id, embedding_f16, rel_path, source_hash, start_line, end_line, "
         "char_start, char_end, ast_island_start, ast_island_end, title "
         "FROM chunks ORDER BY chunk_id ASC"
-    ).fetchall()
-    n, dim, vec_sha, src_sha = fingerprint_rows(rows)
-    return n, dim, vec_sha, src_sha, rows
+    )
+    vec_h = hashlib.sha256()
+    src_h = hashlib.sha256()
+    col_bufs = new_column_buffers()
+    dim: int | None = None
+    sum_vec: Any = None
+    n = 0
+
+    while rows := cur.fetchmany(batch_size):
+        buf = bytearray() if compute_mean else None
+        for r in rows:
+            cid = int(r[0])
+            row_dim, ebytes = validate_chunk_embedding_bytes(r[1], cid, dim)
+            if dim is None:
+                dim = row_dim
+                if compute_mean:
+                    sum_vec = np.zeros(dim, dtype=np.float64)
+            hash_chunk_metadata(r, cid, ebytes, vec_h, src_h)
+            if buf is not None:
+                buf.extend(ebytes)
+            if collect_columns:
+                append_column_row(
+                    col_bufs,
+                    cid,
+                    str(r[2]),
+                    int(r[4]),
+                    int(r[5]),
+                    int(r[6]),
+                    int(r[7]),
+                    int(r[8]),
+                    int(r[9]),
+                )
+        if buf is not None and dim is not None:
+            batch_f32 = decode_f16_batch(buf, len(rows), dim)
+            sum_vec += batch_f32.sum(axis=0, dtype=np.float64)
+        n += len(rows)
+
+    if n == 0:
+        empty = hashlib.sha256(b"").hexdigest()
+        mean_out = np.zeros(0, dtype=np.float32) if compute_mean else None
+        return 0, 0, empty, empty, empty_chunk_columns(), mean_out
+    assert dim is not None
+    cols = freeze_column_buffers(col_bufs) if collect_columns else empty_chunk_columns()
+    mean_out = None
+    if compute_mean:
+        mean_out = (sum_vec / float(n)).astype(np.float32) if n >= 2 else np.zeros(dim, dtype=np.float32)
+    return n, dim, vec_h.hexdigest(), src_h.hexdigest(), cols, mean_out
+
+
+def compute_db_fingerprints(
+    conn: sqlite3.Connection,
+    *,
+    batch_size: int = 16_384,
+    collect_columns: bool = True,
+) -> tuple[int, int, str, str, ChunkColumns]:
+    """Stream ordered chunk rows via `fetchmany`, computing SHA-256 digests and columnar pointers."""
+    n, dim, vec_sha, src_sha, cols, _ = compute_db_fingerprints_and_mean(
+        conn, batch_size=batch_size, collect_columns=collect_columns, compute_mean=False
+    )
+    return n, dim, vec_sha, src_sha, cols

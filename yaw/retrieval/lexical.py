@@ -72,7 +72,7 @@ def match_postings(
     all_eligible: bool | None = None,
     elig_list: list[bool] | None = None,
 ) -> tuple[set[int], bool]:
-    """Execute one FTS5 MATCH query and map matching rowids to eligible index positions."""
+    """Execute one FTS5 MATCH query and map matching rowids to eligible index positions via searchsorted."""
     if not expr:
         return set(), False
     if row_limit is not None:
@@ -81,16 +81,18 @@ def match_postings(
             return set(), True
     else:
         rows = conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?", (expr,)).fetchall()
-    if not rows:
+    if not rows or idx.chunk_ids.size == 0:
         return set(), False
-    id_get = idx.id_to_pos.get
+    rids = np.fromiter((int(r[0]) for r in rows), dtype=np.int64, count=len(rows))
+    pos = np.searchsorted(idx.chunk_ids, rids)
+    in_bounds = pos < idx.chunk_ids.size
+    valid_pos = pos[in_bounds]
+    matched = valid_pos[idx.chunk_ids[valid_pos] == rids[in_bounds]]
     is_all = bool(eligible.all()) if all_eligible is None else all_eligible
-    if is_all:
-        out = {p for (rid,) in rows if (p := id_get(rid)) is not None}
-    else:
-        el = elig_list if elig_list is not None else eligible.tolist()
-        out = {p for (rid,) in rows if (p := id_get(rid)) is not None and el[p]}
-    return out, False
+    if not is_all:
+        _ = elig_list
+        matched = matched[eligible[matched]]
+    return {int(p) for p in matched.tolist()}, False
 
 
 def lookup_u61_postings(
@@ -662,4 +664,4 @@ def lexical_search(
     if nonzero.size == 0:
         return []
     order = nonzero[np.argsort(-scores[nonzero], kind="stable")][:top_k]
-    return [(idx.chunk_ids[int(i)], float(scores[int(i)])) for i in order]
+    return [(int(idx.chunk_ids[int(i)]), float(scores[int(i)])) for i in order]
