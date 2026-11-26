@@ -28,7 +28,7 @@ uv run --locked yaw --version
 ```toml
 [paths]
 corpus_root = "corpus"
-# wiki_root = "wiki"   # optional provenance-verified Markdown notes
+wiki_root = "wiki"     # provenance-verified Markdown cards (programmatic YawConfig.wiki_root defaults to None)
 
 [inference]
 base_url = "http://127.0.0.1:8888/v1"

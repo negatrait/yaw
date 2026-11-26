@@ -54,14 +54,14 @@ _ALLOWED_DOMAIN_IMPORTS: dict[str, frozenset[str]] = {
     "yaw.datasets": frozenset({"yaw.datasets", "yaw.core"}),
     "yaw.retrieval": frozenset({"yaw.retrieval", "yaw.core"}),
     "yaw.pipeline": frozenset({"yaw.pipeline", "yaw.core", "yaw.retrieval"}),
-    "yaw.qa": frozenset({"yaw.qa", "yaw.core", "yaw.retrieval"}),
-    "yaw.wiki": frozenset({"yaw.wiki", "yaw.core", "yaw.retrieval", "yaw.qa"}),
+    "yaw.wiki": frozenset({"yaw.wiki", "yaw.core", "yaw.retrieval"}),
+    "yaw.qa": frozenset({"yaw.qa", "yaw.core", "yaw.retrieval", "yaw.wiki"}),
     "yaw.runtime": frozenset({"yaw.runtime", "yaw.core", "yaw.retrieval", "yaw.pipeline", "yaw.qa", "yaw.wiki"}),
     "yaw.mcp_server": frozenset({"yaw.mcp_server", "yaw.core", "yaw.runtime"}),
     "yaw.optimize": frozenset(
         {"yaw.optimize", "yaw.core", "yaw.datasets", "yaw.pipeline", "yaw.qa", "yaw.retrieval", "yaw.wiki"}
     ),
-    "yaw.cli": frozenset({"yaw.cli", "yaw.core", "yaw.mcp_server", "yaw.optimize", "yaw.runtime"}),
+    "yaw.cli": frozenset({"yaw.cli", "yaw.core", "yaw.mcp_server", "yaw.optimize", "yaw.runtime", "yaw.wiki"}),
     "yaw.__main__": frozenset({"yaw.__main__", "yaw.cli"}),
 }
 
@@ -571,15 +571,15 @@ def _build_rule12_specs(
             {"yaml", "markdown_it", "scripts"},
             forbidden_prefixes=("cocoindex._internal",),
         ),
-        "qa": _Rule12Spec(
-            stdlib | {"dspy", "numpy", "sqlite3", "yaw"},
-            {"yaw.core", "yaw.retrieval", "yaw.qa"},
-            {"cocoindex", "scripts"} | http_mods,
-        ),
         "wiki": _Rule12Spec(
             stdlib | {"dspy", "numpy", "sqlite3", "yaml", "yaw"},
-            {"yaw.core", "yaw.retrieval", "yaw.qa", "yaw.wiki"},
+            {"yaw.core", "yaw.retrieval", "yaw.wiki"},
             {"cocoindex", "fastmcp", "starlette", "uvicorn", "markdown_it", "scripts"} | http_mods,
+        ),
+        "qa": _Rule12Spec(
+            stdlib | {"dspy", "numpy", "sqlite3", "yaw"},
+            {"yaw.core", "yaw.retrieval", "yaw.wiki", "yaw.qa"},
+            {"cocoindex", "scripts"} | http_mods,
         ),
         "runtime": _Rule12Spec(
             stdlib | {"dspy", "filelock", "numpy", "sqlite3", "yaw"},
@@ -598,7 +598,7 @@ def _build_rule12_specs(
         ),
         "cli": _Rule12Spec(
             stdlib | {"filelock", "yaw"},
-            {"yaw.core", "yaw.runtime", "yaw.mcp_server", "yaw.optimize", "yaw.cli"},
+            {"yaw.core", "yaw.wiki", "yaw.runtime", "yaw.mcp_server", "yaw.optimize", "yaw.cli"},
             {"dspy", "sqlite3", "cocoindex", "fastmcp", "starlette", "uvicorn", "numpy", "scripts"},
         ),
         "__main__": _Rule12Spec(stdlib | {"yaw"}, {"yaw.cli"}, {"scripts"}),
@@ -668,8 +668,12 @@ class ArchitectureTests(unittest.TestCase):
     def test_leaf_package_facades_allow_contract_import_without_knowing_file(self):
         """Rule 1b: yaw.core and yaw.wiki export slim public contracts and retired legacy files stay absent."""
         import yaw.core as core
+        import yaw.pipeline as pipeline
+        import yaw.retrieval as retrieval
+        import yaw.runtime as runtime
         import yaw.wiki as wiki
         from yaw.core import (
+            EMBEDDING_TASK_MODES,
             WIKI_REL_PREFIX,
             ChunkPointer,
             DaemonStatus,
@@ -680,34 +684,48 @@ class ArchitectureTests(unittest.TestCase):
             advance_markdown_fence,
             compute_chunk_int_id,
             configure_logging,
+            extract_inline_chunk_ids,
             format_doc_for_embedding,
             format_query_for_embedding,
             get_config_value,
             get_logger,
             inclusive_end_line,
+            is_strict_int,
             is_wiki_rel_path,
             leading_frontmatter_end,
             load_config,
             make_wiki_rel_path,
+            normalize_lf,
             parse_dataset_list,
+            read_utf8_lf,
             redact_secrets,
             render_document_text,
+            require_path,
+            require_strict_int,
             resolve_coco_state_root,
             resolve_corpus_path,
+            resolve_h1_at,
             resolve_source_path,
             set_config_value,
+            strip_host_brackets,
+            strip_inline_citations,
             strip_wiki_rel_path,
             write_text_atomic,
             write_via_temp_atomic,
         )
+        from yaw.pipeline import PipelineEmbedder
+        from yaw.retrieval import hydrate_chunk_ids, normalize_embedding_batch, recall_pool_k
         from yaw.wiki import (
             LintIssue,
             LintReport,
             ScoutCardSignature,
             WikiCard,
             WikiCardSource,
+            find_stale_card_sources,
             is_fresh_passage,
             is_ignored_wiki_rel,
+            is_wiki_card_stale_on_disk,
+            iter_wiki_card_paths,
             lint_wiki,
             list_wiki_cards,
             parse_wiki_card,
@@ -716,14 +734,17 @@ class ArchitectureTests(unittest.TestCase):
             should_queue_scout,
             synthesize_scout_card,
             validate_wiki_slug,
+            verify_wiki_passages_freshness,
             write_wiki_card,
         )
 
         self.assertEqual(WIKI_REL_PREFIX, "wiki:")
+        self.assertIsInstance(EMBEDDING_TASK_MODES, frozenset)
         for cls in (
             ChunkPointer,
             DaemonStatus,
             HydratedPassage,
+            PipelineEmbedder,
             QAResult,
             YawConfig,
             WikiCard,
@@ -738,27 +759,39 @@ class ArchitectureTests(unittest.TestCase):
             advance_markdown_fence,
             compute_chunk_int_id,
             configure_logging,
+            extract_inline_chunk_ids,
             format_doc_for_embedding,
             format_query_for_embedding,
             get_config_value,
             get_logger,
             inclusive_end_line,
+            is_strict_int,
             is_wiki_rel_path,
             leading_frontmatter_end,
             load_config,
             make_wiki_rel_path,
+            normalize_lf,
             parse_dataset_list,
+            read_utf8_lf,
             redact_secrets,
             render_document_text,
+            require_path,
+            require_strict_int,
             resolve_coco_state_root,
             resolve_corpus_path,
+            resolve_h1_at,
             resolve_source_path,
             set_config_value,
+            strip_host_brackets,
+            strip_inline_citations,
             strip_wiki_rel_path,
             write_text_atomic,
             write_via_temp_atomic,
+            find_stale_card_sources,
             is_fresh_passage,
             is_ignored_wiki_rel,
+            is_wiki_card_stale_on_disk,
+            iter_wiki_card_paths,
             lint_wiki,
             list_wiki_cards,
             parse_wiki_card,
@@ -767,7 +800,11 @@ class ArchitectureTests(unittest.TestCase):
             should_queue_scout,
             synthesize_scout_card,
             validate_wiki_slug,
+            verify_wiki_passages_freshness,
             write_wiki_card,
+            hydrate_chunk_ids,
+            normalize_embedding_batch,
+            recall_pool_k,
         ):
             self.assertTrue(callable(fn))
 
@@ -781,6 +818,27 @@ class ArchitectureTests(unittest.TestCase):
             "compute_chunk_id",
         ):
             self.assertFalse(hasattr(core, retired), f"Retired symbol {retired} leaked through yaw.core")
+
+        for mod, retired_syms in (
+            (retrieval, ("format_evidence_route", "compute_db_fingerprints")),
+            (pipeline, ("make_dspy_embed_fn",)),
+            (
+                runtime,
+                (
+                    "start_runtime",
+                    "close_runtime",
+                    "wait_ready",
+                    "recall",
+                    "recall_once",
+                    "arecall",
+                    "ask",
+                    "aask",
+                    "lint_workspace",
+                ),
+            ),
+        ):
+            for sym in retired_syms:
+                self.assertFalse(hasattr(mod, sym), f"Retired symbol {sym} leaked through {mod.__name__}")
 
         self.assertTrue(all(not name.startswith("_") for name in core.__all__))
         self.assertTrue(all(not name.startswith("_") for name in wiki.__all__))
@@ -857,20 +915,20 @@ class ArchitectureTests(unittest.TestCase):
         self.assertFalse(is_allowed_internal_import("yaw.core", "yaw.runtime"))
         self.assertTrue(is_allowed_internal_import("yaw.core", "yaw.core.types"))
 
-        # Same-layer horizontal siblings forbidden across L1, L2, L4
+        # Same-layer horizontal siblings forbidden across L1, L2, L5
         self.assertFalse(is_allowed_internal_import("yaw.datasets", "yaw.retrieval"))
         self.assertFalse(is_allowed_internal_import("yaw.retrieval", "yaw.datasets"))
-        self.assertFalse(is_allowed_internal_import("yaw.pipeline", "yaw.qa"))
-        self.assertFalse(is_allowed_internal_import("yaw.qa", "yaw.pipeline"))
+        self.assertFalse(is_allowed_internal_import("yaw.pipeline", "yaw.wiki"))
+        self.assertFalse(is_allowed_internal_import("yaw.wiki", "yaw.pipeline"))
         self.assertFalse(is_allowed_internal_import("yaw.mcp_server", "yaw.optimize"))
         self.assertFalse(is_allowed_internal_import("yaw.optimize", "yaw.mcp_server"))
 
         # Upward cross-layer and non-declared skip edges forbidden
         self.assertFalse(is_allowed_internal_import("yaw.retrieval", "yaw.pipeline"))
         self.assertFalse(is_allowed_internal_import("yaw.pipeline", "yaw.runtime"))
+        self.assertFalse(is_allowed_internal_import("yaw.qa", "yaw.pipeline"))
         self.assertFalse(is_allowed_internal_import("yaw.qa", "yaw.runtime"))
-        self.assertFalse(is_allowed_internal_import("yaw.qa", "yaw.wiki"))
-        self.assertFalse(is_allowed_internal_import("yaw.wiki", "yaw.pipeline"))
+        self.assertFalse(is_allowed_internal_import("yaw.wiki", "yaw.qa"))
         self.assertFalse(is_allowed_internal_import("yaw.wiki", "yaw.runtime"))
         self.assertFalse(is_allowed_internal_import("yaw.wiki", "yaw.mcp_server"))
         self.assertFalse(is_allowed_internal_import("yaw.runtime", "yaw.mcp_server"))
@@ -889,9 +947,9 @@ class ArchitectureTests(unittest.TestCase):
         self.assertTrue(is_allowed_internal_import("yaw.retrieval.sub", "yaw.core.types"))
         self.assertTrue(is_allowed_internal_import("yaw.pipeline", "yaw.retrieval.graph"))
         self.assertTrue(is_allowed_internal_import("yaw.qa", "yaw.retrieval"))
+        self.assertTrue(is_allowed_internal_import("yaw.qa", "yaw.wiki"))
         self.assertTrue(is_allowed_internal_import("yaw.wiki", "yaw.core"))
         self.assertTrue(is_allowed_internal_import("yaw.wiki", "yaw.retrieval"))
-        self.assertTrue(is_allowed_internal_import("yaw.wiki", "yaw.qa"))
         self.assertTrue(is_allowed_internal_import("yaw.runtime", "yaw.pipeline"))
         self.assertTrue(is_allowed_internal_import("yaw.runtime", "yaw.wiki"))
         self.assertTrue(is_allowed_internal_import("yaw.optimize", "yaw.datasets"))

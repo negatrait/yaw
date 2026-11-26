@@ -11,7 +11,7 @@ from numpy.typing import NDArray
 
 from yaw.core import YawRuntimeError
 
-from .db import compute_db_fingerprints, snapshot_tx
+from .db import compute_db_fingerprints_and_mean, snapshot_tx
 from .graph import build_diffusion_operators, build_title_index, unpack_citation_graph_blob
 from .rabitq import build_beta_nats_lut, build_rotator
 from .types import ChunkColumns, RetrievalIndex, empty_retrieval_index
@@ -23,7 +23,7 @@ def _fetch_index_rows(
     with snapshot_tx(conn, require_fts=False):
         if conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='chunks'").fetchone() is None:
             return None
-        n, dim, vec_sha, src_sha, cols = compute_db_fingerprints(conn)
+        n, dim, vec_sha, src_sha, cols, _ = compute_db_fingerprints_and_mean(conn)
         if n == 0:
             return None
         if (

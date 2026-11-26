@@ -1,12 +1,8 @@
 """Exact numerical contracts for the benchmark's production metrics."""
 
-import numpy as np
 import pytest
 
 from scripts.evaluation import (
-    QAExactMatch,
-    QAF1Score,
-    RetrievalRecall,
     check_benchmark_integrity,
     evaluate_benchmark_gate,
     evaluate_pareto_promotion_gate,
@@ -15,6 +11,7 @@ from scripts.evaluation import (
     run_b5_random_controls,
 )
 from yaw.core import format_doc_for_embedding, format_query_for_embedding
+from yaw.datasets import score_qa_em_f1, score_retrieval_recalls
 
 
 @pytest.mark.parametrize(
@@ -44,45 +41,35 @@ from yaw.core import format_doc_for_embedding, format_query_for_embedding
     ],
 )
 def test_retrieval_matching_is_normalized_without_counting_unrelated_passages(retrieved, gold, matched):
-    pooled, examples = RetrievalRecall().calculate_metric_scores([[gold]], [[retrieved]], (1,))
+    pooled, examples = score_retrieval_recalls([[gold]], [[retrieved]], k_list=(1,))
     assert pooled == {"Recall@1": matched}
     assert examples == [{"Recall@1": matched}]
 
 
 def test_retrieval_deduplicates_gold_orders_ranks_and_averages_examples():
-    metric = RetrievalRecall(global_config={"test": True})
-    pooled, individual = metric.calculate_metric_scores([["one", "one", "two"], []], [["one", "two"], []], [2, 1, 2])
+    pooled, individual = score_retrieval_recalls([["one", "one", "two"], []], [["one", "two"], []], k_list=[2, 1, 2])
     assert pooled == {"Recall@1": 0.25, "Recall@2": 0.5}
     assert individual == [{"Recall@1": 0.5, "Recall@2": 1.0}, {"Recall@1": 0.0, "Recall@2": 0.0}]
-    assert metric.calculate_metric_scores([], [], [1]) == ({"Recall@1": 0.0}, [])
+    assert score_retrieval_recalls([], [], k_list=[1]) == ({"Recall@1": 0.0}, [])
     with pytest.raises(ValueError, match="same length"):
-        metric.calculate_metric_scores([["one"]], [])
+        score_retrieval_recalls([["one"]], [])
     for ranks in ([], [0], [-1, 1]):
         with pytest.raises(ValueError, match="positive integer"):
-            metric.calculate_metric_scores([], [], ranks)
+            score_retrieval_recalls([], [], k_list=ranks)
 
 
 def test_qa_aliases_aggregation_and_empty_examples_have_exact_scores():
     gold = [["the brown fox", "brown fox"], ["one two"], []]
     predicted = ["Brown fox!", "one three", "anything"]
-    exact = QAExactMatch()
-    f1 = QAF1Score()
-    pooled, cases = exact.calculate_metric_scores(gold, predicted)
-    assert cases == [{"ExactMatch": 1.0}, {"ExactMatch": 0.0}, {"ExactMatch": 0.0}]
+    pooled, cases = score_qa_em_f1(gold, predicted)
+    assert [row["ExactMatch"] for row in cases] == [1.0, 0.0, 0.0]
     assert pooled["ExactMatch"] == pytest.approx(1 / 3)
-    pooled_f1, cases_f1 = f1.calculate_metric_scores(gold, predicted)
-    assert cases_f1 == [{"F1": 1.0}, {"F1": 0.5}, {"F1": 0.0}]
-    assert pooled_f1["F1"] == pytest.approx(0.5)
-    assert exact.calculate_metric_scores([["same", "different"]], ["same"], np.mean)[0]["ExactMatch"] == 0.5
-    assert f1.calculate_metric_scores([["same", "different"]], ["same"], np.mean)[0]["F1"] == 0.5
-    assert exact.calculate_metric_scores([["same", "different"]], ["same"], np.min)[0]["ExactMatch"] == 0.0
-    assert f1.calculate_metric_scores([["same", "different"]], ["same"], np.min)[0]["F1"] == 0.0
-    assert f1.calculate_metric_scores([["", "no overlap"]], [""])[0] == {"F1": 0.0}
-    assert exact.calculate_metric_scores([], []) == ({"ExactMatch": 0.0}, [])
-    assert f1.calculate_metric_scores([], []) == ({"F1": 0.0}, [])
-    for metric in (exact, f1):
-        with pytest.raises(ValueError, match="same length"):
-            metric.calculate_metric_scores([["one"]], [])
+    assert [row["F1"] for row in cases] == [1.0, 0.5, 0.0]
+    assert pooled["F1"] == pytest.approx(0.5)
+    assert score_qa_em_f1([["", "no overlap"]], [""])[1][0]["F1"] == 0.0
+    assert score_qa_em_f1([], []) == ({"ExactMatch": 0.0, "F1": 0.0}, [])
+    with pytest.raises(ValueError, match="same length"):
+        score_qa_em_f1([["one"]], [])
 
 
 @pytest.mark.parametrize(

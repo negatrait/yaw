@@ -47,7 +47,7 @@ from yaw.retrieval import (
     SentenceRescorePlan,
     build_recall_payload,
     build_retrieval_index,
-    compute_db_fingerprints,
+    compute_db_fingerprints_and_mean,
     compute_index_artifacts,
     dedup_ranked_positions,
     dump_recall_json,
@@ -56,20 +56,22 @@ from yaw.retrieval import (
     fetch_chunk_pointers,
     fetch_chunk_titles,
     finalize_search_rescore,
-    format_evidence_route,
     format_recall_text,
+    hydrate_chunk_ids,
     hydrate_passage,
     hydrate_ranked_passages,
     lexical_search,
+    normalize_embedding_batch,
     normalize_fts_unicode61,
     open_readonly_db,
     prepare_search_rescore,
+    recall_pool_k,
     sanitize_slip_label,
     search_index,
     split_chunk_sentences,
 )
 from yaw.retrieval.graph import build_citation_graph
-from yaw.retrieval.types import CACHE_MAX_ENTRIES
+from yaw.retrieval.types import CACHE_MAX_ENTRIES, empty_chunk_columns
 
 _EMBED_64 = functools.partial(topic_embed, dim=64, noise_scale=0.001)
 
@@ -516,9 +518,9 @@ def test_uncropped_hydration_corrupt_utf8_and_unbounded_routes(tmp_path: Path) -
         cropped = hydrate_passage(long_ptr, cfg.corpus_root, score=0.9, max_chars=220)
         assert len(cropped.text) <= 220
 
-        route = format_evidence_route([uncropped])
-        assert "TailTokenZ99" in route
-        assert f"chunk_id={long_ptr.chunk_id}" in route
+        slip = format_recall_text({**build_recall_payload([uncropped]), "card_queued": True})
+        assert "TailTokenZ99" in slip
+        assert "scout: queued" in slip
 
         # Corrupt UTF-8 bytes on disk must fail loudly with CONSISTENCY_ERROR rather than masking replacement chars
         bad_file = cfg.corpus_root / "bad_utf8.md"
@@ -585,7 +587,7 @@ def test_single_pass_title_hydration_and_lazy_diffusion_operators(
         nbs = expand_citation_neighbors(idx, multi_cid, corpus_root=cfg.corpus_root, conn=ro_conn, top_k=5)
         assert any(idx.rel_path_at(p) == "target.md" for cid, _ in nbs if (p := idx.pos_of(cid)) is not None)
 
-        n_fp, _, _, _, cols = compute_db_fingerprints(ro_conn)
+        n_fp, _, _, _, cols, _ = compute_db_fingerprints_and_mean(ro_conn)
 
         # Confirm streaming compute_index_artifacts opens each corpus file once per streaming pass (Pass 1 + Pass 2 = 2)
         corpus_resolved = cfg.corpus_root.resolve()
@@ -782,7 +784,7 @@ def test_dedup_next_labels_zero_tail_opens_and_cache_caps(tmp_path: Path, monkey
         orig_open = builtins.open
         orig_read_bytes = Path.read_bytes
         orig_read_text = Path.read_text
-        orig_hydrate_one = retrieval_hydration.hydrate_one
+        orig_hydrate_passage = retrieval_hydration.hydrate_passage
 
         def _spy_open(file: Any, *args: Any, **kwargs: Any) -> Any:
             opened_paths.append(str(file).replace("\\", "/"))
@@ -796,14 +798,14 @@ def test_dedup_next_labels_zero_tail_opens_and_cache_caps(tmp_path: Path, monkey
             opened_paths.append(self.as_posix())
             return orig_read_text(self, *args, **kwargs)
 
-        def _spy_hydrate_one(*args: Any, **kwargs: Any) -> Any:
-            hydrate_calls.append(int(args[1].chunk_id))
-            return orig_hydrate_one(*args, **kwargs)
+        def _spy_hydrate_passage(*args: Any, **kwargs: Any) -> Any:
+            hydrate_calls.append(int(args[0].chunk_id))
+            return orig_hydrate_passage(*args, **kwargs)
 
         monkeypatch.setattr(builtins, "open", _spy_open)
         monkeypatch.setattr(Path, "read_bytes", _spy_read_bytes)
         monkeypatch.setattr(Path, "read_text", _spy_read_text)
-        monkeypatch.setattr(retrieval_hydration, "hydrate_one", _spy_hydrate_one)
+        monkeypatch.setattr(retrieval_hydration, "hydrate_passage", _spy_hydrate_passage)
 
         passages = hydrate_ranked_passages(idx, res.ranked, cfg.corpus_root, conn=ro_conn, top_k=2)
         next_titles = fetch_chunk_titles(ro_conn, idx, [cid for cid, _ in res.next_candidates])
@@ -1094,9 +1096,8 @@ def test_hydrate_passage_exact_and_ranked_maxp_island_expansion_and_drift(tmp_pa
         assert src0["start_line"] == es and src0["end_line"] == ee and src0["title"] == "Alpha Section"
         txt = format_recall_text(payload)
         assert f"(guide.md:{es}-{ee})" in txt
-        route = format_evidence_route(passages)
-        assert f"guide.md:{es}-{ee}" in route
-        assert f"guide.md:{p1.start_line}-{p1.end_line}" not in route
+        assert "scout: queued" not in txt
+        assert f"guide.md:{p1.start_line}-{p1.end_line}" not in txt
 
         # source_hash verification uses fingerprint_str (NOT sha256) on exact [sl, el] slice
         lines = alpha_doc.read_text(encoding="utf-8").splitlines()
@@ -1126,7 +1127,7 @@ def test_hydrate_passage_exact_and_ranked_maxp_island_expansion_and_drift(tmp_pa
             stale_passages[1].stale_on_disk is False and hp_beta.pointer.chunk_id == stale_passages[1].pointer.chunk_id
         )
         with pytest.raises(YawRuntimeError) as exc_drift:
-            retrieval_hydration.hydrate_one(cfg.corpus_root, p1, 0.9, None, True, False, strict=True)
+            hydrate_passage(p1, cfg.corpus_root, score=0.9, include_island=True, prepend_title=False, strict=True)
         assert exc_drift.value.code == "CONSISTENCY_ERROR"
 
 
@@ -1313,7 +1314,7 @@ def test_citation_graph_h1_isolation_no_synthetic_title_dup_and_single_line_dedu
         # Canonical document title resolves from earliest line coordinate even when hash-sorted chunks invert order
         can_di = idx.distinct_paths.index("canonical.md")
         assert idx.citation_graph.doc_titles[can_di] == "Canonical Document Title"
-        _, _, _, _, can_cols = compute_db_fingerprints(ro_conn)
+        _, _, _, _, can_cols, _ = compute_db_fingerprints_and_mean(ro_conn)
         with pytest.raises(YawRuntimeError) as exc_bad_cg:
             build_citation_graph(ro_conn, can_cols, tmp_path / "missing_cg_root")
         assert exc_bad_cg.value.code == "CONSISTENCY_ERROR"
@@ -1440,7 +1441,7 @@ def test_frontmatter_citation_graph_and_symmetric_island_dedup(tmp_path: Path) -
         assert hydrate_passage(ptrs_fm[card_pos], cfg.corpus_root, include_island=True).text.startswith("---\n")
         assert hydrate_passage(ptrs_fm[unclosed_pos], cfg.corpus_root, include_island=True).text.startswith("---\n")
 
-        _, _, _, _, fm_cols = compute_db_fingerprints(ro_conn)
+        _, _, _, _, fm_cols, _ = compute_db_fingerprints_and_mean(ro_conn)
         disk_cg = build_citation_graph(ro_conn, fm_cols, cfg.corpus_root)
         assert disk_cg.doc_titles == cg.doc_titles
 
@@ -1590,7 +1591,7 @@ def test_frontmatter_citation_graph_and_symmetric_island_dedup(tmp_path: Path) -
             "tagged.md": "Tagged Header",
             "card_yaml_comment.md": "Real Heading",
         }
-        _, _, _, _, tag_cols = compute_db_fingerprints(tag_conn)
+        _, _, _, _, tag_cols, _ = compute_db_fingerprints_and_mean(tag_conn)
         tag_cg = build_citation_graph(tag_conn, tag_cols, tag_cfg.corpus_root)
         assert dict(zip(tag_idx.distinct_paths, tag_cg.doc_titles, strict=True)) == {
             "tagged.md": "Tagged Header",
@@ -1987,8 +1988,8 @@ def test_p8_streaming_rabitq_d_eff_lut_and_columnar_index(tmp_path: Path) -> Non
         db_p = tmp_path / f"stream_{n_rows}.db"
         raw_f32 = _populate_synthetic_f16_db(db_p, n_rows, 64, seed=100 + n_rows)
         with contextlib.closing(open_readonly_db(db_p)) as conn:
-            fp_small = compute_db_fingerprints(conn, batch_size=7)
-            fp_big = compute_db_fingerprints(conn, batch_size=16_384)
+            fp_small = compute_db_fingerprints_and_mean(conn, batch_size=7, compute_mean=False)
+            fp_big = compute_db_fingerprints_and_mean(conn, batch_size=16_384, compute_mean=False)
             assert fp_small[:4] == fp_big[:4]
             assert np.array_equal(fp_small[4].chunk_ids, fp_big[4].chunk_ids)
 
@@ -2243,7 +2244,7 @@ def test_p8_streaming_citation_graph_interleaved_overflow_temp_cleanup_and_blob_
         rw.commit()
     seen_sql: list[str] = []
     with contextlib.closing(open_readonly_db(batch_db)) as ro:
-        _, _, _, _, batch_cols = compute_db_fingerprints(ro)
+        _, _, _, _, batch_cols, _ = compute_db_fingerprints_and_mean(ro)
         dc_indptr = np.arange(0, 25, 2, dtype=np.int32)
         dc_indices = np.arange(24, dtype=np.int32)
         ro.set_trace_callback(seen_sql.append)
@@ -2604,15 +2605,20 @@ def test_hydration_cropping_fingerprints_and_edge_guards(tmp_path: Path) -> None
             hydrate_passage(bad_ptr, corp)
 
     with pytest.raises(YawRuntimeError) as exc_miss_s:
-        retrieval_hydration.hydrate_one(
-            corp, replace(ptr_v, rel_path="missing.md"), 1.0, None, False, False, strict=True
+        hydrate_passage(
+            replace(ptr_v, rel_path="missing.md"),
+            corp,
+            score=1.0,
+            include_island=False,
+            prepend_title=False,
+            strict=True,
         )
     assert exc_miss_s.value.code == "CONSISTENCY_ERROR"
 
     oob_ptr = replace(ptr_v, end_line=5)
     assert hydrate_passage(oob_ptr, corp).stale_on_disk is True
     with pytest.raises(YawRuntimeError) as exc_oob_s:
-        retrieval_hydration.hydrate_one(corp, oob_ptr, 1.0, None, False, False, strict=True)
+        hydrate_passage(oob_ptr, corp, score=1.0, include_island=False, prepend_title=False, strict=True)
     assert exc_oob_s.value.code == "CONSISTENCY_ERROR"
 
     assert retrieval_mod.verify_source_fingerprint(corp, "v.md", 1, 2, digest_v) == (True, digest_v)
@@ -2664,9 +2670,10 @@ def test_hydration_cropping_fingerprints_and_edge_guards(tmp_path: Path) -> None
             hydrate_ranked_passages(idx_one, [(1, 1.0)], corp, conn=cast(Any, None))
         assert exc_hr_none.value.code == "CONSISTENCY_ERROR"
 
-        assert "[STALE:" in format_evidence_route([HydratedPassage(ptr_v, "", 0.5, stale_on_disk=True)])
+        stale_slip = format_recall_text(build_recall_payload([HydratedPassage(ptr_v, "", 0.5, stale_on_disk=True)]))
+        assert "[STALE ON DISK]" in stale_slip
         assert retrieval_hydration._resolve_chunk_doc_h1([], []) == ""
-        empty_cols = retrieval_db.empty_chunk_columns()
+        empty_cols = empty_chunk_columns()
         assert list(retrieval_hydration._flush_doc_batch(mem, empty_cols, [], corp, None, set())) == []
         assert (
             list(
@@ -3037,3 +3044,66 @@ def test_search_validation_diffusion_rescore_and_neighbor_edges(tmp_path: Path) 
         with pytest.raises(YawRuntimeError) as exc_null_blob:
             retrieval_search.fetch_point_vectors(mem, idx, [0], {})
         assert exc_null_blob.value.code == "CONSISTENCY_ERROR"
+
+
+def test_retrieval_ssot_helpers_and_title_matcher_parity(tmp_path: Path) -> None:
+    from yaw.retrieval.graph import match_title_keys
+    from yaw.retrieval.lexical import extract_title_references
+
+    # recall_pool_k floors at RECALL_POOL_MIN (50) and expands linearly past top_k * 4
+    assert recall_pool_k(1) == 50
+    assert recall_pool_k(10) == 50
+    assert recall_pool_k(15) == 60
+
+    # normalize_embedding_batch: 1D promotion, expected_rows/expected_dim checks, nan/zero rejections
+    assert np.allclose(normalize_embedding_batch([3.0, 4.0]), [[0.6, 0.8]], atol=1e-6)
+    with pytest.raises(YawRuntimeError) as exc_rows:
+        normalize_embedding_batch([[1.0, 0.0]], expected_rows=2, label="Probe")
+    assert exc_rows.value.code == "MODEL_ERROR"
+    with pytest.raises(YawRuntimeError) as exc_dim:
+        normalize_embedding_batch([[1.0, 0.0]], expected_dim=3, label="Probe")
+    assert exc_dim.value.code == "MODEL_ERROR"
+    with pytest.raises(YawRuntimeError) as exc_zero:
+        normalize_embedding_batch([[0.0, 0.0]], label="Probe")
+    assert exc_zero.value.code == "MODEL_ERROR"
+
+    # hydrate_chunk_ids happy + missing chunk_id strict failure
+    cfg = make_test_config(tmp_path, chunk_size=200, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "doc.md").write_text("# Booster Alpha\nNominal thruster calibration.\n", encoding="utf-8")
+    _index_corpus(cfg)
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
+        cid = int(idx.chunk_ids[0])
+        hydrated = hydrate_chunk_ids(idx, [(cid, 0.75)], cfg.corpus_root, conn=ro, strict=True)
+        assert len(hydrated) == 1 and hydrated[0].pointer.chunk_id == cid
+        assert hydrate_chunk_ids(idx, [(999_999, 0.5)], cfg.corpus_root, conn=ro, strict=False) == ()
+
+        # Drift on disk causes stale_on_disk=True when strict=False and CONSISTENCY_ERROR when strict=True
+        (cfg.corpus_root / "doc.md").write_text("# Booster Alpha\nDrifted body.\n", encoding="utf-8")
+        assert hydrate_chunk_ids(idx, [(cid, 0.75)], cfg.corpus_root, conn=ro, strict=False)[0].stale_on_disk is True
+        with pytest.raises(YawRuntimeError) as exc_drifted_cid:
+            hydrate_chunk_ids(idx, [(cid, 0.75)], cfg.corpus_root, conn=ro, strict=True)
+        assert exc_drifted_cid.value.code == "CONSISTENCY_ERROR"
+
+        # match_title_keys SSOT shared identically by graph & lexical title-reference matching
+        title_tbl: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]] = {
+            "booster": (2, {("booster", "alpha"): (0,)}),
+            "booster alpha": (2, {("booster", "alpha"): (0,)}),
+        }
+        assert match_title_keys("inspect booster alpha valve", title_tbl) == [("booster", "alpha")]
+        if idx.title_by_first_word:
+            elig = np.ones(idx.size, dtype=bool)
+            refs = extract_title_references(
+                "Booster Alpha check",
+                idx,
+                ro,
+                elig,
+                idx.size,
+                1,
+                1,
+                all_eligible=True,
+                elig_list=None,
+            )
+            assert any(item[0] == "booster alpha" for item in refs)

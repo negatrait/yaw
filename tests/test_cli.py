@@ -29,7 +29,7 @@ from cocoindex.connectorkits.fingerprint import fingerprint_str
 from tests.wire_replay import free_port, start_wire_replay_server, tool_reply
 from yaw.core import YawConfig, load_config, write_text_atomic
 from yaw.datasets import prepare_dataset_bundle
-from yaw.pipeline import close_pipeline, make_dspy_embed_fn, start_pipeline, update_pipeline_once
+from yaw.pipeline import DspyBatchEmbedder, close_pipeline, start_pipeline, update_pipeline_once
 from yaw.qa import build_qa_agent
 from yaw.retrieval import build_retrieval_index, fetch_chunk_pointers, open_readonly_db
 from yaw.runtime import control_token_path
@@ -91,7 +91,7 @@ def _write_toml(
 
 
 def _index_corpus(cfg: YawConfig) -> None:
-    session = start_pipeline(cfg, live=False, embed_fn=make_dspy_embed_fn(cfg))
+    session = start_pipeline(cfg, live=False, embed_fn=DspyBatchEmbedder(cfg))
     try:
         update_pipeline_once(session)
     finally:

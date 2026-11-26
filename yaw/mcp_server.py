@@ -25,7 +25,7 @@ from starlette.middleware import Middleware as StarletteMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from yaw.core import DaemonStatus, YawConfig, YawRuntimeError
+from yaw.core import DaemonStatus, YawConfig, YawRuntimeError, is_strict_int, redact_secrets, strip_host_brackets
 from yaw.runtime import (
     YawRuntime,
     acquire_daemon_control,
@@ -33,7 +33,6 @@ from yaw.runtime import (
     format_recall_text,
     list_wiki_entries,
     read_wiki_entry,
-    redact_secrets,
     runtime_lifespan,
     snapshot_status,
     write_wiki_and_sync,
@@ -50,19 +49,29 @@ from yaw.runtime import (
 
 _CHUNK_ID_RE = re.compile(r"[1-9]\d*")
 _MCP_INSTRUCTIONS = (
-    "YAW Librarian MCP server (zero-LLM hybrid retrieval + user-editable Markdown wiki). "
-    "Tools: recall(query, top_k=5), expand_neighbors(chunk_id, top_k=6), read_chunk(chunk_id), "
-    "write_wiki(slug, title, body, source_chunk_ids=None, kind='note', wait_for_sync=True). "
-    "Resources: yaw://status (JSON DaemonStatus), yaw://wiki (JSON wiki card index), "
-    "yaw://wiki/{slug*} (Markdown card), yaw://chunk/{chunk_id} (JSON exact chunk slip). "
-    "Multi-hop QA (qa) is CLI-only via `yaw qa` and is not exposed as an MCP tool."
+    "YAW Lazy Librarian MCP server (zero-LLM hybrid retrieval + disk-verified Markdown wiki). "
+    "recall(query, top_k=5) returns disk-verified slips with log_bf certainty, coverage, next candidates, "
+    "cite/pmi links, stale drift flags on drifted wiki cards, and card_queued when background synthesis starts. "
+    "Follow next/links with expand_neighbors(chunk_id, top_k=6) or read_chunk(chunk_id), and persist durable "
+    "syntheses via write_wiki(slug, title, body, source_chunk_ids=None, kind='note', wait_for_sync=True). "
+    "Resources: yaw://status, yaw://wiki, yaw://wiki/{slug*}, yaw://chunk/{chunk_id}. "
+    "Multi-hop QA (qa) and read-only provenance linting (lint) are CLI-only (`yaw qa`, `yaw lint`)."
 )
+
+
+def _starting_status_dict() -> dict[str, Any]:
+    return DaemonStatus(
+        lifecycle="starting",
+        provider_ready=False,
+        sync_state="syncing",
+        pid=os.getpid(),
+    ).to_dict()
 
 
 def _validate_loopback_bind(host: str) -> None:
     if not isinstance(host, str) or not host or host != host.strip():
         raise YawRuntimeError("INVALID_INPUT", f"Non-loopback http_host {host!r} is forbidden.")
-    stripped = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    stripped = strip_host_brackets(host)
     if stripped.lower() == "localhost":
         return
     try:
@@ -259,15 +268,7 @@ def _register_http_routes(
     async def status_route(_request: Request) -> JSONResponse:
         active = holder["rt"]
         if active is None:
-            return JSONResponse(
-                DaemonStatus(
-                    lifecycle="starting",
-                    provider_ready=False,
-                    sync_state="syncing",
-                    pid=os.getpid(),
-                ).to_dict(),
-                status_code=200,
-            )
+            return JSONResponse(_starting_status_dict(), status_code=200)
         return JSONResponse(snapshot_status(active).to_dict(), status_code=200)
 
     @mcp.custom_route("/_internal/stop", methods=["POST"])
@@ -362,15 +363,7 @@ def _register_mcp_resources(mcp: FastMCP, holder: dict[str, YawRuntime | None]) 
     async def status_resource(ctx: Context | None = None) -> str:
         """Return a non-blocking redacted snapshot of daemon lifecycle and chunk counts."""
         active = _resolve_active_rt(ctx, holder)
-        if active is None:
-            st = DaemonStatus(
-                lifecycle="starting",
-                provider_ready=False,
-                sync_state="syncing",
-                pid=os.getpid(),
-            ).to_dict()
-        else:
-            st = snapshot_status(active).to_dict()
+        st = _starting_status_dict() if active is None else snapshot_status(active).to_dict()
         return json.dumps(st)
 
     @mcp.resource("yaw://wiki", mime_type="application/json")
@@ -484,12 +477,12 @@ def _emit_listening_sentinel_and_silence_stdout() -> None:
 def serve_http(cfg: YawConfig, *, notify_stdout: bool = False) -> None:
     """Bind loopback Streamable HTTP transport and run unified YawRuntime until stopped."""
     _validate_loopback_bind(cfg.http_host)
-    if isinstance(cfg.http_port, bool) or not isinstance(cfg.http_port, int) or not (1 <= cfg.http_port <= 65535):
+    if not is_strict_int(cfg.http_port, min_value=1, max_value=65535):
         raise YawRuntimeError("INVALID_INPUT", f"http_port must be in 1..65535, got {cfg.http_port!r}.")
     if not isinstance(cfg.http_path, str) or not cfg.http_path.startswith("/"):
         raise YawRuntimeError("INVALID_INPUT", f"http_path must start with '/', got {cfg.http_path!r}.")
 
-    host = cfg.http_host[1:-1] if cfg.http_host.startswith("[") and cfg.http_host.endswith("]") else cfg.http_host
+    host = strip_host_brackets(cfg.http_host)
     with acquire_daemon_control(cfg) as (file_lock, control_token):
         evt = asyncio.Event()
         sock = _bind_loopback_socket(host, cfg.http_port)

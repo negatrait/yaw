@@ -26,13 +26,9 @@ import dspy
 import numpy as np
 from numpy.typing import NDArray
 
-from scripts.evaluation import (
-    QAExactMatch,
-    QAF1Score,
-    RetrievalRecall,
-    check_benchmark_integrity,
-)
+from scripts.evaluation import check_benchmark_integrity
 from yaw.core import (
+    EMBEDDING_TASK_MODES,
     EmbedFn,
     YawConfig,
     configure_logging,
@@ -40,6 +36,7 @@ from yaw.core import (
     format_query_for_embedding,
     load_config,
     redact_secrets,
+    strip_inline_citations,
     write_text_atomic,
 )
 from yaw.datasets import (
@@ -50,17 +47,19 @@ from yaw.datasets import (
     DatasetBundle,
     build_benchmark_slice,
     build_bundle_benchmark_slice,
+    compute_qa_em_f1,
     get_gold_answers,
     get_gold_docs,
     resolve_dataset_bundle,
     resolve_slice_corpus_scope,
+    score_retrieval_recalls,
 )
 from yaw.datasets import (
     load_dataset_files as _datasets_load_dataset_files,
 )
 from yaw.pipeline import (
+    DspyBatchEmbedder,
     close_pipeline,
-    make_dspy_embed_fn,
     start_pipeline,
     update_pipeline_once,
 )
@@ -69,13 +68,14 @@ from yaw.qa import (
     build_qa_agent,
     create_lm,
     make_qa_tools,
-    strip_inline_citations,
 )
 from yaw.retrieval import (
     RetrievalIndex,
     build_retrieval_index,
     hydrate_ranked_passages,
+    normalize_embedding_batch,
     open_readonly_db,
+    recall_pool_k,
     search_index,
 )
 
@@ -104,12 +104,10 @@ __all__ = [
 
 QA_TOP_K = 5
 RETRIEVAL_TOP_K = 20
-_EMBEDDING_TASK_MODES: tuple[str, ...] = ("search", "titled", "qa", "distinct", "distinct-titled", "fact")
 
 
-def benchmark_config_fingerprint(cfg: YawConfig) -> str:
-    """Return a deterministic SHA-256 fingerprint over live index and runtime config fields."""
-    payload = {
+def _base_config_fingerprint_dict(cfg: YawConfig) -> dict[str, Any]:
+    return {
         "corpus_root": str(cfg.corpus_root) if cfg.corpus_root is not None else None,
         "wiki_root": str(cfg.wiki_root) if cfg.wiki_root is not None else None,
         "included_patterns": list(cfg.included_patterns),
@@ -119,6 +117,13 @@ def benchmark_config_fingerprint(cfg: YawConfig) -> str:
         "min_chunk_size": int(cfg.min_chunk_size),
         "embedding_model": cfg.embedding_model,
         "embedding_task_mode": cfg.embedding_task_mode,
+    }
+
+
+def benchmark_config_fingerprint(cfg: YawConfig) -> str:
+    """Return a deterministic SHA-256 fingerprint over live index and runtime config fields."""
+    payload = {
+        **_base_config_fingerprint_dict(cfg),
         "qa_model": cfg.qa_model,
         "max_output_tokens": cfg.max_output_tokens,
         "react_max_iters": int(cfg.react_max_iters),
@@ -130,15 +135,7 @@ def benchmark_config_fingerprint(cfg: YawConfig) -> str:
 def _index_cache_fingerprint(cfg: YawConfig) -> str:
     """Return a deterministic SHA-256 fingerprint over index-affecting config fields only."""
     payload = {
-        "corpus_root": str(cfg.corpus_root) if cfg.corpus_root is not None else None,
-        "wiki_root": str(cfg.wiki_root) if cfg.wiki_root is not None else None,
-        "included_patterns": list(cfg.included_patterns),
-        "excluded_patterns": list(cfg.excluded_patterns),
-        "chunk_size": int(cfg.chunk_size),
-        "chunk_overlap": int(cfg.chunk_overlap),
-        "min_chunk_size": int(cfg.min_chunk_size),
-        "embedding_model": cfg.embedding_model,
-        "embedding_task_mode": cfg.embedding_task_mode,
+        **_base_config_fingerprint_dict(cfg),
         "provider": cfg.provider,
         "base_url": cfg.base_url,
     }
@@ -171,16 +168,6 @@ def load_dataset_files(
         include_corpus=include_corpus,
         project_root=PROJECT_ROOT,
     )
-
-
-def _encode_normalized(embed_fn: EmbedFn, texts: list[str]) -> NDArray[np.float32]:
-    arr = np.asarray(embed_fn(texts), dtype=np.float32)
-    if arr.ndim == 1:
-        arr = arr.reshape(1, -1)
-    norms = np.linalg.norm(arr, axis=1, keepdims=True)
-    if np.any(norms <= 1e-12) or not np.all(np.isfinite(arr)):
-        raise RuntimeError("Embedding output contains zero-norm or non-finite vectors")
-    return (arr / norms).astype(np.float32, copy=False)
 
 
 def _split_doc_for_probe(doc: str) -> tuple[str, str]:
@@ -228,9 +215,12 @@ def verify_embeddings(
         for _ in range(5):
             observations.extend(
                 [
-                    _encode_normalized(embed_fn, formatted),
-                    np.concatenate([_encode_normalized(embed_fn, [text]) for text in formatted], axis=0),
-                    _encode_normalized(embed_fn, formatted[::-1])[::-1],
+                    normalize_embedding_batch(embed_fn(formatted), label="Embedder"),
+                    np.concatenate(
+                        [normalize_embedding_batch(embed_fn([text]), label="Embedder") for text in formatted],
+                        axis=0,
+                    ),
+                    normalize_embedding_batch(embed_fn(formatted[::-1]), label="Embedder")[::-1],
                 ]
             )
         samples = np.stack(observations)
@@ -516,12 +506,8 @@ def _score_single_query_recall(
     g_norm = [[d.strip() for d in gold]]
     r_norm = [[p.strip() for p in ret_passages]]
     d_norm = [[p.strip() for p in dpr_passages]]
-    _, r_per = RetrievalRecall().calculate_metric_scores(
-        gold_docs=g_norm, retrieved_docs=r_norm, k_list=list(_RECALL_KS)
-    )
-    _, d_per = RetrievalRecall().calculate_metric_scores(
-        gold_docs=g_norm, retrieved_docs=d_norm, k_list=list(_RECALL_KS)
-    )
+    _, r_per = score_retrieval_recalls(g_norm, r_norm, k_list=_RECALL_KS)
+    _, d_per = score_retrieval_recalls(g_norm, d_norm, k_list=_RECALL_KS)
     return (
         {f"@{k}": round(float(r_per[0][f"Recall@{k}"]), 4) for k in _RECALL_KS},
         {f"@{k}": round(float(d_per[0][f"Recall@{k}"]), 4) for k in _RECALL_KS},
@@ -597,13 +583,12 @@ def _run_single_query(
         qa_elapsed = perf_counter() - t_qa0
         p_tok, c_tok, t_tok = _sum_tracked_usage(usage_tracker.get_total_tokens())
         answer = clean_qa_answer(strip_inline_citations(qa_res.answer))
-        em_res, _ = QAExactMatch().calculate_metric_scores([list(gold_answer)], [answer])
-        f1_res, _ = QAF1Score().calculate_metric_scores([list(gold_answer)], [answer])
+        em_val, f1_val = compute_qa_em_f1(answer, list(gold_answer))
         record.update(
             {
                 "answer": answer,
-                "exact_match": float(em_res["ExactMatch"]),
-                "f1": float(f1_res["F1"]),
+                "exact_match": float(em_val),
+                "f1": float(f1_val),
                 "qa_seconds": round(qa_elapsed, 4),
                 "prompt_tokens": p_tok,
                 "completion_tokens": c_tok,
@@ -670,7 +655,7 @@ def run_yaw_benchmark(
     db_path = index_dir / "yaw.db"
 
     index_start = perf_counter()
-    active_embed = embed_fn or make_dspy_embed_fn(config)
+    active_embed = embed_fn or DspyBatchEmbedder(config)
     idx_cfg = replace(
         config,
         db_path=db_path,
@@ -706,8 +691,8 @@ def run_yaw_benchmark(
             pending_texts = [
                 format_query_for_embedding(queries[i], task_mode=config.embedding_task_mode) for i in pending_indices
             ]
-            pending_vecs = _encode_normalized(active_embed, pending_texts)
-            pool_k = max(RETRIEVAL_TOP_K * 4, 50)
+            pending_vecs = normalize_embedding_batch(active_embed(pending_texts), label="Embedder")
+            pool_k = recall_pool_k(RETRIEVAL_TOP_K)
             dpr_ranked_all = _score_dpr_batched(conn, index, pending_vecs, pool_k)
 
             agent = None
@@ -865,7 +850,7 @@ def main(
         flush=True,
     )
     try:
-        active_embed = make_dspy_embed_fn(config)
+        active_embed = DspyBatchEmbedder(config)
         if mode in ("embeddings", "all"):
             report["embedding_probes"] = verify_embeddings(
                 active_embed,
@@ -945,7 +930,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--qa-model", type=str, default=None)
     parser.add_argument("--embedding-model", type=str, default=None)
-    parser.add_argument("--embedding-task-mode", choices=_EMBEDDING_TASK_MODES, default=None)
+    parser.add_argument("--embedding-task-mode", choices=sorted(EMBEDDING_TASK_MODES), default=None)
     parser.add_argument(
         "--fresh-index",
         action="store_true",

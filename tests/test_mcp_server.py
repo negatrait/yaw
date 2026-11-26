@@ -28,11 +28,9 @@ from yaw.pipeline import open_managed_db, reconcile_index_tables
 from yaw.qa import create_lm
 from yaw.runtime import (
     build_recall_payload,
-    close_runtime,
     control_token_path,
     format_recall_text,
     runtime_lifespan,
-    start_runtime,
     sync_embed_concurrency_limit,
 )
 
@@ -131,15 +129,16 @@ def test_mcp_server_containment_bind_validation_and_tool_inventory(tmp_path: Pat
     cfg = _cfg(tmp_path / "ok")
     assert cfg.corpus_root is not None
     cfg.corpus_root.mkdir(parents=True)
-    rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg))
-    try:
-        with pytest.raises(YawRuntimeError) as exc_both:
-            create_mcp_app(rt=rt, cfg=cfg)
-        assert exc_both.value.code == "INVALID_INPUT"
 
-        mcp, _ = create_mcp_app(rt=rt)
+    async def _inspect() -> None:
+        async with runtime_lifespan(
+            cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg)
+        ) as rt:
+            with pytest.raises(YawRuntimeError) as exc_both:
+                create_mcp_app(rt=rt, cfg=cfg)
+            assert exc_both.value.code == "INVALID_INPUT"
 
-        async def _inspect() -> None:
+            mcp, _ = create_mcp_app(rt=rt)
             async with Client(mcp) as client:
                 tools = await client.list_tools()
                 by_name = {t.name: t for t in tools}
@@ -181,6 +180,8 @@ def test_mcp_server_containment_bind_validation_and_tool_inventory(tmp_path: Pat
                     "yaw://wiki",
                     "yaw://wiki/{slug*}",
                     "yaw://chunk/{chunk_id}",
+                    "card_queued",
+                    "stale",
                     "yaw qa",
                 ):
                     assert token in instr
@@ -188,9 +189,7 @@ def test_mcp_server_containment_bind_validation_and_tool_inventory(tmp_path: Pat
                 assert legacy.initialize_result is not None
                 assert legacy.initialize_result.instructions == instr
 
-        asyncio.run(_inspect())
-    finally:
-        close_runtime(rt)
+    asyncio.run(_inspect())
 
 
 async def _send_route(hc: httpx.AsyncClient, path: str, headers: dict[str, str]) -> httpx.Response:
@@ -377,22 +376,25 @@ def test_predispatch_host_origin_guard_and_health_readiness_lifecycle(tmp_path: 
     empty_cfg = _cfg(tmp_path / "empty_tcp")
     assert empty_cfg.corpus_root is not None
     empty_cfg.corpus_root.mkdir(parents=True)
-    rt_empty = start_runtime(empty_cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(empty_cfg))
-    try:
-        _, tcp_app = create_mcp_app(rt=rt_empty)
-        port = free_port()
-        srv = uvicorn.Server(uvicorn.Config(tcp_app, host="127.0.0.1", port=port, log_level="error", lifespan="on"))
-        t = threading.Thread(target=srv.run, daemon=True)
-        t.start()
-        try:
-            while not srv.started:
-                time.sleep(0.02)
-            _assert_tcp_raw_guard(port)
-        finally:
-            srv.should_exit = True
-            t.join(timeout=5.0)
-    finally:
-        close_runtime(rt_empty)
+
+    async def _check_tcp_guard() -> None:
+        async with runtime_lifespan(
+            empty_cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(empty_cfg)
+        ) as rt_empty:
+            _, tcp_app = create_mcp_app(rt=rt_empty)
+            port = free_port()
+            srv = uvicorn.Server(uvicorn.Config(tcp_app, host="127.0.0.1", port=port, log_level="error", lifespan="on"))
+            t = threading.Thread(target=srv.run, daemon=True)
+            t.start()
+            try:
+                while not srv.started:
+                    await asyncio.sleep(0.02)
+                await asyncio.to_thread(_assert_tcp_raw_guard, port)
+            finally:
+                srv.should_exit = True
+                t.join(timeout=5.0)
+
+    asyncio.run(_check_tcp_guard())
 
 
 def _assert_mcp_recall_tool_result(rec_res: Any, *, expected_text: str | None = None) -> dict[str, Any]:
@@ -578,7 +580,8 @@ async def _assert_mcp_staleness_and_shutdown(client: Client[Any], rt: Any, alpha
         )
     assert str(exc_wiki_cons.value).startswith("[CONSISTENCY_ERROR]")
 
-    close_runtime(rt)
+    rt.stop_event.set()
+    rt.lifecycle = "stopped"
     for tool_name, args in (
         ("recall", {"query": "after close"}),
         ("expand_neighbors", {"chunk_id": alpha_cid}),
@@ -628,32 +631,28 @@ def test_four_tools_four_resources_staleness_and_mcp_error_codes(tmp_path: Path)
             gate_embed.wait(timeout=5.0)
         return topic_embed(texts)
 
-    rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=embed_fn, lm=None)
-    try:
-        mcp, _ = create_mcp_app(rt=rt)
-
-        async def _run() -> None:
+    async def _run() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=embed_fn, lm=None) as rt:
+            mcp, _ = create_mcp_app(rt=rt)
             async with Client(mcp) as client:
                 _first_cid, alpha_cid = await _assert_mcp_happy_tools_and_resources(client, secret_key)
                 await _assert_mcp_bad_inputs(client)
                 await _assert_mcp_not_ready_and_busy(client, rt, gate_embed)
                 await _assert_mcp_staleness_and_shutdown(client, rt, alpha_file, alpha_cid)
 
+    try:
         asyncio.run(_run())
     finally:
         gate_embed.set()
-        if rt.lifecycle != "stopped":
-            close_runtime(rt)
 
     e_cfg = _cfg(tmp_path / "empty_tool", wiki_root=tmp_path / "empty_tool" / "wiki", qa_model="")
     assert e_cfg.corpus_root is not None and e_cfg.wiki_root is not None
     e_cfg.corpus_root.mkdir(parents=True)
     e_cfg.wiki_root.mkdir(parents=True)
-    rt_e = start_runtime(e_cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None)
-    try:
-        mcp_e, _ = create_mcp_app(rt=rt_e)
 
-        async def _empty_checks() -> None:
+    async def _empty_checks() -> None:
+        async with runtime_lifespan(e_cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt_e:
+            mcp_e, _ = create_mcp_app(rt=rt_e)
             async with Client(mcp_e) as client:
                 empty_call = await client.call_tool("recall", {"query": "Anything?"})
                 empty_rec = _assert_mcp_recall_tool_result(empty_call, expected_text="No matching passages found.")
@@ -663,9 +662,7 @@ def test_four_tools_four_resources_staleness_and_mcp_error_codes(tmp_path: Path)
                     await client.call_tool("read_chunk", {"chunk_id": 1})
                 assert str(exc_e.value).startswith("[INVALID_INPUT]")
 
-        asyncio.run(_empty_checks())
-    finally:
-        close_runtime(rt_e)
+    asyncio.run(_empty_checks())
 
 
 def test_mcp_write_wiki_resources_expand_read_and_collision_safety(tmp_path: Path) -> None:
@@ -682,11 +679,9 @@ def test_mcp_write_wiki_resources_expand_read_and_collision_safety(tmp_path: Pat
         encoding="utf-8",
     )
 
-    rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None)
-    try:
-        mcp, _ = create_mcp_app(rt=rt)
-
-        async def _verify_wiki_flow() -> None:
+    async def _verify_wiki_flow() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
+            mcp, _ = create_mcp_app(rt=rt)
             async with Client(mcp) as client:
                 apollo_rec = _assert_mcp_recall_tool_result(await client.call_tool("recall", {"query": "Apollo 11"}))
                 apollo_cid = next(
@@ -755,6 +750,21 @@ def test_mcp_write_wiki_resources_expand_read_and_collision_safety(tmp_path: Pat
                 listed_slugs = {entry["slug"] for entry in await _read_json_resource(client, "yaw://wiki")}
                 assert listed_slugs == {"notes", "topic/rover-notes"}
 
+                # Lazy read-time staleness on wiki: cards when their cited source file drifts on disk (Tier-0)
+                assert cfg.corpus_root is not None
+                (cfg.corpus_root / "alpha.md").write_text(
+                    "# Apollo 11\nSource drifted after wiki card synthesis.\n", encoding="utf-8"
+                )
+                drifted_recall = await client.call_tool("recall", {"query": "tungsten bridge", "top_k": 5})
+                drifted_rec = _assert_mcp_recall_tool_result(drifted_recall)
+                drifted_hits = [r for r in drifted_rec["results"] if r["source"]["rel_posix_path"] == "wiki:notes.md"]
+                assert drifted_hits and drifted_hits[0].get("stale") is True and drifted_hits[0]["text"] == ""
+                assert "[STALE ON DISK] wiki:notes.md" in getattr(drifted_recall.content[0], "text", "")
+                drifted_read = _assert_mcp_recall_tool_result(
+                    await client.call_tool("read_chunk", {"chunk_id": wiki_cid})
+                )
+                assert drifted_read["results"][0].get("stale") is True and drifted_read["results"][0]["text"] == ""
+
                 for bad_uri in (
                     "yaw://wiki/../secret",
                     "yaw://wiki/%2e%2e%2fsecret",
@@ -771,9 +781,7 @@ def test_mcp_write_wiki_resources_expand_read_and_collision_safety(tmp_path: Pat
                     await client.read_resource("yaw://wiki")
                 assert "[CONSISTENCY_ERROR]" in str(exc_bad_yaml.value)
 
-        asyncio.run(_verify_wiki_flow())
-    finally:
-        close_runtime(rt)
+    asyncio.run(_verify_wiki_flow())
 
 
 async def _verify_status_nonblocking_under_embed_hold(
@@ -1229,11 +1237,11 @@ def test_mcp_recall_tool_result_next_links_sparse_and_byte_budget(tmp_path: Path
     assert titled_payload["results"][0]["source"]["title"] == "Titled Section"
     assert "stale" not in titled_payload["results"][0]
 
-    rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg))
-    try:
-        mcp, _ = create_mcp_app(rt=rt)
-
-        async def _verify() -> None:
+    async def _verify() -> None:
+        async with runtime_lifespan(
+            cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg)
+        ) as rt:
+            mcp, _ = create_mcp_app(rt=rt)
             async with Client(mcp) as client:
                 q = "orbital booster quantumflux alpha"
                 call_res = await client.call_tool("recall", {"query": q, "top_k": 2})
@@ -1266,9 +1274,7 @@ def test_mcp_recall_tool_result_next_links_sparse_and_byte_budget(tmp_path: Path
                 new_bytes = len(rec_text.encode("utf-8"))
                 assert new_bytes <= 0.85 * old_bytes
 
-        asyncio.run(_verify())
-    finally:
-        close_runtime(rt)
+    asyncio.run(_verify())
 
 
 def test_mcp_uninitialized_routes_mount_path_and_localhost_cfg_lifespan(tmp_path: Path) -> None:

@@ -20,22 +20,27 @@ from dspy.utils.exceptions import LMServerError
 from numpy.typing import NDArray
 
 from tests.wire_replay import start_wire_replay_server, topic_embed
-from yaw.core import EmbedFn, YawConfig, YawRuntimeError, format_query_for_embedding
+from yaw.core import (
+    EmbedFn,
+    YawConfig,
+    YawRuntimeError,
+    extract_inline_chunk_ids,
+    format_query_for_embedding,
+    strip_inline_citations,
+)
 from yaw.pipeline import close_pipeline, start_pipeline, update_pipeline_once
+from yaw.qa import ask_question as run_qa
 from yaw.qa import (
-    _hydrate_ids,
     build_qa_agent,
     collect_tool_history,
     create_lm,
-    extract_inline_chunk_ids,
     make_qa_tools,
-    strip_inline_citations,
 )
-from yaw.qa import ask_question as run_qa
 from yaw.retrieval import (
     build_recall_payload,
     build_retrieval_index,
     format_recall_text,
+    hydrate_chunk_ids,
     hydrate_ranked_passages,
     open_readonly_db,
     search_index,
@@ -153,8 +158,8 @@ def test_build_qa_agent_and_empty_index_tool_boundaries(tmp_path: Path) -> None:
         )
         assert search_fn("orbital booster") == "No matching passages found."
         assert grep_fn("orbital") == "No matching passages found."
-        assert _hydrate_ids(empty_idx, [], tmp_path, conn=empty_conn) == ()
-        assert _hydrate_ids(empty_idx, [(999999, 1.0)], tmp_path, conn=empty_conn) == ()
+        assert hydrate_chunk_ids(empty_idx, [], tmp_path, conn=empty_conn) == ()
+        assert hydrate_chunk_ids(empty_idx, [(999999, 1.0)], tmp_path, conn=empty_conn, strict=False) == ()
 
 
 def test_local_alias_uses_native_tools_and_saved_lm_cannot_override_deployment(tmp_path: Path) -> None:
@@ -1178,3 +1183,100 @@ def test_collect_tool_history_and_concurrent_qa_isolation(tmp_path: Path) -> Non
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_qa_tools_and_ask_question_enforce_wiki_card_provenance_drift(tmp_path: Path) -> None:
+    from cocoindex.connectorkits.fingerprint import fingerprint_str
+
+    from tests.wire_replay import tool_reply
+    from yaw.wiki import WikiCardSource, write_wiki_card
+
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+
+    src_text = "# Core\nApollo nominal telemetry fact."
+    (corpus_dir / "core.md").write_text(src_text + "\n", encoding="utf-8")
+    (corpus_dir / "peer.md").write_text(
+        "# Peer Note\nPeer Note cites Stale QA Card for Zirconium telemetry verification.\n",
+        encoding="utf-8",
+    )
+    src_hash = fingerprint_str(src_text).hex()
+    write_wiki_card(
+        wiki_dir,
+        "stale-qa-card",
+        "Stale QA Card",
+        "Zirconium thruster synthesis quoting Core.",
+        sources=[WikiCardSource(rel_path="core.md", start_line=1, end_line=2, source_hash=src_hash)],
+    )
+    cfg = YawConfig(
+        workspace_root=tmp_path,
+        corpus_root=corpus_dir,
+        wiki_root=wiki_dir,
+        db_path=tmp_path / ".yaw" / "yaw.db",
+        lock_path=tmp_path / ".yaw" / "yaw.db.lock",
+        state_dir=tmp_path / ".yaw" / "coco_lmdb",
+        log_path=tmp_path / ".yaw" / "yaw.log",
+        status_path=tmp_path / ".yaw" / "status.json",
+        chunk_size=1500,
+        chunk_overlap=0,
+        min_chunk_size=20,
+    )
+    session = start_pipeline(cfg, embed_fn=lambda ts: topic_embed(ts, dim=64), live=False)
+    try:
+        update_pipeline_once(session)
+    finally:
+        close_pipeline(session)
+
+    # Drift core.md on disk WITHOUT touching wiki/stale-qa-card.md itself!
+    (corpus_dir / "core.md").write_text("# Core\nDrifted after wiki synthesis.\n", encoding="utf-8")
+
+    assert cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
+        wiki_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "wiki:stale-qa-card.md")
+        core_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "core.md")
+        peer_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "peer.md")
+        search_fn, grep_fn, exp_fn, read_fn = (
+            t.func for t in make_qa_tools(idx, corpus_dir, lambda ts: topic_embed(ts, dim=64), ro, wiki_root=wiki_dir)
+        )
+        for out in (
+            search_fn("Zirconium thruster", top_k=5),
+            grep_fn("Zirconium", top_k=5),
+            exp_fn(peer_cid, top_k=5),
+            read_fn(wiki_cid),
+        ):
+            assert "[STALE ON DISK] wiki:stale-qa-card.md" in out
+            assert "Zirconium thruster synthesis" not in out
+        direct_stale_out = read_fn(core_cid)
+        assert "[STALE ON DISK] core.md" in direct_stale_out
+        assert "Apollo nominal" not in direct_stale_out
+
+        def _cite_stale_responder(_turn: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            msgs = payload.get("messages", [])
+            if "tool" not in [m.get("role") for m in msgs]:
+                return 200, tool_reply("Read", [{"name": "read_chunk", "args": {"chunk_id": wiki_cid}}])
+            return 200, tool_reply("Submit", [{"name": "submit", "args": {"answer": f"Stale [chunk_id={wiki_cid}]"}}])
+
+        srv, state = start_wire_replay_server(chat_responder=_cite_stale_responder)
+        try:
+            qa_cfg = YawConfig(
+                workspace_root=tmp_path,
+                corpus_root=corpus_dir,
+                wiki_root=wiki_dir,
+                db_path=cfg.db_path,
+                base_url=state["base_url"],
+                qa_model="openai/mock-qa",
+            )
+            tools = make_qa_tools(idx, corpus_dir, lambda ts: topic_embed(ts, dim=64), ro, wiki_root=wiki_dir)
+            agent = build_qa_agent(tools, max_iters=3)
+            with dspy.context(lm=create_lm(qa_cfg)):
+                with pytest.raises(YawRuntimeError) as exc_stale_cite:
+                    run_qa(
+                        "What happened?", index=idx, corpus_root=corpus_dir, agent=agent, conn=ro, wiki_root=wiki_dir
+                    )
+                assert exc_stale_cite.value.code == "CONSISTENCY_ERROR"
+        finally:
+            srv.shutdown()
+            srv.server_close()

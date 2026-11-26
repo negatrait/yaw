@@ -448,8 +448,8 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
     with _wire_server(chat_responder=_chat_responder) as (_srv, state):
         cfg = make_test_config(tmp_path, base_url=state["base_url"], qa_model="openai/mock-scout")
         lm: dspy.LM = create_lm(cfg)
-        card_out = synthesize_scout_card("What powers the rover?", [hp], lm)
-        assert card_out == ("cobalt-rover-note", "Cobalt Rover Note", "Cobalt powers the rover.", "note")
+        card_out = synthesize_scout_card("What powers the rover?", [hp], lm, existing_slugs=("old-note",))
+        assert card_out == ("cobalt-rover-note", "Cobalt Rover Note", "Cobalt powers the rover.", "note", (101,))
         assert synthesize_scout_card("Unknown topic?", [hp], lm) is None
         assert synthesize_scout_card("Blank title?", [hp], lm) is None
         assert synthesize_scout_card("Escaping slug?", [hp], lm) is None
@@ -458,6 +458,7 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
             "Blank Kind",
             "Grounded summary.",
             "note",
+            (101,),
         )
 
 
@@ -504,7 +505,7 @@ def test_scout_rejects_all_stale_and_filters_mixed_passages(tmp_path: Path) -> N
         assert synthesize_scout_card("Rover?", [stale_hp, empty_hp], lm) is None
         assert state["chat_requests"] == []
         res = synthesize_scout_card("Rover?", [stale_hp, empty_hp, fresh_hp], lm)
-        assert res == ("fresh-only-card", "Fresh Only Card", "Fresh rover synthesis.", "note")
+        assert res == ("fresh-only-card", "Fresh Only Card", "Fresh rover synthesis.", "note", (103,))
         assert len(state["chat_requests"]) == 1
         sent_text = json.dumps(state["chat_requests"][0])
         assert "FRESH_ROVER_EVIDENCE" in sent_text
@@ -782,3 +783,132 @@ def test_lint_wiki_edge_paths(tmp_path: Path) -> None:
     assert report.stale_cards == ("bad-source.md",)
     assert len(report.issues) == 2
     assert all(issue.code == "STALE_SOURCE" and issue.severity == "error" for issue in report.issues)
+
+
+def test_lazy_read_time_wiki_freshness_and_scout_citation_grounding(tmp_path: Path) -> None:
+    from cocoindex.connectorkits.fingerprint import fingerprint_str
+
+    from yaw.core import ChunkPointer, HydratedPassage
+    from yaw.wiki import (
+        find_stale_card_sources,
+        is_wiki_card_stale_on_disk,
+        iter_wiki_card_paths,
+        verify_wiki_passages_freshness,
+    )
+
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+
+    src_file = corpus_dir / "source.md"
+    src_text = "# Source\nCobalt thruster nominal calibration."
+    src_file.write_text(src_text + "\n", encoding="utf-8")
+    src_hash = fingerprint_str(src_text).hex()
+
+    # Valid card + stale-source card + ignored tmp/hidden files
+    write_wiki_card(
+        wiki_dir,
+        "fresh-card",
+        "Fresh Card",
+        "Fresh grounded card.",
+        sources=[WikiCardSource(rel_path="source.md", start_line=1, end_line=2, source_hash=src_hash)],
+    )
+    write_wiki_card(
+        wiki_dir,
+        "stale-card",
+        "Stale Card",
+        "Cites drifted source.",
+        sources=[WikiCardSource(rel_path="source.md", start_line=1, end_line=2, source_hash="0" * 64)],
+    )
+    (wiki_dir / "ignore.tmp.md").write_text("# Tmp\n", encoding="utf-8")
+
+    assert [p.name for p in iter_wiki_card_paths(wiki_dir)] == ["fresh-card.md", "stale-card.md"]
+    fresh_card = parse_wiki_card(wiki_dir / "fresh-card.md", wiki_dir)
+    assert find_stale_card_sources(fresh_card, corpus_dir, wiki_dir) == []
+    assert is_wiki_card_stale_on_disk("fresh-card.md", corpus_dir, wiki_dir) is False
+    assert is_wiki_card_stale_on_disk("stale-card.md", corpus_dir, wiki_dir) is True
+
+    fresh_wiki_hp = HydratedPassage(
+        pointer=ChunkPointer(1, "wiki:fresh-card.md", "w1", 1, 6, title="Fresh Card"),
+        text="Fresh grounded card.",
+        score=0.9,
+    )
+    stale_wiki_hp = HydratedPassage(
+        pointer=ChunkPointer(2, "wiki:stale-card.md", "w2", 1, 6, title="Stale Card"),
+        text="Cites drifted source.",
+        score=0.8,
+    )
+    corpus_hp = HydratedPassage(
+        pointer=ChunkPointer(3, "source.md", src_hash, 1, 2, title="Source"),
+        text=src_text,
+        score=0.7,
+    )
+    verified = verify_wiki_passages_freshness(
+        (fresh_wiki_hp, stale_wiki_hp, corpus_hp),
+        corpus_dir,
+        wiki_dir,
+    )
+    assert verified[0].stale_on_disk is False and verified[0].text == "Fresh grounded card."
+    assert verified[1].stale_on_disk is True and verified[1].text == ""
+    assert verified[2] == corpus_hp
+
+    # should_queue_scout triggers even on high-confidence search when a stale wiki card accompanies fresh evidence
+    strong_sr = SearchResult(((2, 2.0), (3, 1.5)), 2.5, 2.0, 2.0, 1.0, 1, coverage=1.0, next_candidates=())
+    assert should_queue_scout(strong_sr, [verified[1], verified[2]]) is True
+
+    # synthesize_scout_card passes existing_slugs, binds [chunk_id=<int>] subset, and rejects hallucinated IDs
+    card_payloads = iter(
+        [
+            {
+                "slug": "subset-card",
+                "title": "Subset Card",
+                "kind": "note",
+                "body": "Uses [chunk_id=3] strictly.",
+            },
+            {
+                "slug": "bad-cite-card",
+                "title": "Bad Cite",
+                "kind": "note",
+                "body": "Hallucinated [chunk_id=999999].",
+            },
+        ]
+    )
+
+    def _responder(_turn: int, req_payload: dict[str, Any]) -> tuple[int, str]:
+        fields = next(card_payloads)
+        if isinstance(req_payload.get("response_format"), dict):
+            return 200, json.dumps(fields)
+        sys_prompt = "\n".join(str(m.get("content", "")) for m in req_payload.get("messages", []))
+        if "<slug>" in sys_prompt:
+            return 200, (
+                f"<slug>{fields['slug']}</slug>\n"
+                f"<title>{fields['title']}</title>\n"
+                f"<kind>{fields['kind']}</kind>\n"
+                f"<body>{fields['body']}</body>\n"
+            )
+        return 200, (
+            f"[[ ## slug ## ]]\n{fields['slug']}\n"
+            f"[[ ## title ## ]]\n{fields['title']}\n"
+            f"[[ ## kind ## ]]\n{fields['kind']}\n"
+            f"[[ ## body ## ]]\n{fields['body']}\n"
+            "[[ ## completed ## ]]"
+        )
+
+    fresh_10 = HydratedPassage(
+        pointer=ChunkPointer(10, "extra.md", src_hash, 1, 2, title="Extra"),
+        text="Extra context.",
+        score=0.6,
+    )
+    with _wire_server(chat_responder=_responder) as (_srv, state):
+        cfg = make_test_config(tmp_path, base_url=state["base_url"], qa_model="openai/mock-scout")
+        lm = create_lm(cfg)
+        card = synthesize_scout_card(
+            "Telemetry?",
+            [verified[2], fresh_10],
+            lm,
+            existing_slugs=("fresh-card", "stale-card"),
+        )
+        assert card == ("subset-card", "Subset Card", "Uses [chunk_id=3] strictly.", "note", (3,))
+        assert "stale-card" in json.dumps(state["chat_requests"][0])
+        assert synthesize_scout_card("Bad?", [verified[2], fresh_10], lm) is None

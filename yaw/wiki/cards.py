@@ -13,9 +13,12 @@ import yaml
 from yaw.core import (
     YawRuntimeError,
     advance_markdown_fence,
-    markdown_heading_level,
+    is_strict_int,
     normalize_ast_heading,
+    normalize_lf,
+    read_utf8_lf,
     resolve_corpus_path,
+    resolve_h1_at,
     split_lf_lines,
     write_text_atomic,
 )
@@ -66,29 +69,12 @@ def validate_wiki_slug(slug: str) -> str:
     return "/".join(parts)
 
 
-def _resolve_h1_at(lines: Sequence[str], idx: int) -> tuple[str, int] | None:
-    if markdown_heading_level(lines, idx + 1) != 1:
-        return None
-    if lines[idx].lstrip(" ").startswith("#"):
-        title = normalize_ast_heading(lines[idx])
-        return (title, idx + 1) if title else None
-    for u_idx in range(idx + 1, min(len(lines), idx + 4)):
-        cand = lines[u_idx]
-        u = cand.strip()
-        if not u:
-            break
-        if not cand.startswith("\t") and len(cand) - len(cand.lstrip(" ")) <= 3 and set(u) == {"="}:
-            title = normalize_ast_heading(" ".join(lines[idx:u_idx]))
-            return (title, u_idx + 1) if title else None
-    return None
-
-
 def _strip_matching_leading_h1(body: str, clean_title: str) -> str:
-    norm_body = body.replace("\r\n", "\n").replace("\r", "\n").strip()
+    norm_body = normalize_lf(body).strip()
     if not norm_body:
         return ""
     lines = split_lf_lines(norm_body)
-    if (resolved := _resolve_h1_at(lines, 0)) is not None and resolved[0] == clean_title:
+    if (resolved := resolve_h1_at(lines, 0)) is not None and resolved[0] == clean_title:
         return "\n".join(lines[resolved[1] :]).strip()
     return norm_body
 
@@ -172,9 +158,9 @@ def _parse_card_sources(raw_sources: object, rel_path: str) -> tuple[WikiCardSou
         sh = item.get("source_hash")
         if not isinstance(src_rel, str) or not src_rel.strip():
             raise ValueError(f"Wiki card {rel_path!r} source missing valid 'rel_path'.")
-        if isinstance(sl, bool) or not isinstance(sl, int) or sl < 1:
+        if not is_strict_int(sl, min_value=1):
             raise ValueError(f"Wiki card {rel_path!r} source has invalid 'start_line': {sl!r}")
-        if isinstance(el, bool) or not isinstance(el, int) or el < sl:
+        if not is_strict_int(el, min_value=sl):
             raise ValueError(f"Wiki card {rel_path!r} source has invalid 'end_line': {el!r}")
         if not isinstance(sh, str):
             raise ValueError(f"Wiki card {rel_path!r} source has invalid 'source_hash': {sh!r}")
@@ -189,7 +175,7 @@ def _extract_card_h1(md_body: str, rel_path: str) -> tuple[str, str]:
         fence, is_delim = advance_markdown_fence(line, fence)
         if is_delim or fence[0]:
             continue
-        if (resolved := _resolve_h1_at(lines, idx)) is not None:
+        if (resolved := resolve_h1_at(lines, idx)) is not None:
             title, drop_end = resolved
             body = "\n".join([*lines[:idx], *lines[drop_end:]]).strip()
             return title, body
@@ -202,10 +188,7 @@ def parse_wiki_card(card_path: Path, wiki_root: Path) -> WikiCard:
     target = Path(card_path).resolve()
     rel_path = target.relative_to(root).as_posix()
     slug = validate_wiki_slug(rel_path)
-    try:
-        text = target.read_bytes().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise YawRuntimeError("CONSISTENCY_ERROR", f"Invalid UTF-8 or unreadable wiki card {target}: {exc}") from exc
+    text = read_utf8_lf(target, label="wiki card")
 
     meta, md_body = _split_card_frontmatter(text, rel_path)
     raw_stale = meta.get("stale", False)
@@ -286,18 +269,21 @@ def is_ignored_wiki_rel(rel_parts: Sequence[str]) -> bool:
     return any(part.startswith(".") or part.endswith((".tmp", ".tmp.md")) for part in rel_parts)
 
 
-def list_wiki_cards(wiki_root: Path | str) -> list[dict[str, Any]]:
-    """List parsed metadata for all active `.md` wiki cards under `wiki_root`."""
+def iter_wiki_card_paths(wiki_root: Path | str) -> list[Path]:
+    """Return sorted active `.md` card paths under `wiki_root`, ignoring hidden and temp files."""
     root = Path(wiki_root).resolve()
     if not root.exists():
         return []
     if not root.is_dir():
         raise YawRuntimeError("CONSISTENCY_ERROR", f"wiki_root is not a directory: {root}")
+    return [path for path in sorted(root.rglob("*.md")) if not is_ignored_wiki_rel(path.relative_to(root).parts)]
+
+
+def list_wiki_cards(wiki_root: Path | str) -> list[dict[str, Any]]:
+    """List parsed metadata for all active `.md` wiki cards under `wiki_root`."""
+    root = Path(wiki_root).resolve()
     cards: list[dict[str, Any]] = []
-    for path in sorted(root.rglob("*.md")):
-        rel_parts = path.relative_to(root).parts
-        if is_ignored_wiki_rel(rel_parts):
-            continue
+    for path in iter_wiki_card_paths(root):
         try:
             card = parse_wiki_card(path, root)
         except (ValueError, UnicodeDecodeError, yaml.YAMLError) as exc:
@@ -323,7 +309,4 @@ def read_wiki_card(wiki_root: Path | str, slug: str) -> str:
     target = resolve_corpus_path(root, f"{clean_slug}.md")
     if not target.is_file():
         raise YawRuntimeError("INVALID_INPUT", f"Wiki card not found: {clean_slug!r}")
-    try:
-        return target.read_bytes().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise YawRuntimeError("CONSISTENCY_ERROR", f"Invalid UTF-8 or unreadable wiki card {target}: {exc}") from exc
+    return read_utf8_lf(target, label="wiki card")

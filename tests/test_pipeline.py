@@ -52,21 +52,20 @@ from yaw.core import (
 )
 from yaw.pipeline import (
     DspyBatchEmbedder,
+    PipelineEmbedder,
     SinkMutationTracker,
     aupdate_pipeline_once,
     chunk_file_content,
     close_pipeline,
     drop_pipeline,
     list_user_tables,
-    make_dspy_embed_fn,
     open_managed_db,
     open_pipeline_lifespan,
     reconcile_index_tables,
     start_pipeline,
     update_pipeline_once,
 )
-from yaw.pipeline.embedder import PipelineEmbedder
-from yaw.retrieval import hydrate_passage, open_readonly_db
+from yaw.retrieval import hydrate_passage, normalize_embedding_batch, open_readonly_db
 
 
 def _hash_embed(texts: list[str], *, dim: int = 16) -> NDArray[np.float32]:
@@ -365,7 +364,7 @@ def test_loopback_dspy_embedder_pipeline(tmp_path: Path) -> None:
         cfg.corpus_root.mkdir(parents=True)
         (cfg.corpus_root / "note.md").write_text("# Photonic Core\nOptical waveguide routing.\n", encoding="utf-8")
 
-        embed_fn = make_dspy_embed_fn(cfg)
+        embed_fn = DspyBatchEmbedder(cfg)
         session = start_pipeline(cfg, embed_fn=embed_fn, live=False)
         try:
             update_pipeline_once(session)
@@ -480,10 +479,10 @@ def test_pipeline_uses_native_exception_handler_without_error_sink() -> None:
         "SINK_TRACKER",
         "SinkMutationTracker",
         "DspyBatchEmbedder",
+        "PipelineEmbedder",
         "PipelineSession",
         "open_managed_db",
         "open_pipeline_lifespan",
-        "make_dspy_embed_fn",
         "chunk_file_content",
         "reconcile_index_tables",
         "start_pipeline",
@@ -738,7 +737,7 @@ def test_dspy_batch_embedder_acall_batches_errors_and_drop_pipeline(tmp_path: Pa
             min_chunk_size=10,
             embed_batch_size=2,
         )
-        embedder = make_dspy_embed_fn(cfg)
+        embedder = DspyBatchEmbedder(cfg)
 
         async def _check_acall() -> tuple[NDArray[np.float32], NDArray[np.float32]]:
             empty = await embedder.acall([])
@@ -766,9 +765,7 @@ def test_dspy_batch_embedder_acall_batches_errors_and_drop_pipeline(tmp_path: Pa
         finally:
             client.close()
         decoded = DspyBatchEmbedder._decode_embeddings_response(b64_resp, 2)
-        assert np.allclose(
-            DspyBatchEmbedder._normalize_batch(decoded), _hash_embed(["alpha", "beta"], dim=8), atol=1e-5
-        )
+        assert np.allclose(normalize_embedding_batch(decoded), _hash_embed(["alpha", "beta"], dim=8), atol=1e-5)
         rendered_b64 = render_embeddings_response(["alpha"], dim=8, encoding_format="base64")
         assert isinstance(rendered_b64["data"][0]["embedding"], str)
 
@@ -818,7 +815,7 @@ def test_dspy_batch_embedder_acall_batches_errors_and_drop_pipeline(tmp_path: Pa
             embedding_task_mode="distinct-titled",
             min_chunk_size=10,
         )
-        err_emb = make_dspy_embed_fn(err_cfg)
+        err_emb = DspyBatchEmbedder(err_cfg)
 
         with pytest.raises(Exception) as sync_exc:
             err_emb(["boom"])
@@ -924,7 +921,7 @@ def test_embedding_requests_obey_configured_batch_size(tmp_path: Path, asynchron
             chunk_size=1000,
             embed_batch_size=3,
         )
-        embed = make_dspy_embed_fn(cfg)
+        embed = DspyBatchEmbedder(cfg)
         vectors = asyncio.run(asyncio.to_thread(embed, texts)) if asynchronous else embed(texts)
 
     requests = [r[2]["input"] for r in state["requests"] if r[0].endswith("/embeddings") and r[2] is not None]
@@ -997,7 +994,7 @@ def test_batching_preserves_long_queries_and_ignores_chunk_size(tmp_path: Path, 
         )
         for chunk_size in (100, 5000):
             state["requests"].clear()
-            embed = make_dspy_embed_fn(replace(base, chunk_size=chunk_size))
+            embed = DspyBatchEmbedder(replace(base, chunk_size=chunk_size))
             vectors = asyncio.run(asyncio.to_thread(embed, texts)) if asynchronous else embed(texts)
             requests = [r[2]["input"] for r in state["requests"] if r[0].endswith("/embeddings") and r[2] is not None]
             assert requests == [texts[:2], texts[2:]]
@@ -1048,7 +1045,7 @@ def test_native_pipeline_batch_size_is_configured(tmp_path: Path, batch_size: in
             chunk_overlap=cfg.chunk_overlap,
             min_chunk_size=cfg.min_chunk_size,
         )
-        session = start_pipeline(cfg, embed_fn=make_dspy_embed_fn(cfg), live=False)
+        session = start_pipeline(cfg, embed_fn=DspyBatchEmbedder(cfg), live=False)
         try:
             update_pipeline_once(session)
             with _open_ro(cfg.db_path) as conn:
@@ -1085,7 +1082,7 @@ def test_batch_size_changes_only_http_grouping_not_chunks(tmp_path: Path) -> Non
                     f"Section {i}: " + "Distinct evidence with café, 漢字 and 🧠. " * 20 for i in range(24)
                 )
                 (cfg.corpus_root / f"{title}.md").write_text(f"# {title}\n\n{body}", encoding="utf-8")
-            session = start_pipeline(cfg, embed_fn=make_dspy_embed_fn(cfg), live=False)
+            session = start_pipeline(cfg, embed_fn=DspyBatchEmbedder(cfg), live=False)
             try:
                 update_pipeline_once(session)
                 with _open_ro(cfg.db_path) as conn:
@@ -1116,7 +1113,7 @@ def test_http_concurrency_is_shared_by_queries_and_ingestion(tmp_path: Path, max
         cfg.corpus_root.mkdir(parents=True)
         for i in range(8):
             (cfg.corpus_root / f"note{i}.txt").write_text(f"Routing example {i}.\n", encoding="utf-8")
-        embed = make_dspy_embed_fn(cfg)
+        embed = DspyBatchEmbedder(cfg)
         session = start_pipeline(cfg, embed_fn=embed, live=False)
         try:
             with ThreadPoolExecutor(max_workers=5) as pool:
@@ -1136,6 +1133,36 @@ def test_http_concurrency_is_shared_by_queries_and_ingestion(tmp_path: Path, max
             close_pipeline(session)
         assert state["peak"] == max_in_flight
 
+        # Shared cap also holds when async PipelineEmbedder.invoke and concurrent DspyBatchEmbedder.acall race
+        async def _verify_async_shared_cap() -> None:
+            gate = threading.Event()
+            with _wire_server(embed_dim=8, embed_gate=gate) as (_asrv, astate):
+                acfg = replace(
+                    _make_http_cfg(tmp_path / "async_cap", base_url=astate["base_url"], embedding_model="c-async"),
+                    embed_batch_size=2,
+                    embed_max_in_flight=max_in_flight,
+                )
+                assert acfg.corpus_root is not None
+                acfg.corpus_root.mkdir(parents=True)
+                shared = DspyBatchEmbedder(acfg)
+                pe = PipelineEmbedder(shared, batch_size=2, max_in_flight=max_in_flight * 2)
+                try:
+                    t_ing = asyncio.create_task(pe.invoke([f"doc {k}" for k in range(6)]))
+                    t_q = asyncio.create_task(shared.acall([f"query {k}" for k in range(6)]))
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline and astate["in_flight"] < max_in_flight:
+                        await asyncio.sleep(0.01)
+                    assert astate["in_flight"] == max_in_flight
+                    gate.set()
+                    await t_ing
+                    await t_q
+                finally:
+                    gate.set()
+                    await pe.aclose()
+                assert astate["peak"] == max_in_flight
+
+        asyncio.run(_verify_async_shared_cap())
+
 
 def test_model_change_invalidates_memo_cache(tmp_path: Path) -> None:
     active_vec = [np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)]
@@ -1149,7 +1176,7 @@ def test_model_change_invalidates_memo_cache(tmp_path: Path) -> None:
             encoding="utf-8",
         )
 
-        s1 = start_pipeline(cfg_a, embed_fn=make_dspy_embed_fn(cfg_a), live=False)
+        s1 = start_pipeline(cfg_a, embed_fn=DspyBatchEmbedder(cfg_a), live=False)
         try:
             update_pipeline_once(s1)
         finally:
@@ -1169,7 +1196,7 @@ def test_model_change_invalidates_memo_cache(tmp_path: Path) -> None:
         count_before_b = len(state["requests"])
         active_vec[0] = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
         cfg_b = _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="model-b")
-        s2 = start_pipeline(cfg_b, embed_fn=make_dspy_embed_fn(cfg_b), live=False)
+        s2 = start_pipeline(cfg_b, embed_fn=DspyBatchEmbedder(cfg_b), live=False)
         try:
             update_pipeline_once(s2)
         finally:
@@ -1188,7 +1215,7 @@ def test_model_change_invalidates_memo_cache(tmp_path: Path) -> None:
             assert conn.execute("SELECT embedding_model FROM rabitq_index WHERE id = 1").fetchone()[0] == "model-b"
 
 
-def test_restart_memo_hit_with_make_dspy_embed_fn(tmp_path: Path) -> None:
+def test_restart_memo_hit_with_DspyBatchEmbedder(tmp_path: Path) -> None:
     with _wire_server(embed_dim=8) as (_srv, state):
         cfg = _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="model-a")
         assert cfg.corpus_root is not None and cfg.db_path is not None
@@ -1198,7 +1225,7 @@ def test_restart_memo_hit_with_make_dspy_embed_fn(tmp_path: Path) -> None:
             encoding="utf-8",
         )
 
-        s1 = start_pipeline(cfg, embed_fn=make_dspy_embed_fn(cfg), live=False)
+        s1 = start_pipeline(cfg, embed_fn=DspyBatchEmbedder(cfg), live=False)
         try:
             update_pipeline_once(s1)
         finally:
@@ -1215,8 +1242,8 @@ def test_restart_memo_hit_with_make_dspy_embed_fn(tmp_path: Path) -> None:
             ).fetchall()
             assert rows_first and fts_first
 
-        # Fresh start_pipeline + make_dspy_embed_fn on existing 5-table schema
-        s2 = start_pipeline(cfg, embed_fn=make_dspy_embed_fn(cfg), live=False)
+        # Fresh start_pipeline + DspyBatchEmbedder on existing 5-table schema
+        s2 = start_pipeline(cfg, embed_fn=DspyBatchEmbedder(cfg), live=False)
         try:
             update_pipeline_once(s2)
         finally:
@@ -1380,7 +1407,7 @@ def test_dspy_batch_embedder_pooled_keepalive_waves_azure_and_aclose(
             _make_http_cfg(tmp_path / "pooled", base_url=f"http://127.0.0.1:{port}/v1", embedding_model="pooled-model"),
             embed_batch_size=2,
         )
-        embedder = make_dspy_embed_fn(cfg)
+        embedder = DspyBatchEmbedder(cfg)
 
         async def _run_pooled() -> None:
             for i in range(10):
@@ -1423,7 +1450,7 @@ def test_dspy_batch_embedder_pooled_keepalive_waves_azure_and_aclose(
         _make_http_cfg(tmp_path / "azure", base_url="http://127.0.0.1:1/v1", embedding_model="az-deploy"),
         provider="azure",
     )
-    az_embedder = make_dspy_embed_fn(az_cfg)
+    az_embedder = DspyBatchEmbedder(az_cfg)
     az_calls: list[list[str]] = []
 
     async def _fake_az_acall(texts: list[str]) -> NDArray[np.float32]:
@@ -1982,16 +2009,16 @@ def test_pipeline_module_dir_and_unknown_attr() -> None:
         _ = yaw_pipeline.nonexistent_pipeline_symbol
 
 
-def test_embedder_edge_and_failure_paths(tmp_path: Path) -> None:
+def test_embedder_edge_and_failure_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with _wire_server(embed_dim=4, embed_vec_fn=lambda _t: [0.0, 0.0, 0.0, 0.0]) as (_srv, state):
         cfg = _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="zero-model")
-        dspy_emb = make_dspy_embed_fn(cfg)
+        dspy_emb = DspyBatchEmbedder(cfg)
         empty_out = dspy_emb([])
         assert empty_out.shape == (0, 0)
 
-        assert np.allclose(DspyBatchEmbedder._normalize_batch([3.0, 4.0]), [[0.6, 0.8]], atol=1e-6)
+        assert np.allclose(normalize_embedding_batch([3.0, 4.0]), [[0.6, 0.8]], atol=1e-6)
         with pytest.raises(YawRuntimeError) as exc_nan:
-            DspyBatchEmbedder._normalize_batch([[np.nan, 1.0]])
+            normalize_embedding_batch([[np.nan, 1.0]])
         assert exc_nan.value.code == "MODEL_ERROR"
 
         with pytest.raises(YawRuntimeError) as exc_zero_http:
@@ -2046,6 +2073,26 @@ def test_embedder_edge_and_failure_paths(tmp_path: Path) -> None:
         assert exc_drift.value.code == "MODEL_ERROR"
 
     asyncio.run(_exercise_pipeline_embedder())
+
+    with _wire_server(embed_dim=4) as (_srv, state):
+        cfg = _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="async-model")
+
+        async def _verify_direct_acall() -> None:
+            embedder = DspyBatchEmbedder(cfg)
+
+            def _boom_sync(_texts: list[str]) -> NDArray[np.float32]:
+                raise AssertionError("PipelineEmbedder must await DspyBatchEmbedder.acall, never sync __call__")
+
+            pe = PipelineEmbedder(embedder, batch_size=2, max_in_flight=1)
+            with monkeypatch.context() as mp:
+                mp.setattr(embedder, "__call__", _boom_sync)
+                try:
+                    out = await pe.invoke(["alpha", "beta"])
+                    assert len(out) == 2 and all(len(v) == 4 for v in out)
+                finally:
+                    await pe.aclose()
+
+        asyncio.run(_verify_direct_acall())
 
 
 def test_flow_bounded_island_and_edge_inputs() -> None:

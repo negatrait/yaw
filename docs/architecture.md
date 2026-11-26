@@ -14,9 +14,9 @@
 | --- | --- | --- |
 | `L0` | `yaw/core/` (`config.py`, `types.py`, `logger.py`) | Python stdlib only (`0` third-party/DB/HTTP imports); frozen dataclasses, TOML/env config (`YawConfig`), atomic I/O, `FIFOLineRotatingHandler` (500-line FIFO). |
 | `L1` | `yaw/datasets.py`, `yaw/retrieval/` | Pure NumPy/SciPy/`sqlite3` read-only retrieval kernel + v2 dataset bundles. |
-| `L2` | `yaw/pipeline/`, `yaw/qa.py` | CocoIndex 1.2.0 SQLite/FTS5 indexer (`yaw/pipeline/`) and bare `dspy.ReAct` QA (`yaw/qa.py`). |
-| `L3` | `yaw/wiki/` | Provenance-verified Markdown Librarian cards (`pyyaml` frontmatter + `verify_source_fingerprint`). |
-| `L4` | `yaw/runtime.py` | Plain asyncio lifecycle, `FileLock` + `0o600` control token, lock-free `RetrievalIndex` reload, `query_sem` (`32`), Tier-0 zero-SLM mode (`qa_model = ""`). |
+| `L2` | `yaw/pipeline/`, `yaw/wiki/` | CocoIndex 1.2.0 SQLite/FTS5 indexer (`yaw/pipeline/`) and provenance-verified Markdown Librarian cards (`yaw/wiki/`). |
+| `L3` | `yaw/qa.py` | Bare `dspy.ReAct` over 4 read-only disk-hydration tools with inline `[chunk_id=<int>]` + `wiki:` drift enforcement. |
+| `L4` | `yaw/runtime.py` | Async-only `runtime_lifespan` lifecycle, `FileLock` + `0o600` control token, lock-free `RetrievalIndex` reload, `async_query_sem` (`32`), Lazy Librarian wiki verification/scouting, Tier-0 zero-SLM mode (`qa_model = ""`). |
 | `L5` | `yaw/mcp_server.py`, `yaw/optimize.py` | FastMCP Streamable HTTP adapter and offline `dspy.GEPA` prompt optimizer. |
 | `L6` | `yaw/cli.py` | Thin CLI dispatcher (`--version`, `daemon`, `recall`, `qa`, `lint`, `optimize`, `config`), lazy-importing `yaw.optimize`. |
 | `L7` | `yaw/__main__.py` | Entrypoint (`python -m yaw`). |
@@ -35,7 +35,7 @@ CocoIndex `sqlite.mount_table_target` + custom `_FtsTableHandler` + `reconcile_i
 
 ## 3. Declarative Ingestion & `< 2 GiB` Streaming Build
 
-- **Dual-Root Live Watch (`yaw/pipeline/flow.py`):** `localfs.walk_dir(..., live=live)` watches `corpus_root` and optional `wiki_root` (mapped onto collision-safe `wiki:` `rel_path` prefixes), using CocoIndex `PatternFilePathMatcher` dir+subtree pruning (`DEFAULT_EXCLUDED_PATTERNS`) and content-addressed `.yaw/coco_lmdb` memoization.
+- **Dual-Root Live Watch (`yaw/pipeline/flow.py`):** `localfs.walk_dir(..., live=live)` watches `corpus_root` and optional `wiki_root` (`wiki_root = "wiki"` enabled in checked-in [yaw.toml](../yaw.toml); programmatic `YawConfig.wiki_root` defaults to `None`), mapping wiki cards onto collision-safe `wiki:` prefixes with dir+subtree pruning (`DEFAULT_EXCLUDED_PATTERNS`) and content-addressed `.yaw/coco_lmdb` memoization. Ingestion (`PipelineEmbedder`) and async query paths share `DspyBatchEmbedder.acall` natively.
 - **Native AST Chunking:** CocoIndex `CodeSource` + `RecursiveSplitter` + `render_match` resolve `(ast_island_start, ast_island_end)` and walk-up enclosing declarations/headings, formatting embeddings with `"title: <ast-title> | text: ..."` (configured by `embedding_task_mode`).
 - **Bounded-Memory Reconciliation (`yaw/pipeline/targets.py`):**
   - Clean no-op checks verify table schemas, `COUNT(*)`, metadata, and streaming hashes with zero `ChunkColumns` allocation.

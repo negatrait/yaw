@@ -12,6 +12,7 @@ from typing import Any, cast, get_args
 
 import yaw.core.types as core_types
 from yaw.core.types import (
+    EMBEDDING_TASK_MODES,
     WIKI_REL_PREFIX,
     ChunkPointer,
     DaemonStatus,
@@ -22,20 +23,29 @@ from yaw.core.types import (
     advance_markdown_fence,
     canonical_chunk_span_key,
     compute_chunk_int_id,
+    extract_inline_chunk_ids,
     format_doc_for_embedding,
     format_query_for_embedding,
     inclusive_end_line,
+    is_strict_int,
     is_wiki_rel_path,
     leading_frontmatter_end,
     make_wiki_rel_path,
     markdown_heading_level,
     normalize_ast_heading,
+    normalize_lf,
+    read_utf8_lf,
     redact_secrets,
     render_document_text,
     require_corpus_dir,
+    require_path,
+    require_strict_int,
     resolve_corpus_path,
+    resolve_h1_at,
     resolve_source_path,
     split_lf_lines,
+    strip_host_brackets,
+    strip_inline_citations,
     strip_wiki_rel_path,
 )
 
@@ -232,6 +242,7 @@ class TypesTests(unittest.TestCase):
             "ChunkPointer",
             "DASH_RE",
             "DaemonStatus",
+            "EMBEDDING_TASK_MODES",
             "EmbedFn",
             "ErrorCode",
             "HydratedPassage",
@@ -241,20 +252,29 @@ class TypesTests(unittest.TestCase):
             "advance_markdown_fence",
             "canonical_chunk_span_key",
             "compute_chunk_int_id",
+            "extract_inline_chunk_ids",
             "format_doc_for_embedding",
             "format_query_for_embedding",
             "inclusive_end_line",
+            "is_strict_int",
             "is_wiki_rel_path",
             "leading_frontmatter_end",
             "make_wiki_rel_path",
             "markdown_heading_level",
             "normalize_ast_heading",
+            "normalize_lf",
+            "read_utf8_lf",
             "redact_secrets",
             "render_document_text",
             "require_corpus_dir",
+            "require_path",
+            "require_strict_int",
             "resolve_corpus_path",
+            "resolve_h1_at",
             "resolve_source_path",
             "split_lf_lines",
+            "strip_host_brackets",
+            "strip_inline_citations",
             "strip_wiki_rel_path",
         ]
         self.assertEqual(core_types.__all__, expected_all)
@@ -411,3 +431,41 @@ class TypesTests(unittest.TestCase):
             (["___", "---"], 1),
         ):
             self.assertIsNone(markdown_heading_level(bad_lines, line_no))
+
+    def test_l0_ssot_primitives_happy_and_failure_paths(self):
+        self.assertIn("distinct-titled", EMBEDDING_TASK_MODES)
+        self.assertTrue(is_strict_int(5, min_value=1, max_value=10))
+        self.assertFalse(is_strict_int(True, min_value=0, max_value=10))
+        self.assertFalse(is_strict_int(0, min_value=1))
+        self.assertFalse(is_strict_int(11, max_value=10))
+        self.assertEqual(require_strict_int(3, "top_k", min_value=1, max_value=5), 3)
+        with self.assertRaises(YawRuntimeError) as exc_int:
+            require_strict_int(True, "top_k", min_value=1)
+        self.assertEqual(exc_int.exception.code, "INVALID_INPUT")
+
+        self.assertEqual(normalize_lf("a\r\nb\rc"), "a\nb\nc")
+        self.assertEqual(strip_host_brackets("[::1]"), "::1")
+        self.assertEqual(strip_host_brackets("127.0.0.1"), "127.0.0.1")
+
+        self.assertEqual(resolve_h1_at(["Lead H1", "=======", "Body"], 0), ("Lead H1", 2))
+        self.assertEqual(resolve_h1_at(["# Direct Title", "Body"], 0), ("Direct Title", 1))
+        self.assertIsNone(resolve_h1_at(["# Direct Title"], 1))
+
+        with self.assertRaises(YawRuntimeError) as exc_req_path:
+            require_path(None, "corpus_root")
+        self.assertEqual(exc_req_path.exception.code, "INVALID_INPUT")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            good = root / "good.md"
+            good.write_bytes(b"l1\r\nl2\rl3")
+            self.assertEqual(read_utf8_lf(good), "l1\nl2\nl3")
+            self.assertEqual(require_path(good, "corpus_root"), good.resolve())
+            bad = root / "bad.md"
+            bad.write_bytes(b"\xff\xfe")
+            with self.assertRaises(YawRuntimeError) as exc_utf8:
+                read_utf8_lf(bad, label="test file")
+            self.assertEqual(exc_utf8.exception.code, "CONSISTENCY_ERROR")
+
+        self.assertEqual(extract_inline_chunk_ids("Fact [chunk_id=4, 7; chunk_id=4]."), [4, 7])
+        self.assertEqual(strip_inline_citations("Fact [chunk_id=4, 7] ."), "Fact.")

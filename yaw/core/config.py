@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from .types import YawRuntimeError
+from .types import EMBEDDING_TASK_MODES, YawRuntimeError, is_strict_int
 
 DEFAULT_EMBEDDING_MODEL = "embeddinggemma-2"
 _INCLUDED_EXTS = (
@@ -35,7 +35,6 @@ DEFAULT_EXCLUDED_PATTERNS: tuple[str, ...] = (
     "**/node_modules/**",
 )
 
-_TASK_MODES: frozenset[str] = frozenset({"search", "titled", "qa", "distinct", "distinct-titled", "fact"})
 _AUTO_MODES: frozenset[str] = frozenset({"light", "medium", "heavy"})
 _DEFAULT_RELATIVE_PATHS: dict[str, str] = {
     "corpus_root": "corpus",
@@ -180,7 +179,7 @@ def _validate_int_fields(cfg: YawConfig) -> None:
             if int_field not in _OPTIONAL_INT_FIELDS:
                 raise _invalid(f"Configuration field {int_field!r} requires an integer, got None")
             continue
-        if isinstance(raw_int, bool) or not isinstance(raw_int, int):
+        if not is_strict_int(raw_int):
             raise _invalid(f"Configuration field {int_field!r} requires an integer, got {raw_int!r}")
         if int_field not in ("chunk_overlap", "optimize_query_offset", "max_output_tokens") and raw_int < 1:
             raise _invalid(f"YawConfig(): {int_field} must be >= 1")
@@ -202,7 +201,7 @@ def _validate_str_and_bounds(cfg: YawConfig) -> None:
         raise _invalid("YawConfig(): optimize_query_offset must be >= 0")
     if cfg.optimize_auto not in _AUTO_MODES:
         raise _invalid(f"YawConfig(): Unsupported optimize_auto: {cfg.optimize_auto!r}")
-    if cfg.embedding_task_mode not in _TASK_MODES:
+    if cfg.embedding_task_mode not in EMBEDDING_TASK_MODES:
         raise _invalid(f"YawConfig(): Unsupported embedding_task_mode: {cfg.embedding_task_mode!r}")
 
 
@@ -344,7 +343,7 @@ def _parse_config_scalar(val_str: str, field_name: str) -> Any:
         if field_name in _OPTIONAL_INT_FIELDS and cleaned.lower() in ("none", "null"):
             return None
         val = _strict_toml_value(val_str, cleaned)
-        if isinstance(val, bool) or not isinstance(val, int):
+        if not is_strict_int(val):
             raise _invalid(f"_parse_config_scalar(): {field_name!r} requires an integer, got {val!r}")
         return val
     raise _invalid(f"_parse_config_scalar(): Unsupported scalar field: {field_name!r}")
@@ -353,7 +352,7 @@ def _parse_config_scalar(val_str: str, field_name: str) -> Any:
 def _format_toml_scalar(val: Any) -> str:
     if isinstance(val, str):
         return json.dumps(val)
-    if isinstance(val, int) and not isinstance(val, bool):
+    if is_strict_int(val):
         return str(val)
     if isinstance(val, (list, tuple)):
         return f"[{', '.join(_format_toml_scalar(x) for x in val)}]"

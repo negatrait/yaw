@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeIs
 
 type EmbedFn = Callable[[list[str]], Any]
 
@@ -30,6 +30,47 @@ class YawRuntimeError(RuntimeError):
         super().__init__(f"[{code}] {message}")
         self.code: ErrorCode = code
         self.detail: str = message
+
+
+def is_strict_int(val: object, *, min_value: int | None = None, max_value: int | None = None) -> TypeIs[int]:
+    """Return True when `val` is a strict non-bool integer within optional inclusive bounds."""
+    if isinstance(val, bool) or not isinstance(val, int):
+        return False
+    if min_value is not None and val < min_value:
+        return False
+    return max_value is None or val <= max_value
+
+
+def require_strict_int(val: object, label: str, *, min_value: int | None = None, max_value: int | None = None) -> int:
+    """Validate a strict non-bool integer within optional inclusive bounds or raise INVALID_INPUT."""
+    if not is_strict_int(val, min_value=min_value, max_value=max_value):
+        raise YawRuntimeError("INVALID_INPUT", f"{label} must be a valid integer, got {val!r}.")
+    return val
+
+
+def normalize_lf(text: str) -> str:
+    """Normalize CRLF and CR line endings strictly to LF."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_utf8_lf(path: Path, *, label: str = "source file") -> str:
+    """Read a UTF-8 file with LF-normalized line endings or raise CONSISTENCY_ERROR."""
+    try:
+        return normalize_lf(path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise YawRuntimeError("CONSISTENCY_ERROR", f"Invalid UTF-8 or unreadable {label} {path}: {exc}") from exc
+
+
+def strip_host_brackets(host: str) -> str:
+    """Strip enclosing `[...]` brackets from an IPv6 host literal if present."""
+    return host[1:-1] if host.startswith("[") and host.endswith("]") else host
+
+
+def require_path(path: Path | None, label: str) -> Path:
+    """Resolve a required configuration path or raise INVALID_INPUT when omitted."""
+    if path is None:
+        raise YawRuntimeError("INVALID_INPUT", f"require_path(): YawConfig.{label} must not be None.")
+    return Path(path).resolve()
 
 
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
@@ -200,6 +241,23 @@ def markdown_heading_level(lines: Sequence[str], frame_line: int) -> int | None:
     return None
 
 
+def resolve_h1_at(lines: Sequence[str], idx: int) -> tuple[str, int] | None:
+    """Resolve an ATX `#` or Setext `=` H1 heading at 0-based `idx`, returning `(title, next_line_idx)`."""
+    if markdown_heading_level(lines, idx + 1) != 1:
+        return None
+    if lines[idx].lstrip(" ").startswith("#"):
+        title = normalize_ast_heading(lines[idx])
+        return (title, idx + 1) if title else None
+    for u_idx in range(idx + 1, min(len(lines), idx + 4)):
+        cand = lines[u_idx]
+        if not cand.strip():
+            break
+        if _is_setext_underline(cand, "="):
+            title = normalize_ast_heading(" ".join(lines[idx:u_idx]))
+            return (title, u_idx + 1) if title else None
+    return None
+
+
 def resolve_corpus_path(corpus_root: Path | str, rel_path: str) -> Path:
     """Resolve `rel_path` strictly inside `corpus_root`, rejecting traversal or absolute paths."""
     if not isinstance(rel_path, str) or not rel_path.strip():
@@ -365,6 +423,7 @@ _QUERY_PREFIXES: dict[str, str] = {
     "distinct-titled": "task: question answering | query: ",
     "fact": "task: fact checking | query: ",
 }
+EMBEDDING_TASK_MODES: frozenset[str] = frozenset(_QUERY_PREFIXES)
 _DOCUMENT_PREFIX = "title: none | text: "
 
 
@@ -401,10 +460,26 @@ def format_doc_for_embedding(text: str, title: str = "", task_mode: str = "disti
     return _DOCUMENT_PREFIX + text
 
 
+_CITATION_BLOCK_RE = re.compile(r"\[(?:chunk_id=\d+(?:\s*[,;]\s*(?:chunk_id=)?\d+)*)\]")
+_CHUNK_NUM_RE = re.compile(r"\d+")
+
+
+def extract_inline_chunk_ids(text: str) -> list[int]:
+    """Return deduplicated `[chunk_id=<int>]` identifiers in order of appearance."""
+    ids = [int(n) for m in _CITATION_BLOCK_RE.finditer(text) for n in _CHUNK_NUM_RE.findall(m.group(0))]
+    return list(dict.fromkeys(ids))
+
+
+def strip_inline_citations(text: str) -> str:
+    """Remove inline `[chunk_id=<int>]` markers from an answer string."""
+    return re.sub(r"\s+([.,;:!?])", r"\1", " ".join(_CITATION_BLOCK_RE.sub("", text).split()))
+
+
 __all__ = [
     "ChunkPointer",
     "DASH_RE",
     "DaemonStatus",
+    "EMBEDDING_TASK_MODES",
     "EmbedFn",
     "ErrorCode",
     "HydratedPassage",
@@ -414,19 +489,28 @@ __all__ = [
     "advance_markdown_fence",
     "canonical_chunk_span_key",
     "compute_chunk_int_id",
+    "extract_inline_chunk_ids",
     "format_doc_for_embedding",
     "format_query_for_embedding",
     "inclusive_end_line",
+    "is_strict_int",
     "is_wiki_rel_path",
     "leading_frontmatter_end",
     "make_wiki_rel_path",
     "markdown_heading_level",
     "normalize_ast_heading",
+    "normalize_lf",
+    "read_utf8_lf",
     "redact_secrets",
     "render_document_text",
     "require_corpus_dir",
+    "require_path",
+    "require_strict_int",
     "resolve_corpus_path",
+    "resolve_h1_at",
     "resolve_source_path",
     "split_lf_lines",
+    "strip_host_brackets",
+    "strip_inline_citations",
     "strip_wiki_rel_path",
 ]

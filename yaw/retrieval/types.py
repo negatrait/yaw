@@ -24,6 +24,12 @@ SENT_SPLIT_RE = re.compile(r"(?:(?<=[.!?;:\n])\s+|(?<=[。！？；])\s*)")
 
 TANGENT_COS_CLIP = 0.9999
 TANGENT_RHO_CLIP = 0.999
+RECALL_POOL_MIN = 50
+
+
+def recall_pool_k(top_k: int) -> int:
+    """Compute canonical MaxP/diffusion over-fetch pool size for `top_k`."""
+    return max(int(top_k) * 4, RECALL_POOL_MIN)
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,10 +216,10 @@ class IndexArtifacts:
     graph_blob: bytes
 
 
-def empty_retrieval_index() -> RetrievalIndex:
-    """Return an empty zero-chunk RetrievalIndex."""
+def empty_chunk_columns() -> ChunkColumns:
+    """Return empty zero-row ChunkColumns."""
     empty_i32 = np.zeros(0, dtype=np.int32)
-    return RetrievalIndex(
+    return ChunkColumns(
         chunk_ids=np.zeros(0, dtype=np.int64),
         path_idx=np.zeros(0, dtype=np.uint32),
         distinct_paths=(),
@@ -223,6 +229,22 @@ def empty_retrieval_index() -> RetrievalIndex:
         char_end=empty_i32,
         ast_island_start=empty_i32,
         ast_island_end=empty_i32,
+    )
+
+
+def empty_retrieval_index() -> RetrievalIndex:
+    """Return an empty zero-chunk RetrievalIndex."""
+    cols = empty_chunk_columns()
+    return RetrievalIndex(
+        chunk_ids=cols.chunk_ids,
+        path_idx=cols.path_idx,
+        distinct_paths=cols.distinct_paths,
+        start_line=cols.start_line,
+        end_line=cols.end_line,
+        char_start=cols.char_start,
+        char_end=cols.char_end,
+        ast_island_start=cols.ast_island_start,
+        ast_island_end=cols.ast_island_end,
         dim=0,
         mean_vec=np.zeros(0, dtype=np.float32),
         d_eff=0.0,

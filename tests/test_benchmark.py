@@ -27,9 +27,8 @@ from scripts.benchmark import (
     get_gold_docs,
     load_dataset_files,
 )
-from scripts.evaluation import RetrievalRecall
 from yaw.core import ChunkPointer, YawConfig, render_document_text
-from yaw.datasets import document_identity, prepare_dataset_bundle, resolve_dataset_name
+from yaw.datasets import document_identity, prepare_dataset_bundle, resolve_dataset_name, score_retrieval_recalls
 from yaw.pipeline import chunk_file_content, close_pipeline, start_pipeline, update_pipeline_once
 from yaw.retrieval import (
     build_retrieval_index,
@@ -644,7 +643,7 @@ class PaperParityGateTests(unittest.TestCase):
                 )
                 self.assertLess(len(exact.text), len(hits[0].text))
 
-                overall, _ = RetrievalRecall().calculate_metric_scores(
+                overall, _ = score_retrieval_recalls(
                     gold_docs=[[full_gold_passage]],
                     retrieved_docs=[[hp.text for hp in hits]],
                     k_list=[1, 2, 5],

@@ -276,6 +276,62 @@ def _finalize_pmi_csr(
     return pmi_indptr, pmi_indices, cpmi_indptr, cpmi_indices, pmi_terms
 
 
+def _collect_word_title_spans(
+    toks: Sequence[str],
+    title_tbl: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]],
+    seen: set[tuple[str, ...]],
+    matched: list[tuple[str, ...]],
+) -> None:
+    i = 0
+    n_toks = len(toks)
+    while i < n_toks:
+        entry = title_tbl.get(toks[i])
+        hit_len = 0
+        if entry is not None:
+            max_len, sub_tbl = entry
+            for span_len in range(min(max_len, n_toks - i), 0, -1):
+                cand = tuple(toks[i : i + span_len])
+                if cand in sub_tbl:
+                    if cand not in seen:
+                        seen.add(cand)
+                        matched.append(cand)
+                    hit_len = span_len
+                    break
+        i += hit_len if hit_len > 0 else 1
+
+
+def _collect_cjk_title_spans(
+    text_cf: str,
+    title_tbl: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]],
+    seen: set[tuple[str, ...]],
+    matched: list[tuple[str, ...]],
+) -> None:
+    for run in CJK_RUN_RE.findall(text_cf):
+        rlen = len(run)
+        for j in range(rlen):
+            for span_len in range(min(8, rlen - j), 1, -1):
+                sub = run[j : j + span_len]
+                entry = title_tbl.get(sub)
+                if entry is not None and (sub,) in entry[1]:
+                    cand = (sub,)
+                    if cand not in seen:
+                        seen.add(cand)
+                        matched.append(cand)
+                    break
+
+
+def match_title_keys(
+    text_cf: str,
+    title_tbl: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]],
+) -> list[tuple[str, ...]]:
+    """Extract deduplicated longest-span word-tuple and CJK title keys matched in casefolded text."""
+    matched: list[tuple[str, ...]] = []
+    seen: set[tuple[str, ...]] = set()
+    _collect_word_title_spans(WORD_TOK_RE.findall(text_cf), title_tbl, seen, matched)
+    _collect_cjk_title_spans(text_cf, title_tbl, seen, matched)
+    return matched
+
+
 def _match_sent_title_targets(
     sent_cf: str,
     du: int,
@@ -283,32 +339,9 @@ def _match_sent_title_targets(
     tk_to_docs: dict[tuple[str, ...], tuple[int, ...]],
     targets: set[int],
 ) -> None:
-    ltoks = WORD_TOK_RE.findall(sent_cf)
-    nt = len(ltoks)
-    i = 0
-    while i < nt:
-        entry = tbfw_clean.get(ltoks[i])
-        if entry is not None:
-            ml, sub_tbl = entry
-            hit = 0
-            for span_len in range(min(ml, nt - i), 0, -1):
-                cand = tuple(ltoks[i : i + span_len])
-                if cand in sub_tbl:
-                    if (docs := tk_to_docs.get(cand)) is not None:
-                        targets.update(di for di in docs if di != du)
-                    hit = span_len
-                    break
-            if hit > 0:
-                i += hit
-                continue
-        i += 1
-    for run in CJK_RUN_RE.findall(sent_cf):
-        rl = len(run)
-        for j in range(rl):
-            for span_len in range(min(8, rl - j), 1, -1):
-                if (docs := tk_to_docs.get((run[j : j + span_len],))) is not None:
-                    targets.update(di for di in docs if di != du)
-                    break
+    for cand in match_title_keys(sent_cf, tbfw_clean):
+        if (docs := tk_to_docs.get(cand)) is not None:
+            targets.update(di for di in docs if di != du)
 
 
 def _build_citation_csr_streaming(

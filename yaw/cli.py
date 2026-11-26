@@ -26,9 +26,12 @@ from yaw.core import (
     YawConfig,
     YawRuntimeError,
     get_config_value,
+    is_strict_int,
     load_config,
     redact_secrets,
+    require_path,
     set_config_value,
+    strip_host_brackets,
 )
 from yaw.mcp_server import serve_http
 from yaw.runtime import (
@@ -37,11 +40,10 @@ from yaw.runtime import (
     control_token_path,
     dump_recall_json,
     format_recall_text,
-    lint_workspace,
     read_db_chunk_count,
     recall_once_payload,
-    require_path,
 )
+from yaw.wiki import lint_wiki
 
 _kernel32: Any = None
 _console_handlers: list[Any] = []
@@ -68,8 +70,7 @@ def _is_lock_held(lock_path: Path) -> bool:
 
 
 def _http_host_for_connect(cfg: YawConfig) -> str:
-    raw = cfg.http_host.strip()
-    return raw[1:-1] if raw.startswith("[") and raw.endswith("]") else raw
+    return strip_host_brackets(cfg.http_host.strip())
 
 
 def _http_host_header(cfg: YawConfig) -> str:
@@ -229,13 +230,18 @@ def _read_status_file(status_path: Path) -> dict[str, Any]:
     return data
 
 
-def _redact_status_payload(data: dict[str, Any], api_key: str) -> dict[str, Any]:
+def _extract_status_fields(data: dict[str, Any], api_key: str) -> tuple[str | None, float | None, int | None]:
     raw_err = data.get("last_error")
     err = redact_secrets(str(raw_err), api_key) if raw_err else None
     raw_sync = data.get("last_sync_at")
     last_sync_at = float(raw_sync) if isinstance(raw_sync, (int, float)) and not isinstance(raw_sync, bool) else None
     raw_pid = data.get("pid")
-    pid = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
+    pid = int(raw_pid) if is_strict_int(raw_pid, min_value=1) else None
+    return err, last_sync_at, pid
+
+
+def _redact_status_payload(data: dict[str, Any], api_key: str) -> dict[str, Any]:
+    err, last_sync_at, pid = _extract_status_fields(data, api_key)
     return DaemonStatus(
         lifecycle=str(data.get("lifecycle", "starting")),
         provider_ready=bool(data.get("provider_ready", False)),
@@ -254,10 +260,7 @@ def _normalize_stopped_status(cfg: YawConfig) -> dict[str, Any]:
     db_path = require_path(cfg.db_path, "db_path")
     status_data = _read_status_file(status_path)
     num_chunks = read_db_chunk_count(db_path)
-    raw_err = status_data.get("last_error")
-    err = redact_secrets(str(raw_err), cfg.api_key) if raw_err else None
-    raw_sync = status_data.get("last_sync_at")
-    last_sync_at = float(raw_sync) if isinstance(raw_sync, (int, float)) and not isinstance(raw_sync, bool) else None
+    err, last_sync_at, _ = _extract_status_fields(status_data, cfg.api_key)
     return DaemonStatus(
         lifecycle="stopped",
         provider_ready=False,
@@ -350,6 +353,37 @@ def _await_listening_sentinel(proc: subprocess.Popen[str], stderr_log: Path) -> 
     raise YawRuntimeError(code, f"Daemon exited before listening (code={rc}): {err_tail or 'no stderr'}")
 
 
+def _send_stop_and_wait(
+    cfg: YawConfig,
+    pid: int | None,
+    lock_path: Path,
+    token: str,
+    *,
+    http_timeout: float = 5.0,
+    wait_timeout: float = 10.0,
+) -> tuple[int, bool]:
+    wait_handle = _open_process_wait_handle(pid)
+    waited = False
+    try:
+        stop_code, _ = _http_json(
+            cfg,
+            "POST",
+            "/_internal/stop",
+            timeout=http_timeout,
+            headers={"X-Yaw-Control-Token": token},
+        )
+        if stop_code != 200:
+            return stop_code, False
+        waited = True
+        if wait_handle is not None and wait_handle[0] == "pid":
+            _wait_lock_release(lock_path, timeout=wait_timeout)
+            return stop_code, True
+        return stop_code, _wait_process_handle(wait_handle, timeout=wait_timeout)
+    finally:
+        if not waited:
+            _close_process_wait_handle(wait_handle)
+
+
 def _rollback_started_daemon(cfg: YawConfig, proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
@@ -358,33 +392,20 @@ def _rollback_started_daemon(cfg: YawConfig, proc: subprocess.Popen[str]) -> Non
         code, st = _http_json(cfg, "GET", "/status", timeout=2.0)
         if code == 200:
             raw_pid = st.get("pid")
-            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
-                pid = raw_pid
+            if is_strict_int(raw_pid, min_value=1):
+                pid = int(raw_pid)
     stopped = False
     if pid is not None:
         tok_path = control_token_path(cfg)
         token = tok_path.read_text(encoding="ascii").strip() if tok_path.is_file() else ""
-        wait_handle = _open_process_wait_handle(pid)
         if token:
-            with contextlib.suppress(OSError, http.client.HTTPException, json.JSONDecodeError):
-                stop_code, _ = _http_json(
-                    cfg,
-                    "POST",
-                    "/_internal/stop",
-                    timeout=5.0,
-                    headers={"X-Yaw-Control-Token": token},
-                )
-                stopped = stop_code == 200
-        if stopped and wait_handle is not None and wait_handle[0] != "pid":
-            if not _wait_process_handle(wait_handle, timeout=5.0):
-                stopped = False
-        else:
-            _close_process_wait_handle(wait_handle)
-            if stopped and proc.poll() is None:
-                try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    stopped = False
+            lock_path = require_path(cfg.lock_path, "lock_path")
+            with contextlib.suppress(OSError, http.client.HTTPException, json.JSONDecodeError, YawRuntimeError):
+                stop_code, stopped = _send_stop_and_wait(cfg, pid, lock_path, token, http_timeout=5.0, wait_timeout=5.0)
+                if stop_code == 200 and not stopped and proc.poll() is None:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=5.0)
+                        stopped = proc.poll() is not None
     if not stopped and proc.poll() is None:
         if pid is None:
             with contextlib.suppress(subprocess.TimeoutExpired):
@@ -458,32 +479,17 @@ def _daemon_stop(cfg: YawConfig) -> dict[str, Any]:
     if st_code != 200:
         raise YawRuntimeError("NOT_READY", f"Daemon /status returned HTTP {st_code}.")
     raw_pid = st_body.get("pid")
-    pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
-    wait_handle = _open_process_wait_handle(pid)
-    waited = False
+    pid = int(raw_pid) if is_strict_int(raw_pid, min_value=1) else None
     try:
-        try:
-            stop_code, _ = _http_json(
-                cfg,
-                "POST",
-                "/_internal/stop",
-                timeout=5.0,
-                headers={"X-Yaw-Control-Token": token},
-            )
-        except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
-            raise YawRuntimeError("BUSY", f"Failed to send HTTP stop request: {exc}") from exc
-        if stop_code == 403:
-            raise YawRuntimeError("CONSISTENCY_ERROR", "Daemon rejected control token.")
-        if stop_code != 200:
-            raise YawRuntimeError("BUSY", f"Daemon /_internal/stop returned HTTP {stop_code}.")
-        waited = True
-        if wait_handle is not None and wait_handle[0] == "pid":
-            _wait_lock_release(lock_path, timeout=10.0)
-        elif not _wait_process_handle(wait_handle, timeout=10.0):
-            raise YawRuntimeError("BUSY", "Timed out waiting for daemon process exit.")
-    finally:
-        if not waited:
-            _close_process_wait_handle(wait_handle)
+        stop_code, exited = _send_stop_and_wait(cfg, pid, lock_path, token, http_timeout=5.0, wait_timeout=10.0)
+    except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+        raise YawRuntimeError("BUSY", f"Failed to send HTTP stop request: {exc}") from exc
+    if stop_code == 403:
+        raise YawRuntimeError("CONSISTENCY_ERROR", "Daemon rejected control token.")
+    if stop_code != 200:
+        raise YawRuntimeError("BUSY", f"Daemon /_internal/stop returned HTTP {stop_code}.")
+    if not exited:
+        raise YawRuntimeError("BUSY", "Timed out waiting for daemon process exit.")
 
     _wait_lock_release(lock_path, timeout=2.0)
     return {"lifecycle": "stopped"}
@@ -623,7 +629,7 @@ def _dispatch_command(args: argparse.Namespace, config_path: Path | None, err_ct
         text = f"{payload['answer']}\n\n{cites}" if cites else payload["answer"]
         return payload, text
     if args.command == "lint":
-        payload = lint_workspace(cfg)
+        payload = lint_wiki(cfg).to_dict()
         return payload, _format_lint_text(payload)
 
     from yaw.optimize import optimize_dspy

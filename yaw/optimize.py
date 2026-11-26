@@ -20,9 +20,13 @@ from yaw.core import (
     EmbedFn,
     YawConfig,
     YawRuntimeError,
+    extract_inline_chunk_ids,
     parse_dataset_list,
     redact_secrets,
+    require_path,
+    require_strict_int,
     resolve_coco_state_root,
+    strip_inline_citations,
     write_text_atomic,
 )
 from yaw.datasets import (
@@ -39,15 +43,13 @@ from yaw.datasets import (
     resolve_slice_corpus_scope,
     score_retrieval_recalls,
 )
-from yaw.pipeline import close_pipeline, drop_pipeline, make_dspy_embed_fn, start_pipeline, update_pipeline_once
+from yaw.pipeline import DspyBatchEmbedder, close_pipeline, drop_pipeline, start_pipeline, update_pipeline_once
 from yaw.qa import (
     ABSTAIN_REPLY,
     build_qa_agent,
     collect_tool_history,
     create_lm,
-    extract_inline_chunk_ids,
     make_qa_tools,
-    strip_inline_citations,
 )
 from yaw.retrieval import build_retrieval_index, open_readonly_db
 
@@ -253,12 +255,6 @@ def make_react_instruction_proposer(
     return propose
 
 
-def _require_opt_path(path: Path | None, label: str) -> Path:
-    if path is None:
-        raise YawRuntimeError("INVALID_INPUT", f"Configuration {label} must not be empty.")
-    return path
-
-
 @dataclass(frozen=True, slots=True)
 class _DatasetSpecRef:
     canonical: str
@@ -387,14 +383,6 @@ def _optimization_status(status_path: Path, api_key: str) -> Generator[None]:
         raise
 
 
-def _require_int_param(val: int | None, default: int, *, name: str, min_value: int = 1) -> int:
-    if val is None:
-        return default
-    if isinstance(val, bool) or not isinstance(val, int) or val < min_value:
-        raise YawRuntimeError("INVALID_INPUT", f"{name} must be a non-bool integer >= {min_value}.")
-    return val
-
-
 def _build_train_val_splits(
     refs: Sequence[_DatasetSpecRef],
     loaded: Sequence[tuple[list[str], list[str], list[list[str]] | None, list[list[str]]]],
@@ -445,14 +433,18 @@ def optimize_dspy(
     """Compile the bare dspy.ReAct QA agent with dspy.GEPA and persist program + audit artifacts."""
     if auto is not None and max_metric_calls is not None:
         raise YawRuntimeError("INVALID_INPUT", "auto and max_metric_calls are mutually exclusive.")
-    eff_threads = _require_int_param(threads, 1, name="threads", min_value=1)
+    eff_threads = 1 if threads is None else require_strict_int(threads, "threads", min_value=1)
     eff_max_calls = (
-        _require_int_param(max_metric_calls, 1, name="max_metric_calls", min_value=1)
-        if max_metric_calls is not None
-        else None
+        require_strict_int(max_metric_calls, "max_metric_calls", min_value=1) if max_metric_calls is not None else None
     )
-    eff_max_q = _require_int_param(max_queries, cfg.optimize_max_queries, name="max_queries", min_value=1)
-    eff_offset = _require_int_param(query_offset, cfg.optimize_query_offset, name="query_offset", min_value=0)
+    eff_max_q = (
+        cfg.optimize_max_queries if max_queries is None else require_strict_int(max_queries, "max_queries", min_value=1)
+    )
+    eff_offset = (
+        cfg.optimize_query_offset
+        if query_offset is None
+        else require_strict_int(query_offset, "query_offset", min_value=0)
+    )
     opt_cfg = cfg.for_optimization(db_override=db_override, wiki_root=wiki_root)
     assert opt_cfg.lock_path is not None and opt_cfg.db_path is not None
     opt_cfg.lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -495,9 +487,9 @@ def _compile_dspy(
     reflection_lm: Any,
     instruction_proposer: Callable[..., dict[str, str]] | None,
 ) -> dict[str, Any]:
-    db_path = _require_opt_path(opt_cfg.db_path, "dspy db_path")
-    prog_path = _require_opt_path(opt_cfg.compiled_program_path, "compiled_program_path")
-    status_path = _require_opt_path(opt_cfg.status_path, "dspy status_path")
+    db_path = require_path(opt_cfg.db_path, "db_path")
+    prog_path = require_path(opt_cfg.compiled_program_path, "compiled_program_path")
+    status_path = require_path(opt_cfg.status_path, "status_path")
     ws = opt_cfg.workspace_root
     opt_dir = db_path.parent
     opt_dir.mkdir(parents=True, exist_ok=True)
@@ -510,7 +502,7 @@ def _compile_dspy(
     corpus_root, slice_patterns = resolve_slice_corpus_scope(
         [(ref.bundle, doc_ids) for ref, (doc_ids, _, _, _) in zip(refs, loaded, strict=True)]
     )
-    active_embed = embed_fn or make_dspy_embed_fn(opt_cfg)
+    active_embed = embed_fn or DspyBatchEmbedder(opt_cfg)
     opt_wiki_root = Path(opt_cfg.wiki_root) if opt_cfg.wiki_root is not None else None
 
     with _optimization_status(status_path, opt_cfg.api_key):

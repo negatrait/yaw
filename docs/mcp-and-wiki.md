@@ -20,7 +20,7 @@
 
 | Kind | Name / URI | Contract |
 | --- | --- | --- |
-| Tool | `recall(query, top_k=5)` | Zero-LLM `M_EPIC4_KEFF` recall returning verified disk slips + `ToolResult` (`structured_content`). |
+| Tool | `recall(query, top_k=5)` | Zero-LLM `M_EPIC4_KEFF` recall returning verified disk slips, stale drift flags on drifted `wiki:` cards, `card_queued` (`scout: queued`), and `ToolResult` (`structured_content`). |
 | Tool | `expand_neighbors(chunk_id, top_k=6)` | Expands citation, PMI, lexical, semantic, and same-AST-island neighbors for `chunk_id`. |
 | Tool | `read_chunk(chunk_id)` | Hydrates exact verified `[start_line, end_line]` slice for `chunk_id`. |
 | Tool | `write_wiki(slug, title, body, source_chunk_ids=None, kind="note", wait_for_sync=True)` | Atomically writes a provenance-linked Markdown card under `wiki_root`, validates source fingerprints against disk, and optionally waits for CocoIndex reload. |
@@ -35,7 +35,8 @@
 
 - **Card Format (`yaw/wiki/cards.py`):** Plain UTF-8 Markdown files under `wiki_root` with YAML frontmatter (`kind`, `stale`, `sources: [{rel_path, start_line, end_line, source_hash}]`) and `# <Title>` H1 heading parsed natively by CocoIndex `CodeSource` + `render_match`.
 - **Collision-Safe Indexing:** Indexed alongside `corpus_root` under `wiki:<rel_path>` so wiki filenames can never collide with repository files. `_is_wiki_card_synced` queries `chunks` by `rel_path` cleanly during live updates.
-- **Read-Only Linter (`yaw/wiki/lint.py` / `yaw lint`):** Parses frontmatter strictly (`pyyaml` failures raise `INVALID_CARD`), verifies every `source_hash` against disk via `verify_source_fingerprint` (`STALE_SOURCE` on drift, `CARD_MARKED_STALE` if `stale: true`), exits `1` on drift, and **never mutates cards or SQLite**.
+- **Read-Time Drift & `yaw lint` (`yaw/wiki/lint.py`):** Both `yaw lint` and every read surface (`arecall_payload`, `recall_once_payload`, `aexpand_neighbors_payload`, `aread_chunk_payload`, and `yaw/qa.py` `make_qa_tools` / `ask_question`) share `find_stale_card_sources` / `verify_wiki_passages_freshness` to check `wiki:` card `sources` against physical disk via `verify_source_fingerprint`. Read surfaces flag drifted `wiki:` cards `stale_on_disk=True` (`text=""`, `[STALE ON DISK]`) even in Tier-0 (`qa_model = ""`), `ask_question` rejects citations to drifted `wiki:` cards (`CONSISTENCY_ERROR`), and `yaw lint` exits `1` on drift (`INVALID_CARD` on malformed YAML) while **never mutating cards or SQLite**.
+- **Lazy Background Scout (`yaw/wiki/scout.py` + `yaw/runtime.py`):** When `live=True`, `wiki_root` is active, and `qa_model != ""`, `arecall_payload` deduplicates queries per `index_generation` and queues background scouting on low `log_bf`, incomplete `coverage < 0.5` with hydrated `next_candidates`, or stale `wiki:` hits accompanied by fresh evidence. The worker passes `existing_slugs`, validates inline `[chunk_id=<int>]` citations strictly against fresh context (rejecting hallucinated IDs), binds cited sources, and refuses to overwrite fresh existing cards on slug collision (refreshing only stale cards).
 
 ## 3. External Session-Log Projection Boundary
 

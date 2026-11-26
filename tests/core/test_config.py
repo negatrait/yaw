@@ -297,7 +297,7 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
 
     toml_path = PROJECT_ROOT / "yaw.toml"
     loaded = load_config(toml_path)
-    expected = YawConfig(workspace_root=PROJECT_ROOT)
+    expected = YawConfig(workspace_root=PROJECT_ROOT, wiki_root=Path("wiki"))
     assert replace(loaded, api_key="") == replace(expected, api_key="")
     assert loaded == expected
 
@@ -325,7 +325,6 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
             commented_optional.add((cur_section, opt_match.group(1)))
 
     assert commented_optional == {
-        ("paths", "wiki_root"),
         ("inference", "api_key"),
         ("inference", "max_output_tokens"),
     }

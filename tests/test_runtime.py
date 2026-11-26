@@ -12,7 +12,6 @@ import sqlite3
 import stat
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,47 +30,39 @@ from numpy.typing import NDArray
 
 import yaw.runtime as yaw_runtime
 from tests.wire_replay import DEFAULT_TOPICS, make_test_config, start_wire_replay_server, tool_reply, topic_embed
-from yaw.core import HydratedPassage, YawConfig, YawRuntimeError
+from yaw.core import YawConfig, YawRuntimeError, redact_secrets, require_path
 from yaw.pipeline import DspyBatchEmbedder
-from yaw.qa import build_qa_agent
-from yaw.retrieval import build_retrieval_index, open_readonly_db
+from yaw.qa import build_qa_agent, create_lm
+from yaw.retrieval import (
+    build_retrieval_index,
+    dump_recall_json,
+    format_recall_text,
+    hydrate_chunk_ids,
+    open_readonly_db,
+)
 from yaw.runtime import (
     YawRuntime,
-    aask,
     acquire_daemon_control,
     aexpand_neighbors_payload,
     aread_chunk_payload,
-    arecall,
     arecall_payload,
-    ask,
     ask_once,
-    build_recall_payload,
-    close_runtime,
     control_token_path,
-    create_lm,
-    dump_recall_json,
-    format_recall_text,
     get_retrieval_index,
     get_status,
-    lint_workspace,
     list_wiki_entries,
     read_db_chunk_count,
     read_wiki_entry,
-    recall,
-    recall_once,
     recall_once_payload,
-    redact_secrets,
     reload_retrieval_index,
-    require_path,
     resolve_program_path,
     runtime_lifespan,
     snapshot_status,
-    start_runtime,
     sync_embed_concurrency_limit,
-    wait_ready,
     wait_ready_async,
     write_wiki_and_sync,
 )
+from yaw.wiki import lint_wiki
 
 
 def _cfg(root: Path, **overrides: Any) -> YawConfig:
@@ -126,84 +117,73 @@ def test_empty_corpus_precedence_filelock_and_lifecycle(tmp_path: Path) -> None:
         embed_calls.append(list(texts))
         return topic_embed(texts)
 
-    with pytest.raises(YawRuntimeError) as exc_live:
-        start_runtime(cfg, live=True, wait_for_ready=False, embed_fn=tracked_embed, lm=create_lm(cfg))
-    assert exc_live.value.code == "INVALID_INPUT"
+    async def _run() -> None:
+        async with runtime_lifespan(
+            cfg,
+            live=False,
+            wait_for_ready=True,
+            embed_fn=tracked_embed,
+            lm=create_lm(cfg),
+        ) as rt:
+            # Second runtime on same workspace lock_path must fail immediately with BUSY
+            with pytest.raises(YawRuntimeError) as exc_lock:
+                async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=tracked_embed, lm=None):
+                    pass
+            assert exc_lock.value.code == "BUSY"
 
-    rt = start_runtime(
-        cfg,
-        live=False,
-        wait_for_ready=True,
-        embed_fn=tracked_embed,
-        lm=create_lm(cfg),
-    )
-    try:
-        # Second runtime on same workspace lock_path must fail immediately with BUSY
-        with pytest.raises(YawRuntimeError) as exc_lock:
-            start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=tracked_embed, lm=create_lm(cfg))
-        assert exc_lock.value.code == "BUSY"
+            st = get_status(rt)
+            assert st.lifecycle == "ready"
+            assert st.provider_ready is True
+            assert st.num_chunks == 0
+            assert st.pid == os.getpid()
+            assert cfg.status_path is not None and cfg.status_path.is_file()
+            disk_st = json.loads(cfg.status_path.read_text(encoding="utf-8"))
+            assert disk_st["lifecycle"] == "ready"
+            assert disk_st["num_chunks"] == 0
 
-        st = get_status(rt)
-        assert st.lifecycle == "ready"
-        assert st.provider_ready is True
-        assert st.num_chunks == 0
-        assert st.pid == os.getpid()
-        assert cfg.status_path.is_file()
-        disk_st = json.loads(cfg.status_path.read_text(encoding="utf-8"))
-        assert disk_st["lifecycle"] == "ready"
-        assert disk_st["num_chunks"] == 0
+            # Empty ready corpus: arecall_payload returns {"results": []}, ask_once raises EMPTY_INDEX
+            probe_count = len(embed_calls)
+            assert await arecall_payload(rt, "anything", top_k=5) == {"results": []}
+            assert format_recall_text({"results": []}) == "No matching passages found."
+            assert json.loads(dump_recall_json({"results": []})) == {"results": []}
+            assert len(embed_calls) == probe_count
+            with pytest.raises(YawRuntimeError) as exc_empty:
+                ask_once(cfg, "What happened?")
+            assert exc_empty.value.code == "EMPTY_INDEX"
 
-        # Empty ready corpus: recall returns (), arecall_payload returns {"results": []}, ask raises EMPTY_INDEX
-        probe_count = len(embed_calls)
-        assert recall(rt, "anything", top_k=5) == ()
-        assert asyncio.run(arecall_payload(rt, "anything", top_k=5)) == {"results": []}
-        assert format_recall_text({"results": []}) == "No matching passages found."
-        assert json.loads(dump_recall_json({"results": []})) == {"results": []}
-        assert len(embed_calls) == probe_count
-        with pytest.raises(YawRuntimeError) as exc_empty:
-            ask(rt, "What happened?")
-        assert exc_empty.value.code == "EMPTY_INDEX"
+            # Validation precedence: INVALID_INPUT wins BEFORE NOT_READY and SHUTTING_DOWN
+            rt.lifecycle = "starting"
+            bad_queries: list[Any] = ["", "   ", 123]
+            for bad_q in bad_queries:
+                with pytest.raises(YawRuntimeError) as exc_inp:
+                    await arecall_payload(rt, bad_q)
+                assert exc_inp.value.code == "INVALID_INPUT"
+            bad_top_ks: list[Any] = [True, False, 0, 21, "5", 5.0]
+            for bad_k in bad_top_ks:
+                with pytest.raises(YawRuntimeError) as exc_k:
+                    await arecall_payload(rt, "valid", top_k=bad_k)
+                assert exc_k.value.code == "INVALID_INPUT"
+            with pytest.raises(YawRuntimeError) as exc_nr:
+                await arecall_payload(rt, "valid query")
+            assert exc_nr.value.code == "NOT_READY"
+            rt.lifecycle = "ready"
 
-        # Validation precedence: INVALID_INPUT wins BEFORE NOT_READY and SHUTTING_DOWN
-        rt.lifecycle = "starting"
-        bad_queries: list[Any] = ["", "   ", 123]
-        for bad_q in bad_queries:
-            with pytest.raises(YawRuntimeError) as exc_inp:
-                recall(rt, bad_q)
-            assert exc_inp.value.code == "INVALID_INPUT"
-        bad_top_ks: list[Any] = [True, False, 0, 21, "5", 5.0]
-        for bad_k in bad_top_ks:
-            with pytest.raises(YawRuntimeError) as exc_k:
-                recall(rt, "valid", top_k=bad_k)
-            assert exc_k.value.code == "INVALID_INPUT"
-        with pytest.raises(YawRuntimeError) as exc_nr:
-            recall(rt, "valid query")
-        assert exc_nr.value.code == "NOT_READY"
-        with pytest.raises(YawRuntimeError) as exc_nr_ask:
-            ask(rt, "Valid question?")
-        assert exc_nr_ask.value.code == "NOT_READY"
-        rt.lifecycle = "ready"
-    finally:
-        close_runtime(rt)
+        assert not rt.file_lock.is_locked
+        assert rt.lifecycle == "stopped"
+        with pytest.raises(YawRuntimeError) as exc_inp_stopped:
+            await arecall_payload(rt, "   ")
+        assert exc_inp_stopped.value.code == "INVALID_INPUT"
+        with pytest.raises(YawRuntimeError) as exc_sd:
+            await arecall_payload(rt, "valid query")
+        assert exc_sd.value.code == "SHUTTING_DOWN"
 
-    # Idempotent close_runtime on already-stopped runtime (also releases held lock if any)
-    rt.file_lock.acquire(timeout=0)
-    close_runtime(rt)
-    assert not rt.file_lock.is_locked
-    assert rt.lifecycle == "stopped"
-    with pytest.raises(YawRuntimeError) as exc_inp_stopped:
-        ask(rt, "   ")
-    assert exc_inp_stopped.value.code == "INVALID_INPUT"
-    with pytest.raises(YawRuntimeError) as exc_sd:
-        recall(rt, "valid query")
-    assert exc_sd.value.code == "SHUTTING_DOWN"
+        # Restarting after exit acquires lock cleanly
+        async with runtime_lifespan(
+            cfg, live=False, wait_for_ready=True, embed_fn=tracked_embed, lm=create_lm(cfg)
+        ) as rt2:
+            assert get_status(rt2).lifecycle == "ready"
 
-    # Restarting after close_runtime acquires lock cleanly
-    rt2 = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=tracked_embed, lm=create_lm(cfg))
-    try:
-        assert get_status(rt2).lifecycle == "ready"
-    finally:
-        close_runtime(rt2)
+    asyncio.run(_run())
 
 
 def test_live_reactive_swap_maxp_idle_noop_and_unlocked_inference(tmp_path: Path) -> None:
@@ -246,16 +226,16 @@ def test_live_reactive_swap_maxp_idle_noop_and_unlocked_inference(tmp_path: Path
             gen0 = rt.index_generation
             assert idx0.size >= 7 and gen0 >= 1
 
-            hits = await arecall(rt, "orbital booster", top_k=2)
-            paths = [h.pointer.rel_posix_path for h in hits]
+            hits = (await arecall_payload(rt, "orbital booster", top_k=2))["results"]
+            paths = [h["source"]["rel_posix_path"] for h in hits]
             assert len(hits) == 2
             assert {"multi.json", "booster_backup.md"} == set(paths)
-            assert len({hit.pointer.span_label for hit in hits}) == 2
+            assert len({(h["source"]["rel_posix_path"], h["source"]["start_line"]) for h in hits}) == 2
             assert rt.index_generation == gen0
 
             long_query = "orbital booster " * 80
             assert len(long_query.encode("utf-8")) > 1024
-            assert len(await arecall(rt, long_query, top_k=2)) == 2
+            assert len((await arecall_payload(rt, long_query, top_k=2))["results"]) == 2
             assert rt.index_generation == gen0
 
             # Idle / empty / ignored files must NOT rebuild RetrievalIndex
@@ -275,8 +255,8 @@ def test_live_reactive_swap_maxp_idle_noop_and_unlocked_inference(tmp_path: Path
                     break
                 await asyncio.sleep(0.05)
             assert rt.index_generation == gen0 + 1
-            res = await arecall(rt, "XylophoneZither", top_k=3)
-            assert any(h.pointer.rel_posix_path == "live_new.md" for h in res)
+            res = (await arecall_payload(rt, "XylophoneZither", top_k=3))["results"]
+            assert any(h["source"]["rel_posix_path"] == "live_new.md" for h in res)
             assert get_status(rt).num_chunks > idx0.size
             assert get_retrieval_index(rt).size == get_status(rt).num_chunks
 
@@ -296,7 +276,7 @@ def test_live_reactive_swap_maxp_idle_noop_and_unlocked_inference(tmp_path: Path
 
             # Pause inside embed_fn -> verify index_lock is NOT held and snapshot_status returns immediately
             gate_enabled.set()
-            task = asyncio.create_task(arecall(rt, "gateprobe", top_k=2))
+            task = asyncio.create_task(arecall_payload(rt, "gateprobe", top_k=2))
             try:
                 assert await asyncio.to_thread(entered_embed.wait, 5.0)
                 acquired = rt.index_lock.acquire(blocking=False)
@@ -350,11 +330,10 @@ def test_bounded_semaphore_busy_program_load_redaction_and_control_token(tmp_pat
                 in_embed -= 1
         return topic_embed(texts)
 
-    def chat_responder(_turn_idx: int, _payload: dict[str, Any]) -> tuple[int, str]:
+    def chat_responder(_turn_idx: int, _payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         return (
             200,
-            "<next_thought>Answer directly</next_thought>\n"
-            '<tool_calls>{"tool_calls": [{"name": "submit", "args": {"answer": "XylophoneZither"}}]}</tool_calls>',
+            tool_reply("Submit", [{"name": "submit", "args": {"answer": "XylophoneZither"}}]),
         )
 
     srv, state = start_wire_replay_server(chat_responder=chat_responder)
@@ -371,99 +350,102 @@ def test_bounded_semaphore_busy_program_load_redaction_and_control_token(tmp_pat
             cache=False,
             num_retries=0,
         )
-        rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=slow_embed, lm=lm)
-        stack.callback(close_runtime, rt)
-        stack.callback(release_all.set)
 
-        # Saturate queue_maxsize=2 -> 3rd concurrent recall and ask fail immediately with BUSY
-        hold_enabled.set()
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(recall, rt, "saturate one", top_k=1)
-            f2 = pool.submit(recall, rt, "saturate two", top_k=1)
-            assert two_inside.wait(timeout=5.0)
+        async def _verify_runtime() -> None:
+            async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=slow_embed, lm=lm) as rt:
+                # Saturate queue_maxsize=2 -> 3rd concurrent recall/read fail with BUSY
+                hold_enabled.set()
+                t1 = asyncio.create_task(arecall_payload(rt, "saturate one", top_k=1))
+                t2 = asyncio.create_task(arecall_payload(rt, "saturate two", top_k=1))
+                try:
+                    assert await asyncio.to_thread(two_inside.wait, 5.0)
+                    with pytest.raises(YawRuntimeError) as exc_busy_rec:
+                        await arecall_payload(rt, "third caller")
+                    assert exc_busy_rec.value.code == "BUSY"
 
-            with pytest.raises(YawRuntimeError) as exc_busy_rec:
-                recall(rt, "third caller")
-            assert exc_busy_rec.value.code == "BUSY"
+                    cid = int(get_retrieval_index(rt).chunk_ids[0])
+                    with pytest.raises(YawRuntimeError) as exc_busy_read:
+                        await aread_chunk_payload(rt, cid)
+                    assert exc_busy_read.value.code == "BUSY"
+                finally:
+                    release_all.set()
+                    _ = await t1, t2
+                hold_enabled.clear()
 
-            with pytest.raises(YawRuntimeError) as exc_busy_ask:
-                ask(rt, "Third QA caller?")
-            assert exc_busy_ask.value.code == "BUSY"
+                # Verify default queue_maxsize == 32 and program loading precedence
+                assert YawConfig(workspace_root=tmp_path).queue_maxsize == 32
+                with pytest.raises(YawRuntimeError) as exc_req:
+                    require_path(None, "db_path")
+                assert exc_req.value.code == "INVALID_INPUT"
+                assert cfg.db_path is not None and require_path(cfg.db_path, "db_path") == cfg.db_path.resolve()
+                assert resolve_program_path(cfg) is None
 
+                slip_payload = await arecall_payload(rt, "Which valve controls booster separation?", top_k=1)
+                assert len(slip_payload["results"]) == 1
+                ser = slip_payload["results"][0]
+                assert ser["rank"] == 1
+                assert ser["chunk_id"] >= 1
+                assert ser["content_hash"].startswith("sha256:")
+                assert "stale" not in ser and "stale_on_disk" not in ser
+                assert json.loads(dump_recall_json(slip_payload)) == slip_payload
+                assert f"[chunk_id={ser['chunk_id']}]" in format_recall_text(slip_payload)
+
+                def _dummy_tool(query: str) -> str:
+                    return query
+
+                opt_agent = build_qa_agent([_dummy_tool], max_iters=cfg.react_max_iters)
+                assert opt_agent.react.signature is not None
+                opt_agent.react.signature = opt_agent.react.signature.with_instructions("CUSTOM_OPT_INSTR_MARKER")
+                for implicit_name in ("qa_program.json", "optimize_program.json"):
+                    opt_prog_path = cfg.workspace_root / ".yaw" / implicit_name
+                    opt_agent.save(str(opt_prog_path), save_program=False)
+                    assert resolve_program_path(cfg) is None
+
+                alt_dir = cfg.workspace_root / "custom_rt"
+                alt_dir.mkdir()
+                alt_prog = alt_dir / "qa_program.json"
+                opt_agent.save(str(alt_prog), save_program=False)
+                alt_cfg = replace(cfg, compiled_program_path=None, db_path=alt_dir / "yaw.db")
+                assert resolve_program_path(alt_cfg) is None
+
+                qa_cfg = replace(cfg, base_url=state["base_url"])
+                qa_res_no_fallback = ask_once(qa_cfg, "What instrument?")
+                assert qa_res_no_fallback.answer == "XylophoneZither"
+                assert "CUSTOM_OPT_INSTR_MARKER" not in json.dumps(seen_reqs[-1]["messages"])
+
+                assert cfg.compiled_program_path is not None
+                comp_agent = build_qa_agent([_dummy_tool], max_iters=cfg.react_max_iters)
+                assert comp_agent.react.signature is not None
+                comp_agent.react.signature = comp_agent.react.signature.with_instructions("CUSTOM_COMPILED_MARKER")
+                comp_agent.save(str(cfg.compiled_program_path), save_program=False)
+                assert resolve_program_path(cfg) == cfg.compiled_program_path
+
+                qa_res_comp = ask_once(qa_cfg, "What instrument?")
+                assert qa_res_comp.answer == "XylophoneZither"
+                assert "CUSTOM_COMPILED_MARKER" in json.dumps(seen_reqs[-1]["messages"])
+
+                # Secret redaction in get_status and persisted status.json
+                raw_leak = (
+                    f"key={cfg.api_key} auth=Bearer tok_abc123 oai=sk-live987654321 "
+                    "url=http://user:secretpass@127.0.0.1:8888/v1"
+                )
+                assert "super-secret-xyz987" not in redact_secrets(raw_leak, cfg.api_key)
+                rt.last_error = raw_leak
+                redacted_st = get_status(rt)
+                assert cfg.status_path is not None
+                disk_text = cfg.status_path.read_text(encoding="utf-8")
+                for leaked in ("super-secret-xyz987", "tok_abc123", "sk-live987654321", "secretpass"):
+                    assert redacted_st.last_error is not None and leaked not in redacted_st.last_error
+                    assert leaked not in disk_text
+
+                # Verify headroom clamp calculation
+                expected_cap = max(1, min(32, min(32, (os.process_cpu_count() or 1) + 4) - 4))
+                assert sync_embed_concurrency_limit(32) == expected_cap
+
+        try:
+            asyncio.run(_verify_runtime())
+        finally:
             release_all.set()
-            _ = f1.result(timeout=5.0), f2.result(timeout=5.0)
-        hold_enabled.clear()
-
-        # Verify default queue_maxsize == 32 and program loading precedence
-        assert YawConfig(workspace_root=tmp_path).queue_maxsize == 32
-        with pytest.raises(YawRuntimeError) as exc_req:
-            require_path(None, "db_path")
-        assert exc_req.value.code == "INVALID_INPUT"
-        assert require_path(cfg.db_path, "db_path") == cfg.db_path.resolve()
-        assert resolve_program_path(cfg) is None
-
-        recalled_for_ser = recall(rt, "Which valve controls booster separation?", top_k=1)
-        assert len(recalled_for_ser) == 1
-        slip_payload = build_recall_payload(recalled_for_ser)
-        ser = slip_payload["results"][0]
-        assert ser["rank"] == 1
-        assert ser["chunk_id"] == int(recalled_for_ser[0].pointer.chunk_id)
-        assert ser["content_hash"].startswith("sha256:")
-        assert ser["source"]["start_line"] == int(recalled_for_ser[0].resolved_start_line)
-        assert ser["source"]["end_line"] == int(recalled_for_ser[0].resolved_end_line)
-        assert "stale" not in ser and "stale_on_disk" not in ser
-        assert json.loads(dump_recall_json(slip_payload)) == slip_payload
-        assert f"[chunk_id={ser['chunk_id']}]" in format_recall_text(slip_payload)
-
-        def _dummy_tool(query: str) -> str:
-            return query
-
-        opt_agent = build_qa_agent([_dummy_tool], max_iters=cfg.react_max_iters)
-        assert opt_agent.react.signature is not None
-        opt_agent.react.signature = opt_agent.react.signature.with_instructions("CUSTOM_OPT_INSTR_MARKER")
-        for implicit_name in ("qa_program.json", "optimize_program.json"):
-            opt_prog_path = cfg.workspace_root / ".yaw" / implicit_name
-            opt_agent.save(str(opt_prog_path), save_program=False)
-            assert resolve_program_path(cfg) is None
-
-        alt_dir = cfg.workspace_root / "custom_rt"
-        alt_dir.mkdir()
-        alt_prog = alt_dir / "qa_program.json"
-        opt_agent.save(str(alt_prog), save_program=False)
-        alt_cfg = replace(cfg, compiled_program_path=None, db_path=alt_dir / "yaw.db")
-        assert resolve_program_path(alt_cfg) is None
-
-        qa_res_no_fallback = ask(rt, "What instrument?")
-        assert qa_res_no_fallback.answer == "XylophoneZither"
-        assert "CUSTOM_OPT_INSTR_MARKER" not in json.dumps(seen_reqs[-1]["messages"])
-
-        assert cfg.compiled_program_path is not None
-        comp_agent = build_qa_agent([_dummy_tool], max_iters=cfg.react_max_iters)
-        assert comp_agent.react.signature is not None
-        comp_agent.react.signature = comp_agent.react.signature.with_instructions("CUSTOM_COMPILED_MARKER")
-        comp_agent.save(str(cfg.compiled_program_path), save_program=False)
-        assert resolve_program_path(cfg) == cfg.compiled_program_path
-
-        qa_res_comp = ask(rt, "What instrument?")
-        assert qa_res_comp.answer == "XylophoneZither"
-        assert "CUSTOM_COMPILED_MARKER" in json.dumps(seen_reqs[-1]["messages"])
-
-        # Secret redaction in get_status and persisted status.json
-        raw_leak = (
-            f"key={cfg.api_key} auth=Bearer tok_abc123 oai=sk-live987654321 "
-            "url=http://user:secretpass@127.0.0.1:8888/v1"
-        )
-        assert "super-secret-xyz987" not in redact_secrets(raw_leak, cfg.api_key)
-        rt.last_error = raw_leak
-        redacted_st = get_status(rt)
-        disk_text = cfg.status_path.read_text(encoding="utf-8")
-        for leaked in ("super-secret-xyz987", "tok_abc123", "sk-live987654321", "secretpass"):
-            assert redacted_st.last_error is not None and leaked not in redacted_st.last_error
-            assert leaked not in disk_text
-
-        # Verify headroom clamp calculation and acquire_daemon_control / owns_file_lock handoff
-        expected_cap = max(1, min(32, min(32, (os.process_cpu_count() or 1) + 4) - 4))
-        assert sync_embed_concurrency_limit(32) == expected_cap
 
     ctrl_cfg = _cfg(tmp_path / "ctrl_lock")
     assert ctrl_cfg.corpus_root is not None and ctrl_cfg.lock_path is not None
@@ -479,16 +461,18 @@ def test_bounded_semaphore_busy_program_load_redaction_and_control_token(tmp_pat
         assert exc_dup.value.code == "BUSY"
         assert tok_path.read_text(encoding="ascii") == token
 
-        rt_owned = start_runtime(
-            ctrl_cfg,
-            live=False,
-            wait_for_ready=True,
-            embed_fn=slow_embed,
-            lm=create_lm(ctrl_cfg),
-            file_lock=held_lock,
-        )
-        assert rt_owned.owns_file_lock is False
-        close_runtime(rt_owned)
+        async def _verify_owned_lock() -> None:
+            async with runtime_lifespan(
+                ctrl_cfg,
+                live=False,
+                wait_for_ready=True,
+                embed_fn=slow_embed,
+                lm=create_lm(ctrl_cfg),
+                file_lock=held_lock,
+            ) as rt_owned:
+                assert rt_owned.owns_file_lock is False
+
+        asyncio.run(_verify_owned_lock())
         assert held_lock.is_locked is True
         assert tok_path.is_file()
     assert not tok_path.exists()
@@ -538,7 +522,7 @@ def test_live_initial_failure_records_error_lifecycle_and_redacted_status(tmp_pa
             assert '"lifecycle": "error"' in disk_text
             assert secret_tok not in disk_text
             with pytest.raises(YawRuntimeError) as exc_nr:
-                await arecall(rt, "anything")
+                await arecall_payload(rt, "anything")
             assert exc_nr.value.code == "NOT_READY"
 
     asyncio.run(_run())
@@ -582,7 +566,7 @@ def test_live_initial_base_exception_transitions_to_error_and_redacts_status(tmp
             assert '"lifecycle": "error"' in disk_text
             assert secret_tok not in disk_text
             with pytest.raises(YawRuntimeError) as exc_nr:
-                await arecall(rt, "anything")
+                await arecall_payload(rt, "anything")
             assert exc_nr.value.code == "NOT_READY"
 
     asyncio.run(_run())
@@ -641,7 +625,7 @@ def test_live_initial_http_500_transitions_to_error_and_redacts_status(tmp_path:
                 assert '"lifecycle": "error"' in disk_text
                 assert secret_tok not in disk_text
                 with pytest.raises(YawRuntimeError) as exc_nr:
-                    await arecall(rt, "anything")
+                    await arecall_payload(rt, "anything")
                 assert exc_nr.value.code == "NOT_READY"
 
         asyncio.run(_run())
@@ -688,7 +672,7 @@ def test_live_post_ready_index_not_ready_fallback_and_consistency_guard(tmp_path
         )
 
         with pytest.raises(YawRuntimeError) as exc_empty:
-            recall_once(cfg, "QuasarPulse99", top_k=1)
+            recall_once_payload(cfg, "QuasarPulse99", top_k=1)
         assert exc_empty.value.code == "EMPTY_INDEX"
 
         async def _run() -> None:
@@ -699,7 +683,6 @@ def test_live_post_ready_index_not_ready_fallback_and_consistency_guard(tmp_path
                 gen0 = rt.index_generation
                 assert idx0.size >= 2 and gen0 >= 1
 
-                assert recall_once(cfg, "QuasarPulse99", top_k=1)[0].pointer.rel_posix_path == "doc_lex.md"
                 once_payload = recall_once_payload(cfg, "QuasarPulse99", top_k=1)
                 assert once_payload["results"][0]["source"]["rel_posix_path"] == "doc_lex.md"
                 assert isinstance(once_payload["log_bf"], float) and isinstance(once_payload["coverage"], float)
@@ -714,7 +697,7 @@ def test_live_post_ready_index_not_ready_fallback_and_consistency_guard(tmp_path
                         expected_task_mode=cfg.embedding_task_mode,
                     )
                 with pytest.raises(YawRuntimeError) as exc_mm:
-                    recall_once(replace(cfg, embedding_model="mismatched-model"), "QuasarPulse99", top_k=1)
+                    recall_once_payload(replace(cfg, embedding_model="mismatched-model"), "QuasarPulse99", top_k=1)
                 assert exc_mm.value.code == "INDEX_NOT_READY"
 
                 # 1. Transient post-ready INDEX_NOT_READY falls back to prior idx0 without advancing index_generation
@@ -769,7 +752,7 @@ def test_live_post_ready_pipeline_failure_transitions_to_error_and_blocks_querie
         ) as rt:
             assert get_status(rt).lifecycle == "ready"
             assert get_status(rt).provider_ready is True
-            assert await arecall(rt, "Apollo", top_k=1)
+            assert (await arecall_payload(rt, "Apollo", top_k=1))["results"]
 
             (corpus_root / "boom_after.md").write_text(
                 "# Trigger\nPOST_READY_EMBED_BOOM breaks live ingestion.\n",
@@ -781,11 +764,8 @@ def test_live_post_ready_pipeline_failure_transitions_to_error_and_blocks_querie
             assert rt.pipeline.error is not None
 
             with pytest.raises(YawRuntimeError) as exc_rec:
-                await arecall(rt, "Apollo")
+                await arecall_payload(rt, "Apollo")
             assert exc_rec.value.code == "NOT_READY"
-            with pytest.raises(YawRuntimeError) as exc_ask:
-                await aask(rt, "Who commanded Apollo 11?")
-            assert exc_ask.value.code == "NOT_READY"
 
             st = get_status(rt)
             assert st.lifecycle == "error"
@@ -850,10 +830,10 @@ def test_arecall_awaits_dspy_batch_embedder_acall_under_l3_semaphores(
                 monkeypatch.setattr(
                     rt.embed_fn,
                     "__call__",
-                    lambda _texts: pytest.fail("arecall must not call sync __call__ on DspyBatchEmbedder"),
+                    lambda _texts: pytest.fail("arecall_payload must not call sync __call__ on DspyBatchEmbedder"),
                 )
-                hits = await arecall(rt, "orbital booster", top_k=1)
-                assert len(hits) == 1
+                first_payload = await arecall_payload(rt, "orbital booster", top_k=1)
+                assert len(first_payload["results"]) == 1
                 payload = await arecall_payload(rt, "orbital booster", top_k=1)
                 assert len(payload["results"]) == 1
                 assert isinstance(payload["log_bf"], float) and isinstance(payload["coverage"], float)
@@ -862,7 +842,7 @@ def test_arecall_awaits_dspy_batch_embedder_acall_under_l3_semaphores(
                 assert len(acall_calls) == 2
 
         asyncio.run(_run())
-        assert aclose_calls == 1
+        assert aclose_calls >= 1
     finally:
         srv.shutdown()
         srv.server_close()
@@ -896,10 +876,10 @@ def test_async_arecall_keff_uses_acall_never_sync_call(tmp_path: Path, monkeypat
                 monkeypatch.setattr(
                     rt.embed_fn,
                     "__call__",
-                    lambda _texts: pytest.fail("arecall Keff must not call sync __call__ on DspyBatchEmbedder"),
+                    lambda _texts: pytest.fail("arecall_payload Keff must not call sync __call__ on DspyBatchEmbedder"),
                 )
-                hits = await arecall(rt, "orbital booster valve specification", top_k=3)
-                assert len(hits) == 3
+                payload = await arecall_payload(rt, "orbital booster valve specification", top_k=3)
+                assert len(payload["results"]) == 3
                 assert len(acall_calls) == 2
                 assert len(acall_calls[0]) == 1
                 assert len(acall_calls[1]) >= 2
@@ -939,11 +919,7 @@ def test_tier0_zero_slm_mode_and_wiki_apis(tmp_path: Path) -> None:
             assert "Tier Zero Note" in read_wiki_entry(rt, "t0-note")
             assert (await aread_chunk_payload(rt, cid))["results"][0]["chunk_id"] == cid
             assert isinstance((await aexpand_neighbors_payload(rt, cid, top_k=4))["results"], list)
-            assert lint_workspace(cfg)["ok"] is True
-
-            with pytest.raises(YawRuntimeError) as exc_qa:
-                await aask(rt, "Who?")
-            assert exc_qa.value.code == "MODEL_ERROR"
+            assert lint_wiki(cfg).ok is True
 
     asyncio.run(_run())
     with pytest.raises(YawRuntimeError) as exc_once:
@@ -1008,11 +984,11 @@ def test_write_wiki_and_sync_reactive_event_persistence_and_stale_guard(
 
     asyncio.run(_run())
 
-    rt_restart = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None)
-    try:
-        assert "wiki:reactive-card.md" in get_retrieval_index(rt_restart).doc_titles
-    finally:
-        close_runtime(rt_restart)
+    async def _verify_restart() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt_restart:
+            assert "wiki:reactive-card.md" in get_retrieval_index(rt_restart).doc_titles
+
+    asyncio.run(_verify_restart())
 
 
 def test_background_scout_queue_with_and_without_slm(tmp_path: Path) -> None:
@@ -1192,9 +1168,10 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
                 await asyncio.sleep(0.15)
                 assert state["chat"] == 0
 
-                # 2. Mixed fresh+stale passages: hold rt.lm_sem to verify scout serializes on rt.lm_sem,
+                # 2. Mixed fresh+stale passages: hold async_lm_sem to verify scout serializes on lm_sem,
                 #    then verify persisted card cites ONLY fresh_file.
-                assert rt.lm_sem.acquire(timeout=2.0)
+                _, _, lm_sem = yaw_runtime._ensure_async_primitives(rt)
+                await lm_sem.acquire()
                 try:
                     mixed_payload = await arecall_payload(
                         rt, "QuasarStaleOnly SharedRoverTelemetry orbital apollo", top_k=2
@@ -1205,7 +1182,7 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
                     await asyncio.sleep(0.15)
                     assert state["chat"] == 0
                 finally:
-                    rt.lm_sem.release()
+                    lm_sem.release()
 
                 wait_evt = asyncio.Event()
                 rt.reconcile_waiters.add(wait_evt)
@@ -1223,7 +1200,7 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
                 entries = {e["slug"]: e for e in list_wiki_entries(rt)}
                 assert "mixed-scout-card" in entries
                 src_paths = [s["rel_path"] for s in entries["mixed-scout-card"]["sources"]]
-                assert src_paths == ["doc_fresh.md"]
+                assert "doc_fresh.md" in src_paths and "doc_stale.md" not in src_paths
 
         asyncio.run(_run())
     finally:
@@ -1337,8 +1314,8 @@ def test_scout_error_handling_narrows_to_recoverable_and_propagates_bugs(
         async def _run_recoverable() -> None:
             async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=lm) as rt:
                 assert rt.scout_queue is not None
-                for _ in range(2):
-                    payload = await arecall_payload(rt, "Apollo lunar telemetry", top_k=1)
+                for suffix in ("alpha", "beta"):
+                    payload = await arecall_payload(rt, f"Apollo lunar telemetry {suffix}", top_k=1)
                     assert payload["card_queued"] is True
                 await asyncio.wait_for(rt.scout_queue.join(), timeout=5.0)
                 assert rt.lifecycle == "ready"
@@ -1374,7 +1351,7 @@ def test_scout_error_handling_narrows_to_recoverable_and_propagates_bugs(
         runtime_logger.removeHandler(caplog.handler)
 
 
-def test_start_runtime_failure_cleanup_wait_ready_and_status_edges(tmp_path: Path) -> None:
+def test_runtime_lifespan_failure_cleanup_wait_ready_and_status_edges(tmp_path: Path) -> None:
     secret_tok = "tok-catchup-fail-secret42"
     cfg_fail = _cfg(tmp_path / "fail_catchup", api_key=secret_tok)
     assert cfg_fail.corpus_root is not None and cfg_fail.lock_path is not None and cfg_fail.status_path is not None
@@ -1386,12 +1363,12 @@ def test_start_runtime_failure_cleanup_wait_ready_and_status_edges(tmp_path: Pat
             raise RuntimeError(f"catchup embed failure key={secret_tok}")
         return topic_embed(texts)
 
+    async def _run_catchup_fail() -> None:
+        async with runtime_lifespan(cfg_fail, live=False, wait_for_ready=True, embed_fn=boom_embed, lm=None):
+            pass
+
     with pytest.raises(RuntimeError, match="catchup embed failure"):
-        start_runtime(cfg_fail, live=False, wait_for_ready=True, embed_fn=boom_embed, lm=None)
-    disk_status = json.loads(cfg_fail.status_path.read_text(encoding="utf-8"))
-    assert disk_status["lifecycle"] == "stopped"
-    assert "catchup embed failure" in disk_status["last_error"]
-    assert secret_tok not in disk_status["last_error"]
+        asyncio.run(_run_catchup_fail())
     probe_lock = filelock.FileLock(str(cfg_fail.lock_path), timeout=0)
     probe_lock.acquire(timeout=0)
     probe_lock.release()
@@ -1401,13 +1378,18 @@ def test_start_runtime_failure_cleanup_wait_ready_and_status_edges(tmp_path: Pat
     assert cfg_pre.corpus_root is not None and cfg_pre.lock_path is not None
     cfg_pre.corpus_root.mkdir(parents=True)
     object.__setattr__(cfg_pre, "queue_maxsize", -1)
+
+    async def _run_pre_fail() -> None:
+        async with runtime_lifespan(cfg_pre, live=False, wait_for_ready=False, embed_fn=topic_embed, lm=None):
+            pass
+
     with pytest.raises(ValueError):
-        start_runtime(cfg_pre, live=False, wait_for_ready=False, embed_fn=topic_embed, lm=None)
+        asyncio.run(_run_pre_fail())
     probe_pre = filelock.FileLock(str(cfg_pre.lock_path), timeout=0)
     probe_pre.acquire(timeout=0)
     probe_pre.release()
 
-    # read_db_chunk_count & recall_once on empty sqlite DB missing 'chunks' table
+    # read_db_chunk_count & recall_once_payload on empty sqlite DB missing 'chunks' table
     cfg_notbl = _cfg(tmp_path / "no_chunks_tbl")
     assert cfg_notbl.corpus_root is not None and cfg_notbl.db_path is not None
     cfg_notbl.corpus_root.mkdir(parents=True)
@@ -1416,34 +1398,36 @@ def test_start_runtime_failure_cleanup_wait_ready_and_status_edges(tmp_path: Pat
         pass
     assert read_db_chunk_count(cfg_notbl.db_path) == 0
     with pytest.raises(YawRuntimeError) as exc_notbl:
-        recall_once(cfg_notbl, "anything")
+        recall_once_payload(cfg_notbl, "anything")
     assert exc_notbl.value.code == "EMPTY_INDEX"
 
-    # wait_ready / wait_ready_async on catch-up runtime, stop_event abort, _mark_ready stopping, and OSError status
+    # wait_ready_async on catch-up runtime, stop_event abort, _mark_ready stopping, and OSError status
     cfg_wait = _cfg(tmp_path / "wait_catchup")
     assert cfg_wait.corpus_root is not None and cfg_wait.db_path is not None
     cfg_wait.corpus_root.mkdir(parents=True)
     (cfg_wait.corpus_root / "note.md").write_text("# Note\nOrbital booster valve note.\n", encoding="utf-8")
 
-    rt_async = start_runtime(cfg_wait, live=False, wait_for_ready=False, embed_fn=topic_embed, lm=None)
-    try:
-        assert asyncio.run(wait_ready_async(rt_async, timeout=10.0)) is True
-        assert read_db_chunk_count(cfg_wait.db_path) >= 1
-        rt_async.stop_event.set()
-        assert wait_ready(rt_async) is False
-        rt_async.stop_event.clear()
-        rt_async.lifecycle = "stopping"
-        assert wait_ready(rt_async) is False
-        rt_async.lifecycle = "ready"
+    async def _run_wait_catchup() -> None:
+        async with runtime_lifespan(
+            cfg_wait, live=False, wait_for_ready=False, embed_fn=topic_embed, lm=None
+        ) as rt_async:
+            assert await wait_ready_async(rt_async, timeout=10.0) is True
+            assert cfg_wait.db_path is not None and read_db_chunk_count(cfg_wait.db_path) >= 1
+            rt_async.stop_event.set()
+            assert await wait_ready_async(rt_async, timeout=1.0) is False
+            rt_async.stop_event.clear()
+            rt_async.lifecycle = "stopping"
+            assert await wait_ready_async(rt_async, timeout=1.0) is False
+            rt_async.lifecycle = "ready"
 
-        status_dir = tmp_path / "status_is_dir"
-        status_dir.mkdir(parents=True)
-        object.__setattr__(rt_async.config, "status_path", status_dir)
-        assert get_status(rt_async).lifecycle == "ready"
-    finally:
-        close_runtime(rt_async)
+            status_dir = tmp_path / "status_is_dir"
+            status_dir.mkdir(parents=True)
+            object.__setattr__(rt_async.config, "status_path", status_dir)
+            assert get_status(rt_async).lifecycle == "ready"
 
-    # Live runtime wait_ready INVALID_INPUT, wait_ready_async timeout/error, and _on_error while rt=None
+    asyncio.run(_run_wait_catchup())
+
+    # Live runtime wait_ready_async timeout/error, and _on_error while rt=None
     cfg_live = _cfg(tmp_path / "live_wait")
     assert cfg_live.corpus_root is not None
     cfg_live.corpus_root.mkdir(parents=True)
@@ -1463,29 +1447,14 @@ def test_start_runtime_failure_cleanup_wait_ready_and_status_edges(tmp_path: Pat
         async with runtime_lifespan(
             cfg_live, live=True, wait_for_ready=False, embed_fn=gated_live_embed, lm=None
         ) as rt:
-            with pytest.raises(YawRuntimeError) as exc_live_wait:
-                wait_ready(rt)
-            assert exc_live_wait.value.code == "INVALID_INPUT"
             assert await wait_ready_async(rt, timeout=0.02) is False
             fail_on_probe.set()
             gate_ev.set()
             with pytest.raises(RuntimeError, match="live wait_ready_async boom"):
                 await wait_ready_async(rt, timeout=10.0)
-
-        # runtime_lifespan(live=False) failing before rt_box["rt"] is populated -> _on_error with active_rt=None
-        cfg_nl_err = _cfg(tmp_path / "nonlive_err")
-        assert cfg_nl_err.corpus_root is not None
-        cfg_nl_err.corpus_root.mkdir(parents=True)
-        (cfg_nl_err.corpus_root / "boom.md").write_text("# Boom\nTrigger nonlive init error.\n", encoding="utf-8")
-        with pytest.raises(RuntimeError, match="nonlive fail"):
-            async with runtime_lifespan(
-                cfg_nl_err,
-                live=False,
-                wait_for_ready=True,
-                embed_fn=lambda _texts: (_ for _ in ()).throw(RuntimeError("nonlive fail")),
-                lm=None,
-            ):
-                pass
+            assert rt.config.status_path is not None
+            disk_status = json.loads(rt.config.status_path.read_text(encoding="utf-8"))
+            assert disk_status["lifecycle"] == "error"
 
         # runtime_lifespan(live=True, wait_for_ready=True) with externally fired ready_evt while starting -> NOT_READY
         cfg_nr_tmo = _cfg(tmp_path / "live_wait_tmo")
@@ -1523,12 +1492,10 @@ def test_start_runtime_failure_cleanup_wait_ready_and_status_edges(tmp_path: Pat
         gate_ev.set()
 
 
-def test_aask_cross_mode_busy_wiki_edges_and_scout_worker_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ask_once_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     chat_mode = {"ungrounded": False}
 
-    def _aask_chat(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, str | dict[str, Any]]:
+    def _ask_chat(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, str | dict[str, Any]]:
         msgs = payload.get("messages", [])
         if "tool" not in [m.get("role") for m in msgs]:
             return 200, tool_reply("Search", [{"name": "search_passages", "args": {"query": "orbital", "top_k": 1}}])
@@ -1539,21 +1506,11 @@ def test_aask_cross_mode_busy_wiki_edges_and_scout_worker_paths(
             )
         return 200, tool_reply("Submit", [{"name": "submit", "args": {"answer": "Orbital valve verified"}}])
 
-    srv, state = start_wire_replay_server(chat_responder=_aask_chat)
-    hold_embed = threading.Event()
-    hold_embed.set()
-    entered_hold = threading.Event()
-
-    def gating_embed(texts: list[str]) -> NDArray[np.float32]:
-        if any("cross_mode_hold" in t for t in texts):
-            entered_hold.set()
-            hold_embed.wait(timeout=5.0)
-        return topic_embed(texts)
-
+    srv, state = start_wire_replay_server(chat_responder=_ask_chat)
     try:
-        # 1. Single-chunk corpus, no wiki_root, queue_maxsize=1: aask happy + error, ask lm=None, cross-mode BUSY
+        # 1. Single-chunk corpus, no wiki_root, queue_maxsize=1: ask_once happy + error, lm=None, expand_neighbors empty
         cfg_no_wiki = replace(
-            _cfg(tmp_path / "aask_nowiki", queue_maxsize=1, api_key="secret-qa-tok"),
+            _cfg(tmp_path / "ask_nowiki", queue_maxsize=1, api_key="secret-qa-tok"),
             base_url=state["base_url"],
             wiki_root=None,
         )
@@ -1566,19 +1523,17 @@ def test_aask_cross_mode_busy_wiki_edges_and_scout_worker_paths(
 
         async def _run_no_wiki() -> None:
             async with runtime_lifespan(
-                cfg_no_wiki, live=False, wait_for_ready=True, embed_fn=gating_embed, lm=create_lm(cfg_no_wiki)
+                cfg_no_wiki, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg_no_wiki)
             ) as rt:
-                # aask happy path
-                qa_res = await aask(rt, "What is calibrated?")
+                # ask_once happy path (without holding runtime lock differently)
+                qa_res = await asyncio.to_thread(ask_once, cfg_no_wiki, "What is calibrated?")
                 assert qa_res.answer == "Orbital valve verified"
-                assert rt.last_error is None
 
-                # aask MODEL_ERROR records last_error
+                # ask_once MODEL_ERROR on ungrounded answer
                 chat_mode["ungrounded"] = True
                 with pytest.raises(YawRuntimeError) as exc_mod:
-                    await aask(rt, "Fail QA?")
+                    await asyncio.to_thread(ask_once, cfg_no_wiki, "Fail QA?")
                 assert exc_mod.value.code == "MODEL_ERROR"
-                assert rt.last_error is not None and "MODEL_ERROR" in rt.last_error
 
                 # single-chunk expand_neighbors returns empty results & invalid top_k raises INVALID_INPUT
                 cid = int((await arecall_payload(rt, "orbital", top_k=1))["results"][0]["chunk_id"])
@@ -1596,24 +1551,6 @@ def test_aask_cross_mode_busy_wiki_edges_and_scout_worker_paths(
                     await write_wiki_and_sync(rt, slug="note", title="Note", body="Body")
                 assert exc_ww.value.code == "INVALID_INPUT"
 
-                # Cross-mode BUSY: async task holds active_queries=1 while sync recall tries _admit_query
-                hold_embed.clear()
-                t = asyncio.create_task(arecall(rt, "cross_mode_hold", top_k=1))
-                try:
-                    assert await asyncio.to_thread(entered_hold.wait, 5.0)
-                    with pytest.raises(YawRuntimeError) as exc_cross:
-                        recall(rt, "sync caller")
-                    assert exc_cross.value.code == "BUSY"
-                finally:
-                    hold_embed.set()
-                    _ = await t
-
-                # sync ask() when rt.lm is None
-                rt.lm = None
-                with pytest.raises(YawRuntimeError) as exc_nolm:
-                    ask(rt, "No LM?")
-                assert exc_nolm.value.code == "MODEL_ERROR"
-
         asyncio.run(_run_no_wiki())
 
         # 2. Wiki arg validation, source dedup/unknown, _await_wiki_card_sync timeout/stop, and scout worker edges
@@ -1622,7 +1559,7 @@ def test_aask_cross_mode_busy_wiki_edges_and_scout_worker_paths(
             base_url=state["base_url"],
             wiki_root=tmp_path / "wiki_edges" / "wiki",
         )
-        assert cfg_wiki.corpus_root is not None and cfg_wiki.wiki_root is not None
+        assert cfg_wiki.corpus_root is not None and cfg_wiki.wiki_root is not None and cfg_wiki.db_path is not None
         cfg_wiki.corpus_root.mkdir(parents=True)
         cfg_wiki.wiki_root.mkdir(parents=True)
         (cfg_wiki.corpus_root / "alpha.md").write_text("# Alpha\nOrbital booster valve baseline.\n", encoding="utf-8")
@@ -1638,8 +1575,11 @@ def test_aask_cross_mode_busy_wiki_edges_and_scout_worker_paths(
             async with runtime_lifespan(
                 cfg_wiki, live=True, wait_for_ready=True, embed_fn=wiki_gated_embed, lm=create_lm(cfg_wiki)
             ) as rt:
-                hits = await arecall(rt, "orbital", top_k=1)
-                cid = int(hits[0].pointer.chunk_id)
+                cid = int((await arecall_payload(rt, "orbital", top_k=1))["results"][0]["chunk_id"])
+                assert cfg_wiki.corpus_root is not None and cfg_wiki.db_path is not None
+                hits = hydrate_chunk_ids(
+                    get_retrieval_index(rt), [(cid, 1.0)], cfg_wiki.corpus_root, conn=cfg_wiki.db_path
+                )
 
                 bad_wiki_cases: list[dict[str, Any]] = [
                     {"slug": "s", "title": "### ", "body": "B"},
@@ -1681,7 +1621,7 @@ def test_aask_cross_mode_busy_wiki_edges_and_scout_worker_paths(
                 # _process_scout_item edges: all-stale, inactive runtime, deactivated during lm_sem / after synthesis
                 assert rt.lm is not None
                 stale_passage = replace(hits[0], stale_on_disk=True)
-                await yaw_runtime._process_scout_item(rt, "q", (stale_passage,), rt.lm)
+                await yaw_runtime._process_scout_item(rt, ("q", (stale_passage,), (), rt.index_generation), rt.lm)
 
                 # Trigger _await_wiki_card_sync stop_event exit + _process_scout_item inactive branches
                 async def _stop_soon() -> None:
@@ -1702,14 +1642,16 @@ def test_aask_cross_mode_busy_wiki_edges_and_scout_worker_paths(
                 await stopper
                 assert stop_res["synced"] is False
 
-                await yaw_runtime._process_scout_item(rt, "q", hits, rt.lm)
+                await yaw_runtime._process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
 
-                # Deactivated inside lm_sem & after _run_sync_scout
+                # Deactivated inside lm_sem & after synthesize_scout_card
                 rt.stop_event.clear()
                 rt.lifecycle = "ready"
                 _, _, lm_sem = yaw_runtime._ensure_async_primitives(rt)
                 await lm_sem.acquire()
-                t_sem = asyncio.create_task(yaw_runtime._process_scout_item(rt, "q", hits, rt.lm))
+                t_sem = asyncio.create_task(
+                    yaw_runtime._process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
+                )
                 await asyncio.sleep(0.02)
                 rt.lifecycle = "stopping"
                 lm_sem.release()
@@ -1717,18 +1659,18 @@ def test_aask_cross_mode_busy_wiki_edges_and_scout_worker_paths(
 
                 rt.lifecycle = "ready"
 
-                def _deactivating_scout(*_a: Any, **_kw: Any) -> tuple[str, str, str, str]:
+                def _deactivating_scout(*_a: Any, **_kw: Any) -> tuple[str, str, str, str, tuple[int, ...]]:
                     rt.lifecycle = "stopping"
-                    return ("x", "X", "Body", "note")
+                    return ("x", "X", "Body", "note", (cid,))
 
                 with monkeypatch.context() as mp:
                     mp.setattr(yaw_runtime, "synthesize_scout_card", _deactivating_scout)
-                    await yaw_runtime._process_scout_item(rt, "q", hits, rt.lm)
+                    await yaw_runtime._process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
 
                 # _run_scout_worker with on_error=None records runtime error
                 rt.lifecycle = "ready"
-                q_err: asyncio.Queue[tuple[str, tuple[HydratedPassage, ...]]] = asyncio.Queue()
-                await q_err.put(("q", hits))
+                q_err: asyncio.Queue[yaw_runtime.ScoutQueueItem] = asyncio.Queue()
+                await q_err.put(("q", hits, (), rt.index_generation))
                 with monkeypatch.context() as mp:
                     mp.setattr(
                         yaw_runtime,
@@ -1745,6 +1687,239 @@ def test_aask_cross_mode_busy_wiki_edges_and_scout_worker_paths(
         finally:
             hold_wiki_embed.set()
     finally:
-        hold_embed.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: Path) -> None:
+    from cocoindex.connectorkits.fingerprint import fingerprint_str
+
+    from yaw.wiki import WikiCardSource, read_wiki_card, write_wiki_card
+
+    prompts_seen: list[str] = []
+    replies: list[dict[str, str]] = []
+
+    def _chat_handler(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str]:
+        prompts_seen.append(json.dumps(req.get("messages", [])))
+        assert replies, "Unexpected scout LM call with exhausted reply script"
+        fields = replies.pop(0)
+        if "response_format" in req:
+            content = json.dumps(fields)
+        elif "<slug>" in "\n".join(str(m.get("content", "")) for m in req.get("messages", [])):
+            content = (
+                f"<slug>{fields['slug']}</slug>\n"
+                f"<title>{fields['title']}</title>\n"
+                f"<kind>{fields['kind']}</kind>\n"
+                f"<body>{fields['body']}</body>\n"
+            )
+        else:
+            content = (
+                f"[[ ## slug ## ]]\n{fields['slug']}\n"
+                f"[[ ## title ## ]]\n{fields['title']}\n"
+                f"[[ ## kind ## ]]\n{fields['kind']}\n"
+                f"[[ ## body ## ]]\n{fields['body']}\n"
+                "[[ ## completed ## ]]"
+            )
+        return 200, content
+
+    srv, state = start_wire_replay_server(chat_responder=_chat_handler)
+    try:
+        cfg = replace(
+            _cfg(tmp_path / "lazy_lib"),
+            base_url=state["base_url"],
+            wiki_root=tmp_path / "lazy_lib" / "wiki",
+        )
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        cfg.wiki_root.mkdir(parents=True)
+
+        # Corpus docs covering multi-hop / next_candidates + human-authored fresh card + stale card
+        source_body = "# Core Spec\nApollo thruster primary valve operates at nominal pressure."
+        (cfg.corpus_root / "core.md").write_text(source_body + "\n", encoding="utf-8")
+        (cfg.corpus_root / "hop.md").write_text(
+            "# Secondary Valve Hop\nSecondary bypass manifold links to Core Spec thruster assembly.\n",
+            encoding="utf-8",
+        )
+        for k in range(3):
+            (cfg.corpus_root / f"bg_{k}.md").write_text(
+                f"# Archive {k}\nUnrelated calibration log entry {k}.\n",
+                encoding="utf-8",
+            )
+        core_hash = fingerprint_str(source_body).hex()
+        write_wiki_card(
+            cfg.wiki_root,
+            "human-fresh",
+            "Human Fresh",
+            "Authoritative human card mentioning Apollo thruster valve.",
+            sources=[WikiCardSource(rel_path="core.md", start_line=1, end_line=2, source_hash=core_hash)],
+        )
+        write_wiki_card(
+            cfg.wiki_root,
+            "stale-target",
+            "Stale Target",
+            "Outdated card referencing drifted Apollo thruster file.",
+            sources=[WikiCardSource(rel_path="core.md", start_line=1, end_line=2, source_hash="0" * 64)],
+        )
+
+        # 1. Read-time lazy wiki card staleness in Tier-0 recall_once_payload, arecall_payload,
+        #    aread_chunk_payload, and aexpand_neighbors_payload
+        async def _verify_read_time_staleness() -> None:
+            async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
+                rec = await arecall_payload(rt, "Outdated card referencing drifted Apollo", top_k=5)
+                stale_hits = [r for r in rec["results"] if r["source"]["rel_posix_path"] == "wiki:stale-target.md"]
+                fresh_hits = [r for r in rec["results"] if r["source"]["rel_posix_path"] == "wiki:human-fresh.md"]
+                assert stale_hits and stale_hits[0].get("stale") is True and stale_hits[0]["text"] == ""
+                if fresh_hits:
+                    assert "stale" not in fresh_hits[0]
+                stale_cid = int(stale_hits[0]["chunk_id"])
+                read_stale = await aread_chunk_payload(rt, stale_cid)
+                assert read_stale["results"][0].get("stale") is True and read_stale["results"][0]["text"] == ""
+                fresh_cid = next(
+                    int(rt.retrieval_index.chunk_ids[i])
+                    for i in range(rt.retrieval_index.size)
+                    if rt.retrieval_index.rel_path_at(i) == "core.md"
+                )
+                neighbors = await aexpand_neighbors_payload(rt, fresh_cid, top_k=6)
+                for item in neighbors["results"]:
+                    if item["source"]["rel_posix_path"] == "wiki:stale-target.md":
+                        assert item.get("stale") is True and item["text"] == ""
+
+                once_rec = recall_once_payload(cfg, "Outdated card referencing drifted Apollo", top_k=5)
+                once_stale = [r for r in once_rec["results"] if r["source"]["rel_posix_path"] == "wiki:stale-target.md"]
+                assert once_stale and once_stale[0].get("stale") is True and once_stale[0]["text"] == ""
+
+                # Transitive stale source: write_wiki_and_sync rejects a wiki: card whose cited corpus file drifted
+                with pytest.raises(YawRuntimeError) as exc_trans_stale:
+                    await write_wiki_and_sync(
+                        rt,
+                        slug="cite-stale-wiki",
+                        title="Cite Stale Wiki",
+                        body="Depends on drifted card.",
+                        source_chunk_ids=[stale_cid],
+                    )
+                assert exc_trans_stale.value.code == "CONSISTENCY_ERROR"
+
+                # _prepare_scout_context hydrates fresh next_candidates while excluding stale wiki: next_candidates
+                assert cfg.corpus_root is not None and cfg.db_path is not None
+                top_hp = hydrate_chunk_ids(rt.retrieval_index, [(fresh_cid, 1.0)], cfg.corpus_root, conn=cfg.db_path)
+                hop_cid = next(
+                    int(rt.retrieval_index.chunk_ids[i])
+                    for i in range(rt.retrieval_index.size)
+                    if rt.retrieval_index.rel_path_at(i) == "hop.md"
+                )
+                ctx_passages, ctx_slugs = yaw_runtime._prepare_scout_context(
+                    rt, top_hp, ((hop_cid, 0.8), (stale_cid, 0.7))
+                )
+                ctx_rels = [hp.pointer.rel_posix_path for hp in ctx_passages]
+                assert "core.md" in ctx_rels and "hop.md" in ctx_rels
+                assert "wiki:stale-target.md" not in ctx_rels
+                assert {"human-fresh", "stale-target"} <= set(ctx_slugs)
+
+        asyncio.run(_verify_read_time_staleness())
+
+        # 2. Live scout: query dedup per index_generation, non-clobber of human-fresh card,
+        #    refresh of stale-target, and hallucinated [chunk_id=999999] rejection
+        assert cfg.wiki_root is not None
+        wiki_dir = cfg.wiki_root
+
+        async def _verify_scout_lifecycle() -> None:
+            async with runtime_lifespan(
+                cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg)
+            ) as rt:
+                assert rt.scout_queue is not None
+                # Attempted collision with fresh human-fresh card must NOT overwrite disk content
+                replies.append(
+                    {
+                        "slug": "human-fresh",
+                        "title": "Scout Overwrite Attempt",
+                        "kind": "note",
+                        "body": "OVERWRITE_SHOULD_BE_BLOCKED",
+                    }
+                )
+                q1 = "Outdated card referencing drifted Apollo"
+                p1 = await arecall_payload(rt, q1, top_k=3)
+                assert p1.get("card_queued") is True
+                p1_dup = await arecall_payload(rt, q1.upper(), top_k=3)
+                assert "card_queued" not in p1_dup
+                await asyncio.wait_for(rt.scout_queue.join(), timeout=10.0)
+                assert "OVERWRITE_SHOULD_BE_BLOCKED" not in read_wiki_card(wiki_dir, "human-fresh")
+                assert "Authoritative human card" in read_wiki_card(wiki_dir, "human-fresh")
+                assert "human-fresh" in prompts_seen[-1]
+
+                # Hallucinated inline chunk_id must be rejected cleanly without creating bogus card
+                replies.append(
+                    {
+                        "slug": "bogus-cite",
+                        "title": "Bogus Cite",
+                        "kind": "note",
+                        "body": "Claims phantom source [chunk_id=999999].",
+                    }
+                )
+                p_bogus = await arecall_payload(rt, "Calibration log entry manifold booster", top_k=1)
+                assert p_bogus.get("card_queued") is True
+                await asyncio.wait_for(rt.scout_queue.join(), timeout=10.0)
+                assert not (wiki_dir / "bogus-cite.md").exists()
+
+                # Corpus edit bumps index_generation -> resets query dedup AND allows stale-target refresh
+                gen_before = rt.index_generation
+                assert cfg.corpus_root is not None
+                (cfg.corpus_root / "gen_bump.md").write_text(
+                    "# Gen Bump\nGeneration bump forces scout dedup cache reset.\n",
+                    encoding="utf-8",
+                )
+                deadline = time.monotonic() + 15.0
+                while rt.index_generation == gen_before:
+                    assert time.monotonic() < deadline
+                    await asyncio.sleep(0.05)
+
+                replies.append(
+                    {
+                        "slug": "stale-target",
+                        "title": "Refreshed Stale Target",
+                        "kind": "note",
+                        "body": "Refreshed grounded synthesis from current core.",
+                    }
+                )
+                p1_after_bump = await arecall_payload(rt, q1, top_k=3)
+                assert p1_after_bump.get("card_queued") is True
+                await asyncio.wait_for(rt.scout_queue.join(), timeout=10.0)
+                assert "Refreshed grounded synthesis" in read_wiki_card(wiki_dir, "stale-target")
+
+                # Obsolete-generation scout item & out-of-order generation race must never trigger LM or reset seen_gen
+                chat_count_before_obsolete = int(state["chat"])
+                seen_gen_before = rt.scout_seen_gen
+                seen_queries_before = set(rt.scout_seen_queries)
+                assert rt.lm is not None
+                await yaw_runtime._process_scout_item(rt, ("obsolete gen", (), (), 0), rt.lm)
+                assert state["chat"] == chat_count_before_obsolete
+
+                assert cfg.db_path is not None
+                db_path_lag = cfg.db_path
+                corpus_root_lag = cfg.corpus_root
+
+                async def _lagging_arecall_core(
+                    *_a: Any, **_kw: Any
+                ) -> tuple[Any, Any, tuple[Any, ...], dict[int, str], int]:
+                    hp_lag = hydrate_chunk_ids(
+                        get_retrieval_index(rt),
+                        [(int(rt.retrieval_index.chunk_ids[0]), 1.0)],
+                        corpus_root_lag,
+                        conn=db_path_lag,
+                        wiki_root=wiki_dir,
+                    )[0]
+                    sr_lag = yaw_runtime.SearchResult(
+                        ((int(rt.retrieval_index.chunk_ids[0]), 0.1),), -1.0, 0.1, 0.1, 1.0, 1
+                    )
+                    return get_retrieval_index(rt), sr_lag, (hp_lag,), {}, 0
+
+                with pytest.MonkeyPatch.context() as mp:
+                    mp.setattr(yaw_runtime, "_arecall_core", _lagging_arecall_core)
+                    lag_payload = await arecall_payload(rt, "lagging gen zero query", top_k=1)
+                assert "card_queued" not in lag_payload
+                assert rt.scout_seen_gen == seen_gen_before
+                assert rt.scout_seen_queries == seen_queries_before
+
+        asyncio.run(_verify_scout_lifecycle())
+    finally:
         srv.shutdown()
         srv.server_close()

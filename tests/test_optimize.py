@@ -19,12 +19,11 @@ from numpy.typing import NDArray
 
 import yaw.optimize
 from tests.wire_replay import start_wire_replay_server, tool_reply, topic_embed
-from yaw.core import YawConfig, YawRuntimeError
+from yaw.core import YawConfig, YawRuntimeError, require_path
 from yaw.datasets import prepare_dataset_bundle, score_retrieval_recalls
 from yaw.optimize import (
     _format_reflective_overview,
     _inspect_reflective_example,
-    _require_opt_path,
     _resolve_dataset_refs,
     make_react_instruction_proposer,
     optimize_dspy,
@@ -507,8 +506,8 @@ def test_optimize_dspy_locks_and_redacted_failure_status(tmp_path: Path) -> None
     cfg = YawConfig(workspace_root=ws, api_key=secret, chunk_size=240, chunk_overlap=0, min_chunk_size=20)
 
     # Path, dataset ref, and slice-size guards
-    with pytest.raises(YawRuntimeError, match="must not be empty") as exc_null_path:
-        _require_opt_path(None, "dspy db_path")
+    with pytest.raises(YawRuntimeError, match="must not be None") as exc_null_path:
+        require_path(None, "db_path")
     assert exc_null_path.value.code == "INVALID_INPUT"
     with pytest.raises(YawRuntimeError, match="At least one dataset") as exc_empty_ds:
         _resolve_dataset_refs(ws, [], query_offset=10, max_queries=2)

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 os.environ.setdefault("COCOINDEX_DISABLE_USAGE_TRACKING", "1")
 
 if TYPE_CHECKING:
-    from .embedder import EMBEDDER, DspyBatchEmbedder, make_dspy_embed_fn
+    from .embedder import EMBEDDER, DspyBatchEmbedder, PipelineEmbedder
     from .flow import CORPUS_ROOT, SQLITE_DB, WIKI_ROOT, build_wiki_path_matcher, chunk_file_content
     from .session import (
         WORKER_ERROR_TYPES,
@@ -34,6 +34,7 @@ _PUBLIC_API: dict[str, str] = {
     "ChunkRow": ".targets",
     "DspyBatchEmbedder": ".embedder",
     "EMBEDDER": ".embedder",
+    "PipelineEmbedder": ".embedder",
     "PipelineSession": ".session",
     "SINK_TRACKER": ".targets",
     "SQLITE_DB": ".flow",
@@ -47,7 +48,6 @@ _PUBLIC_API: dict[str, str] = {
     "close_pipeline": ".session",
     "drop_pipeline": ".session",
     "list_user_tables": ".targets",
-    "make_dspy_embed_fn": ".embedder",
     "open_managed_db": ".targets",
     "open_pipeline_lifespan": ".session",
     "reconcile_index_tables": ".targets",
@@ -60,6 +60,7 @@ __all__ = [
     "ChunkRow",
     "DspyBatchEmbedder",
     "EMBEDDER",
+    "PipelineEmbedder",
     "PipelineSession",
     "SINK_TRACKER",
     "SQLITE_DB",
@@ -73,7 +74,6 @@ __all__ = [
     "close_pipeline",
     "drop_pipeline",
     "list_user_tables",
-    "make_dspy_embed_fn",
     "open_managed_db",
     "open_pipeline_lifespan",
     "reconcile_index_tables",

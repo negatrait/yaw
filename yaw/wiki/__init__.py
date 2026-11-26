@@ -8,6 +8,7 @@ if TYPE_CHECKING:
         WikiCard,
         WikiCardSource,
         is_ignored_wiki_rel,
+        iter_wiki_card_paths,
         list_wiki_cards,
         parse_wiki_card,
         read_wiki_card,
@@ -15,7 +16,14 @@ if TYPE_CHECKING:
         validate_wiki_slug,
         write_wiki_card,
     )
-    from .lint import LintIssue, LintReport, lint_wiki
+    from .lint import (
+        LintIssue,
+        LintReport,
+        find_stale_card_sources,
+        is_wiki_card_stale_on_disk,
+        lint_wiki,
+        verify_wiki_passages_freshness,
+    )
     from .scout import ScoutCardSignature, is_fresh_passage, should_queue_scout, synthesize_scout_card
 
 _PUBLIC_API: dict[str, str] = {
@@ -24,8 +32,11 @@ _PUBLIC_API: dict[str, str] = {
     "ScoutCardSignature": ".scout",
     "WikiCard": ".cards",
     "WikiCardSource": ".cards",
+    "find_stale_card_sources": ".lint",
     "is_fresh_passage": ".scout",
     "is_ignored_wiki_rel": ".cards",
+    "is_wiki_card_stale_on_disk": ".lint",
+    "iter_wiki_card_paths": ".cards",
     "lint_wiki": ".lint",
     "list_wiki_cards": ".cards",
     "parse_wiki_card": ".cards",
@@ -34,6 +45,7 @@ _PUBLIC_API: dict[str, str] = {
     "should_queue_scout": ".scout",
     "synthesize_scout_card": ".scout",
     "validate_wiki_slug": ".cards",
+    "verify_wiki_passages_freshness": ".lint",
     "write_wiki_card": ".cards",
 }
 
@@ -43,8 +55,11 @@ __all__ = [
     "ScoutCardSignature",
     "WikiCard",
     "WikiCardSource",
+    "find_stale_card_sources",
     "is_fresh_passage",
     "is_ignored_wiki_rel",
+    "is_wiki_card_stale_on_disk",
+    "iter_wiki_card_paths",
     "lint_wiki",
     "list_wiki_cards",
     "parse_wiki_card",
@@ -53,6 +68,7 @@ __all__ = [
     "should_queue_scout",
     "synthesize_scout_card",
     "validate_wiki_slug",
+    "verify_wiki_passages_freshness",
     "write_wiki_card",
 ]
 

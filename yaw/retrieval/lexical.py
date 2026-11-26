@@ -12,9 +12,10 @@ from pathlib import PurePosixPath
 import numpy as np
 from numpy.typing import NDArray
 
-from yaw.core import YawRuntimeError
+from yaw.core import YawRuntimeError, is_strict_int
 
 from .db import snapshot_tx
+from .graph import match_title_keys
 from .types import CACHE_LOCK, CACHE_MAX_ENTRIES, CJK_RUN_RE, WORD_TOK_RE, RetrievalIndex
 
 _ASCII_NORM_TRANS = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
@@ -488,53 +489,6 @@ def extract_multilingual_anchors(
     return sorted(ctx.anchors.items(), key=lambda kv: (len(kv[1]), kv[0]))
 
 
-def _match_word_title_keys(
-    toks: list[str],
-    title_tbl: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]],
-    seen_tk: set[tuple[str, ...]],
-    matched_keys: list[tuple[str, ...]],
-) -> None:
-    i = 0
-    n_toks = len(toks)
-    while i < n_toks:
-        entry = title_tbl.get(toks[i])
-        if entry is not None:
-            max_len, sub_tbl = entry
-            hit_len = 0
-            for span_len in range(min(max_len, n_toks - i), 0, -1):
-                cand = tuple(toks[i : i + span_len])
-                if cand in sub_tbl:
-                    if cand not in seen_tk:
-                        seen_tk.add(cand)
-                        matched_keys.append(cand)
-                    hit_len = span_len
-                    break
-            if hit_len > 0:
-                i += hit_len
-                continue
-        i += 1
-
-
-def _match_cjk_title_keys(
-    t_cf: str,
-    title_tbl: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]],
-    seen_tk: set[tuple[str, ...]],
-    matched_keys: list[tuple[str, ...]],
-) -> None:
-    for run in CJK_RUN_RE.findall(t_cf):
-        rlen = len(run)
-        for j in range(rlen):
-            for span_len in range(min(8, rlen - j), 1, -1):
-                sub = run[j : j + span_len]
-                entry = title_tbl.get(sub)
-                if entry is not None and (sub,) in entry[1]:
-                    cand = (sub,)
-                    if cand not in seen_tk:
-                        seen_tk.add(cand)
-                        matched_keys.append(cand)
-                    break
-
-
 def _collect_title_candidates(
     matched_keys: list[tuple[str, ...]],
     idx: RetrievalIndex,
@@ -614,11 +568,7 @@ def extract_title_references(
     if not title_tbl or n_eff <= 0 or not text.strip():
         return []
     t_cf = text.casefold()
-    toks = WORD_TOK_RE.findall(t_cf)
-    matched_keys: list[tuple[str, ...]] = []
-    seen_tk: set[tuple[str, ...]] = set()
-    _match_word_title_keys(toks, title_tbl, seen_tk, matched_keys)
-    _match_cjk_title_keys(t_cf, title_tbl, seen_tk, matched_keys)
+    matched_keys = match_title_keys(t_cf, title_tbl)
     if not matched_keys:
         return []
     filtered = _collect_title_candidates(matched_keys, idx, conn, eligible, elig_list, all_eligible, d_bridge)
@@ -637,7 +587,7 @@ def lexical_search(
     masked_rel_paths: Collection[str] | None = None,
 ) -> list[tuple[int, float]]:
     """Rank eligible chunks by pure RSJ IDF over multilingual unicode61 + PMI + decompounded anchors."""
-    if isinstance(top_k, bool) or top_k <= 0 or idx.size == 0 or not query_text.strip():
+    if not is_strict_int(top_k, min_value=1) or idx.size == 0 or not query_text.strip():
         return []
     if conn is None:
         raise YawRuntimeError("CONSISTENCY_ERROR", "lexical_search requires an active SQLite connection.")

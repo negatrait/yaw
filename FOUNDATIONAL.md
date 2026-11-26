@@ -10,7 +10,7 @@
 ## 2. Epistemic Hierarchy (Zero-Theater Persistent Memory Contract)
 
 1. **Corpus Files on Disk Are Ground Truth:** `yaw.db` stores only pointer spans (`rel_path`, 1-indexed lines, byte/char offsets, AST islands), `source_hash` digests, `<f2>` `embedding_f16` vectors, `FTS5` lexical tokens, and compact `rabitq_index` / `citation_graph` artifacts—never authoritative copies of corpus prose. Every hydrated passage re-verifies physical bytes on disk.
-2. **Librarian Wiki Cards Carry Receipts (`yaw/wiki/`):** Any human- or agent-curated synthesis written under `wiki_root` carries explicit YAML provenance (`sources`, `source_hash`) indexed under `wiki:` prefixes and checked read-only by `yaw lint`.
+2. **Librarian Wiki Cards Carry Receipts (`yaw/wiki/`):** Any human- or agent-curated synthesis written under `wiki_root` carries explicit YAML provenance (`sources`, `source_hash`) indexed under `wiki:` prefixes. All read surfaces lazily verify returned `wiki:` cards against physical disk via the same provenance helper as read-only `yaw lint` (flagging drifted cards `stale_on_disk=True`, `text=""` even in Tier-0), and live Tier-1 scouting never clobbers fresh existing cards or fabricates `[chunk_id=<int>]` citations.
 3. **External Hook Separation:** `yaw` exposes filesystem watching + Streamable HTTP MCP and never couples to a specific agent harness plugin. Projected session logs or external hooks write Markdown into a watched folder cleanly outside `yaw/`.
 
 ## 3. Non-Goals & Retired Stack
@@ -30,8 +30,8 @@ yaw/
 ├── retrieval/   # L1: Read-only WAL RaBitQ, FTS5, cyclic diffusion, Keff, DPP, disk hydration
 ├── datasets.py  # L1: Content-addressed v2 dataset bundles & evaluation metrics
 ├── pipeline/    # L2: CocoIndex 1.2.0 AST chunking, LMDB memo, SQLite/FTS5/artifact reconciliation
-├── qa.py        # L2: Bare dspy.ReAct over 4 read-only disk-hydration tools
-├── wiki/        # L3: Provenance-verified Markdown cards & read-only yaw lint
+├── wiki/        # L2: Provenance-verified Markdown cards & read-only yaw lint
+├── qa.py        # L3: Bare dspy.ReAct over 4 read-only disk-hydration tools + wiki drift verification
 ├── runtime.py   # L4: Lifecycle orchestration, semaphore admission, lock-free snapshot reload
 ├── mcp_server.py# L5: Loopback FastMCP Streamable HTTP adapter (4+4 surface, Host/Origin 403)
 ├── optimize.py  # L5: Offline dspy.GEPA prompt compilation

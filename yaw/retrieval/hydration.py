@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import zlib
@@ -19,15 +20,17 @@ from yaw.core import (
     HydratedPassage,
     YawRuntimeError,
     advance_markdown_fence,
+    is_strict_int,
     is_wiki_rel_path,
     leading_frontmatter_end,
-    markdown_heading_level,
     normalize_ast_heading,
+    read_utf8_lf,
+    resolve_h1_at,
     resolve_source_path,
     split_lf_lines,
 )
 
-from .db import snapshot_tx
+from .db import open_readonly_db, snapshot_tx
 from .types import CACHE_LOCK, CACHE_MAX_ENTRIES, ChunkColumns, RetrievalIndex
 
 _MAX_HYDRATE_SPAN = 10_000
@@ -173,7 +176,7 @@ def fetch_chunk_titles(
 def _validate_max_chars(max_chars: int | None) -> int | None:
     if max_chars is None:
         return None
-    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 0:
+    if not is_strict_int(max_chars, min_value=0):
         raise ValueError(f"max_chars must be a non-negative int or None, got {max_chars!r}")
     return max_chars
 
@@ -252,12 +255,7 @@ def _load_corpus_file(
     if not target.is_file():
         loaded: tuple[Path, str, list[str]] | None = None
     else:
-        try:
-            text = target.read_bytes().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise YawRuntimeError(
-                "CONSISTENCY_ERROR", f"Invalid UTF-8 or unreadable source file {target}: {exc}"
-            ) from exc
+        text = read_utf8_lf(target, label="source file")
         loaded = (target, text, split_lf_lines(text))
     if file_cache is not None:
         file_cache[rel_posix_path] = loaded
@@ -298,14 +296,14 @@ def _render_hydrated_slice(
     return rendered
 
 
-def hydrate_one(
-    corpus_root: Path,
+def hydrate_passage(
     ptr: ChunkPointer,
-    score: float,
-    max_chars: int | None,
-    include_island: bool,
-    full_span: bool,
+    corpus_root: Path,
     *,
+    score: float = 0.0,
+    max_chars: int | None = None,
+    include_island: bool = False,
+    full_span: bool = False,
     strict: bool = False,
     prepend_title: bool = True,
     file_cache: _FileCache | None = None,
@@ -357,29 +355,6 @@ def hydrate_one(
     )
 
 
-def hydrate_passage(
-    ptr: ChunkPointer,
-    corpus_root: Path,
-    *,
-    score: float = 0.0,
-    max_chars: int | None = None,
-    include_island: bool = False,
-    full_span: bool = False,
-    wiki_root: Path | None = None,
-) -> HydratedPassage:
-    """Hydrate a single ChunkPointer directly from disk, verifying source fingerprint freshness."""
-    return hydrate_one(
-        corpus_root,
-        ptr,
-        score,
-        max_chars,
-        include_island,
-        full_span,
-        strict=False,
-        wiki_root=wiki_root,
-    )
-
-
 def verify_source_fingerprint(
     corpus_root: Path | str,
     rel_path: str,
@@ -390,20 +365,14 @@ def verify_source_fingerprint(
     wiki_root: Path | str | None = None,
 ) -> tuple[bool, str]:
     """Verify the CocoIndex fingerprint_str hex digest for a 1-indexed source line range on disk."""
-    if isinstance(start_line, bool) or not isinstance(start_line, int):
+    if not is_strict_int(start_line, min_value=1):
         raise ValueError(f"start_line must be an int >= 1, got {start_line!r}")
-    if isinstance(end_line, bool) or not isinstance(end_line, int):
+    if not is_strict_int(end_line, min_value=start_line):
         raise ValueError(f"end_line must be an int >= start_line, got {end_line!r}")
-    if start_line < 1 or end_line < start_line:
-        raise ValueError(f"Invalid line range [{start_line}, {end_line}] for {rel_path!r}")
     target = resolve_source_path(rel_path, corpus_root, wiki_root)
     if not target.is_file():
         return False, ""
-    try:
-        text = target.read_bytes().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise YawRuntimeError("CONSISTENCY_ERROR", f"Invalid UTF-8 or unreadable source file {target}: {exc}") from exc
-    lines = split_lf_lines(text)
+    lines = split_lf_lines(read_utf8_lf(target, label="source file"))
     if end_line > len(lines):
         return False, ""
     actual = fingerprint_str("\n".join(lines[start_line - 1 : end_line])).hex()
@@ -478,13 +447,13 @@ def hydrate_ranked_passages(
             out.append(HydratedPassage(missing_ptr, "", float(score), stale_on_disk=True))
             continue
         out.append(
-            hydrate_one(
-                corpus_root,
+            hydrate_passage(
                 ptr,
-                score,
-                limit,
-                include_island,
-                full_span,
+                corpus_root,
+                score=score,
+                max_chars=limit,
+                include_island=include_island,
+                full_span=full_span,
                 strict=False,
                 file_cache=file_cache,
                 path_cache=idx.resolved_path_cache,
@@ -494,16 +463,48 @@ def hydrate_ranked_passages(
     return tuple(out)
 
 
-def format_evidence_route(passages: Sequence[HydratedPassage]) -> str:
-    """Format hydrated passages with explicit provenance headers for recall and ReAct output."""
-    blocks: list[str] = []
-    for idx, hp in enumerate(passages, start=1):
-        span = f"{hp.pointer.rel_posix_path}:{hp.resolved_start_line}-{hp.resolved_end_line}"
-        if hp.stale_on_disk:
-            blocks.append(f"[{idx}] [STALE: {span} | chunk_id={hp.pointer.chunk_id} | score={hp.score:.4f}]")
-        else:
-            blocks.append(f"[{idx}] [{span} | chunk_id={hp.pointer.chunk_id} | score={hp.score:.4f}]\n{hp.text}")
-    return "\n\n".join(blocks)
+def hydrate_chunk_ids(
+    idx: RetrievalIndex,
+    ranked: Sequence[tuple[int, float]],
+    corpus_root: Path,
+    *,
+    conn: sqlite3.Connection | Path,
+    include_island: bool = False,
+    strict: bool = False,
+    wiki_root: Path | None = None,
+) -> tuple[HydratedPassage, ...]:
+    """Hydrate specific `chunk_id`s from disk in requested order without MaxP span deduplication."""
+    if not ranked:
+        return ()
+    entries = [(pos, float(sc)) for cid, sc in ranked if (pos := idx.pos_of(int(cid))) is not None]
+    if not entries:
+        return ()
+    positions = [pos for pos, _ in entries]
+    if isinstance(conn, Path):
+        with contextlib.closing(open_readonly_db(conn)) as local_conn, snapshot_tx(local_conn, require_fts=False):
+            ptr_by_pos = fetch_chunk_pointers(local_conn, idx, positions, strict=strict)
+    else:
+        with snapshot_tx(conn, require_fts=False):
+            ptr_by_pos = fetch_chunk_pointers(conn, idx, positions, strict=strict)
+    file_cache: _FileCache = {}
+    out: list[HydratedPassage] = []
+    for pos, score in entries:
+        if (ptr := ptr_by_pos.get(pos)) is None:
+            out.append(HydratedPassage(_pointer_from_cols(idx, pos, "", ""), "", score, stale_on_disk=True))
+            continue
+        out.append(
+            hydrate_passage(
+                ptr,
+                corpus_root,
+                score=score,
+                include_island=include_island,
+                strict=strict,
+                file_cache=file_cache,
+                path_cache=idx.resolved_path_cache,
+                wiki_root=wiki_root,
+            )
+        )
+    return tuple(out)
 
 
 def _collect_h1_by_line(lines: Sequence[str], max_el: int) -> dict[int, str]:
@@ -512,13 +513,8 @@ def _collect_h1_by_line(lines: Sequence[str], max_el: int) -> dict[int, str]:
     h1_by_line: dict[int, str] = {}
     for idx in range(start_idx, max_el):
         fence, is_delim = advance_markdown_fence(lines[idx], fence)
-        if (
-            not is_delim
-            and not fence[0]
-            and markdown_heading_level(lines, idx + 1) == 1
-            and (h1 := normalize_ast_heading(lines[idx]))
-        ):
-            h1_by_line[idx + 1] = h1
+        if not is_delim and not fence[0] and (resolved := resolve_h1_at(lines, idx)) is not None:
+            h1_by_line[idx + 1] = resolved[0]
     return h1_by_line
 
 
@@ -558,13 +554,10 @@ def _flush_doc_batch(
         chunk_texts = [
             (
                 pos,
-                hydrate_one(
-                    c_root,
+                hydrate_passage(
                     ptr_by_pos[pos],
-                    1.0,
-                    None,
-                    False,
-                    False,
+                    c_root,
+                    score=1.0,
                     strict=True,
                     prepend_title=False,
                     file_cache=local_cache,

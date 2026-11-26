@@ -13,11 +13,11 @@ import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
 
-from yaw.core import EmbedFn, YawRuntimeError, format_doc_for_embedding
+from yaw.core import EmbedFn, YawRuntimeError, format_doc_for_embedding, require_strict_int
 
-from .db import norm_entity_text, snapshot_tx
+from .db import decode_f16_batch, norm_entity_text, snapshot_tx, validate_chunk_embedding_bytes
 from .graph import build_diffusion_operators
-from .hydration import dedup_ranked_positions, fetch_chunk_pointers, hydrate_one
+from .hydration import dedup_ranked_positions, fetch_chunk_pointers, hydrate_passage
 from .lexical import eligible_mask, extract_multilingual_anchors, extract_title_references, lexical_search
 from .rabitq import (
     build_beta_nats_lut,
@@ -25,6 +25,7 @@ from .rabitq import (
     eval_pos_beta_nats_lut,
     eval_signed_beta_nats_lut,
     grouped_softmax,
+    normalize_embedding_batch,
     parametric_null_nats_vec,
     rabitq_dot_lut,
     rotate_vectors,
@@ -55,9 +56,8 @@ def fetch_point_vectors(
     missing = list(dict.fromkeys(int(p) for p in positions if int(p) not in cache))
     if not missing:
         return
-    expected_bytes = idx.dim * 2
     missing_cids = [int(idx.chunk_ids[p]) for p in missing]
-    fetched: dict[int, NDArray[np.float32]] = {}
+    fetched: dict[int, bytes] = {}
     for start in range(0, len(missing_cids), 500):
         batch = missing_cids[start : start + 500]
         ph = ",".join("?" for _ in batch)
@@ -66,28 +66,16 @@ def fetch_point_vectors(
             batch,
         ).fetchall():
             cid_int = int(cid_val)
-            if blob is None:
-                raise YawRuntimeError(
-                    "CONSISTENCY_ERROR", f"Missing chunk_id={cid_int} in chunks table during point lookup."
-                )
-            ebytes = bytes(blob)
-            if len(ebytes) != expected_bytes:
-                raise YawRuntimeError(
-                    "CONSISTENCY_ERROR",
-                    f"Invalid float16 embedding byte length {len(ebytes)} for chunk_id={cid_int} "
-                    f"(expected {expected_bytes}).",
-                )
-            fetched[cid_int] = np.frombuffer(ebytes, dtype="<f2").astype(np.float32)
+            _, ebytes = validate_chunk_embedding_bytes(blob, cid_int, idx.dim)
+            fetched[cid_int] = ebytes
+    buf = bytearray()
     for cid_int in missing_cids:
-        if cid_int not in fetched:
+        if (ebytes := fetched.get(cid_int)) is None:
             raise YawRuntimeError(
                 "CONSISTENCY_ERROR", f"Missing chunk_id={cid_int} in chunks table during point lookup."
             )
-    mat = np.vstack([fetched[cid_int] for cid_int in missing_cids])
-    if not np.all(np.isfinite(mat)):
-        raise YawRuntimeError(
-            "CONSISTENCY_ERROR", "Non-finite embedding_f16 value in chunks table during point lookup."
-        )
+        buf.extend(ebytes)
+    mat = decode_f16_batch(buf, len(missing_cids), idx.dim)
     unit = transform_vectors(mat, idx.mean_vec)
     for k, p in enumerate(missing):
         cache[p] = unit[k]
@@ -291,12 +279,6 @@ def rerank_dpp_1bit(
     return selected
 
 
-def _require_positive_int(val: Any, label: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
-        raise YawRuntimeError("INVALID_INPUT", f"{label} must be a positive integer, got {val!r}")
-    return val
-
-
 def _validate_search_inputs(
     idx: RetrievalIndex,
     query_embedding: NDArray[np.float32],
@@ -307,9 +289,9 @@ def _validate_search_inputs(
     masked_rel_paths: Collection[str] | None,
     exclude_chunk_ids: Sequence[int] | None,
 ) -> tuple[NDArray[np.bool_], list[int], int] | SearchResult:
-    _require_positive_int(top_k, "top_k")
+    require_strict_int(top_k, "top_k", min_value=1)
     if pool_k is not None:
-        _require_positive_int(pool_k, "pool_k")
+        require_strict_int(pool_k, "pool_k", min_value=1)
     if conn is None:
         raise YawRuntimeError("CONSISTENCY_ERROR", "search_index requires an active SQLite connection.")
     if idx.size == 0:
@@ -677,14 +659,10 @@ def _hydrate_keff_sentences(
     offsets: list[int] = [0]
     for p in sub:
         ptr = ptr_by_pos[p]
-        hp = hydrate_one(
-            c_root,
+        hp = hydrate_passage(
             ptr,
-            1.0,
-            None,
-            False,
-            False,
-            strict=False,
+            c_root,
+            score=1.0,
             prepend_title=False,
             file_cache=file_cache,
             path_cache=idx.resolved_path_cache,
@@ -704,20 +682,12 @@ def _validate_sentence_embeddings(
     dim: int,
     mean_vec: NDArray[np.float32],
 ) -> NDArray[np.float32]:
-    raw = np.asarray(raw_embeddings, dtype=np.float32)
-    if raw.ndim == 1 and expected_rows == 1:
-        raw = raw.reshape(1, -1)
-    if raw.ndim != 2 or raw.shape != (expected_rows, dim):
-        raise YawRuntimeError(
-            "MODEL_ERROR",
-            f"Expected sentence embeddings shape ({expected_rows}, {dim}), got {raw.shape}.",
-        )
-    if not np.all(np.isfinite(raw)):
-        raise YawRuntimeError("MODEL_ERROR", "Sentence embeddings contain non-finite values.")
-    norms = np.linalg.norm(raw, axis=1, keepdims=True)
-    if np.any(norms <= 1e-12):
-        raise YawRuntimeError("MODEL_ERROR", "Sentence embeddings contain zero-norm vectors.")
-    raw_unit = (raw / norms).astype(np.float32, copy=False)
+    raw_unit = normalize_embedding_batch(
+        raw_embeddings,
+        expected_rows=expected_rows,
+        expected_dim=dim,
+        label="Sentence embeddings",
+    )
     return transform_vectors(raw_unit, mean_vec)
 
 
@@ -1076,13 +1046,9 @@ def expand_citation_neighbors(
     with snapshot_tx(conn, require_fts=True):
         src_ptr = fetch_chunk_pointers(conn, idx, [pos])[pos]
         fetch_point_vectors(conn, idx, [pos], vec_cache)
-    src_hp = hydrate_one(
-        c_root,
+    src_hp = hydrate_passage(
         src_ptr,
-        0.0,
-        None,
-        False,
-        False,
+        c_root,
         strict=True,
         path_cache=idx.resolved_path_cache,
         wiki_root=w_root,

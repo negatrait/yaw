@@ -21,7 +21,7 @@ from numpy.typing import NDArray
 
 from yaw.core import YawConfig, YawRuntimeError, resolve_coco_state_root
 
-from .embedder import EMBEDDER, DspyBatchEmbedder, PipelineEmbedder, make_dspy_embed_fn
+from .embedder import EMBEDDER, DspyBatchEmbedder, PipelineEmbedder
 from .flow import CORPUS_ROOT, SQLITE_DB, WIKI_ROOT, indexing_main
 from .targets import SINK_TRACKER, SinkMutationTracker, open_managed_db, reconcile_index_tables
 
@@ -192,6 +192,16 @@ async def _to_thread_joined[T](fn: Callable[..., T], /, *args: Any, **kwargs: An
         raise
 
 
+def _reconcile_session(session: PipelineSession) -> bool:
+    return reconcile_index_tables(
+        session.conn_mgr,
+        embedding_model=session.embedding_model,
+        task_mode=session.task_mode,
+        corpus_root=session.corpus_root,
+        wiki_root=session.wiki_root,
+    )
+
+
 async def _reconcile_until_settled(
     session: PipelineSession,
     tracker: SinkMutationTracker,
@@ -204,14 +214,7 @@ async def _reconcile_until_settled(
     pending_initial = initial
     while (pending_initial or tracker.seq != last_reconciled_seq) and not stop_requested[0]:
         seq_snapshot = tracker.seq
-        changed = await _to_thread_joined(
-            reconcile_index_tables,
-            session.conn_mgr,
-            embedding_model=session.embedding_model,
-            task_mode=session.task_mode,
-            corpus_root=session.corpus_root,
-            wiki_root=session.wiki_root,
-        )
+        changed = await _to_thread_joined(_reconcile_session, session)
         changed_any = changed_any or changed
         last_reconciled_seq = seq_snapshot
         pending_initial = False
@@ -421,7 +424,7 @@ def _prepare_session_paths(
     state_dir = resolve_coco_state_root(cfg.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("COCOINDEX_BANNER", "false")
-    active_embed = embed_fn or make_dspy_embed_fn(cfg)
+    active_embed = embed_fn or DspyBatchEmbedder(cfg)
     conn_mgr = open_managed_db(db_path)
     embedder = PipelineEmbedder(
         active_embed,
@@ -526,22 +529,18 @@ async def open_pipeline_lifespan(
                 )
         else:
             await app.update(live=False).result()
-            changed = await _to_thread_joined(
-                reconcile_index_tables,
-                conn_mgr,
-                embedding_model=cfg.embedding_model,
-                task_mode=cfg.embedding_task_mode,
-                corpus_root=corpus_root,
-                wiki_root=wiki_root,
-            )
+            changed = await _to_thread_joined(_reconcile_session, session)
             if on_reconciled is not None:
                 await on_reconciled(changed, True)
             ready_event.set()
             yield session
     finally:
         try:
-            if env is not None:
-                env.close()
+            try:
+                await embedder.aclose()
+            finally:
+                if env is not None:
+                    env.close()
         finally:
             conn_mgr.close()
 
@@ -600,7 +599,10 @@ async def _run_catchup_action(session: PipelineSession, *, drop: bool) -> None:
         else:
             await app.update(live=False).result()
     finally:
-        env.close()
+        try:
+            await session.embedder.aclose()
+        finally:
+            env.close()
 
 
 def update_pipeline_once(session: PipelineSession) -> None:
@@ -610,13 +612,7 @@ def update_pipeline_once(session: PipelineSession) -> None:
     asyncio.run(_run_catchup_action(session, drop=False))
     if session.error is not None:
         raise session.error
-    reconcile_index_tables(
-        session.conn_mgr,
-        embedding_model=session.embedding_model,
-        task_mode=session.task_mode,
-        corpus_root=session.corpus_root,
-        wiki_root=session.wiki_root,
-    )
+    _reconcile_session(session)
 
 
 async def aupdate_pipeline_once(session: PipelineSession) -> None:
@@ -629,14 +625,7 @@ async def aupdate_pipeline_once(session: PipelineSession) -> None:
     await session.app.update(live=False).result()
     if session.error is not None:
         raise session.error
-    await _to_thread_joined(
-        reconcile_index_tables,
-        session.conn_mgr,
-        embedding_model=session.embedding_model,
-        task_mode=session.task_mode,
-        corpus_root=session.corpus_root,
-        wiki_root=session.wiki_root,
-    )
+    await _to_thread_joined(_reconcile_session, session)
 
 
 def drop_pipeline(session: PipelineSession) -> None:

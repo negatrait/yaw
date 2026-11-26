@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
-from yaw.datasets import compute_qa_em_f1, doc_matches_gold, score_qa_em_f1, score_retrieval_recalls
+from yaw.datasets import doc_matches_gold
 
 __all__ = [
-    "QAExactMatch",
-    "QAF1Score",
-    "RetrievalRecall",
     "check_benchmark_integrity",
     "evaluate_benchmark_gate",
     "evaluate_pareto_promotion_gate",
@@ -23,97 +20,6 @@ __all__ = [
     "paired_bootstrap_ci",
     "run_b5_random_controls",
 ]
-
-
-class RetrievalRecall:
-    """Calculates Recall@k for retrieved passages against gold passages."""
-
-    metric_name: str = "retrieval_recall"
-
-    def __init__(self, global_config: Any = None) -> None:
-        self.global_config = global_config
-
-    @staticmethod
-    def _doc_matches_gold(retrieved_doc: str, gold_doc: str) -> bool:
-        return doc_matches_gold(retrieved_doc, gold_doc)
-
-    def calculate_metric_scores(
-        self,
-        gold_docs: list[list[str]],
-        retrieved_docs: list[list[str]],
-        k_list: list[int] | tuple[int, ...] = (1, 5, 10, 20),
-    ) -> tuple[dict[str, float], list[dict[str, float]]]:
-        return score_retrieval_recalls(gold_docs, retrieved_docs, k_list=k_list)
-
-
-class QAExactMatch:
-    """Calculates Exact Match (EM) score across multiple reference answers."""
-
-    metric_name: str = "qa_exact_match"
-
-    def __init__(self, global_config: Any = None) -> None:
-        self.global_config = global_config
-
-    def calculate_metric_scores(
-        self,
-        gold_answers: list[list[str]],
-        predicted_answers: list[str],
-        aggregation_fn: Callable[[list[float]], float] = np.max,
-    ) -> tuple[dict[str, float], list[dict[str, float]]]:
-        if aggregation_fn is np.max:
-            pooled, per_ex = score_qa_em_f1(gold_answers, predicted_answers)
-            return {"ExactMatch": pooled["ExactMatch"]}, [{"ExactMatch": row["ExactMatch"]} for row in per_ex]
-
-        if len(gold_answers) != len(predicted_answers):
-            raise ValueError("gold_answers and predicted_answers must have the same length.")
-
-        example_eval_results: list[dict[str, float]] = []
-        total_em = 0.0
-
-        for gold_list, predicted in zip(gold_answers, predicted_answers, strict=False):
-            em_scores = [compute_qa_em_f1(predicted, [gold])[0] for gold in gold_list]
-            aggregated_em = float(aggregation_fn(em_scores)) if em_scores else 0.0
-            example_eval_results.append({"ExactMatch": aggregated_em})
-            total_em += aggregated_em
-
-        avg_em = total_em / len(gold_answers) if gold_answers else 0.0
-        pooled_eval_results = {"ExactMatch": avg_em}
-        return pooled_eval_results, example_eval_results
-
-
-class QAF1Score:
-    """Calculates token-level F1 score across multiple reference answers."""
-
-    metric_name: str = "qa_f1_score"
-
-    def __init__(self, global_config: Any = None) -> None:
-        self.global_config = global_config
-
-    def calculate_metric_scores(
-        self,
-        gold_answers: list[list[str]],
-        predicted_answers: list[str],
-        aggregation_fn: Callable[[list[float]], float] = np.max,
-    ) -> tuple[dict[str, float], list[dict[str, float]]]:
-        if aggregation_fn is np.max:
-            pooled, per_ex = score_qa_em_f1(gold_answers, predicted_answers)
-            return {"F1": pooled["F1"]}, [{"F1": row["F1"]} for row in per_ex]
-
-        if len(gold_answers) != len(predicted_answers):
-            raise ValueError("gold_answers and predicted_answers must have the same length.")
-
-        example_eval_results: list[dict[str, float]] = []
-        total_f1 = 0.0
-
-        for gold_list, predicted in zip(gold_answers, predicted_answers, strict=False):
-            f1_scores = [compute_qa_em_f1(predicted, [gold])[1] for gold in gold_list]
-            aggregated_f1 = float(aggregation_fn(f1_scores)) if f1_scores else 0.0
-            example_eval_results.append({"F1": aggregated_f1})
-            total_f1 += aggregated_f1
-
-        avg_f1 = total_f1 / len(gold_answers) if gold_answers else 0.0
-        pooled_eval_results = {"F1": avg_f1}
-        return pooled_eval_results, example_eval_results
 
 
 def _compute_metric_confidence(yaw_val: float, base_val: float, n: int) -> dict[str, Any]:

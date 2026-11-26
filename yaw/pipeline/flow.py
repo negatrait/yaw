@@ -23,6 +23,7 @@ from yaw.core import (
     inclusive_end_line,
     markdown_heading_level,
     normalize_ast_heading,
+    normalize_lf,
     split_lf_lines,
 )
 from yaw.retrieval import normalize_fts_unicode61
@@ -300,7 +301,7 @@ def chunk_file_content(
     min_chunk_size: int = 100,
 ) -> tuple[SourceChunk, ...]:
     """Use one native CocoIndex AST parse and populate AST heading titles, islands, and source fingerprints."""
-    text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    text = normalize_lf(raw_text)
     if not text.strip():
         return ()
     lines = split_lf_lines(text)

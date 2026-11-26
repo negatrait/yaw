@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .db import (
-        compute_db_fingerprints,
         compute_db_fingerprints_and_mean,
         normalize_fts_unicode61,
         open_readonly_db,
@@ -16,7 +15,7 @@ if TYPE_CHECKING:
         dedup_ranked_positions,
         fetch_chunk_pointers,
         fetch_chunk_titles,
-        format_evidence_route,
+        hydrate_chunk_ids,
         hydrate_passage,
         hydrate_ranked_passages,
         resolve_hydrated_line_span,
@@ -24,7 +23,7 @@ if TYPE_CHECKING:
     )
     from .index import build_retrieval_index
     from .lexical import lexical_search
-    from .rabitq import compute_rabitq_streaming
+    from .rabitq import compute_rabitq_streaming, normalize_embedding_batch
     from .search import (
         expand_citation_neighbors,
         finalize_search_rescore,
@@ -48,6 +47,7 @@ if TYPE_CHECKING:
         SearchResult,
         SentenceRescorePlan,
         empty_retrieval_index,
+        recall_pool_k,
     )
 
 _PUBLIC_API: dict[str, str] = {
@@ -61,7 +61,6 @@ _PUBLIC_API: dict[str, str] = {
     "SentenceRescorePlan": ".types",
     "build_recall_payload": ".slip",
     "build_retrieval_index": ".index",
-    "compute_db_fingerprints": ".db",
     "compute_db_fingerprints_and_mean": ".db",
     "compute_index_artifacts": ".graph",
     "compute_rabitq_streaming": ".rabitq",
@@ -72,14 +71,16 @@ _PUBLIC_API: dict[str, str] = {
     "fetch_chunk_pointers": ".hydration",
     "fetch_chunk_titles": ".hydration",
     "finalize_search_rescore": ".search",
-    "format_evidence_route": ".hydration",
     "format_recall_text": ".slip",
+    "hydrate_chunk_ids": ".hydration",
     "hydrate_passage": ".hydration",
     "hydrate_ranked_passages": ".hydration",
     "lexical_search": ".lexical",
+    "normalize_embedding_batch": ".rabitq",
     "normalize_fts_unicode61": ".db",
     "open_readonly_db": ".db",
     "prepare_search_rescore": ".search",
+    "recall_pool_k": ".types",
     "resolve_hydrated_line_span": ".hydration",
     "sanitize_slip_label": ".slip",
     "search_index": ".search",
@@ -99,7 +100,6 @@ __all__ = [
     "SentenceRescorePlan",
     "build_recall_payload",
     "build_retrieval_index",
-    "compute_db_fingerprints",
     "compute_db_fingerprints_and_mean",
     "compute_index_artifacts",
     "compute_rabitq_streaming",
@@ -110,14 +110,16 @@ __all__ = [
     "fetch_chunk_pointers",
     "fetch_chunk_titles",
     "finalize_search_rescore",
-    "format_evidence_route",
     "format_recall_text",
+    "hydrate_chunk_ids",
     "hydrate_passage",
     "hydrate_ranked_passages",
     "lexical_search",
+    "normalize_embedding_batch",
     "normalize_fts_unicode61",
     "open_readonly_db",
     "prepare_search_rescore",
+    "recall_pool_k",
     "resolve_hydrated_line_span",
     "sanitize_slip_label",
     "search_index",

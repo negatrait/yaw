@@ -22,25 +22,32 @@ from dspy.lm15 import (
 )
 from dspy.utils.exceptions import AdapterParseError, ContextWindowExceededError
 
-from .core import EmbedFn, HydratedPassage, QAResult, YawConfig, YawRuntimeError, format_query_for_embedding
+from .core import (
+    EmbedFn,
+    QAResult,
+    YawConfig,
+    YawRuntimeError,
+    extract_inline_chunk_ids,
+    format_query_for_embedding,
+    is_strict_int,
+)
 from .retrieval import (
     RetrievalIndex,
     build_recall_payload,
     expand_citation_neighbors,
-    fetch_chunk_pointers,
     format_recall_text,
-    hydrate_passage,
+    hydrate_chunk_ids,
     hydrate_ranked_passages,
     lexical_search,
     open_readonly_db,
+    recall_pool_k,
     search_index,
     snapshot_tx,
 )
+from .wiki import verify_wiki_passages_freshness
 
 _MAX_TOP_K = 25
 _PASSAGE_HEAD_RE = re.compile(r"^\[chunk_id=(\d+)\]\s+\([^)\n]+\)\s+score=([-+]?\d+(?:\.\d+)?):$", re.MULTILINE)
-_CITATION_BLOCK_RE = re.compile(r"\[(?:chunk_id=\d+(?:\s*[,;]\s*(?:chunk_id=)?\d+)*)\]")
-_CHUNK_NUM_RE = re.compile(r"\d+")
 _QUERY_DESC = {"query": "Non-empty search query.", "top_k": f"Max passages to return (1..{_MAX_TOP_K})."}
 _CHUNK_DESC = "Chunk ID from a prior [chunk_id=<int>] header."
 
@@ -92,10 +99,6 @@ def _field(obj: Any, key: str, default: Any = None) -> Any:
     return obj.get(key, default) if isinstance(obj, Mapping) else getattr(obj, key, default)
 
 
-def _valid_int(val: Any, lo: int = 1, hi: int | None = None) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool) and val >= lo and (hi is None or val <= hi)
-
-
 def _require_query(query: str) -> str:
     if not isinstance(query, str) or not (q := query.strip()):
         raise ValueError("query must be a non-empty string.")
@@ -103,43 +106,17 @@ def _require_query(query: str) -> str:
 
 
 def _require_top_k(top_k: int) -> int:
-    if not _valid_int(top_k, 1, _MAX_TOP_K):
+    if not is_strict_int(top_k, min_value=1, max_value=_MAX_TOP_K):
         raise ValueError(f"top_k must be an integer between 1 and {_MAX_TOP_K}.")
     return top_k
 
 
 def _require_chunk_pos(index: RetrievalIndex, chunk_id: int) -> int:
-    if isinstance(chunk_id, bool) or not isinstance(chunk_id, int):
+    if not is_strict_int(chunk_id):
         raise ValueError("chunk_id must be an integer.")
     if (pos := index.pos_of(chunk_id)) is None:
         raise ValueError(f"Unknown chunk_id={chunk_id}.")
     return pos
-
-
-def _hydrate_ids(
-    index: RetrievalIndex,
-    ranked: Sequence[tuple[int, float]],
-    corpus_root: Path,
-    *,
-    conn: sqlite3.Connection | Path,
-    wiki_root: Path | None = None,
-) -> tuple[HydratedPassage, ...]:
-    """Hydrate exactly the requested chunk ids from disk, in order and without span deduplication."""
-    if not ranked:
-        return ()
-    entries = [(pos, sc) for cid, sc in ranked if (pos := index.pos_of(int(cid))) is not None]
-    if not entries:
-        return ()
-    positions = [pos for pos, _ in entries]
-    if isinstance(conn, Path):
-        with contextlib.closing(open_readonly_db(conn)) as local_conn, snapshot_tx(local_conn, require_fts=False):
-            ptr_by_pos = fetch_chunk_pointers(local_conn, index, positions)
-    else:
-        with snapshot_tx(conn, require_fts=False):
-            ptr_by_pos = fetch_chunk_pointers(conn, index, positions)
-    return tuple(
-        hydrate_passage(ptr_by_pos[pos], corpus_root, score=score, wiki_root=wiki_root) for pos, score in entries
-    )
 
 
 def make_qa_tools(
@@ -175,15 +152,16 @@ def make_qa_tools(
                 query_text=q,
                 conn=db_conn,
                 top_k=k,
-                pool_k=max(k * 4, 50),
+                pool_k=recall_pool_k(k),
                 embed_fn=embed_fn,
                 corpus_root=corpus_root,
                 wiki_root=wiki_root,
                 embedding_task_mode=task_mode,
             )
-            passages = hydrate_ranked_passages(
+            raw_passages = hydrate_ranked_passages(
                 index, res.ranked, corpus_root, conn=db_conn, top_k=k, include_island=True, wiki_root=wiki_root
             )
+            passages = verify_wiki_passages_freshness(raw_passages, corpus_root, wiki_root)
         return format_recall_text(build_recall_payload(passages))
 
     def lexical_grep(query: str, top_k: int = 10) -> str:
@@ -191,12 +169,13 @@ def make_qa_tools(
         q, k = _require_query(query), _require_top_k(top_k)
         if index.size == 0:
             return format_recall_text(build_recall_payload(()))
-        # Over-fetch pool_k = max(k * 4, 50) to prevent sub-chunk starvation during MaxP span dedup.
+        # Over-fetch recall_pool_k(k) to prevent sub-chunk starvation during MaxP span dedup.
         with _tool_conn() as db_conn, snapshot_tx(db_conn, require_fts=True):
-            ranked = lexical_search(index, q, db_conn, top_k=max(k * 4, 50))
-            passages = hydrate_ranked_passages(
+            ranked = lexical_search(index, q, db_conn, top_k=recall_pool_k(k))
+            raw_passages = hydrate_ranked_passages(
                 index, ranked, corpus_root, conn=db_conn, top_k=k, include_island=True, wiki_root=wiki_root
             )
+            passages = verify_wiki_passages_freshness(raw_passages, corpus_root, wiki_root)
         return format_recall_text(build_recall_payload(passages))
 
     def expand_neighbors(chunk_id: int, top_k: int = 6) -> str:
@@ -207,18 +186,22 @@ def make_qa_tools(
             return format_recall_text(build_recall_payload(()))
         with _tool_conn() as db_conn, snapshot_tx(db_conn, require_fts=True):
             ranked = expand_citation_neighbors(
-                index, chunk_id, corpus_root=corpus_root, wiki_root=wiki_root, conn=db_conn, top_k=max(k * 4, 50)
+                index, chunk_id, corpus_root=corpus_root, wiki_root=wiki_root, conn=db_conn, top_k=recall_pool_k(k)
             )
-            passages = hydrate_ranked_passages(
+            raw_passages = hydrate_ranked_passages(
                 index, ranked, corpus_root, conn=db_conn, top_k=k, include_island=True, wiki_root=wiki_root
             )
+            passages = verify_wiki_passages_freshness(raw_passages, corpus_root, wiki_root)
         return format_recall_text(build_recall_payload(passages))
 
     def read_chunk(chunk_id: int) -> str:
         """Read the exact hydrated passage for a single chunk_id."""
         _require_chunk_pos(index, chunk_id)
         with _tool_conn() as db_conn:
-            passages = _hydrate_ids(index, [(chunk_id, 1.0)], corpus_root, conn=db_conn, wiki_root=wiki_root)
+            raw_passages = hydrate_chunk_ids(
+                index, [(chunk_id, 1.0)], corpus_root, conn=db_conn, strict=False, wiki_root=wiki_root
+            )
+        passages = verify_wiki_passages_freshness(raw_passages, corpus_root, wiki_root)
         return format_recall_text(build_recall_payload(passages))
 
     return [
@@ -258,17 +241,6 @@ def _seen_chunks_from_observations(observations: Iterable[str]) -> dict[int, tup
     return seen
 
 
-def extract_inline_chunk_ids(text: str) -> list[int]:
-    """Return deduplicated `[chunk_id=<int>]` identifiers in order of appearance."""
-    ids = [int(n) for m in _CITATION_BLOCK_RE.finditer(text) for n in _CHUNK_NUM_RE.findall(m.group(0))]
-    return list(dict.fromkeys(ids))
-
-
-def strip_inline_citations(text: str) -> str:
-    """Remove inline `[chunk_id=<int>]` markers from an answer string."""
-    return re.sub(r"\s+([.,;:!?])", r"\1", " ".join(_CITATION_BLOCK_RE.sub("", text).split()))
-
-
 def collect_tool_history(pred: Any) -> tuple[list[str], int, dict[int, tuple[float, int]]]:
     """Extract tool observations, non-submit call count, and seen chunk scores from `pred.history`."""
     history_msgs = _field(_field(pred, "history"), "messages") or ()
@@ -299,7 +271,7 @@ def _validate_compiled_program_schema(artifact_path: Path) -> None:
 def build_qa_agent(
     tools: Sequence[dspy.Tool | Callable[..., Any]], *, max_iters: int = 6, artifact_path: Path | None = None
 ) -> dspy.ReAct:
-    if not _valid_int(max_iters):
+    if not is_strict_int(max_iters, min_value=1):
         raise YawRuntimeError("INVALID_INPUT", "max_iters must be >= 1.")
     agent = dspy.ReAct(QASignature, tools=list(tools), max_iters=max_iters)
     if artifact_path is not None and artifact_path.is_file():
@@ -337,7 +309,7 @@ def ask_question(
 ) -> QAResult:
     if not isinstance(question, str) or not (q := question.strip()):
         raise YawRuntimeError("INVALID_INPUT", "question must be a non-empty string.")
-    if not _valid_int(max_citations):
+    if not is_strict_int(max_citations, min_value=1):
         raise YawRuntimeError("INVALID_INPUT", "max_citations must be >= 1.")
     if index.size == 0:
         raise YawRuntimeError("EMPTY_INDEX", "Index contains 0 chunks.")
@@ -361,19 +333,25 @@ def ask_question(
     chosen_ids = _select_grounded_citations(answer, seen_scores, index, max_citations)
     if chosen_ids and conn is None:
         raise YawRuntimeError("CONSISTENCY_ERROR", "ask_question requires an active SQLite connection for citations.")
-    citations = (
-        _hydrate_ids(
+    raw_citations = (
+        hydrate_chunk_ids(
             index,
             [(cid, seen_scores[cid][0]) for cid in chosen_ids],
             corpus_root,
             conn=conn,
+            strict=True,
             wiki_root=wiki_root,
         )
         if conn is not None
         else ()
     )
-    if any(hp.stale_on_disk for hp in citations):
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Cited passage failed disk fingerprint verification.")
+    citations = verify_wiki_passages_freshness(raw_citations, corpus_root, wiki_root)
+    for hp in citations:
+        if hp.stale_on_disk:
+            raise YawRuntimeError(
+                "CONSISTENCY_ERROR",
+                f"Cited wiki passage chunk_id={hp.pointer.chunk_id} failed disk provenance verification.",
+            )
 
     return QAResult(
         question=q,

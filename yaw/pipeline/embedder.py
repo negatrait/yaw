@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import threading
-from collections.abc import Callable
+from collections import deque
+from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
 import cocoindex as coco
@@ -15,6 +17,7 @@ import openai
 from numpy.typing import NDArray
 
 from yaw.core import YawConfig, YawRuntimeError
+from yaw.retrieval import normalize_embedding_batch
 
 
 class DspyBatchEmbedder:
@@ -39,21 +42,75 @@ class DspyBatchEmbedder:
             caching=False,
             **kwargs,
         )
-        self._sem = threading.BoundedSemaphore(cfg.embed_max_in_flight)
+        self._slot_cap = max(1, int(cfg.embed_max_in_flight))
+        self._slot_in_flight = 0
+        self._slot_cond = threading.Condition()
+        self._async_waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[Any]]] = deque()
         self._async_client: openai.AsyncOpenAI | None = None
         self._async_loop: asyncio.AbstractEventLoop | None = None
 
-    @staticmethod
-    def _normalize_batch(raw: Any) -> NDArray[np.float32]:
-        arr = np.asarray(raw, dtype=np.float32)
-        if arr.ndim == 1:
-            arr = arr.reshape(1, -1)
-        if arr.ndim != 2 or arr.shape[1] < 1 or not np.all(np.isfinite(arr)):
-            raise YawRuntimeError("MODEL_ERROR", "Embedder produced invalid or non-finite embedding array.")
-        norms = np.linalg.norm(arr, axis=1, keepdims=True)
-        if np.any(norms <= 1e-12):
-            raise YawRuntimeError("MODEL_ERROR", "Embedder produced zero-norm embedding vector.")
-        return (arr / norms).astype(np.float32, copy=False)
+    def _release_slot_locked(self) -> None:
+        self._slot_in_flight -= 1
+        while self._async_waiters:
+            w_loop, w_fut = self._async_waiters.popleft()
+            if w_loop.is_closed() or w_fut.done():
+                continue
+            self._slot_in_flight += 1
+
+            def _grant(fut: asyncio.Future[Any] = w_fut) -> None:
+                if fut.done():
+                    self._release_slot()
+                    return
+                fut.set_result(None)
+
+            try:
+                w_loop.call_soon_threadsafe(_grant)
+            except RuntimeError:
+                self._slot_in_flight -= 1
+                continue
+            return
+        self._slot_cond.notify()
+
+    def _release_slot(self) -> None:
+        with self._slot_cond:
+            self._release_slot_locked()
+
+    @contextlib.contextmanager
+    def _sync_slot(self) -> Any:
+        with self._slot_cond:
+            while self._slot_in_flight >= self._slot_cap:
+                self._slot_cond.wait()
+            self._slot_in_flight += 1
+        try:
+            yield
+        finally:
+            self._release_slot()
+
+    @contextlib.asynccontextmanager
+    async def _async_slot(self) -> AsyncGenerator[None]:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] | None = None
+        with self._slot_cond:
+            if self._slot_in_flight < self._slot_cap and not self._async_waiters:
+                self._slot_in_flight += 1
+            else:
+                fut = loop.create_future()
+                self._async_waiters.append((loop, fut))
+        if fut is not None:
+            try:
+                await fut
+            except BaseException:
+                with self._slot_cond:
+                    entry = (loop, fut)
+                    if entry in self._async_waiters:
+                        self._async_waiters.remove(entry)
+                    elif fut.done() and not fut.cancelled():
+                        self._release_slot_locked()
+                raise
+        try:
+            yield
+        finally:
+            self._release_slot()
 
     def _get_async_client(self) -> openai.AsyncOpenAI:
         loop = asyncio.get_running_loop()
@@ -84,28 +141,30 @@ class DspyBatchEmbedder:
     def __call__(self, texts: list[str]) -> NDArray[np.float32]:
         if not texts:
             return np.zeros((0, 0), dtype=np.float32)
-        with self._sem:
+        with self._sync_slot():
             raw = self._embedder(texts)
-        return self._normalize_batch(raw)
+        return normalize_embedding_batch(raw, label="Embedder")
 
     async def acall(self, texts: list[str]) -> NDArray[np.float32]:
         """Embed texts asynchronously via pooled AsyncOpenAI (or dspy.Embedder fallback)."""
         if not texts:
             return np.zeros((0, 0), dtype=np.float32)
         if self._model_provider != "openai":
-            raw = await self._embedder.acall(texts)
-            return self._normalize_batch(raw)
+            async with self._async_slot():
+                raw = await self._embedder.acall(texts)
+            return normalize_embedding_batch(raw, label="Embedder")
         client = self._get_async_client()
         vectors: list[Any] = []
         for start in range(0, len(texts), self._batch_size):
             batch = texts[start : start + self._batch_size]
-            resp = await client.embeddings.create(
-                model=self._embed_model,
-                input=batch,
-                encoding_format="float",
-            )
+            async with self._async_slot():
+                resp = await client.embeddings.create(
+                    model=self._embed_model,
+                    input=batch,
+                    encoding_format="float",
+                )
             vectors.extend(self._decode_embeddings_response(resp, len(batch)))
-        return self._normalize_batch(vectors)
+        return normalize_embedding_batch(vectors, label="Embedder")
 
     async def aclose(self) -> None:
         """Close the pooled AsyncOpenAI client if bound to the active running loop."""
@@ -118,11 +177,6 @@ class DspyBatchEmbedder:
         running_loop = asyncio.get_running_loop()
         if bound_loop is None or (bound_loop is running_loop and not bound_loop.is_closed()):
             await client.close()
-
-
-def make_dspy_embed_fn(cfg: YawConfig) -> DspyBatchEmbedder:
-    """Build a native DSPy batch embedder preserving each input unchanged."""
-    return DspyBatchEmbedder(cfg)
 
 
 class PipelineEmbedder:
@@ -147,8 +201,15 @@ class PipelineEmbedder:
         )(self._embed_batch)
 
     async def invoke(self, texts: list[str]) -> NDArray[np.float32]:
+        if isinstance(self._embed_fn, DspyBatchEmbedder):
+            return await self._embed_fn.acall(texts)
         raw = await asyncio.to_thread(self._embed_fn, texts)
         return np.asarray(raw, dtype=np.float32)
+
+    async def aclose(self) -> None:
+        """Close the underlying DspyBatchEmbedder client on the active event loop if present."""
+        if isinstance(self._embed_fn, DspyBatchEmbedder):
+            await self._embed_fn.aclose()
 
     def __coco_memo_key__(self) -> object:
         return self._memo_key
@@ -159,21 +220,19 @@ class PipelineEmbedder:
         arr = np.ascontiguousarray(await self.invoke(texts), dtype=np.float32)
         if arr.ndim == 1 and len(texts) == 1:
             arr = arr.reshape(1, -1)
-        if arr.ndim != 2 or arr.shape[0] != len(texts) or arr.shape[1] < 1:
-            if len(texts) > 1:
-                raise coco.RetryWithSmallerBatch()
-            raise YawRuntimeError("MODEL_ERROR", f"Expected ({len(texts)}, dim) embedding array, got {arr.shape}")
-        if not np.all(np.isfinite(arr)):
-            raise YawRuntimeError("MODEL_ERROR", "Embedder produced non-finite embedding values.")
-        norms = np.linalg.norm(arr, axis=1, keepdims=True)
-        if np.any(norms <= 1e-12):
-            raise YawRuntimeError("MODEL_ERROR", "Embedder produced zero-norm embedding vector.")
-        unit = (arr / norms).astype(np.float32, copy=False)
+        if (arr.ndim != 2 or arr.shape[0] != len(texts) or arr.shape[1] < 1) and len(texts) > 1:
+            raise coco.RetryWithSmallerBatch()
+        with self._dim_lock:
+            expected_dim = self._dim
+        unit = normalize_embedding_batch(
+            arr,
+            expected_rows=len(texts),
+            expected_dim=expected_dim,
+            label="Embedder",
+        )
         with self._dim_lock:
             if self._dim is None:
                 self._dim = int(unit.shape[1])
-            elif self._dim != int(unit.shape[1]):
-                raise YawRuntimeError("MODEL_ERROR", f"Embedding dimension changed: {self._dim} != {unit.shape[1]}")
         return [unit[i] for i in range(len(texts))]
 
 

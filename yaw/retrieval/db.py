@@ -14,9 +14,9 @@ from typing import Any
 
 import numpy as np
 
-from yaw.core import DASH_RE, YawRuntimeError
+from yaw.core import DASH_RE, YawRuntimeError, is_strict_int
 
-from .types import CJK_RUN_RE, POSS_RE, WS_RUN_RE, ChunkColumns
+from .types import CJK_RUN_RE, POSS_RE, WS_RUN_RE, ChunkColumns, empty_chunk_columns
 
 _CONN_LOCKS_GUARD = threading.Lock()
 _CONN_LOCKS: dict[int, threading.RLock] = {}
@@ -92,22 +92,6 @@ def normalize_fts_unicode61(text: str) -> str:
 def norm_entity_text(text: str) -> str:
     """Normalize dashes and English possessive suffixes before lexical/entity matching."""
     return POSS_RE.sub("", DASH_RE.sub("-", text))
-
-
-def empty_chunk_columns() -> ChunkColumns:
-    """Return empty zero-row ChunkColumns."""
-    empty_i32 = np.zeros(0, dtype=np.int32)
-    return ChunkColumns(
-        chunk_ids=np.zeros(0, dtype=np.int64),
-        path_idx=np.zeros(0, dtype=np.uint32),
-        distinct_paths=(),
-        start_line=empty_i32,
-        end_line=empty_i32,
-        char_start=empty_i32,
-        char_end=empty_i32,
-        ast_island_start=empty_i32,
-        ast_island_end=empty_i32,
-    )
 
 
 def validate_chunk_embedding_bytes(raw_emb: Any, cid: int, expected_dim: int | None) -> tuple[int, bytes]:
@@ -227,7 +211,7 @@ def compute_db_fingerprints_and_mean(
     compute_mean: bool = False,
 ) -> tuple[int, int, str, str, ChunkColumns, Any]:
     """Stream ordered chunk rows via `fetchmany`, returning digests, optional columns, and optional mean."""
-    if isinstance(batch_size, bool) or batch_size <= 0:
+    if not is_strict_int(batch_size, min_value=1):
         raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     cur = conn.execute(
         "SELECT chunk_id, embedding_f16, rel_path, source_hash, start_line, end_line, "
@@ -280,16 +264,3 @@ def compute_db_fingerprints_and_mean(
     if compute_mean:
         mean_out = (sum_vec / float(n)).astype(np.float32) if n >= 2 else np.zeros(dim, dtype=np.float32)
     return n, dim, vec_h.hexdigest(), src_h.hexdigest(), cols, mean_out
-
-
-def compute_db_fingerprints(
-    conn: sqlite3.Connection,
-    *,
-    batch_size: int = 16_384,
-    collect_columns: bool = True,
-) -> tuple[int, int, str, str, ChunkColumns]:
-    """Stream ordered chunk rows via `fetchmany`, computing SHA-256 digests and columnar pointers."""
-    n, dim, vec_sha, src_sha, cols, _ = compute_db_fingerprints_and_mean(
-        conn, batch_size=batch_size, collect_columns=collect_columns, compute_mean=False
-    )
-    return n, dim, vec_sha, src_sha, cols

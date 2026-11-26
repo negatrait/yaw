@@ -5,25 +5,25 @@ from __future__ import annotations
 import math
 import sqlite3
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
 from scipy import special
 
-from yaw.core import YawRuntimeError
+from yaw.core import YawRuntimeError, is_strict_int
 
 from .db import (
     append_column_row,
     compute_db_fingerprints_and_mean,
     decode_f16_batch,
-    empty_chunk_columns,
     freeze_column_buffers,
     new_column_buffers,
     snapshot_tx,
     validate_chunk_embedding_bytes,
 )
-from .types import TANGENT_RHO_CLIP, ChunkColumns, Rotator
+from .types import TANGENT_RHO_CLIP, ChunkColumns, Rotator, empty_chunk_columns
 
 _RABITQ_SEED = 0x594157  # Fixed deterministic orthogonal rotator seed ("YAW").
 _TANGENT_Z_MAX = math.sqrt(-math.log1p(-TANGENT_RHO_CLIP * TANGENT_RHO_CLIP))
@@ -72,6 +72,31 @@ def rotate_vectors(rot: Rotator, arr: NDArray[np.float32]) -> NDArray[np.float32
         if rot.tail_q is not None:
             y[:, head_end:] = y[:, head_end:] @ rot.tail_q
     return y[0] if is_1d else y
+
+
+def normalize_embedding_batch(
+    raw: Any,
+    *,
+    expected_rows: int | None = None,
+    expected_dim: int | None = None,
+    label: str = "Embedder",
+) -> NDArray[np.float32]:
+    """Validate embedding shape, finiteness, and non-zero norms, returning L2-unit float32 rows."""
+    arr = np.asarray(raw, dtype=np.float32)
+    if arr.ndim == 1 and (expected_rows is None or expected_rows == 1):
+        arr = arr.reshape(1, -1)
+    if arr.ndim != 2 or arr.shape[1] < 1:
+        raise YawRuntimeError("MODEL_ERROR", f"{label} produced invalid embedding array shape {arr.shape}.")
+    if (expected_rows is not None and arr.shape[0] != expected_rows) or (
+        expected_dim is not None and arr.shape[1] != expected_dim
+    ):
+        raise YawRuntimeError("MODEL_ERROR", f"{label} produced invalid embedding array shape {arr.shape}.")
+    if not np.all(np.isfinite(arr)):
+        raise YawRuntimeError("MODEL_ERROR", f"{label} produced non-finite embedding values.")
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    if np.any(norms <= 1e-12):
+        raise YawRuntimeError("MODEL_ERROR", f"{label} produced zero-norm embedding vector.")
+    return (arr / norms).astype(np.float32, copy=False)
 
 
 def transform_vectors(raw_vecs: NDArray[np.float32], mean_vec: NDArray[np.float32]) -> NDArray[np.float32]:
@@ -314,7 +339,7 @@ def compute_rabitq_streaming(
     pass1: tuple[int, int, str, str, NDArray[np.float32]] | None = None,
 ) -> tuple[int, int, str, str, ChunkColumns, NDArray[np.float32], NDArray[np.uint8], NDArray[np.float32], float]:
     """2-pass bounded-RAM streaming SHA-256 fingerprinting, SoA RaBitQ packing, and exact Gram d_eff."""
-    if isinstance(batch_size, bool) or batch_size <= 0:
+    if not is_strict_int(batch_size, min_value=1):
         raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     with snapshot_tx(conn, require_fts=False):
         if pass1 is None:
