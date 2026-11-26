@@ -36,6 +36,7 @@ from yaw.pipeline import (
 from yaw.retrieval import (
     NO_MATCHES_TEXT,
     SearchResult,
+    SentenceRescorePlan,
     build_recall_payload,
     build_retrieval_index,
     compute_db_fingerprints,
@@ -44,6 +45,7 @@ from yaw.retrieval import (
     dump_recall_json,
     empty_retrieval_index,
     expand_citation_neighbors,
+    finalize_search_rescore,
     format_evidence_route,
     format_recall_text,
     hydrate_passage,
@@ -51,8 +53,10 @@ from yaw.retrieval import (
     lexical_search,
     normalize_fts_unicode61,
     open_readonly_db,
+    prepare_search_rescore,
     sanitize_slip_label,
     search_index,
+    split_chunk_sentences,
 )
 from yaw.retrieval.graph import build_citation_graph, lists_to_csr
 from yaw.retrieval.types import CACHE_MAX_ENTRIES
@@ -659,7 +663,7 @@ def _compute_exact_post(
     n_eff = int(np.sum(eligible))
     t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n_eff) + 1.0)))
     assert idx.diffusion_ops is not None
-    post, _, _, _ = retrieval_search._score_query_evidence(
+    _, _, post, _, _, _, _ = retrieval_search._score_query_evidence(
         idx, q_vec, query_text, conn, eligible, [], n_eff, t_path, idx.diffusion_ops
     )
     return post, eligible
@@ -1639,3 +1643,334 @@ def test_frontmatter_citation_graph_and_symmetric_island_dedup(tmp_path: Path) -
         hp_tag = hydrate_passage(tag_ptr, tag_cfg.corpus_root, include_island=True)
         assert hp_tag.text.startswith("# [RFC-12] Tagged Header\n")
         assert not hp_tag.text.startswith("Tagged Header\n")
+
+
+def test_fetch_point_vectors_batched_and_consistency_errors(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path / "f16_batch")
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for k in range(6):
+        (cfg.corpus_root / f"doc_{k}.md").write_text(
+            f"# Doc {k}\nAlpha lattice manifold calibration record {k}.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        cache: dict[int, NDArray[np.float32]] = {}
+        retrieval_search.fetch_point_vectors(ro_conn, idx, [0, 2, 0, 4, 5], cache)
+        assert set(cache) == {0, 2, 4, 5}
+        for vec in cache.values():
+            assert vec.shape == (idx.dim,)
+            assert math.isclose(float(np.linalg.norm(vec)), 1.0, rel_tol=1e-4)
+
+    bad_len_db = tmp_path / "bad_len.db"
+    bad_len_db.write_bytes(cfg.db_path.read_bytes())
+    with contextlib.closing(sqlite3.connect(bad_len_db)) as rw_conn:
+        rw_conn.execute("UPDATE chunks SET embedding_f16 = ? WHERE chunk_id = ?", (b"1234", idx.chunk_ids[0]))
+        rw_conn.commit()
+    with contextlib.closing(open_readonly_db(bad_len_db)) as ro_bad:
+        with pytest.raises(YawRuntimeError) as exc_len:
+            retrieval_search.fetch_point_vectors(ro_bad, idx, [0], {})
+        assert exc_len.value.code == "CONSISTENCY_ERROR"
+
+    missing_db = tmp_path / "missing_row.db"
+    missing_db.write_bytes(cfg.db_path.read_bytes())
+    with contextlib.closing(sqlite3.connect(missing_db)) as rw_conn:
+        rw_conn.execute("DELETE FROM chunks WHERE chunk_id = ?", (idx.chunk_ids[1],))
+        rw_conn.commit()
+    with contextlib.closing(open_readonly_db(missing_db)) as ro_miss:
+        with pytest.raises(YawRuntimeError) as exc_miss:
+            retrieval_search.fetch_point_vectors(ro_miss, idx, [0, 1], {})
+        assert exc_miss.value.code == "CONSISTENCY_ERROR"
+
+    nan_db = tmp_path / "nan_row.db"
+    nan_db.write_bytes(cfg.db_path.read_bytes())
+    bad_f16 = np.full(idx.dim, np.nan, dtype="<f2").tobytes()
+    with contextlib.closing(sqlite3.connect(nan_db)) as rw_conn:
+        rw_conn.execute("UPDATE chunks SET embedding_f16 = ? WHERE chunk_id = ?", (bad_f16, idx.chunk_ids[0]))
+        rw_conn.commit()
+    with contextlib.closing(open_readonly_db(nan_db)) as ro_nan:
+        with pytest.raises(YawRuntimeError) as exc_nan:
+            retrieval_search.fetch_point_vectors(ro_nan, idx, [0], {})
+        assert exc_nan.value.code == "CONSISTENCY_ERROR"
+
+
+def test_l4f_eligible_strict_and_l4c_depth_tempering(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path / "l4fc")
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "secret.md").write_text(
+        "# Secret\nAlpha orbital booster calibration manifold harmonic protocol.\n",
+        encoding="utf-8",
+    )
+    for k in range(5):
+        (cfg.corpus_root / f"note_{k}.md").write_text(
+            f"# Note {k}\nAlpha orbital booster note {k} mentions calibration.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        secret_cid = next(p.chunk_id for p in idx.pointers if p.rel_posix_path == "secret.md")
+        secret_pos = idx.id_to_pos[secret_cid]
+        q_vec = _topic_embed(["alpha orbital booster calibration"])[0]
+        res = search_index(
+            idx,
+            q_vec,
+            query_text="alpha orbital booster",
+            conn=ro_conn,
+            top_k=5,
+            pool_k=20,
+            masked_rel_paths=("secret.md",),
+            corpus_root=cfg.corpus_root,
+            embed_fn=_topic_embed,
+        )
+        assert all(cid != secret_cid for cid, _ in res.ranked)
+        assert all(cid != secret_cid for cid, _ in res.next_candidates)
+        assert all(src != secret_cid and dst != secret_cid for _, src, dst, _ in res.links)
+        plan = prepare_search_rescore(
+            idx,
+            q_vec,
+            query_text="alpha orbital booster",
+            conn=ro_conn,
+            top_k=5,
+            pool_k=20,
+            masked_rel_paths=("secret.md",),
+            corpus_root=cfg.corpus_root,
+        )
+        if isinstance(plan, SentenceRescorePlan):
+            assert secret_pos not in plan.sub
+
+    # Synthetic 3-node path graph (0 -> 1 -> 2) checks depth-tempered l_vec**(1/(h+1)) diffusion
+    from yaw.retrieval.graph import build_diffusion_operators
+    from yaw.retrieval.rabitq import build_rotator, pack_rabitq_soa
+
+    vecs = np.eye(3, 64, dtype=np.float32)
+    rot = build_rotator(64)
+    codes, _ = pack_rabitq_soa(vecs, rot)
+    cg = retrieval_mod.CitationGraph(
+        fi=np.array([0, 1, 2, 2], dtype=np.int32),
+        fx=np.array([1, 2], dtype=np.int32),
+        ri=np.array([0, 0, 1, 2], dtype=np.int32),
+        rx=np.array([0, 1], dtype=np.int32),
+        dc_indptr=np.array([0, 1, 2, 3], dtype=np.int32),
+        dc_indices=np.array([0, 1, 2], dtype=np.int32),
+        pmi_indptr=np.zeros(1, dtype=np.int32),
+        pmi_indices=np.zeros(0, dtype=np.int32),
+        cpmi_indptr=np.zeros(4, dtype=np.int32),
+        cpmi_indices=np.zeros(0, dtype=np.int32),
+        pmi_terms=(),
+        prop_nouns=frozenset(),
+        doc_titles=("A", "B", "C"),
+    )
+    ops = build_diffusion_operators(cg, np.array([0, 1, 2], dtype=np.uint32), codes=codes, dim=64, d_eff=8.0)
+    ops = retrieval_search.apply_tangent_steer_ops(ops, np.array([0.8, 0.4, 0.2], dtype=np.float32), 8.0, 3, 1.5)
+    a0 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    l_vec = np.array([1.0, 0.64, 0.04], dtype=np.float32)
+    el_f = np.ones(3, dtype=np.float32)
+    diff = retrieval_search.diffuse_citation(ops, a0, l_vec, el_f, n_eff=32)
+    assert diff.shape == (3,)
+    assert math.isclose(float(diff.sum()), 1.0, rel_tol=1e-5)
+    assert float(diff[2]) > 0.03
+
+
+def test_split_chunk_sentences_contract() -> None:
+    assert split_chunk_sentences("   \n ") == [" "]
+    out = split_chunk_sentences(
+        "# Title Header\nShort note. This sentence is long enough to keep! "
+        "第二句也是一个超过二十个字符的完整测试句子。短尾。"
+    )
+    assert all("Title Header" not in s for s in out)
+    assert len(out) >= 2 and all(len(s) >= 20 for s in out)
+
+    many = ". ".join(f"Long synthetic sentence number {i:02d} calibration detail" for i in range(40)) + "."
+    capped = split_chunk_sentences(many)
+    assert len(capped) == 32
+
+
+def test_keff_rescore_skip_zero_disk_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg_single = _make_cfg(tmp_path / "single")
+    assert cfg_single.corpus_root is not None and cfg_single.db_path is not None
+    cfg_single.corpus_root.mkdir(parents=True)
+    (cfg_single.corpus_root / "only.md").write_text("# Only\nOrbital booster valve note.\n", encoding="utf-8")
+    _index_corpus(cfg_single)
+    with contextlib.closing(open_readonly_db(cfg_single.db_path)) as ro_single:
+        idx_single = build_retrieval_index(ro_single)
+        q_single = _topic_embed(["orbital booster"])[0]
+        calls_single: list[list[str]] = []
+        res_single = search_index(
+            idx_single,
+            q_single,
+            query_text="orbital booster",
+            conn=ro_single,
+            embed_fn=lambda texts: (calls_single.append(list(texts)), _topic_embed(texts))[1],
+            corpus_root=cfg_single.corpus_root,
+        )
+        assert len(res_single.ranked) == 1
+        assert calls_single == []
+
+    cfg = _make_cfg(tmp_path / "multi", chunk_size=1200, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for k in range(5):
+        body = (
+            f"# Alpha Doc {k}\n\n"
+            f"First filler paragraph discusses standard mechanical assembly line {k} diagnostics.\n\n"
+            f"Second filler paragraph covers housing bolt torque tolerances number {k}.\n\n"
+            f"Target sentence for alpha lattice manifold protocol verification {k}.\n\n"
+            f"Closing maintenance note for alpha unit {k}.\n"
+        )
+        (cfg.corpus_root / f"alpha_{k}.md").write_text(body, encoding="utf-8")
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        q_vec = _topic_embed(["alpha lattice manifold protocol"])[0]
+
+        # embed_fn=None must perform ZERO disk reads even when corpus_root is supplied
+        io_calls: list[str] = []
+        orig_open, orig_rb, orig_rt = builtins.open, Path.read_bytes, Path.read_text
+        monkeypatch.setattr(builtins, "open", lambda f, *a, **kw: (io_calls.append(str(f)), orig_open(f, *a, **kw))[1])
+        monkeypatch.setattr(Path, "read_bytes", lambda self: (io_calls.append(self.as_posix()), orig_rb(self))[1])
+        monkeypatch.setattr(
+            Path, "read_text", lambda self, *a, **kw: (io_calls.append(self.as_posix()), orig_rt(self, *a, **kw))[1]
+        )
+        _ = search_index(
+            idx,
+            q_vec,
+            query_text="alpha lattice manifold",
+            conn=ro_conn,
+            embed_fn=None,
+            corpus_root=cfg.corpus_root,
+        )
+        assert io_calls == []
+        monkeypatch.undo()
+
+        plan = prepare_search_rescore(
+            idx,
+            q_vec,
+            query_text="alpha lattice manifold",
+            conn=ro_conn,
+            top_k=5,
+            pool_k=20,
+            corpus_root=cfg.corpus_root,
+        )
+        assert isinstance(plan, SentenceRescorePlan)
+        assert len(plan.sub) >= 2
+        assert all(s.startswith("title: ") for s in plan.formatted_sentences)
+
+        sent_batches: list[list[str]] = []
+        res = search_index(
+            idx,
+            q_vec,
+            query_text="alpha lattice manifold",
+            conn=ro_conn,
+            top_k=5,
+            pool_k=20,
+            embed_fn=lambda texts: (sent_batches.append(list(texts)), _topic_embed(texts))[1],
+            corpus_root=cfg.corpus_root,
+        )
+        assert len(sent_batches) == 1 and len(res.ranked) == 5
+
+        with pytest.raises(YawRuntimeError) as exc_shape:
+            finalize_search_rescore(idx, plan, np.zeros((1, idx.dim), dtype=np.float32))
+        assert exc_shape.value.code == "MODEL_ERROR"
+        with pytest.raises(YawRuntimeError) as exc_nan:
+            bad_nan = np.full((len(plan.formatted_sentences), idx.dim), np.nan, dtype=np.float32)
+            finalize_search_rescore(idx, plan, bad_nan)
+        assert exc_nan.value.code == "MODEL_ERROR"
+        with pytest.raises(YawRuntimeError) as exc_zero:
+            finalize_search_rescore(idx, plan, np.zeros((len(plan.formatted_sentences), idx.dim), dtype=np.float32))
+        assert exc_zero.value.code == "MODEL_ERROR"
+
+        # Stale/missing source file during Keff hydration must degrade gracefully without crashing
+        first_rel = idx.pointers[plan.sub[0]].rel_posix_path
+        (cfg.corpus_root / first_rel).unlink()
+        stale_plan = prepare_search_rescore(
+            idx,
+            q_vec,
+            query_text="alpha lattice manifold",
+            conn=ro_conn,
+            top_k=5,
+            pool_k=20,
+            corpus_root=cfg.corpus_root,
+        )
+        assert isinstance(stale_plan, (SearchResult, SentenceRescorePlan))
+
+
+def test_finalize_rescore_preserves_distinct_pool_invariant(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path / "distinct_pool", chunk_size=140, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for k in range(4):
+        (cfg.corpus_root / f"doc_{k}.md").write_text(
+            f"# Alpha Doc {k}\n\n"
+            f"## Lead\nAlpha orbital manifold primary overview note {k}.\n\n"
+            f"## Detail\nSecondary alpha orbital manifold lattice protocol detail {k}.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        assert idx.size >= 8 and len(idx.distinct_paths) == 4
+        q_vec = _topic_embed(["alpha orbital manifold"])[0]
+        res = search_index(
+            idx,
+            q_vec,
+            query_text="alpha orbital manifold",
+            conn=ro_conn,
+            top_k=6,
+            pool_k=None,
+            embed_fn=_topic_embed,
+            corpus_root=cfg.corpus_root,
+        )
+        m_pool = min(len(idx.distinct_paths), math.ceil(2.0 * math.log(float(idx.size) + 1.0)))
+        assert len(res.ranked) == 6
+        top_rels = [idx.pointers[idx.id_to_pos[cid]].rel_posix_path for cid, _ in res.ranked[:m_pool]]
+        assert len(set(top_rels)) == len(top_rels)
+        all_rels = {idx.pointers[idx.id_to_pos[cid]].rel_posix_path for cid, _ in res.ranked}
+        assert all_rels == set(idx.distinct_paths)
+
+
+def test_sharpen_hop0_frontier_breaks_argpartition_ties_by_chunk_id(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path / "frontier_ties")
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for k in range(10):
+        (cfg.corpus_root / f"tie_{k}.md").write_text(
+            f"# Tie {k}\nIdentical alpha manifold baseline text.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg, embed_fn=_identical_embed)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        assert idx.size == 10
+        eligible = np.ones(10, dtype=bool)
+        elig_reversed = np.flatnonzero(eligible)[::-1]
+        a0 = np.full(10, 0.1, dtype=np.float32)
+        a0[9] = 0.25
+        a0[0] = 0.05
+        a0[5] = 0.05
+        m_f = math.ceil(2.0 * math.log(11.0))  # 5 < 8 remaining ties at cut == 0.1
+        chosen = retrieval_search._select_frontier_positions(idx, a0, elig_reversed, m_f)
+        tied_expected = sorted(
+            (p for p in range(10) if float(a0[p]) == float(a0[1])),
+            key=lambda p: idx.chunk_ids[p],
+        )[: m_f - 1]
+        assert chosen == [9, *tied_expected]
+
+        q_hat = np.zeros(idx.dim, dtype=np.float32)
+        q_hat[0] = 1.0
+        lex_n = np.zeros(10, dtype=np.float64)
+        lex_n[tied_expected[-1]] = 3.0
+        with contextlib.closing(open_readonly_db(cfg.db_path)) as ro2:
+            sharp = retrieval_search._sharpen_hop0_frontier(ro2, idx, a0, q_hat, lex_n, eligible, 10, 1.0, {})
+        assert math.isclose(float(sharp[chosen].sum()), float(a0[chosen].sum()), rel_tol=1e-5)
+        for p in range(10):
+            if p not in chosen:
+                assert float(sharp[p]) == float(a0[p])

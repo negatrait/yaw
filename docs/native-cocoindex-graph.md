@@ -1,6 +1,6 @@
-# Native CocoIndex graph & `M_FINAL_1B` retrieval engine (`yaw/retrieval/`)
+# Native CocoIndex graph & `M_EPIC4_KEFF` retrieval engine (`yaw/retrieval/`)
 
-Status: active (frozen `M_FINAL_1B` in modular `L1` `yaw/retrieval/**/*.py`, `C901 <= 15`, `U4` `SearchResult` sparse slip & bounded caches; `U4.5` `fingerprint_str` verification & MaxP `(es-ee)` AST-island hydration; `U5` dual-root `wiki_root` `wiki:` routing & `verify_source_fingerprint`).
+Status: active (`M_EPIC4_KEFF` promoted in modular `L1` `yaw/retrieval/**/*.py`, `C901 <= 15`; `L4f` `<f2>` frontier sharpening + `L4c` `1/(h+1)` diffusion + Shannon `Keff` Bonferroni sentence `MaxSim` + `U4`/`U5` sparse slip, `(es-ee)` AST-island hydration, and dual-root `wiki:` routing).
 
 | Relation | Links |
 | --- | --- |
@@ -46,11 +46,12 @@ Non-goals: Persistent writes to `yaw.db` or `.yaw/coco_lmdb` (owned by `yaw/pipe
    - Extracts document title keys (`_extract_title_keys`, supporting parenthetical base acronyms when `prop_nouns` or multi-word) and matches title mentions in chunk prose (`df <= ceil(sqrt(n))`) to build forward (`fi`, `fx`) and reverse (`ri`, `rx`) chunk-to-document CSR adjacency alongside document ownership (`dc_indptr`, `dc_indices`).
    - Collects adjacent word and CJK bigram pairs satisfying Positive-PMI (`len(cl) * n >= 2 * w_df[a] * w_df[b]`, `2 <= len(cl) <= db`, cross-document `>= 2` paths) into symmetric chunk-term CSR matrices (`pmi_indptr`, `pmi_indices`, `cpmi_indptr`, `cpmi_indices`).
    - Packs per-document 1-bit centroids (`_pack_doc_1bit_codes`) and evaluates edge Hamming cosines $c_{ud} = \cos(\pi H(u, d) / \text{dim})$ via XOR + `np.bitwise_count`.
-3. **Tangent-Steered Diffusion, Beta-Tail LUT & Conditional Noisy-OR (`_apply_tangent_steer_ops`, `_diffuse_citation`, `search_index`):**
-   - Transforms dense query cosines via exact Student-t / regularized incomplete Beta null nats (`_parametric_null_nats_vec` over $d_{\text{eff}}$) and combines them with RSJ IDF lexical/title nats at temperature $t_{\text{path}} = \sqrt{\max(1, d_{\text{eff}}) / \max(1, \ln(n_{\text{eff}} + 1))}$ into stabilized initial prior $a_0$.
-   - Computes tangent-steered partial correlations $\rho_{\text{fwd}} = (c_{qd} - c_{qu} c_{ud}) / \sqrt{(1 - c_{qu}^2)(1 - c_{ud}^2)}$ and symmetric $\rho_{\text{rev}}$, maps through a precomputed `16,384`-bin $z = \sqrt{-\ln(1 - \rho^2)}$ Beta-tail LUT (`_build_beta_nats_lut`, `_eval_signed_beta_nats_lut`), and normalizes per-source rows via `_grouped_softmax`.
-   - Each diffusion step blends active forward citation (`d_own @ m_fwd_t`), reverse citation (`r_rev @ d_id_t`), and self-loop-cancelled 1-bit PMI (`max(0, p2c @ c2p_t - self_pmi) * pmi_scale`) channels equally via `inv_m`, running geometric-restart diffusion ($\rho_{\text{stop}} = 0.5$) until $w < 1 / \max(2, n_{\text{eff}})$ or $\|a_{\text{next}} - a_{\text{cur}}\|_\infty \le 10^{-9}$.
-   - When `len(q_trefs) >= 2`, applies **conditional Noisy-OR** across per-title-reference diffused posteriors $p_g$ with gate $w_g = \sigma(\max \text{sem\_n} - \ln(n_{\text{eff}} + 1))$: `post = 1 - prod(1 - wg * pg)`.
+3. **Tangent-Steered Diffusion, `L4f` Frontier Sharpening, `L4c` Depth Tempering, Conditional Noisy-OR & `Keff` Sentence `MaxSim` (`_apply_tangent_steer_ops`, `_sharpen_hop0_frontier`, `diffuse_citation`, `prepare_search_rescore`, `finalize_search_rescore`, `search_index`):**
+   - Transforms dense query cosines via exact Student-t / regularized incomplete Beta null nats (`parametric_null_nats_vec` over $d_{\text{eff}}$) and combines them with RSJ IDF lexical/title nats at temperature $t_{\text{path}} = \sqrt{\max(1, d_{\text{eff}}) / \max(1, \ln(n_{\text{eff}} + 1))}$ into stabilized initial prior $a_0$.
+   - **`L4f` Eligible-Strict Hop-0 `<f2>` Frontier Sharpening (`_sharpen_hop0_frontier`):** Over top `m_f = min(20, max(5, ceil(2 * ln(n_eff + 1))), n_elig)` eligible chunks, batches `<f2>` point lookups (`fetch_point_vectors`), evaluates exact `<f2>` semantic null nats + closed-pool centered `Beta(ctil; d_pool)` corroboration, and renormalizes $a_0$ strictly within that eligible frontier mass (`0` masked leaks, pre-`L4f` `log_bf` preserved for reject calibration).
+   - Computes tangent-steered partial correlations $\rho_{\text{fwd}} = (c_{qd} - c_{qu} c_{ud}) / \sqrt{(1 - c_{qu}^2)(1 - c_{ud}^2)}$ and symmetric $\rho_{\text{rev}}$, maps through a precomputed `16,384`-bin $z = \sqrt{-\ln(1 - \rho^2)}$ Beta-tail LUT (`build_beta_nats_lut`, `eval_signed_beta_nats_lut`), and normalizes per-source rows via `grouped_softmax`.
+   - **`L4c` Depth-Tempered Cyclic Diffusion & Conditional Noisy-OR:** Each diffusion step blends active forward citation (`d_own @ m_fwd_t`), reverse citation (`r_rev @ d_id_t`), and self-loop-cancelled 1-bit PMI (`max(0, p2c @ c2p_t - self_pmi) * pmi_scale`) channels equally via `inv_m`, applying depth-tempered likelihood `l_vec ** (1 / (h + 1))` per hop `h >= 1` under geometric restart ($\rho_{\text{stop}} = 0.5$) until $w < 1 / \max(2, n_{\text{eff}})$ or $\|a_{\text{next}} - a_{\text{cur}}\|_\infty \le 10^{-9}$. When `len(q_trefs) >= 2`, applies **conditional Noisy-OR** across per-title-reference diffused posteriors $p_g$ with gate $w_g = \sigma(\max \text{sem\_n} - \ln(n_{\text{eff}} + 1))$: `post = 1 - prod(1 - wg * pg)`.
+   - **Shannon-Perplexity `Keff` Sentence `MaxSim` (`SentenceRescorePlan`, `prepare_search_rescore`, `finalize_search_rescore`, `split_chunk_sentences`):** Computes perplexity budget $k_{\text{eff}} = \lceil \exp H(\text{post}_{\text{cand}}) \rceil$ (`<= 1` or `embed_fn=None` skips with `0` sentence embeds and `0` disk opens when `embed_fn=None`). Otherwise hydrates title-trimmed sentences (`split_chunk_sentences`, capped at `32`) for top `sub = cand[:k_eff]`, embeds via `embed_fn` (`acall` in async runtime), scores Bonferroni-adjusted lift `max(0, I_sent - ln(L_c) - I_chunk)`, and performs a mass-conserving Hop-0 replacement (`diff_part + 0.5 * a0_sent`) before distinct re-sorting and 1-bit DPP.
 4. **Rank-1 Cholesky 1-Bit DPP, `pool_k` MaxP `dedup_ranked_positions`, `coverage`, `next_candidates`, & Sparse `links` (`rerank_dpp_1bit`, `search_index`, `dedup_ranked_positions`, `hydrate_ranked_passages`):**
    - Orders distinct-document top candidates (`_order_candidates_distinct_first`), reranks `m_pool = min(n_distinct_found, ceil(2 * log(n_eff + 1)))` via Rank-1 Cholesky greedy L-ensemble 1-bit DPP over unpacked signed binary vectors (`w = n_eff * post`, tie-broken by `-chunk_id`) with `dpp_k = pool_k if pool_k is not None else top_k`, and enforces strictly decreasing rank scores. Retrieval callers (`yaw/runtime.py`, `yaw/qa.py`, `scripts/benchmark.py`) pass `top_k=user_top_k, pool_k=max(user_top_k * 4, 50)`, preserving exact `M_FINAL_1B` scores (`0` diffs) while keeping `top_k` decoupled.
    - `dedup_ranked_positions(idx, ranked_chunks, *, limit=None, include_island: bool = False) -> tuple[tuple[int, int, float], ...]` resolves `(es, ee)` via SSOT `resolve_hydrated_line_span` when `include_island=True` and coalesces MaxP hits by `(rel_posix_path, es, ee)` (or 5-tuple `(rel_posix_path, start_line, end_line, char_start, char_end)` when `include_island=False`) in RAM (`0` disk opens). Inside `search_index`, `deduped = dedup_ranked_positions(idx, ranked_out, limit=top_k + 3, include_island=True)` partitions `top_entries = deduped[:top_k]` (`top_k_pos`) and `next_entries = deduped[top_k : top_k + 3]` (`next_pos`) so `coverage`, `next_candidates`, and `links` agree with MaxP island expansion:
@@ -119,12 +120,36 @@ class SearchResult:
     coverage: float = 0.0
     next_candidates: tuple[tuple[int, float], ...] = ()
     links: tuple[tuple[Literal["cite", "pmi"], int, int, str], ...] = ()
+@dataclass(frozen=True, slots=True)
+class SentenceRescorePlan:
+    """Prepared post-diffusion state and title-propagated sentences for Keff MaxSim rescoring."""
+
+    q_hat: NDArray[np.float32]
+    a0: NDArray[np.float32]
+    post: NDArray[np.float32]
+    all_q_cos: NDArray[np.float32]
+    eligible: NDArray[np.bool_]
+    order: tuple[int, ...]
+    cand: tuple[int, ...]
+    sub: tuple[int, ...]
+    i_chunk: NDArray[np.float64]
+    sent_offsets: tuple[int, ...]
+    formatted_sentences: tuple[str, ...]
+    m_pool: int
+    top_k: int
+    dpp_k: int
+    n_eff: int
+    t_path: float
+    log_bf: float
 ```
 
-Primary public exports in `yaw/retrieval/__init__.py` (`_PUBLIC_API`): `empty_retrieval_index()`, `open_readonly_db(db_path)`, `normalize_fts_unicode61(text)`, `compute_db_fingerprints(conn)`, `compute_index_artifacts(rows, corpus_root)`, `build_retrieval_index(conn, *, expected_embedding_model=None, expected_task_mode=None)`, `lexical_search(...)`, `search_index(..., top_k=10, pool_k=None) -> SearchResult`, `expand_citation_neighbors(...)`, `dedup_ranked_positions(...)`, `hydrate_passage(...) -> HydratedPassage`, `hydrate_ranked_passages(...) -> tuple[HydratedPassage, ...]`, `format_evidence_route(passages)`, `NO_MATCHES_TEXT`, `sanitize_slip_label(raw)`, `build_recall_payload(...)`, `format_recall_text(payload)`, `dump_recall_json(payload)`.
+Primary public exports in `yaw/retrieval/__init__.py` (`_PUBLIC_API`): `empty_retrieval_index()`, `open_readonly_db(db_path)`, `normalize_fts_unicode61(text)`, `compute_db_fingerprints(conn)`, `compute_index_artifacts(rows, corpus_root)`, `build_retrieval_index(conn, *, expected_embedding_model=None, expected_task_mode=None)`, `lexical_search(...)`, `search_index(..., top_k=10, pool_k=None, embed_fn=None, corpus_root=None, wiki_root=None, embedding_task_mode="distinct-titled") -> SearchResult`, `prepare_search_rescore(...) -> SearchResult | SentenceRescorePlan`, `finalize_search_rescore(idx, plan, sentence_embeddings) -> SearchResult`, `split_chunk_sentences(raw_text)`, `expand_citation_neighbors(...)`, `dedup_ranked_positions(...)`, `hydrate_passage(...) -> HydratedPassage`, `hydrate_ranked_passages(...) -> tuple[HydratedPassage, ...]`, `format_evidence_route(passages)`, `NO_MATCHES_TEXT`, `sanitize_slip_label(raw)`, `build_recall_payload(...)`, `format_recall_text(payload)`, `dump_recall_json(payload)`.
 
-## 6. Capability Gates (`M_FINAL_1B` Confirmatory Proof)
+## 6. Capability Gates (`M_FINAL_1B` & `M_EPIC4_KEFF` Confirmatory Proof)
 
+- **`M_EPIC4_KEFF` Sealed `[325, 625)` Holdout Proof (`1,500` queries across 5 HippoRAG datasets, [epic-4-retrieval-trials.md §Step 7](reviews/epic-4-retrieval-trials.md)):**
+  - `0` tunable retrieval hyperparameters (`P0`), `0` schema changes, `0` leaks on `musique[325:625)` bridge-masked reject (`AUROC = 0.7979`, `20`-draw `B5-S` random controls `0.2060–0.2489`).
+  - `PoolR@5 = 0.8044` vs `M0_BASE` `0.7876` (**`+1.68 pp`**, 10k paired bootstrap CI `[+0.92, +2.44 pp]`, `p_holm = 0.0004`), `MHAH@5 = 0.7256`, `MRR = 0.9057`, positive on `5/5` datasets (`nq 0.7077`, `popqa 0.7067` `+4.83 pp` `p_holm = 0.0005`, `musique 0.7017`, `2wiki 0.9608`, `hotpot 0.9450`), `p50/p95 = 49.8/88.4 ms` (`121.6 MiB` `peakTM`).
 - **`P0`–`P4` Cleared on Untouched `Tier E` (Pre-`U4.5` `5c4b115` Confirmatory Baseline; `N = 400`, `n = 200` Live `gemma-4-e4b` QA at `temperature = 1.0`, [evaluation.md §EVAL-3f](evaluation.md#2026-11-22-eval-3beval-3f-addendum--frozen-m_final_1b-confirmatory-evaluation--approved-eval-5-cutover)):**
   - `0` tunable retrieval hyperparameters (`P0`); beats `B5S_RAND_SEEDS` / `B5A_RAND_WALK` (`p_holm = 0.0008`, `P1`); `MH AH@5 +0.3033` and `macro R@5 +0.1798` (`p_holm = 0.0004`, `P2`); paired `dspy.ReAct` QA `EM = 0.4500 vs 0.4100` and `F1 = 0.6219 vs 0.5569` (`p_perm = 0.0022`, `P3`); `3.78x` RAM reduction (`24.73 vs 93.55 MiB`), `p50 / p95 = 22.1 / 38.8 ms`, `Reject AUROC = 0.7068 > top1 0.6345`, `0` concurrency or masked errors (`P4`).
 - **Refreshed `U4.5` 7-Dataset Parity Re-Baseline (`outputs/benchmarks/paper_parity_gate.json`, uncompiled `gemma-4-e4b` `ReAct`, `25` q/dataset, [evaluation.md §U4.5](evaluation.md#2026-11-25-sprint-33-u45-verification--live-m_final_1b-7-dataset-parity-re-baseline)):** `7/7` completed (`28,682` docs / `45,138` chunks, `0` errors), macro `R@1/2/5 = 0.3881 / 0.6399 / 0.8290` (`2wikimultihopqa` `R@5 = 0.9600`, `EM = 0.7200`, `F1 = 0.8033` `PASS`; `hotpotqa` `R@5 = 1.0000`; `musique` `R@5 = 0.7000`; `nq` `R@5 = 0.6051`; `popqa` `R@5 = 0.8800`), `EM = 0.3714`, `F1 = 0.4885`.
@@ -143,13 +168,14 @@ Retired legacy OpenIE/W3C/SHACL/PPR/HMM storage (`yaw/daemon/graph/**`), `sqlite
 ## 8. Checkpoints
 
 - `EVAL-5` (`5c4b115`): `M_FINAL_1B` shipped on `dev` with plain SQLite 5-table schema (`chunks`, `chunk_fts`, `chunk_vocab`, `rabitq_index`, `citation_graph`).
-- Sprint `3.2`–`3.3` (`U3`–`U4.5` shipped; `U5`–`U6` next): `U3a` modularized `yaw/retrieval/**/*.py` (`C901 <= 15`, `0.0` `M_FINAL_1B` & `64+64==128` parity); `U4` landed `pool_k` decoupling, `dedup_ranked_positions`, `SearchResult` (`coverage`, `next_candidates`, `< 0.05 ms` sparse cross-doc `links`), `yaw/retrieval/slip.py` (`build_recall_payload`, `format_recall_text`, `dump_recall_json`, `sanitize_slip_label`), and `4,096`-entry bounded `vocab_doc_cache` & `resolved_path_cache`; `U4.5` (Step 5 verified) added narrow `cocoindex.connectorkits.fingerprint` verification on exact `[sl, el]` slices, ordered-chunk fenced-immune H1 document-title resolution, `dedup_ranked_positions(..., include_island=...)`, `hydrate_ranked_passages(..., include_island=True)` `(path:es-ee)` expansion + `(1, 1)` sentinel guard, and refreshed 7-dataset `M_FINAL_1B` re-baseline ([evaluation.md §U4.5](evaluation.md#2026-11-25-sprint-33-u45-verification--live-m_final_1b-7-dataset-parity-re-baseline)); `U5` adds dual-root Librarian `wiki_root` ([epic-3-performance.md](epic-3-performance.md), [epic-3-librarian-wiki-sprint.md](reviews/epic-3-librarian-wiki-sprint.md)).
+- Sprint `3.2`–`3.3` (`U3`–`U5`): `U3a` modularized `yaw/retrieval/**/*.py` (`C901 <= 15`, `0.0` `M_FINAL_1B` & `64+64==128` parity); `U4` landed `pool_k` decoupling, `dedup_ranked_positions`, `SearchResult` (`coverage`, `next_candidates`, `< 0.05 ms` sparse cross-doc `links`), `yaw/retrieval/slip.py`, and `4,096`-entry bounded caches; `U4.5` added exact `[sl, el]` `fingerprint_str` verification, fenced-immune H1 document-title resolution, and `(path:es-ee)` AST-island hydration; `U5` added dual-root Librarian `wiki_root`.
+- **Epic 4 Port (`exp/epic4-retrieval-lift`, `M_EPIC4_KEFF`):** Promoted sealed-Holdout-verified `L4f` eligible-strict `<f2>` Hop-0 frontier sharpening, `L4c` `1/(h+1)` depth-tempered diffusion, and Shannon-perplexity `Keff` Bonferroni sentence `MaxSim` (`SentenceRescorePlan`, `prepare_search_rescore`, `finalize_search_rescore`, `split_chunk_sentences`) into `yaw/retrieval/`, `yaw/runtime.py`, `yaw/qa.py`, and `scripts/benchmark.py` ([epic-4-retrieval-trials.md](reviews/epic-4-retrieval-trials.md)).
 
 <a id="9-verification"></a>
 
 ## 9. Verification
 
-Real-substrate tests live in `tests/test_retrieval.py` (unmocked SQLite WAL snapshots, `1`-bit SoA RaBitQ packing, Beta-tail LUT parity, cyclic citation diffusion, conditional Noisy-OR, 1-bit DPP, `coverage`/`pool_k` parity & duplicate-span `top_k`, non-hydrating `dedup_ranked_positions(..., include_island=...)` with `0` tail opens, `SearchResult.links` multi-chunk `cite` + global rarest `pmi` `< 0.05 ms`, `allow_nan=False` strict RFC 8259 validation, `4,096`-cap `vocab_doc_cache` & `resolved_path_cache`, multi-chunk `(title, body)` & umlaut/compound/CJK FTS5, `N=1` & identical-vector edge cases, `INDEX_NOT_READY` vs `CONSISTENCY_ERROR`, `(es-ee)` MaxP island hydration + `(1, 1)` sentinel guard, and disk `fingerprint_str` hydration).
+Real-substrate tests live in `tests/test_retrieval.py` and `tests/test_runtime.py` (unmocked SQLite WAL snapshots, batched `<f2>` point lookup + consistency errors, `1`-bit SoA RaBitQ packing, Beta-tail LUT parity, `L4f` eligible-strict frontier sharpening, `L4c` depth-tempered cyclic citation diffusion, conditional Noisy-OR, `Keff` skip / mass conservation / zero-disk without `embed_fn` / async `DspyBatchEmbedder.acall`, 1-bit DPP, `coverage`/`pool_k` parity, non-hydrating `dedup_ranked_positions`, `SearchResult.links`, `4,096`-cap caches, multilingual FTS5, and disk `fingerprint_str` hydration).
 
 ```powershell
 uv run --offline --locked ty check

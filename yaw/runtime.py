@@ -53,12 +53,15 @@ from yaw.qa import ask_question, build_qa_agent, create_lm, make_qa_tools
 from yaw.retrieval import (
     RetrievalIndex,
     SearchResult,
+    SentenceRescorePlan,
     build_retrieval_index,
     empty_retrieval_index,
     expand_citation_neighbors,
+    finalize_search_rescore,
     hydrate_passage,
     hydrate_ranked_passages,
     open_readonly_db,
+    prepare_search_rescore,
     search_index,
     verify_source_fingerprint,
 )
@@ -715,7 +718,14 @@ def _validate_top_k(top_k: int, fn_name: str) -> int:
     return top_k
 
 
-def _search_and_hydrate_with_result(
+async def _aembed_texts(rt: YawRuntime, embed_sem: asyncio.Semaphore, texts: list[str]) -> NDArray[np.float32]:
+    async with embed_sem:
+        if isinstance(rt.embed_fn, DspyBatchEmbedder):
+            return await rt.embed_fn.acall(texts)
+        return np.asarray(await asyncio.to_thread(rt.embed_fn, texts), dtype=np.float32)
+
+
+def _prepare_recall_search(
     db_path: Path,
     index: RetrievalIndex,
     corpus_root: Path,
@@ -724,12 +734,42 @@ def _search_and_hydrate_with_result(
     top_k: int,
     *,
     wiki_root: Path | None = None,
-) -> tuple[SearchResult, tuple[HydratedPassage, ...]]:
+    embedding_task_mode: str = "distinct-titled",
+) -> tuple[SearchResult | SentenceRescorePlan, tuple[HydratedPassage, ...] | None]:
     with contextlib.closing(open_readonly_db(db_path)) as conn:
-        res = search_index(index, q_vec, query_text=query, conn=conn, top_k=top_k, pool_k=max(top_k * 4, 50))
-    return res, hydrate_ranked_passages(
+        prepared = prepare_search_rescore(
+            index,
+            q_vec,
+            query_text=query,
+            conn=conn,
+            top_k=top_k,
+            pool_k=max(top_k * 4, 50),
+            corpus_root=corpus_root,
+            wiki_root=wiki_root,
+            embedding_task_mode=embedding_task_mode,
+        )
+    if isinstance(prepared, SentenceRescorePlan):
+        return prepared, None
+    passages = hydrate_ranked_passages(
+        index, prepared.ranked, corpus_root, top_k=top_k, include_island=True, wiki_root=wiki_root
+    )
+    return prepared, passages
+
+
+def _finalize_and_hydrate_recall(
+    index: RetrievalIndex,
+    plan: SentenceRescorePlan,
+    sent_vecs: NDArray[np.float32],
+    corpus_root: Path,
+    top_k: int,
+    *,
+    wiki_root: Path | None = None,
+) -> tuple[SearchResult, tuple[HydratedPassage, ...]]:
+    res = finalize_search_rescore(index, plan, sent_vecs)
+    passages = hydrate_ranked_passages(
         index, res.ranked, corpus_root, top_k=top_k, include_island=True, wiki_root=wiki_root
     )
+    return res, passages
 
 
 def _run_recall_with_result(
@@ -744,12 +784,24 @@ def _run_recall_with_result(
     if index.size == 0:
         return None, ()
     active_embed = embed_fn or make_dspy_embed_fn(cfg)
+    wiki_root = _resolve_wiki_root(cfg)
     formatted = format_query_for_embedding(query, cfg.embedding_task_mode)
     raw_emb = np.asarray(active_embed([formatted]), dtype=np.float32)
     q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
-    res = search_index(index, q_vec, query_text=query, conn=conn, top_k=top_k, pool_k=max(top_k * 4, 50))
+    res = search_index(
+        index,
+        q_vec,
+        query_text=query,
+        conn=conn,
+        top_k=top_k,
+        pool_k=max(top_k * 4, 50),
+        embed_fn=active_embed,
+        corpus_root=corpus_root,
+        wiki_root=wiki_root,
+        embedding_task_mode=cfg.embedding_task_mode,
+    )
     return res, hydrate_ranked_passages(
-        index, res.ranked, corpus_root, top_k=top_k, include_island=True, wiki_root=_resolve_wiki_root(cfg)
+        index, res.ranked, corpus_root, top_k=top_k, include_island=True, wiki_root=wiki_root
     )
 
 
@@ -764,22 +816,40 @@ async def _arecall_core(
     db_path = require_path(rt.config.db_path, "db_path")
     corpus_root = require_path(rt.config.corpus_root, "corpus_root")
     wiki_root = _resolve_wiki_root(rt.config)
+    task_mode = rt.config.embedding_task_mode
     async with _admit_query_async(rt, "recall"):
         index = get_retrieval_index(rt)
         if index.size == 0:
             return index, None, ()
         _, embed_sem, _ = _ensure_async_primitives(rt)
-        formatted = format_query_for_embedding(q, rt.config.embedding_task_mode)
-        async with embed_sem:
-            if isinstance(rt.embed_fn, DspyBatchEmbedder):
-                raw_emb = await rt.embed_fn.acall([formatted])
-            else:
-                raw_emb = np.asarray(await asyncio.to_thread(rt.embed_fn, [formatted]), dtype=np.float32)
+        formatted = format_query_for_embedding(q, task_mode)
+        raw_emb = await _aembed_texts(rt, embed_sem, [formatted])
         q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
-        res, passages = await asyncio.to_thread(
-            _search_and_hydrate_with_result, db_path, index, corpus_root, q_vec, q, top_k, wiki_root=wiki_root
+        prepared, passages = await asyncio.to_thread(
+            _prepare_recall_search,
+            db_path,
+            index,
+            corpus_root,
+            q_vec,
+            q,
+            top_k,
+            wiki_root=wiki_root,
+            embedding_task_mode=task_mode,
         )
-        return index, res, passages
+        if isinstance(prepared, SentenceRescorePlan):
+            sent_vecs = await _aembed_texts(rt, embed_sem, list(prepared.formatted_sentences))
+            res, hydrated = await asyncio.to_thread(
+                _finalize_and_hydrate_recall,
+                index,
+                prepared,
+                sent_vecs,
+                corpus_root,
+                top_k,
+                wiki_root=wiki_root,
+            )
+            return index, res, hydrated
+        assert passages is not None
+        return index, prepared, passages
 
 
 async def arecall(rt: YawRuntime, query: str, *, top_k: int = 5) -> tuple[HydratedPassage, ...]:

@@ -394,11 +394,21 @@ def test_qa_tools_contracts_caps_and_maxp_pooling(tmp_path: Path) -> None:
 
         # MaxP pooling must pass pool_k >= 50 so multi.json (7 chunks) does not starve booster_backup.md
         booster_out = search_passages("orbital booster", top_k=2)
-        assert len(embed_calls) == 1
+        assert 1 <= len(embed_calls) <= 2
         assert booster_out.startswith("[chunk_id=")
         assert "certainty:" not in booster_out and "\nnext: " not in booster_out and "\nlinks: " not in booster_out
         q_vec = _topic_embed([format_query_for_embedding("orbital booster", "distinct-titled")], dim=64)[0]
-        exp_res = search_index(idx, q_vec, query_text="orbital booster", conn=conn, top_k=2, pool_k=50)
+        exp_res = search_index(
+            idx,
+            q_vec,
+            query_text="orbital booster",
+            conn=conn,
+            top_k=2,
+            pool_k=50,
+            embed_fn=lambda texts: _topic_embed(texts, dim=64),
+            corpus_root=cfg.corpus_root,
+            embedding_task_mode="distinct-titled",
+        )
         exp_passages = hydrate_ranked_passages(idx, exp_res.ranked, cfg.corpus_root, top_k=2)
         assert booster_out == format_recall_text(build_recall_payload(exp_passages))
         assert "multi.json" in booster_out

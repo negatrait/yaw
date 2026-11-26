@@ -22,6 +22,7 @@ CJK_RUN_RE = re.compile(f"[{CJK_RANGE}]+")
 WORD_TOK_RE = re.compile(rf"[^\W_{CJK_RANGE}]+(?:[+#._-][^\W_{CJK_RANGE}]+|[+]{{2}}|#)?")
 WS_RUN_RE = re.compile(r"\s+")
 POSS_RE = re.compile(r"(?<=[0-9a-zA-Z\u00c0-\u024f])['’]s\b")
+SENT_SPLIT_RE = re.compile(r"(?:(?<=[.!?;:\n])\s+|(?<=[。！？；])\s*)")
 
 TANGENT_COS_CLIP = 0.9999
 TANGENT_RHO_CLIP = 0.999
@@ -133,6 +134,29 @@ class SearchResult:
     coverage: float = 0.0
     next_candidates: tuple[tuple[int, float], ...] = ()
     links: tuple[tuple[Literal["cite", "pmi"], int, int, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SentenceRescorePlan:
+    """Prepared post-diffusion state and title-propagated sentences for Keff MaxSim rescoring."""
+
+    q_hat: NDArray[np.float32]
+    a0: NDArray[np.float32]
+    post: NDArray[np.float32]
+    all_q_cos: NDArray[np.float32]
+    eligible: NDArray[np.bool_]
+    order: tuple[int, ...]
+    cand: tuple[int, ...]
+    sub: tuple[int, ...]
+    i_chunk: NDArray[np.float64]
+    sent_offsets: tuple[int, ...]
+    formatted_sentences: tuple[str, ...]
+    m_pool: int
+    top_k: int
+    dpp_k: int
+    n_eff: int
+    t_path: float
+    log_bf: float
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 import struct
 import zlib
 from collections.abc import Collection, Mapping, Sequence
@@ -31,6 +30,7 @@ from .rabitq import (
 )
 from .types import (
     CJK_RUN_RE,
+    SENT_SPLIT_RE,
     TANGENT_RHO_CLIP,
     WORD_TOK_RE,
     CitationGraph,
@@ -38,7 +38,6 @@ from .types import (
     IndexArtifacts,
 )
 
-_SENT_SPLIT_RE = re.compile(r"(?:(?<=[.!?;:\n])\s+|(?<=[。！？；])\s*)")
 _CITATION_GRAPH_MAGIC = b"YCG1"
 _CITATION_GRAPH_HDR_FMT = "<4s11I"
 
@@ -145,7 +144,7 @@ def _resolve_doc_titles_and_chunks(
 
 
 def _accum_sentence_cap_stats(raw_t: str, tot_cnt: dict[str, int], cap_cnt: dict[str, int]) -> None:
-    for sent in _SENT_SPLIT_RE.split(raw_t):
+    for sent in SENT_SPLIT_RE.split(raw_t):
         for ti, tok in enumerate(WORD_TOK_RE.findall(sent)):
             w = tok.casefold()
             is_cjk = CJK_RUN_RE.fullmatch(tok) is not None
@@ -250,7 +249,7 @@ def _build_citation_csr(
     for u, raw_chunk in enumerate(ct):
         du = int(path_idx_arr[u])
         targets: set[int] = set()
-        for sent in _SENT_SPLIT_RE.split(norm_entity_text(raw_chunk)):
+        for sent in SENT_SPLIT_RE.split(norm_entity_text(raw_chunk)):
             _match_sent_title_targets(sent.casefold(), du, tbfw_clean, tk_to_docs, targets)
         if targets:
             sorted_t = sorted(targets)

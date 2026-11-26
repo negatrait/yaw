@@ -42,12 +42,12 @@ def test_yaw_config_defaults() -> None:
     assert cfg.chunk_size == 1000
     assert cfg.chunk_overlap == 150
     assert cfg.min_chunk_size == 100
-    assert cfg.embed_batch_size == 5
+    assert cfg.embed_batch_size == 16
     assert cfg.base_url == "http://127.0.0.1:8888/v1"
     assert cfg.provider == "openai"
     assert cfg.embedding_model == "embeddinggemma-2"
     assert cfg.embedding_task_mode == "distinct-titled"
-    assert cfg.embed_max_in_flight == 2
+    assert cfg.embed_max_in_flight == 4
     assert cfg.qa_model == "gemma-4-e4b"
     assert cfg.max_output_tokens is None
     assert cfg.react_max_iters == 6

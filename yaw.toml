@@ -38,7 +38,7 @@ chunk_overlap = 150
 # Minimum chunk size target passed to the native splitter.
 min_chunk_size = 100
 # Maximum separate chunk inputs per native CocoIndex/DSPy embedding batch.
-embed_batch_size = 5
+embed_batch_size = 16
 
 [inference]
 # OpenAI-compatible inference base URL for embeddings and QA chat completions.
@@ -52,7 +52,7 @@ embedding_model = "embeddinggemma-2"
 # EmbeddingGemma prompt formatting mode ("search", "titled", "qa", "distinct", "distinct-titled", "fact").
 embedding_task_mode = "distinct-titled"
 # Shared embedding HTTP concurrency across ingestion and queries.
-embed_max_in_flight = 2
+embed_max_in_flight = 4
 # Chat completion model identifier used by Tier-1 dspy.ReAct QA and GEPA optimization.
 qa_model = "gemma-4-e4b"
 # Optional completion token limit; when omitted, generation capacity is delegated to the endpoint.

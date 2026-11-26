@@ -476,9 +476,22 @@ def _run_single_query(
     include_qa: bool,
     agent: Any,
     qa_lm: Any,
+    embed_fn: EmbedFn | None = None,
+    embedding_task_mode: str = "distinct-titled",
 ) -> dict[str, Any]:
     t_q0 = perf_counter()
-    ranked = search_index(index, q_unit, query_text=query, conn=conn, top_k=RETRIEVAL_TOP_K, pool_k=pool_k).ranked
+    ranked = search_index(
+        index,
+        q_unit,
+        query_text=query,
+        conn=conn,
+        top_k=RETRIEVAL_TOP_K,
+        pool_k=pool_k,
+        embed_fn=embed_fn,
+        corpus_root=corpus_dir,
+        wiki_root=wiki_root,
+        embedding_task_mode=embedding_task_mode,
+    ).ranked
     hydrated = hydrate_ranked_passages(
         index, ranked, corpus_dir, top_k=RETRIEVAL_TOP_K, include_island=True, wiki_root=wiki_root
     )
@@ -665,6 +678,8 @@ def run_yaw_benchmark(
                         include_qa=include_qa,
                         agent=agent,
                         qa_lm=qa_lm,
+                        embed_fn=active_embed,
+                        embedding_task_mode=config.embedding_task_mode,
                     )
                     completed_by_idx[q_idx] = record
                     if resume_fh is not None:

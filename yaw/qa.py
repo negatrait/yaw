@@ -153,7 +153,18 @@ def make_qa_tools(
         raw_emb = np.asarray(embed_fn([format_query_for_embedding(q, task_mode)]), dtype=np.float32)
         q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
         with _tool_conn() as db_conn:
-            res = search_index(index, q_vec, query_text=q, conn=db_conn, top_k=k, pool_k=max(k * 4, 50))
+            res = search_index(
+                index,
+                q_vec,
+                query_text=q,
+                conn=db_conn,
+                top_k=k,
+                pool_k=max(k * 4, 50),
+                embed_fn=embed_fn,
+                corpus_root=corpus_root,
+                wiki_root=wiki_root,
+                embedding_task_mode=task_mode,
+            )
         passages = hydrate_ranked_passages(
             index, res.ranked, corpus_root, top_k=k, include_island=True, wiki_root=wiki_root
         )

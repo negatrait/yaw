@@ -16,7 +16,13 @@ if TYPE_CHECKING:
     )
     from .index import build_retrieval_index
     from .lexical import lexical_search
-    from .search import expand_citation_neighbors, search_index
+    from .search import (
+        expand_citation_neighbors,
+        finalize_search_rescore,
+        prepare_search_rescore,
+        search_index,
+        split_chunk_sentences,
+    )
     from .slip import (
         NO_MATCHES_TEXT,
         build_recall_payload,
@@ -30,6 +36,7 @@ if TYPE_CHECKING:
         IndexArtifacts,
         RetrievalIndex,
         SearchResult,
+        SentenceRescorePlan,
         empty_retrieval_index,
     )
 
@@ -40,6 +47,7 @@ _PUBLIC_API: dict[str, str] = {
     "IndexArtifacts": ".types",
     "RetrievalIndex": ".types",
     "SearchResult": ".types",
+    "SentenceRescorePlan": ".types",
     "build_recall_payload": ".slip",
     "build_retrieval_index": ".index",
     "compute_db_fingerprints": ".db",
@@ -48,6 +56,7 @@ _PUBLIC_API: dict[str, str] = {
     "dump_recall_json": ".slip",
     "empty_retrieval_index": ".types",
     "expand_citation_neighbors": ".search",
+    "finalize_search_rescore": ".search",
     "format_evidence_route": ".hydration",
     "format_recall_text": ".slip",
     "hydrate_passage": ".hydration",
@@ -55,9 +64,11 @@ _PUBLIC_API: dict[str, str] = {
     "lexical_search": ".lexical",
     "normalize_fts_unicode61": ".db",
     "open_readonly_db": ".db",
+    "prepare_search_rescore": ".search",
     "resolve_hydrated_line_span": ".hydration",
     "sanitize_slip_label": ".slip",
     "search_index": ".search",
+    "split_chunk_sentences": ".search",
     "verify_source_fingerprint": ".hydration",
 }
 
@@ -68,6 +79,7 @@ __all__ = [
     "IndexArtifacts",
     "RetrievalIndex",
     "SearchResult",
+    "SentenceRescorePlan",
     "build_recall_payload",
     "build_retrieval_index",
     "compute_db_fingerprints",
@@ -76,6 +88,7 @@ __all__ = [
     "dump_recall_json",
     "empty_retrieval_index",
     "expand_citation_neighbors",
+    "finalize_search_rescore",
     "format_evidence_route",
     "format_recall_text",
     "hydrate_passage",
@@ -83,9 +96,11 @@ __all__ = [
     "lexical_search",
     "normalize_fts_unicode61",
     "open_readonly_db",
+    "prepare_search_rescore",
     "resolve_hydrated_line_span",
     "sanitize_slip_label",
     "search_index",
+    "split_chunk_sentences",
     "verify_source_fingerprint",
 ]
 

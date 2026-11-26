@@ -1,6 +1,6 @@
 # `E3-P8`: Tier-3 Performance & `< 2 GiB` Streaming Scale Specification
 
-Status: proposed (`2026-11-25`, triggered by `G6-B` Stop Rule on `dev`).
+Status: deferred until after Epic 4 retrieval-lift schema freezes (`2026-11-25`, see [epic-4-retrieval-refinements.md](../epic-4-retrieval-refinements.md#4-decisions); originally triggered by `G6-B` Stop Rule on `dev`).
 
 | Relation | Links |
 | --- | --- |

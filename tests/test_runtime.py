@@ -1036,6 +1036,76 @@ def test_arecall_awaits_dspy_batch_embedder_acall_under_l3_semaphores(
         srv.server_close()
 
 
+def test_async_arecall_keff_uses_acall_never_sync_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _AcKeffHandler(BaseHTTPRequestHandler):
+        @override
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            raw_in = payload["input"]
+            texts = [raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in]
+            vecs = _topic_embed(texts, dim=16)
+            body = json.dumps(
+                {
+                    "object": "list",
+                    "data": [
+                        {"object": "embedding", "index": i, "embedding": vecs[i].tolist()} for i in range(len(texts))
+                    ],
+                    "model": str(payload.get("model", "")),
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _AcKeffHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg = replace(_make_cfg(tmp_path / "keff_async"), base_url=f"http://127.0.0.1:{srv.server_port}/v1")
+        assert cfg.corpus_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        for k in range(4):
+            (cfg.corpus_root / f"stage_{k}.md").write_text(
+                f"# Booster Stage {k}\n\n"
+                f"Background telemetry overview for stage {k}.\n\n"
+                f"Orbital booster valve specification record {k}.\n",
+                encoding="utf-8",
+            )
+
+        async def _run() -> None:
+            async with runtime_lifespan(cfg, live=False, wait_for_ready=True, lm=create_lm(cfg)) as rt:
+                assert isinstance(rt.embed_fn, DspyBatchEmbedder)
+                acall_calls: list[list[str]] = []
+                orig_acall = rt.embed_fn.acall
+
+                async def _spy_acall(texts: list[str]) -> NDArray[np.float32]:
+                    acall_calls.append(list(texts))
+                    return await orig_acall(texts)
+
+                monkeypatch.setattr(rt.embed_fn, "acall", _spy_acall)
+                monkeypatch.setattr(
+                    rt.embed_fn,
+                    "__call__",
+                    lambda _texts: pytest.fail("arecall Keff must not call sync __call__ on DspyBatchEmbedder"),
+                )
+                hits = await arecall(rt, "orbital booster valve specification", top_k=3)
+                assert len(hits) == 3
+                assert len(acall_calls) == 2
+                assert len(acall_calls[0]) == 1
+                assert len(acall_calls[1]) >= 2
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_tier0_zero_slm_mode_and_wiki_apis(tmp_path: Path) -> None:
     cfg = replace(_make_cfg(tmp_path), qa_model="", wiki_root=tmp_path / "wiki")
     assert cfg.corpus_root is not None and cfg.wiki_root is not None

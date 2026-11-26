@@ -213,7 +213,7 @@ class YawConfig:
     chunk_size: int = 1000
     chunk_overlap: int = 150
     min_chunk_size: int = 100
-    embed_batch_size: int = 5
+    embed_batch_size: int = 16
 
     # Inference settings ([inference])
     base_url: str = "http://127.0.0.1:8888/v1"
@@ -223,7 +223,7 @@ class YawConfig:
     provider: str = "openai"
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
     embedding_task_mode: str = "distinct-titled"
-    embed_max_in_flight: int = 2
+    embed_max_in_flight: int = 4
     qa_model: str = "gemma-4-e4b"
     max_output_tokens: int | None = None
     react_max_iters: int = 6
