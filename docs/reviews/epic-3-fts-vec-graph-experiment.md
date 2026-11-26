@@ -45,7 +45,7 @@ Strict Pareto domination requires no material worsening in declared cost dimensi
 
 ### 2.1 Results read directly from saved artifacts
 
-The [Pass-4 paired shootout](../../outputs/benchmarks/shootout_pass4_v3_4ds_10q.json) contains 40 questions, ten each from 2WikiMultiHopQA, MuSiQue, HotpotQA, and PopQA. Its overall acceptance gate is false for both candidates.
+The Pass-4 paired shootout (`outputs/benchmarks/shootout_pass4_v3_4ds_10q.json`) contains 40 questions, ten each from 2WikiMultiHopQA, MuSiQue, HotpotQA, and PopQA. Its overall acceptance gate is false for both candidates.
 
 | Saved candidate | R@1 | R@2 | R@5 | R@10 | R@20 | EM | F1 | Recorded total seconds |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -54,7 +54,7 @@ The [Pass-4 paired shootout](../../outputs/benchmarks/shootout_pass4_v3_4ds_10q.
 
 These are bounded paired improvements, not full-corpus parity or a universal speedup. The original serial graph-indexing savings and this warm comparison measure different workloads.
 
-The [Pass-4 probe](../../outputs/benchmarks/probe_manifold_pass4_v3.json), offset 10, 80 questions, reports default R@5 .833333 versus hop-0 .755208 and raw vector .786458. At R@20, default .941667 trails raw vector .944792. The [pooled-distractor probe](../../outputs/benchmarks/pooled_distractors_v3_probe.json), 1,348 chunks and 120 questions, reports R@5 .795833 versus hop-0 .716667. Both support expansion; neither isolates the mathematical cause.
+The Pass-4 probe (`outputs/benchmarks/probe_manifold_pass4_v3.json`), offset 10, 80 questions, reports default R@5 .833333 versus hop-0 .755208 and raw vector .786458. At R@20, default .941667 trails raw vector .944792. The pooled-distractor probe (`outputs/benchmarks/pooled_distractors_v3_probe.json`), 1,348 chunks and 120 questions, reports R@5 .795833 versus hop-0 .716667. Both support expansion; neither isolates the mathematical cause.
 
 | Pass-3 ablation | R@5 | R@20 | Interpretation at these horizons |
 | --- | ---: | ---: | --- |
@@ -65,7 +65,7 @@ The [Pass-4 probe](../../outputs/benchmarks/probe_manifold_pass4_v3.json), offse
 | No CPTP rescue | .785417 | .960417 | No R@5 gain; R@20 changed |
 | No coalition coupling | .785417 | .972917 | No demonstrated gain at these horizons |
 
-Source: [ablation artifact](../../outputs/benchmarks/manifold_ablations_4ds_10q.json). No confidence interval or causal generalization is inferred from these small aggregates. Optuna importance measures and parameter sensitivity on synthetic tests do not establish independent real-corpus usefulness. Later pure-chunk changes were bundled, so they do not prove that every multi-vector/subspace representation is unnecessary.
+Source: `outputs/benchmarks/manifold_ablations_4ds_10q.json`. No confidence interval or causal generalization is inferred from these small aggregates. Optuna importance measures and parameter sensitivity on synthetic tests do not establish independent real-corpus usefulness. Later pure-chunk changes were bundled, so they do not prove that every multi-vector/subspace representation is unnecessary.
 
 ### 2.2 Source-level gaps in what was tested
 

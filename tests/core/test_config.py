@@ -248,7 +248,8 @@ def test_default_patterns_and_write_text_atomic(tmp_path: Path, monkeypatch: pyt
     assert cfg.included_patterns == DEFAULT_INCLUDED_PATTERNS
     assert cfg.excluded_patterns == DEFAULT_EXCLUDED_PATTERNS
     assert "*.md" in DEFAULT_INCLUDED_PATTERNS
-    assert "__pycache__/*" in DEFAULT_EXCLUDED_PATTERNS
+    assert "**/__pycache__/**" in DEFAULT_EXCLUDED_PATTERNS
+    assert "**/node_modules/**" in DEFAULT_EXCLUDED_PATTERNS
 
     target = tmp_path / "nested" / "atomic.json"
     write_text_atomic(target, '{"status": "ok"}\n')

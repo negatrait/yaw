@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yaw"
-version = "0.1.0"
-description = "Local-first SQLite retrieval and DSPy QA library"
+version = "1.0.0"
+description = "Local-first zero-LLM SQLite multi-hop retrieval engine, Librarian wiki, and DSPy QA runtime"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 keywords = ["rag", "retrieval", "sqlite", "fts5", "dspy", "cocoindex", "mcp"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -26,6 +26,11 @@ dependencies = [
     "pyyaml>=6.0.4",
     "scipy>=1.18.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/negatrait/yaw"
+Repository = "https://github.com/negatrait/yaw"
+Issues = "https://github.com/negatrait/yaw/issues"
 
 [project.scripts]
 yaw = "yaw.cli:cli_entrypoint"
@@ -58,7 +63,6 @@ line-length = 120
 target-version = "py314"
 
 [tool.ruff.lint]
-exclude = ["docs/reviews/inference-backend-probes/**"]
 select = [
     "E",
     "F",
@@ -97,9 +101,6 @@ max-complexity = 15
 
 [tool.ruff.format]
 exclude = ["docs/**"]
-
-[tool.ty.src]
-exclude = ["docs/reviews/inference-backend-probes/**"]
 
 [tool.ty.terminal]
 error-on-warning = true

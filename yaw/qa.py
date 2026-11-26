@@ -1,3 +1,5 @@
+"""Bare DSPy ReAct multi-hop question answering over read-only disk-hydration corpus tools."""
+
 from __future__ import annotations
 
 import contextlib

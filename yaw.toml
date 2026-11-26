@@ -30,7 +30,20 @@ included_patterns = [
     "*.tex", "*.bib", "*.pas", "*.dpr", "*.f90", "*.sol", "*.dtd",
 ]
 # Glob patterns excluded from directory traversal.
-excluded_patterns = [".*", "*/.*", "__pycache__/*"]
+excluded_patterns = [
+    "**/.*",
+    "**/.*/**",
+    "**/__pycache__",
+    "**/__pycache__/**",
+    "**/build",
+    "**/build/**",
+    "**/dist",
+    "**/dist/**",
+    "**/*.egg-info",
+    "**/*.egg-info/**",
+    "**/node_modules",
+    "**/node_modules/**",
+]
 # Maximum document chunk body size in UTF-8 bytes; not a token count.
 chunk_size = 1000
 # Byte overlap preserved between adjacent document chunks.

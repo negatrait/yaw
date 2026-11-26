@@ -1,4 +1,4 @@
-"""Unified clean-slate YAW CLI for daemon lifecycle, recall, QA, optimization, and config."""
+"""Unified YAW CLI for daemon lifecycle, recall, QA, wiki linting, optimization, and config."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 from collections.abc import Sequence
+from importlib.metadata import version as pkg_version
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -550,7 +551,12 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument("--config", default=argparse.SUPPRESS, metavar="PATH", help="Path to yaw.toml")
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
 
-    parser = argparse.ArgumentParser(prog="yaw", parents=[common], description="YAW GraphRAG CLI")
+    parser = argparse.ArgumentParser(
+        prog="yaw",
+        parents=[common],
+        description="YAW local-first Librarian retrieval and QA CLI",
+    )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {pkg_version('yaw')}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_daemon = sub.add_parser("daemon", parents=[common], help="Manage the YAW HTTP daemon")

@@ -1334,3 +1334,10 @@ def test_cli_lint_empty_clean_and_stale_drift(tmp_path: Path, capsys: pytest.Cap
         assert "stale" in capsys.readouterr().out
     finally:
         srv.shutdown()
+
+
+def test_cli_version_flag_outputs_package_version(capsys: pytest.CaptureFixture[str]) -> None:
+    from yaw.cli import main
+
+    assert main(["--version"]) == 0
+    assert capsys.readouterr().out.strip() == "yaw 1.0.0"

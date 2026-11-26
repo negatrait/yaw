@@ -17,7 +17,7 @@ Replace Lemonade-specific inference plumbing with DSPy `lm15` (`dspy.LM("openai/
 
 ## Unit 0: spec and capability probes (2026-11-13)
 
-- **What changed**: added spec §6 to `docs/dspy-improvements.md`; stored the probe scripts in [inference-backend-probes/](inference-backend-probes/). No code changed.
+- **What changed**: added spec §6 to `docs/dspy-improvements.md`; probe scripts (`inference-backend-probes/`) were retired in the 1.0.0 cleanup. No code changed.
 - **Gates run**: probes against Unsloth Studio on `127.0.0.1:8888` with a bearer key from `UNSLOTH_STUDIO_AUTH_TOKEN` (never stored in files). Results are tagged in spec §6.2.
 - **Discoveries**: Unsloth rejects `logprobs` (HTTP 400), accepts but ignores `grammar`, enforces `response_format` json_schema; the served Gemma model emits `reasoning_content` that consumes `max_tokens`; `dspy.LM("openai/<alias>")` already runs through lm15 with usable `Usage`.
 - **Does not establish**: behavior on vLLM or OpenAI, ContextLengthError normalization, embedding dimension, `list_models`, any quality claim.

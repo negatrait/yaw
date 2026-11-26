@@ -10,6 +10,7 @@ from typing import Any, cast
 import pytest
 
 from yaw.core import YawConfig, YawRuntimeError, get_config_value, load_config, set_config_value
+from yaw.core.config import DEFAULT_EXCLUDED_PATTERNS
 
 
 @pytest.mark.parametrize(
@@ -200,7 +201,7 @@ def test_set_config_value_replaces_multiline_toml_array_cleanly(tmp_path) -> Non
     assert updated_val == ["*.md", "*.py"]
     loaded = load_config(copy_path)
     assert loaded.included_patterns == ("*.md", "*.py")
-    assert loaded.excluded_patterns == (".*", "*/.*", "__pycache__/*")
+    assert loaded.excluded_patterns == DEFAULT_EXCLUDED_PATTERNS
     assert loaded.chunk_size == 1000
 
     bracket_edge = tmp_path / "edge.toml"

@@ -1,4 +1,4 @@
-"""Clean-slate telemetry monitor for the modular YAW stack and optimization artifacts."""
+"""Telemetry monitor for the YAW stack and optimization artifacts."""
 
 from __future__ import annotations
 

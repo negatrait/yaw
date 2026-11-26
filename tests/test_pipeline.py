@@ -2028,3 +2028,71 @@ def test_render_ranges_probe_bounded_and_binary_search_frontmatter(
     )
     miss_chunks = chunk_file_content("miss.py", miss_py, chunk_size=600, chunk_overlap=0, min_chunk_size=10)
     assert len(miss_chunks) == 1 and miss_chunks[0].title == "def missed_func()"
+
+
+def test_default_excluded_patterns_prune_root_and_nested_cocoindex_dirs(tmp_path: Path) -> None:
+    from cocoindex.resources.file import PatternFilePathMatcher
+
+    from yaw.core.config import DEFAULT_EXCLUDED_PATTERNS, DEFAULT_INCLUDED_PATTERNS
+
+    matcher = PatternFilePathMatcher(
+        included_patterns=list(DEFAULT_INCLUDED_PATTERNS),
+        excluded_patterns=list(DEFAULT_EXCLUDED_PATTERNS),
+    )
+    for d in (
+        ".git",
+        ".venv",
+        "__pycache__",
+        "sub/__pycache__",
+        "build",
+        "sub/build",
+        "dist",
+        "sub/dist",
+        "pkg.egg-info",
+        "src/pkg.egg-info",
+        "node_modules",
+        "src/node_modules",
+    ):
+        assert matcher.is_dir_included(Path(d)) is False, d
+    for f in (
+        ".env",
+        "sub/.hidden.py",
+        ".venv/lib/mod.py",
+        "__pycache__/mod.py",
+        "sub/__pycache__/mod.py",
+        "build/lib/a.py",
+        "sub/build/lib/a.py",
+        "dist/out.js",
+        "sub/dist/out.js",
+        "pkg.egg-info/PKG-INFO.txt",
+        "src/pkg.egg-info/top.txt",
+        "node_modules/pkg/index.js",
+        "src/node_modules/pkg/index.js",
+    ):
+        assert matcher.is_file_included(Path(f)) is False, f
+    for keep in ("keep.py", "sub/keep.md", "src/builder.py", "src/distribution.py"):
+        assert matcher.is_file_included(Path(keep)) is True, keep
+
+    corp = tmp_path / "corpus"
+    for rel in (
+        ".venv/site/a.py",
+        "src/node_modules/pkg/index.js",
+        "sub/build/out.py",
+        "sub/__pycache__/cached.py",
+        "keep.py",
+        "src/builder.py",
+    ):
+        p = corp / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"# {rel}\ndef fn():\n    return 1\n", encoding="utf-8")
+
+    cfg = _make_cfg(tmp_path)
+    assert cfg.db_path is not None
+    sess = start_pipeline(cfg, embed_fn=lambda ts: _hash_embed(ts, dim=8), live=False)
+    try:
+        update_pipeline_once(sess)
+    finally:
+        close_pipeline(sess)
+    with _open_ro(cfg.db_path) as conn:
+        rels = sorted({str(r[0]) for r in conn.execute("SELECT rel_path FROM chunks").fetchall()})
+    assert rels == ["keep.py", "src/builder.py"]

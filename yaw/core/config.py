@@ -20,7 +20,20 @@ _INCLUDED_EXTS = (
     "css scss tex bib pas dpr f90 sol dtd"
 )
 DEFAULT_INCLUDED_PATTERNS: tuple[str, ...] = tuple(f"*.{ext}" for ext in _INCLUDED_EXTS.split())
-DEFAULT_EXCLUDED_PATTERNS: tuple[str, ...] = (".*", "*/.*", "__pycache__/*")
+DEFAULT_EXCLUDED_PATTERNS: tuple[str, ...] = (
+    "**/.*",
+    "**/.*/**",
+    "**/__pycache__",
+    "**/__pycache__/**",
+    "**/build",
+    "**/build/**",
+    "**/dist",
+    "**/dist/**",
+    "**/*.egg-info",
+    "**/*.egg-info/**",
+    "**/node_modules",
+    "**/node_modules/**",
+)
 
 _TASK_MODES: frozenset[str] = frozenset({"search", "titled", "qa", "distinct", "distinct-titled", "fact"})
 _AUTO_MODES: frozenset[str] = frozenset({"light", "medium", "heavy"})
