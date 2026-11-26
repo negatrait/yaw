@@ -40,10 +40,6 @@ plt.rcParams.update({"axes.grid": True, "axes.labelcolor": "#e2e8f0", "grid.colo
 def _resolve_artifact_dir() -> Path:
     if (custom := os.environ.get("YAW_ARTIFACT_DIR")) is not None and bool(custom):
         return Path(custom)
-    brain = Path.home() / ".gemini" / "antigravity" / "brain"
-    with contextlib.suppress(OSError):
-        if brain.is_dir() and (reps := list(brain.glob("*/benchmark_mobile_report.md"))):
-            return max(reps, key=lambda p: p.stat().st_mtime).parent
     return WORKSPACE_ROOT / "outputs" / "dashboard"
 
 
@@ -84,13 +80,13 @@ def get_llm_server_metrics(base_url: str, api_key: str) -> dict[str, Any]:
 
 
 def get_pipeline_resource_metrics() -> dict[str, Any]:
-    """Sum RSS of unsloth/llama-server/yaw processes and query GPU VRAM usage."""
+    """Sum RSS of llama-server/vllm/ollama/yaw processes and query GPU VRAM usage."""
     rss = 0
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
             name = (proc.info.get("name") or "").lower()
             cmd = " ".join(proc.info.get("cmdline") or []).lower()
-            if any(tok in name or tok in cmd for tok in ("unsloth", "llama-server", "yaw")):
+            if any(tok in name or tok in cmd for tok in ("llama-server", "vllm", "ollama", "yaw")):
                 rss += int(proc.memory_info().rss)
         except psutil.Error, OSError:
             continue

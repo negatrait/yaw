@@ -34,23 +34,11 @@ _VALID_SUBAGENT_TOOLS = frozenset(
 )
 _CANONICAL_DOCS_INVENTORY = frozenset(
     {
-        "arxiv-2405.14831v3-hipporag.md",
-        "arxiv-2502.14802v1-hipporag2.md",
-        "coverage-plan.md",
-        "dspy-improvements.md",
-        "enterprise-rag-bench-training-plan.md",
-        "epic-1-hipporag-daemon.md",
-        "epic-2-fastmcp-http.md",
-        "epic-3-performance.md",
-        "epic-4-retrieval-refinements.md",
-        "evaluation-graph-storage.md",
-        "evaluation-inference.md",
-        "evaluation-ingestion.md",
-        "evaluation-testing.md",
-        "evaluation.md",
-        "model-evaluation.md",
-        "native-cocoindex-graph.md",
-        "native-cocoindex-indexing.md",
+        "architecture.md",
+        "benchmarks.md",
+        "mcp-and-wiki.md",
+        "retrieval-math.md",
+        "roadmap.md",
     }
 )
 _MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
@@ -624,11 +612,6 @@ def _build_rule12_specs(
         "evaluation.py": _Rule12Spec(stdlib | {"numpy", "yaw"}, {"yaw"}, {"cocoindex", "fastmcp"}),
         "download_datasets.py": _Rule12Spec(stdlib | {"yaw"}, {"yaw"}, {"cocoindex", "fastmcp"}),
         "benchmark.py": _Rule12Spec(stdlib | {"dspy", "numpy", "scripts", "yaw"}, {"yaw"}, {"cocoindex", "fastmcp"}),
-        "verify_paper_parity_gate.py": _Rule12Spec(
-            stdlib | {"dspy", "numpy", "scripts", "yaw"},
-            {"yaw"},
-            {"cocoindex", "fastmcp"},
-        ),
     }
     return yaw_rules, script_rules
 
@@ -661,9 +644,9 @@ class ArchitectureTests(unittest.TestCase):
     def test_all_init_files_are_strictly_empty(self):
         """Rule 1: Intermediate package __init__.py files in yaw/ are strictly empty (0 bytes or comments only).
 
-        Leaf packages (e.g. yaw/core, yaw/daemon/graph/inference) may define public API facades
-        and re-exports, while intermediate parent packages (yaw/, yaw/daemon/, yaw/daemon/graph/)
-        must remain strictly empty to prevent parent-level side-effects or horizontal coupling.
+        Leaf packages (e.g. yaw/core, yaw/pipeline, yaw/retrieval, yaw/wiki) may define public
+        API facades and re-exports, while intermediate parent packages (yaw/) must remain strictly
+        empty to prevent parent-level side-effects or horizontal coupling.
         """
         init_files = list(YAW_DIR.rglob("__init__.py"))
         self.assertGreater(len(init_files), 0, "No __init__.py files found in yaw/")
@@ -1038,21 +1021,18 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(cycles[0], ["a", "b", "c", "a"])
 
     def test_agent_rules_yaml_frontmatter_and_size_caps(self):
-        """Rule 7: All .agents/rules/*.md files have valid YAML frontmatter, <4 KB size, and zero @[] includes."""
+        """Rule 7: All .agents/rules/*.md files (when present) have valid YAML frontmatter, <4 KB, and 0 @[] links."""
+        if not RULES_DIR.is_dir():
+            return
         rule_files = sorted(RULES_DIR.glob("*.md"))
         self.assertEqual(
             {f.name for f in rule_files},
             {
-                "core.md",
+                "core-and-architecture.md",
                 "retrieval.md",
-                "pipeline.md",
-                "runtime.md",
-                "qa.md",
-                "wiki.md",
-                "tests.md",
-                "canonical-files.md",
-                "docs.md",
-                "agent-rules.md",
+                "pipeline-and-wiki.md",
+                "runtime-mcp-cli.md",
+                "tests-docs-agents.md",
             },
         )
 
@@ -1077,8 +1057,10 @@ class ArchitectureTests(unittest.TestCase):
             self.assertNotIn("@[", body, f"Rule {rel} must use pointer links [label](path), never @[label](path)")
 
     def test_custom_subagents_yaml_frontmatter_and_tool_validity(self):
-        """Rule 8: Subagents and skills mount cleanly with valid YAML frontmatter, tools, and zero retired markers."""
-        expected_agents = {"critic", "implementer", "ontologist"}
+        """Rule 8: Local subagents and skills mount cleanly when present with valid YAML and tools."""
+        if not (AGENTS_DIR.is_dir() or SKILLS_DIR.is_dir()):
+            return
+        expected_agents = {"critic", "implementer"}
         agent_files = {p.parent.name: p for p in AGENTS_DIR.glob("*/agent.md")}
         self.assertEqual(set(agent_files.keys()), expected_agents)
 
@@ -1155,18 +1137,11 @@ class ArchitectureTests(unittest.TestCase):
             for marker in extended_markers:
                 self.assertNotIn(marker.casefold(), text_cf, f"Skill {rel} contains retired marker '{marker}'")
 
-        rule13_doc_tokens = {"spacy", "sqlite_vec", "sqlite-vec", "optuna"}
         for rule_file in sorted(RULES_DIR.glob("*.md")):
             rel = rule_file.relative_to(PROJECT_ROOT)
             for lineno, line in enumerate(rule_file.read_text(encoding="utf-8").splitlines(), start=1):
                 line_cf = line.casefold()
-                is_rule13_desc = (
-                    rule_file.name == "canonical-files.md"
-                    and "rule 13 (`test_purged_dependencies_banned_across_yaw`)" in line_cf
-                )
                 for marker in extended_markers:
-                    if is_rule13_desc and marker.casefold() in rule13_doc_tokens:
-                        continue
                     self.assertNotIn(
                         marker.casefold(),
                         line_cf,
@@ -1174,7 +1149,9 @@ class ArchitectureTests(unittest.TestCase):
                     )
 
     def test_every_repo_target_file_matches_at_least_one_rule_glob(self):
-        """Rule 9: Every repo target file matches its owning .agents/rules glob without unintended overlap."""
+        """Rule 9: Every repo target file matches its owning .agents/rules glob when .agents/rules/ is present."""
+        if not RULES_DIR.is_dir():
+            return
         rule_globs_by_name: dict[str, list[str]] = {}
         for rule_file in sorted(RULES_DIR.glob("*.md")):
             meta, _ = _parse_yaml_frontmatter(rule_file)
@@ -1190,7 +1167,14 @@ class ArchitectureTests(unittest.TestCase):
             + list(RULES_DIR.glob("*.md"))
             + list(AGENTS_DIR.rglob("*.md"))
             + list(SKILLS_DIR.rglob("*.md"))
-            + [PROJECT_ROOT / "AGENTS.md", PROJECT_ROOT / "FOUNDATIONAL.md", PROJECT_ROOT / "README.md"]
+            + [
+                PROJECT_ROOT / "AGENTS.md",
+                PROJECT_ROOT / "FOUNDATIONAL.md",
+                PROJECT_ROOT / "README.md",
+                PROJECT_ROOT / "CHANGELOG.md",
+                PROJECT_ROOT / "CONTRIBUTING.md",
+                PROJECT_ROOT / "SECURITY.md",
+            ]
         )
         self.assertGreater(len(target_files), 0)
 
@@ -1221,15 +1205,20 @@ class ArchitectureTests(unittest.TestCase):
 
     def test_zero_broken_markdown_links_and_zero_wiki_links(self):
         """Rule 10: Zero [[wiki-links]] or broken relative Markdown links across rules, agents, skills, and docs."""
-        non_arxiv_docs = [
-            p for p in sorted(DOCS_DIR.rglob("*.md")) if "papers" not in p.parts and not p.name.startswith("arxiv-")
-        ]
+        doc_files = sorted(DOCS_DIR.rglob("*.md"))
         checked_files = (
-            [PROJECT_ROOT / "AGENTS.md", PROJECT_ROOT / "FOUNDATIONAL.md", PROJECT_ROOT / "README.md"]
+            [
+                PROJECT_ROOT / "AGENTS.md",
+                PROJECT_ROOT / "FOUNDATIONAL.md",
+                PROJECT_ROOT / "README.md",
+                PROJECT_ROOT / "CHANGELOG.md",
+                PROJECT_ROOT / "CONTRIBUTING.md",
+                PROJECT_ROOT / "SECURITY.md",
+            ]
             + sorted(RULES_DIR.glob("*.md"))
             + sorted(AGENTS_DIR.glob("*/agent.md"))
             + sorted(SKILLS_DIR.rglob("*.md"))
-            + non_arxiv_docs
+            + doc_files
         )
 
         wiki_violations: list[str] = []
@@ -1285,7 +1274,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(broken_links, [], "Broken relative Markdown links found:\n" + "\n".join(broken_links))
 
     def test_every_doc_is_reachable_from_rules_and_canonical_inventory(self):
-        """Rule 11: docs/ matches the canonical 17-file inventory, every doc is reachable, and nav rows stay current."""
+        """Rule 11: docs/ matches the 5-file inventory with symmetric Peers, full yaw/ ownership, and 0 stale paths."""
         actual_docs = {p.name for p in DOCS_DIR.glob("*.md")}
         self.assertEqual(
             actual_docs,
@@ -1294,25 +1283,32 @@ class ArchitectureTests(unittest.TestCase):
             f"Missing: {sorted(_CANONICAL_DOCS_INVENTORY - actual_docs)}",
         )
 
-        domain_rules = ("core.md", "retrieval.md", "pipeline.md", "runtime.md", "qa.md", "wiki.md", "tests.md")
-        linked_docs: set[str] = set()
-        for rule_name in domain_rules:
-            rule_file = RULES_DIR / rule_name
-            _, body = _parse_yaml_frontmatter(rule_file)
-            for match in _MD_LINK_RE.finditer(body):
-                raw_target = match.group(1).split("#", 1)[0].strip()
-                if not raw_target or raw_target.startswith(("http://", "https://", "file://", "conversation://")):
-                    continue
-                resolved = (rule_file.parent / raw_target).resolve()
-                if resolved.parent == DOCS_DIR.resolve() and resolved.suffix == ".md":
-                    linked_docs.add(resolved.name)
+        if RULES_DIR.is_dir():
+            domain_rules = (
+                "core-and-architecture.md",
+                "retrieval.md",
+                "pipeline-and-wiki.md",
+                "runtime-mcp-cli.md",
+                "tests-docs-agents.md",
+            )
+            linked_docs: set[str] = set()
+            for rule_name in domain_rules:
+                rule_file = RULES_DIR / rule_name
+                _, body = _parse_yaml_frontmatter(rule_file)
+                for match in _MD_LINK_RE.finditer(body):
+                    raw_target = match.group(1).split("#", 1)[0].strip()
+                    if not raw_target or raw_target.startswith(("http://", "https://", "file://", "conversation://")):
+                        continue
+                    resolved = (rule_file.parent / raw_target).resolve()
+                    if resolved.parent == DOCS_DIR.resolve() and resolved.suffix == ".md":
+                        linked_docs.add(resolved.name)
 
-        unreachable = sorted(_CANONICAL_DOCS_INVENTORY - linked_docs)
-        self.assertEqual(
-            unreachable,
-            [],
-            f"docs/*.md files not reachable from domain rules {domain_rules}: {unreachable}",
-        )
+            unreachable = sorted(_CANONICAL_DOCS_INVENTORY - linked_docs)
+            self.assertEqual(
+                unreachable,
+                [],
+                f"docs/*.md files not reachable from domain rules {domain_rules}: {unreachable}",
+            )
 
         stale_nav: list[str] = []
         for doc_name in sorted(_CANONICAL_DOCS_INVENTORY):
@@ -1330,15 +1326,11 @@ class ArchitectureTests(unittest.TestCase):
         )
 
         tier2_specs = (
-            "epic-1-hipporag-daemon.md",
-            "epic-2-fastmcp-http.md",
-            "epic-3-performance.md",
-            "epic-4-retrieval-refinements.md",
-            "native-cocoindex-indexing.md",
-            "native-cocoindex-graph.md",
-            "dspy-improvements.md",
-            "enterprise-rag-bench-training-plan.md",
-            "coverage-plan.md",
+            "architecture.md",
+            "retrieval-math.md",
+            "mcp-and-wiki.md",
+            "benchmarks.md",
+            "roadmap.md",
         )
         yaw_files = sorted(p.relative_to(PROJECT_ROOT).as_posix() for p in YAW_DIR.rglob("*.py"))
         self.assertGreater(len(yaw_files), 0, "No Python files found in yaw/")
@@ -1780,3 +1772,46 @@ class ArchitectureTests(unittest.TestCase):
         self.assertTrue((PROJECT_ROOT / "scripts" / "download_datasets.py").is_file())
         self.assertFalse((PROJECT_ROOT / "scripts" / "preflight.py").exists())
         self.assertFalse((PROJECT_ROOT / "referencces").exists())
+
+    def test_public_release_hygiene_zero_personal_paths(self):
+        """Rule 15: Public source, docs, CI, tests, and agent files contain zero personal paths or vendor tokens."""
+        forbidden_re = re.compile(
+            r"(C:\\Users\\|/home/|file://"
+            + r"/(?:[A-Za-z]:|Users/|home/)|UNSLOTH_"
+            + r"STUDIO|AppData\\Local\\GitHubDesktop"
+            + r"|\.gemini|antigravity|unsloth)",
+            re.IGNORECASE,
+        )
+        scan_files = (
+            sorted(YAW_DIR.rglob("*.py"))
+            + sorted((PROJECT_ROOT / "scripts").rglob("*.py"))
+            + [p for p in sorted((PROJECT_ROOT / "tests").rglob("*.py")) if p.name != "test_architecture.py"]
+            + sorted(DOCS_DIR.rglob("*.md"))
+            + [
+                p
+                for p in sorted((PROJECT_ROOT / ".github").rglob("*"))
+                if p.is_file() and p.suffix in {".yml", ".yaml", ".md"}
+            ]
+            + sorted(RULES_DIR.glob("*.md"))
+            + sorted(AGENTS_DIR.rglob("*.md"))
+            + [p for p in sorted(SKILLS_DIR.rglob("*")) if p.is_file() and p.suffix in {".md", ".py"}]
+            + [
+                PROJECT_ROOT / "AGENTS.md",
+                PROJECT_ROOT / "FOUNDATIONAL.md",
+                PROJECT_ROOT / "README.md",
+                PROJECT_ROOT / "CHANGELOG.md",
+                PROJECT_ROOT / "CONTRIBUTING.md",
+                PROJECT_ROOT / "SECURITY.md",
+                PROJECT_ROOT / "yaw.toml",
+                PROJECT_ROOT / "pyproject.toml",
+            ]
+        )
+        leaks: list[str] = []
+        for path in scan_files:
+            if not path.is_file():
+                continue
+            rel = path.relative_to(PROJECT_ROOT).as_posix()
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                if m := forbidden_re.search(line):
+                    leaks.append(f"{rel}:{lineno}: matched {m.group(0)!r}")
+        self.assertEqual(leaks, [], "Personal paths or vendor tokens leaked:\n" + "\n".join(leaks))

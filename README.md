@@ -1,64 +1,115 @@
 # YAW
 
-**YAW** is a local-first retrieval engine, provenance-verified Markdown wiki Librarian, and DSPy QA runtime backed by a single plain SQLite database (`.yaw/yaw.db`).
+[![CI](https://github.com/negatrait/yaw/actions/workflows/ci.yml/badge.svg)](https://github.com/negatrait/yaw/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Corpus files on disk remain the single source of truth. `yaw.db` stores only pointer coordinates (`rel_path`, line/char/AST-island spans), CocoIndex `fingerprint_str` content hashes, `<f2>` `embedding_f16` vectors, contentless `FTS5` / `fts5vocab` (`chunk_fts`, `chunk_vocab`), and single-row serialized SoA `rabitq_index` + `citation_graph` artifacts (`< 2 GiB` streaming build and load). Every hydrated passage is re-verified directly against disk on read.
+**A local, zero-hallucination persistent memory and multi-hop Librarian for coding and research agents — backed by a single plain SQLite file, re-verified against disk on every read.**
 
-See [FOUNDATIONAL.md](FOUNDATIONAL.md) for the authoritative contract and layer DAG (`L0`–`L7`), and the [Epic 1](docs/epic-1-hipporag-daemon.md), [Epic 2](docs/epic-2-fastmcp-http.md), [Epic 3](docs/epic-3-performance.md), and [Epic 4](docs/epic-4-retrieval-refinements.md) specs for design details.
+Most agent "memory" stores duplicate prose in an append-only vector log or extra database stack that silently drifts out of date. **YAW** separates derived geometry from truth:
 
-## Requirements & Setup
+- **Disk is Ground Truth:** `.yaw/yaw.db` stores only pointer coordinates (`rel_path`, 1-indexed lines, AST islands), CocoIndex `fingerprint_str` hashes, `<f2>` vectors, `FTS5` lexical tokens, 1-bit rotated SoA RaBitQ codes, and sparse citation/PMI graphs — **zero authoritative copies of your files**. Every retrieved snippet is hashed and verified against physical disk on read.
+- **Zero-LLM Hybrid Multi-Hop Recall (`M_EPIC4_KEFF`):** Combines 1-bit SoA RaBitQ + spherical-null Beta surprisal, multilingual `FTS5` + `fts5vocab`, `L4f` Hop-0 sharpening, tangent-steered cyclic citation + 64-way PMI diffusion, Shannon `Keff` sentence rescoring, rank-1 Cholesky 1-bit DPP, and AST-island hydration — with no hand-tuned scalar magic weights.
+- **Standalone or Tier-0 Librarian:** Run local embeddings only (`qa_model = ""`) for pure zero-SLM retrieval + MCP tools, or attach a local/remote OpenAI-compatible chat model for multi-hop `yaw qa`.
+- **Single-File Portable Stack:** No Qdrant/Milvus/Neo4j sidecars, no Docker Compose; bounded-RAM `16,384`-row streaming index build (`tracemalloc`-verified on `N = 1,500` under a `512 MiB` BLOB guard) with a synthetic `N = 2,083,651, D = 768` SoA scoring probe (`250.8 ms` p50) — full end-to-end multi-million-chunk indexing is tracked in [roadmap.md](docs/roadmap.md).
 
-Requires Python `>=3.14` (`.python-version` `3.14.9`) and `uv`:
+---
+
+## 60-Second Quickstart
+
+Requires **Python `>=3.14`** and [`uv`](https://docs.astral.sh/uv/):
 
 ```powershell
 uv sync --locked
+uv run --locked yaw --version
 ```
 
-## CLI & Quickstart
+1. **Point at your embedding endpoint** in [yaw.toml](yaw.toml) (works with Ollama, `llama.cpp`, vLLM, or any OpenAI-compatible server; set `YAW_API_KEY` or `OPENAI_API_KEY` if your endpoint requires bearer auth):
+
+```toml
+[paths]
+corpus_root = "corpus"
+# wiki_root = "wiki"   # optional provenance-verified Markdown notes
+
+[inference]
+base_url = "http://127.0.0.1:8888/v1"
+embedding_model = "embeddinggemma-2"
+qa_model = ""          # leave "" for pure zero-SLM Tier-0 retrieval + MCP
+```
+
+2. **Start the local Librarian daemon** (live CocoIndex watcher + Streamable HTTP MCP on `http://127.0.0.1:13306/mcp`):
 
 ```powershell
-uv run yaw --version
-uv run yaw daemon {run|start|stop|status} [--config PATH] [--json]
-uv run yaw recall <query> [--top-k 5] [--config PATH] [--json]
-uv run yaw qa <question> [--config PATH] [--json]
-uv run yaw lint [--config PATH] [--json]
-uv run yaw optimize dspy [--dataset ...] [--max-queries N] [--query-offset M] [--threads N] [--fresh]
-uv run yaw config {show|get [key]|set <key> <value>} [--config PATH] [--json]
+uv run --locked yaw daemon start
 ```
 
-Research and verification harnesses under `scripts/`:
+3. **Query & verify directly from CLI:**
 
 ```powershell
-uv run python -m scripts.watchdog --once [--artifact-dir PATH]
-uv run python -m scripts.download_datasets [--dataset all]
-uv run python -m scripts.benchmark --dataset sample --mode retrieval
-uv run python -m scripts.verify_paper_parity_gate --mode eval
+uv run --locked yaw recall "how does snapshot isolation handle mid-reindex replacement" --top-k 5
+uv run --locked yaw lint
+uv run --locked yaw daemon stop
 ```
 
-Guarded tier-2 benchmark datasets (`2wikimultihopqa`, `hotpotqa`, `musique`, `popqa`, `nq`, `lveval`, `narrativeqa`) reserve slice `[0, 10)` for held-out evaluation; pass `--query-offset 10` or set `[optimization].query_offset >= 10` in [yaw.toml](yaw.toml) when optimizing against them.
+---
 
-During optimization, the first `SIGINT` / `SIGTERM` / `SIGBREAK` initiates clean shutdown and state persistence; a second signal exits immediately.
+## Connect Your Coding Agent via MCP
 
-## Architecture
+YAW exposes a Streamable HTTP FastMCP endpoint (`http://127.0.0.1:13306/mcp`, guarded cleanly against non-loopback `Host`/`Origin` headers):
 
-- **Declarative Live Indexing (`yaw/pipeline/`):** Event-driven `CocoIndex` (`localfs.walk_dir(..., live=live)`) watches `corpus_root` and optional `wiki_root` (under the collision-safe `wiki:` prefix) with `.yaw/coco_lmdb` memoization. `CodeSource` / `RecursiveSplitter` / `render_match` extract AST-island spans and enclosing declaration/heading titles (`"title: <ast-title> | text: ..."`). Bounded streaming (`reconcile_index_tables`) materializes 1-bit rotated SoA `rabitq_index` (`compute_rabitq_streaming` + exact Gram `d_eff`) and 64-way radix `citation_graph` (`build_citation_graph`) under a `512 MiB` pre-flight BLOB guard.
-- **Zero-LLM Hybrid Retrieval (`yaw/retrieval/`, `yaw/runtime.py`):** Lock-free snapshot swap (`get_retrieval_index`, `reload_retrieval_index`) over `?mode=ro` WAL SQLite connections combining L1-blocked 1-bit SoA RaBitQ + cached Beta-tail LUT surprisal, `chunk_fts` / `chunk_vocab` lexical matching (umlaut folding, prefix stemming, compound splitting, CJK bigrams), `L4f` Hop-0 frontier sharpening, `L4c` tangent-steered cyclic citation + PMI diffusion, Shannon `Keff` sentence rescoring, rank-1 Cholesky 1-bit DPP reranking, and MaxP island hydration.
-- **Bare `dspy.ReAct` QA & `dspy.GEPA` (`yaw/qa.py`, `yaw/optimize.py`):** Tier-1 multi-hop QA over 4 read-only disk-hydration tools (`search_passages`, `lexical_grep`, `expand_neighbors`, `read_chunk`), with `temperature = 1.0` sampling and strict `[chunk_id=<int>]` provenance validation.
-- **Streamable HTTP MCP (`yaw/mcp_server.py`):** Loopback `FastMCP("yaw")` on `http://127.0.0.1:13306/mcp` with `Host`/`Origin` `403` guards, `/healthz`, `/readyz`, `/status`, token-authenticated `/_internal/stop`, `4` tools (`recall`, `expand_neighbors`, `read_chunk`, `write_wiki`), and `4` resources (`yaw://status`, `yaw://wiki`, `yaw://wiki/{slug*}`, `yaw://chunk/{chunk_id}`). Setting `qa_model = ""` runs strictly in Tier-0 zero-SLM mode.
+### Claude Code / Generic Streamable HTTP Client
 
-### Local Inference Defaults ([yaw.toml](yaw.toml))
+```json
+{
+  "mcpServers": {
+    "yaw": {
+      "type": "http",
+      "url": "http://127.0.0.1:13306/mcp"
+    }
+  }
+}
+```
 
-- **Embeddings:** `embeddinggemma-2` (`distinct-titled`, 768-dim unit-norm) at `http://127.0.0.1:8888/v1`.
-- **QA & Reflection LLM:** `gemma-4-e4b` (`temperature = 1.0`, `react_max_iters = 6`).
+### Tools & Resources (`4 + 4` Contract)
 
-## Benchmarks & Quality Gates
+| Surface | Name / URI | Purpose |
+| --- | --- | --- |
+| **Tool** | `recall(query, top_k=5)` | Zero-LLM hybrid multi-hop search returning disk-verified slips + evidence links |
+| **Tool** | `expand_neighbors(chunk_id, top_k=6)` | Expand citation, PMI, lexical, semantic, and same-AST-island neighbors |
+| **Tool** | `read_chunk(chunk_id)` | Read exact verified `[start_line, end_line]` slice for `chunk_id` |
+| **Tool** | `write_wiki(slug, title, body, source_chunk_ids=None, kind="note", wait_for_sync=True)` | Write a `source_hash`-verified Markdown Librarian card into `wiki_root` |
+| **Resource** | `yaw://status` | Live daemon lifecycle, sync state, and chunk counts |
+| **Resource** | `yaw://wiki` / `yaw://wiki/{slug*}` | Wiki card index and raw provenance Markdown cards |
+| **Resource** | `yaw://chunk/{chunk_id}` | Verified exact JSON slip for a single chunk |
 
-See [docs/evaluation.md](docs/evaluation.md) and [docs/coverage-plan.md](docs/coverage-plan.md). Upstream HippoRAG 2 (`outputs/benchmarks/consolidated_historical_baselines.json` and published `Llama-3.3-70B` + `NV-Embed-v2` scores from [arXiv:2502.14802](https://arxiv.org/abs/2502.14802)) serves strictly as external comparison baselines.
+Read-only `yaw lint` verifies all `wiki_root` cards against physical disk hashes without mutating files or SQLite. See [mcp-and-wiki.md](docs/mcp-and-wiki.md) for the full contract and external `Stop`-hook session-log projection boundary.
+
+---
+
+## Benchmarks & Scale Telemetry
+
+See [benchmarks.md](docs/benchmarks.md) for full methodology, explicit limits, and raw probe measurements:
+
+- **5-Dataset Sealed Holdout (`[325, 625)`, `n = 1,500` across `NQ` + `PopQA` + `MuSiQue` + `2WikiMultiHopQA` + `HotpotQA`):** `M_EPIC4_KEFF` `Pool Recall@5 = 0.8044` (`49.8 ms` p50, `embeddinggemma-2`, clearing published `HippoRAG 2` 5-DS mean `Recall@5 = 0.7822`; `[0, 25)` parity gate 5-DS mean `Recall@{1, 2, 5} = 0.4074 / 0.6786 / 0.8282`).
+- **Synthetic `N = 2,083,651, D = 768` SoA Scale Probe:** `1T` L1-blocked `rabitq_dot_lut` runs in **`250.8 ms` p50** (`4.06×` speedup over naive gather at `1,017.9 ms`; RSS `264.9 -> 296.9 MiB`, `46.1 ms` Beta LUT). *Full `512k`-doc ERB end-to-end indexing and C/SIMD sub-20ms kernel optimization are tracked in [roadmap.md](docs/roadmap.md).*
+
+---
+
+## Documentation
+
+- [FOUNDATIONAL.md](FOUNDATIONAL.md) — Core invariants, epistemic hierarchy, fail-fast policy, layer DAG (`L0`–`L7`)
+- [docs/architecture.md](docs/architecture.md) — Package layout, 5-table SQLite schema, CocoIndex ingestion, `< 2 GiB` streaming builds
+- [docs/retrieval-math.md](docs/retrieval-math.md) — `M_EPIC4_KEFF` mathematical specification and sparse slip contracts
+- [docs/mcp-and-wiki.md](docs/mcp-and-wiki.md) — Streamable HTTP MCP schema, Librarian wiki cards, `yaw lint`
+- [docs/benchmarks.md](docs/benchmarks.md) — Reproducible evaluation harness and scale telemetry
+- [docs/roadmap.md](docs/roadmap.md) — Zero-Theater Dogfood, external session projector, autonomous Librarian triage, SIMD FastScan
+- [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
+
+## Quality Gates
 
 ```powershell
 uv run --locked ty check
-uv run --locked ruff check --fix
-uv run --locked ruff format
+uv run --locked ruff check
+uv run --locked ruff format --check
 uv run --locked pytest -o addopts=""
 git diff --check
 ```

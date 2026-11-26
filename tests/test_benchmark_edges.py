@@ -21,7 +21,7 @@ import scripts.benchmark as benchmark
 from yaw.core import YawConfig, YawRuntimeError
 from yaw.datasets import prepare_dataset_bundle
 from yaw.pipeline import list_user_tables
-from yaw.qa import build_qa_agent, create_lm
+from yaw.qa import create_lm
 from yaw.retrieval import open_readonly_db
 
 _CHUNK_ID_RE = re.compile(r"\[chunk_id=(\d+)\]")
@@ -429,7 +429,7 @@ def test_benchmark_main_persists_success_or_failure_with_disjoint_probe_queries(
     base_url, requests = benchmark_inference_server
     monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
     secret = "benchmark-key" if authorized else "wrong-key"
-    monkeypatch.setenv("UNSLOTH_STUDIO_AUTH_TOKEN", secret)
+    monkeypatch.setenv("YAW_API_KEY", secret)
     (tmp_path / "yaw.toml").write_text(
         f'[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\nqa_model = "gemma-4-e4b"\n'
         "[ingestion]\nchunk_size = 96\nchunk_overlap = 16\nmin_chunk_size = 30\n",
@@ -581,7 +581,7 @@ def test_run_yaw_benchmark_and_main_fail_fast_on_qa_runtime_error(
     try:
         base_url = f"http://127.0.0.1:{server.server_port}/v1"
         monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setenv("UNSLOTH_STUDIO_AUTH_TOKEN", "benchmark-key")
+        monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
         (tmp_path / "yaw.toml").write_text(
             f'[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\nqa_model = "gemma-4-e4b"\n'
             "[ingestion]\nmin_chunk_size = 10\n",
@@ -635,7 +635,7 @@ def test_benchmark_main_fails_fast_when_integrity_fails(
 ) -> None:
     base_url, _ = benchmark_inference_server
     monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setenv("UNSLOTH_STUDIO_AUTH_TOKEN", "benchmark-key")
+    monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
     (tmp_path / "yaw.toml").write_text(
         f'[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\nqa_model = "gemma-4-e4b"\n'
         "[ingestion]\nmin_chunk_size = 10\n",
@@ -659,89 +659,12 @@ def test_benchmark_main_fails_fast_when_integrity_fails(
     assert "Benchmark integrity failed" in saved["error"]
 
 
-def test_parity_gate_propagates_configuration_and_invalidates_old_deployment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, benchmark_inference_server
-) -> None:
-    from scripts import verify_paper_parity_gate as gate
-
-    base_url, requests = benchmark_inference_server
-    corpus, questions = tmp_path / "corpus.json", tmp_path / "questions.json"
-    text = "Alan Turing worked in Cambridge."
-    corpus.write_text(json.dumps([{"idx": "turing", "title": "Alan Turing", "text": text}]), encoding="utf-8")
-    questions.write_text(
-        json.dumps(
-            [
-                {
-                    "question": "Where did Alan Turing work?",
-                    "answer": "Cambridge",
-                    "context": [["Alan Turing", [text]]],
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
-    prepare_dataset_bundle("musique", corpus, questions, tmp_path / "outputs" / "datasets")
-    config_path = tmp_path / "yaw.toml"
-    config_text = (
-        f'[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\n'
-        'qa_model = "gemma-4-e4b"\nmax_output_tokens = 1024\n'
-        "[ingestion]\nmin_chunk_size = 1\n"
-    )
-    config_path.write_text(config_text, encoding="utf-8")
-    monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(gate, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setenv("UNSLOTH_STUDIO_AUTH_TOKEN", "benchmark-key")
-
-    def run_gate() -> dict[str, Any]:
-        return gate.run_parity_gate(
-            datasets=["musique"],
-            queries_per_dataset=1,
-            index_queries=1,
-            compiled_program=str(tmp_path / "uncompiled.json"),
-            mode="eval",
-            config_path=config_path,
-            output_json=tmp_path / "gate.json",
-            output_md=tmp_path / "gate.md",
-        )
-
-    first = run_gate()
-    assert first["config"]["qa_model"] == "gemma-4-e4b"
-    assert first["config"]["inference"]["base_url"] == base_url
-    assert first["datasets"]["musique"]["gate_passed"]
-    first_run = first["datasets"]["musique"]["yaw"]["run_dir"]
-    count = len(requests)
-    repeated = run_gate()
-    assert repeated["datasets"]["musique"]["yaw"]["run_dir"] == first_run
-    assert len(requests) == count
-
-    config_path.write_text(config_text.replace("1024", "2048"), encoding="utf-8")
-    changed = run_gate()
-    assert changed["config"]["inference"] != first["config"]["inference"]
-    assert changed["datasets"]["musique"]["yaw"]["run_dir"] != first_run
-
-    artifact = tmp_path / "uncompiled.json"
-    build_qa_agent([lambda query: query]).save(str(artifact))
-    changed_program = run_gate()
-    assert changed_program["config"]["inference"] != changed["config"]["inference"]
-    assert changed_program["datasets"]["musique"]["yaw"]["run_dir"] != changed["datasets"]["musique"]["yaw"]["run_dir"]
-
-    artifact.write_bytes(artifact.read_bytes() + b"\n")
-    changed_bytes = run_gate()
-    assert changed_bytes["config"]["inference"] != changed_program["config"]["inference"]
-    assert (
-        changed_bytes["datasets"]["musique"]["yaw"]["run_dir"]
-        != changed_program["datasets"]["musique"]["yaw"]["run_dir"]
-    )
-    assert all(auth == "Bearer benchmark-key" for _, auth, _ in requests)
-    assert {route for route, _, _ in requests} <= {"/v1/embeddings", "/v1/chat/completions"}
-
-
 def test_benchmark_main_shares_index_across_react_iters_and_ignores_toml_wiki_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, benchmark_inference_server
 ) -> None:
     base_url, requests = benchmark_inference_server
     monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setenv("UNSLOTH_STUDIO_AUTH_TOKEN", "benchmark-key")
+    monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
     toml_wiki = tmp_path / "toml_wiki"
     toml_wiki.mkdir()
     (toml_wiki / "toml_card.md").write_text("# TOML Card\n\nIgnored unless --wiki-root.\n", encoding="utf-8")
@@ -894,7 +817,7 @@ def test_benchmark_resume_dir_recovers_after_crash_without_repeating_completed_q
     try:
         base_url = f"http://127.0.0.1:{server.server_port}/v1"
         monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setenv("UNSLOTH_STUDIO_AUTH_TOKEN", "benchmark-key")
+        monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
         (tmp_path / "yaw.toml").write_text(
             f'[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\n'
             'qa_model = "gemma-4-e4b"\n[ingestion]\nmin_chunk_size = 10\n',
@@ -953,7 +876,7 @@ def test_benchmark_main_uses_bundle_stratification_without_pretruncation(
 ) -> None:
     base_url, _ = benchmark_inference_server
     monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setenv("UNSLOTH_STUDIO_AUTH_TOKEN", "benchmark-key")
+    monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
     (tmp_path / "yaw.toml").write_text(
         f'[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\n'
         'qa_model = "gemma-4-e4b"\n[ingestion]\nmin_chunk_size = 10\n',
@@ -1000,7 +923,7 @@ def test_qa_usage_tracking_survives_full_lm_history_cap(
 ) -> None:
     base_url, _ = benchmark_inference_server
     monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setenv("UNSLOTH_STUDIO_AUTH_TOKEN", "benchmark-key")
+    monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
 
     d1 = {"idx": "notes", "title": "Notes", "text": "Ada wrote Notes."}
     d2 = {"idx": "turing", "title": "Alan Turing", "text": "Alan Turing worked in Cambridge."}
@@ -1094,7 +1017,7 @@ def test_benchmark_main_resolves_relative_wiki_root_against_config_workspace_acr
     prepare_dataset_bundle("sample", corpus, qa, proj_root / "outputs" / "datasets")
 
     monkeypatch.setattr(benchmark, "PROJECT_ROOT", proj_root)
-    monkeypatch.setenv("UNSLOTH_STUDIO_AUTH_TOKEN", "benchmark-key")
+    monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
     monkeypatch.chdir(unrelated_cwd)
 
     res = benchmark.main(

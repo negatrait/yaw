@@ -287,7 +287,7 @@ def test_default_patterns_and_write_text_atomic(tmp_path: Path, monkeypatch: pyt
 
 def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """Checked-in yaw.toml loads equal to YawConfig defaults and matches _FIELD_TO_SECTION 1-to-1."""
-    monkeypatch.delenv("UNSLOTH_STUDIO_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("YAW_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
     toml_path = PROJECT_ROOT / "yaw.toml"

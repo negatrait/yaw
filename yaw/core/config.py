@@ -231,7 +231,7 @@ class YawConfig:
     # Inference settings ([inference])
     base_url: str = "http://127.0.0.1:8888/v1"
     api_key: str = field(
-        default_factory=lambda: os.environ.get("UNSLOTH_STUDIO_AUTH_TOKEN") or os.environ.get("OPENAI_API_KEY") or ""
+        default_factory=lambda: os.environ.get("YAW_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
     )
     provider: str = "openai"
     embedding_model: str = DEFAULT_EMBEDDING_MODEL

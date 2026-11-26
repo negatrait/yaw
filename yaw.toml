@@ -54,9 +54,9 @@ min_chunk_size = 100
 embed_batch_size = 16
 
 [inference]
-# OpenAI-compatible inference base URL for embeddings and QA chat completions.
+# OpenAI-compatible inference base URL (e.g. llama.cpp, vLLM, Ollama http://127.0.0.1:11434/v1, or OpenAI).
 base_url = "http://127.0.0.1:8888/v1"
-# Optional bearer key; defaults to UNSLOTH_STUDIO_AUTH_TOKEN or OPENAI_API_KEY env vars (never commit live secrets).
+# Optional bearer key; defaults to YAW_API_KEY or OPENAI_API_KEY env vars (never commit live secrets).
 # api_key = ""
 # DSPy LM provider prefix paired with qa_model and embedding_model.
 provider = "openai"
@@ -66,7 +66,7 @@ embedding_model = "embeddinggemma-2"
 embedding_task_mode = "distinct-titled"
 # Shared embedding HTTP concurrency across ingestion and queries.
 embed_max_in_flight = 4
-# Chat completion model identifier used by Tier-1 dspy.ReAct QA and GEPA optimization.
+# Chat completion model identifier for Tier-1 ReAct QA & GEPA (set "" for Tier-0 zero-SLM persistent memory mode).
 qa_model = "gemma-4-e4b"
 # Optional completion token limit; when omitted, generation capacity is delegated to the endpoint.
 # max_output_tokens = 4096
