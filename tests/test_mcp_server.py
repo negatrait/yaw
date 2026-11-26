@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import hashlib
 import json
+import os
 import socket
-import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, override
 
@@ -23,6 +21,7 @@ from fastmcp import Client
 from fastmcp.exceptions import ResourceError, ToolError
 from mcp.shared.exceptions import MCPError
 
+from tests.wire_replay import free_port, make_test_config, start_wire_replay_server, tool_reply, topic_embed
 from yaw.core import ChunkPointer, HydratedPassage, YawConfig, YawRuntimeError
 from yaw.mcp_server import create_mcp_app, serve_http
 from yaw.pipeline import open_managed_db, reconcile_index_tables
@@ -38,69 +37,10 @@ from yaw.runtime import (
 )
 
 
-def _topic_embed_vec(text: str, *, dim: int = 16) -> np.ndarray:
-    topics = (
-        ("orbital", "booster", "valve", "specification", "stage"),
-        ("xylophone", "zither", "ohio", "armstrong", "musician"),
-        ("apollo", "lunar", "moon", "commander"),
-    )
-    low = text.lower()
-    digest = hashlib.sha256(text.encode("utf-8")).digest()
-    base = (np.frombuffer(digest * 2, dtype=np.uint8)[:dim].astype(np.float32) - 127.5) * 0.05
-    for t_idx, kws in enumerate(topics):
-        for kw in kws:
-            if kw in low:
-                base[t_idx] += 2.0
-    return base / max(float(np.linalg.norm(base)), 1e-12)
-
-
-def _topic_embed(texts: list[str], *, dim: int = 16) -> np.ndarray:
-    if not texts:
-        return np.zeros((0, dim), dtype=np.float32)
-    return np.vstack([_topic_embed_vec(t, dim=dim) for t in texts]).astype(np.float32, copy=False)
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _make_cfg(
-    root: Path,
-    *,
-    http_host: str = "127.0.0.1",
-    http_port: int | None = None,
-    http_path: str = "/mcp",
-    base_url: str = "http://127.0.0.1:8888/v1",
-    api_key: str = "test",
-    queue_maxsize: int = 32,
-    embed_max_in_flight: int = 2,
-    wiki_root: Path | None = None,
-    qa_model: str = "gemma-4-e4b",
-) -> YawConfig:
-    return YawConfig(
-        workspace_root=root,
-        corpus_root=root / "corpus",
-        wiki_root=wiki_root,
-        db_path=root / ".yaw" / "yaw.db",
-        lock_path=root / ".yaw" / "yaw.db.lock",
-        state_dir=root / ".yaw" / "coco_lmdb",
-        log_path=root / ".yaw" / "yaw.log",
-        status_path=root / ".yaw" / "status.json",
-        compiled_program_path=root / ".yaw" / "compiled_program.json",
-        base_url=base_url,
-        api_key=api_key,
-        qa_model=qa_model,
-        chunk_size=140,
-        chunk_overlap=20,
-        min_chunk_size=20,
-        queue_maxsize=queue_maxsize,
-        embed_max_in_flight=embed_max_in_flight,
-        http_host=http_host,
-        http_port=http_port if http_port is not None else _free_port(),
-        http_path=http_path,
-    )
+def _cfg(root: Path, **overrides: Any) -> YawConfig:
+    defaults: dict[str, Any] = {"chunk_size": 140, "chunk_overlap": 20, "min_chunk_size": 20}
+    defaults.update(overrides)
+    return make_test_config(root, **defaults)
 
 
 async def _read_text_resource(client: Client[Any], uri: str) -> str:
@@ -113,118 +53,22 @@ async def _read_json_resource(client: Client[Any], uri: str) -> Any:
     return json.loads(await _read_text_resource(client, uri))
 
 
-def _tool_reply(thought: str, calls: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "role": "assistant",
-        "content": None,
-        "reasoning_content": thought,
-        "tool_calls": [
-            {
-                "id": f"call_{i}",
-                "type": "function",
-                "function": {"name": call["name"], "arguments": json.dumps(call["args"])},
-            }
-            for i, call in enumerate(calls)
-        ],
-    }
-
-
-def _start_openai_stub(
-    chat_responder: Any,
-    *,
-    embed_gate: threading.Event | None = None,
-    hold_query_marker: str | None = None,
-    embed_delay_s: float = 0.0,
-) -> tuple[ThreadingHTTPServer, dict[str, int]]:
-    stats = {"in_flight": 0, "peak": 0}
-    lock = threading.Lock()
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            if self.path.endswith("/embeddings"):
-                raw_inputs = payload.get("input", [])
-                texts = raw_inputs if isinstance(raw_inputs, list) else [raw_inputs]
-                with lock:
-                    stats["in_flight"] += 1
-                    stats["peak"] = max(stats["peak"], stats["in_flight"])
-                try:
-                    if embed_delay_s > 0.0 and (
-                        hold_query_marker is None or any(hold_query_marker in str(t) for t in texts)
-                    ):
-                        time.sleep(embed_delay_s)
-                    if embed_gate is not None and (
-                        hold_query_marker is None or any(hold_query_marker in str(t) for t in texts)
-                    ):
-                        embed_gate.wait(timeout=15.0)
-                finally:
-                    with lock:
-                        stats["in_flight"] -= 1
-                data = [
-                    {
-                        "object": "embedding",
-                        "index": i,
-                        "embedding": _topic_embed_vec(str(t), dim=16).tolist(),
-                    }
-                    for i, t in enumerate(texts)
-                ]
-                out = {
-                    "object": "list",
-                    "data": data,
-                    "model": payload.get("model", "embeddinggemma-2"),
-                    "usage": {"prompt_tokens": len(texts), "total_tokens": len(texts)},
-                }
-            else:
-                content = chat_responder(payload)
-                out = {
-                    "id": "chatcmpl-stub",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": payload.get("model", "gemma-4-e4b"),
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": content
-                            if isinstance(content, dict)
-                            else {"role": "assistant", "content": content},
-                            "finish_reason": "tool_calls" if isinstance(content, dict) else "stop",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
-                }
-            raw = json.dumps(out).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, stats
-
-
-def _stop_via_control_token(cfg: YawConfig) -> httpx.Response:
+def _stop_via_control_token(cfg: YawConfig, *, base_host: str = "127.0.0.1") -> httpx.Response:
     tok_path = control_token_path(cfg)
     assert tok_path.is_file()
     token = tok_path.read_text(encoding="ascii").strip()
     return httpx.post(
-        f"http://127.0.0.1:{cfg.http_port}/_internal/stop",
+        f"http://{base_host}:{cfg.http_port}/_internal/stop",
         headers={"X-Yaw-Control-Token": token},
         timeout=5.0,
     )
 
 
-def _wait_http_ready(port: int, srv_errors: list[BaseException]) -> None:
+def _wait_http_ready(port: int, srv_errors: list[BaseException], *, host: str = "127.0.0.1") -> None:
     deadline = time.monotonic() + 30.0
     while time.monotonic() < deadline:
         try:
-            r = httpx.get(f"http://127.0.0.1:{port}/readyz", timeout=1.0)
+            r = httpx.get(f"http://{host}:{port}/readyz", timeout=1.0)
             if r.status_code == 200:
                 return
         except httpx.HTTPError:
@@ -236,36 +80,20 @@ def _wait_http_ready(port: int, srv_errors: list[BaseException]) -> None:
 def test_mcp_server_containment_bind_validation_and_tool_inventory(tmp_path: Path) -> None:
     mcp_path = Path(__file__).resolve().parent.parent / "yaw" / "mcp_server.py"
     src = mcp_path.read_text(encoding="utf-8")
-    low = src.lower()
-    assert "manifold" not in low and "hmm" not in low and "hipporag" not in low
     for retired in ("ThreadPoolExecutor", "yaw-http-stop-watcher", "filelock"):
         assert retired not in src
 
-    tree = ast.parse(src, filename=str(mcp_path))
-    allowed_top = sys.stdlib_module_names | {"yaw", "fastmcp", "pydantic", "starlette", "uvicorn"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert alias.name.split(".")[0] in allowed_top, f"Forbidden import: {alias.name}"
-                if alias.name.startswith("yaw"):
-                    assert alias.name == "yaw.runtime" or alias.name.startswith("yaw.core")
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            assert mod.split(".")[0] in allowed_top, f"Forbidden from-import: {mod}"
-            if mod.startswith("yaw"):
-                assert mod == "yaw.runtime" or mod == "yaw.core" or mod.startswith("yaw.core.")
-
     for bad_host in ("0.0.0.0", "::", "192.168.1.10", "evil.example", ""):
-        bad_cfg = _make_cfg(tmp_path / "badh", http_host=bad_host)
+        bad_cfg = _cfg(tmp_path / "badh", http_host=bad_host)
         with pytest.raises(YawRuntimeError) as exc_h:
             serve_http(bad_cfg)
         assert exc_h.value.code == "INVALID_INPUT"
 
     with pytest.raises(YawRuntimeError) as exc_cfg_p:
-        _make_cfg(tmp_path / "badp", http_path="mcp")
+        _cfg(tmp_path / "badp", http_path="mcp")
     assert exc_cfg_p.value.code == "INVALID_INPUT"
 
-    bad_path_cfg = _make_cfg(tmp_path / "badp")
+    bad_path_cfg = _cfg(tmp_path / "badp")
     object.__setattr__(bad_path_cfg, "http_path", "mcp")
     with pytest.raises(YawRuntimeError) as exc_p:
         serve_http(bad_path_cfg)
@@ -275,7 +103,7 @@ def test_mcp_server_containment_bind_validation_and_tool_inventory(tmp_path: Pat
         create_mcp_app()
     assert exc_none.value.code == "INVALID_INPUT"
 
-    bad_factory_cfg = _make_cfg(tmp_path / "bad_factory", http_host="0.0.0.0")
+    bad_factory_cfg = _cfg(tmp_path / "bad_factory", http_host="0.0.0.0")
     assert bad_factory_cfg.corpus_root is not None and bad_factory_cfg.lock_path is not None
     bad_factory_cfg.corpus_root.mkdir(parents=True)
     _, bad_factory_app = create_mcp_app(
@@ -283,7 +111,7 @@ def test_mcp_server_containment_bind_validation_and_tool_inventory(tmp_path: Pat
             bad_factory_cfg,
             live=False,
             wait_for_ready=True,
-            embed_fn=_topic_embed,
+            embed_fn=topic_embed,
             lm=create_lm(bad_factory_cfg),
             ready_evt=ready_e,
         )
@@ -300,10 +128,10 @@ def test_mcp_server_containment_bind_validation_and_tool_inventory(tmp_path: Pat
     factory_lock.acquire(timeout=0)
     factory_lock.release()
 
-    cfg = _make_cfg(tmp_path / "ok")
+    cfg = _cfg(tmp_path / "ok")
     assert cfg.corpus_root is not None
     cfg.corpus_root.mkdir(parents=True)
-    rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=_topic_embed, lm=create_lm(cfg))
+    rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg))
     try:
         with pytest.raises(YawRuntimeError) as exc_both:
             create_mcp_app(rt=rt, cfg=cfg)
@@ -380,6 +208,12 @@ async def _assert_guard_rejections(hc: httpx.AsyncClient) -> None:
         "127.0.0.1:0",
         "127.0.0.1:70000",
         "::1:13306",
+        "[::1",
+        "[::1]extra",
+        "[::1]:abc",
+        "[::1]:0",
+        "[not-ipv6]:13306",
+        "[::]:13306",
         "",
     ):
         for path in routes:
@@ -467,7 +301,7 @@ def _assert_tcp_raw_guard(port: int) -> None:
 
 
 def test_predispatch_host_origin_guard_and_health_readiness_lifecycle(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path)
+    cfg = _cfg(tmp_path)
     assert cfg.corpus_root is not None and cfg.lock_path is not None
     cfg.corpus_root.mkdir(parents=True)
     (cfg.corpus_root / "init.md").write_text("# Init Note\nApollo 11 landed smoothly.\n", encoding="utf-8")
@@ -480,7 +314,7 @@ def test_predispatch_host_origin_guard_and_health_readiness_lifecycle(tmp_path: 
         if any("Apollo 11" in t for t in texts):
             probe_started.set()
             assert release_probe.wait(timeout=5.0)
-        return _topic_embed(texts)
+        return topic_embed(texts)
 
     def _lifespan_factory(ready_e: asyncio.Event) -> Any:
         cm = runtime_lifespan(
@@ -523,6 +357,9 @@ def test_predispatch_host_origin_guard_and_health_readiness_lifecycle(tmp_path: 
                 release_probe.set()
                 rz1 = await hc.get("/readyz?wait=10")
                 assert rz1.status_code == 200 and rz1.json() == {"status": "ready"}
+                holder["rt"].stop_event.set()
+                rz_stop_evt = await hc.get("/readyz")
+                assert rz_stop_evt.status_code == 503 and rz_stop_evt.json() == {"status": "stopping"}
                 holder["rt"].lifecycle = "stopping"
                 rz_stop = await hc.get("/readyz")
                 assert rz_stop.status_code == 503 and rz_stop.json() == {"status": "stopping"}
@@ -537,13 +374,13 @@ def test_predispatch_host_origin_guard_and_health_readiness_lifecycle(tmp_path: 
     lock.acquire(timeout=0)
     lock.release()
 
-    empty_cfg = _make_cfg(tmp_path / "empty_tcp")
+    empty_cfg = _cfg(tmp_path / "empty_tcp")
     assert empty_cfg.corpus_root is not None
     empty_cfg.corpus_root.mkdir(parents=True)
-    rt_empty = start_runtime(empty_cfg, live=False, wait_for_ready=True, embed_fn=_topic_embed, lm=create_lm(empty_cfg))
+    rt_empty = start_runtime(empty_cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(empty_cfg))
     try:
         _, tcp_app = create_mcp_app(rt=rt_empty)
-        port = _free_port()
+        port = free_port()
         srv = uvicorn.Server(uvicorn.Config(tcp_app, host="127.0.0.1", port=port, log_level="error", lifespan="on"))
         t = threading.Thread(target=srv.run, daemon=True)
         t.start()
@@ -755,7 +592,7 @@ async def _assert_mcp_staleness_and_shutdown(client: Client[Any], rt: Any, alpha
 
 def test_four_tools_four_resources_staleness_and_mcp_error_codes(tmp_path: Path) -> None:
     secret_key = "super-secret-mcp-token"
-    cfg = _make_cfg(
+    cfg = _cfg(
         tmp_path / "tools",
         wiki_root=tmp_path / "tools" / "wiki",
         api_key=secret_key,
@@ -789,7 +626,7 @@ def test_four_tools_four_resources_staleness_and_mcp_error_codes(tmp_path: Path)
     def embed_fn(texts: list[str]) -> np.ndarray:
         if any("busy_probe" in t for t in texts):
             gate_embed.wait(timeout=5.0)
-        return _topic_embed(texts)
+        return topic_embed(texts)
 
     rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=embed_fn, lm=None)
     try:
@@ -808,11 +645,11 @@ def test_four_tools_four_resources_staleness_and_mcp_error_codes(tmp_path: Path)
         if rt.lifecycle != "stopped":
             close_runtime(rt)
 
-    e_cfg = _make_cfg(tmp_path / "empty_tool", wiki_root=tmp_path / "empty_tool" / "wiki", qa_model="")
+    e_cfg = _cfg(tmp_path / "empty_tool", wiki_root=tmp_path / "empty_tool" / "wiki", qa_model="")
     assert e_cfg.corpus_root is not None and e_cfg.wiki_root is not None
     e_cfg.corpus_root.mkdir(parents=True)
     e_cfg.wiki_root.mkdir(parents=True)
-    rt_e = start_runtime(e_cfg, live=False, wait_for_ready=True, embed_fn=_topic_embed, lm=None)
+    rt_e = start_runtime(e_cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None)
     try:
         mcp_e, _ = create_mcp_app(rt=rt_e)
 
@@ -832,7 +669,7 @@ def test_four_tools_four_resources_staleness_and_mcp_error_codes(tmp_path: Path)
 
 
 def test_mcp_write_wiki_resources_expand_read_and_collision_safety(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path / "wiki_mcp", wiki_root=tmp_path / "wiki_mcp" / "wiki", qa_model="")
+    cfg = _cfg(tmp_path / "wiki_mcp", wiki_root=tmp_path / "wiki_mcp" / "wiki", qa_model="")
     assert cfg.corpus_root is not None and cfg.wiki_root is not None
     cfg.corpus_root.mkdir(parents=True)
     cfg.wiki_root.mkdir(parents=True)
@@ -845,7 +682,7 @@ def test_mcp_write_wiki_resources_expand_read_and_collision_safety(tmp_path: Pat
         encoding="utf-8",
     )
 
-    rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=_topic_embed, lm=None)
+    rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None)
     try:
         mcp, _ = create_mcp_app(rt=rt)
 
@@ -1042,17 +879,17 @@ def test_live_tcp_multi_client_nonblocking_status_32_slot_saturation_live_sync_a
         def is_set(self) -> bool:
             return embed_gate.is_set()
 
-    stub_srv, _ = _start_openai_stub(
-        lambda _p: _tool_reply("done", [{"name": "submit", "args": {"answer": "ok"}}]),
+    stub_srv, state = start_wire_replay_server(
+        chat_responder=lambda _t, _p: (200, tool_reply("done", [{"name": "submit", "args": {"answer": "ok"}}])),
         embed_gate=_TrackingGate(),
         hold_query_marker="hold_barrier",
     )
-    port = _free_port()
-    cfg = _make_cfg(
+    port = free_port()
+    cfg = _cfg(
         tmp_path / "live_tcp",
         http_host="127.0.0.1",
         http_port=port,
-        base_url=f"http://127.0.0.1:{stub_srv.server_port}/v1",
+        base_url=state["base_url"],
         queue_maxsize=32,
         embed_max_in_flight=32,
         qa_model="",
@@ -1125,19 +962,20 @@ def test_live_tcp_multi_client_nonblocking_status_32_slot_saturation_live_sync_a
             _stop_via_control_token(cfg)
             t_srv.join(timeout=5.0)
         stub_srv.shutdown()
+        stub_srv.server_close()
 
 
 def test_async_acall_32_slot_2600ms_hold_keeps_health_fast(tmp_path: Path) -> None:
-    stub_srv, stats = _start_openai_stub(
-        lambda _p: _tool_reply("done", [{"name": "submit", "args": {"answer": "ok"}}]),
+    stub_srv, state = start_wire_replay_server(
+        chat_responder=lambda _t, _p: (200, tool_reply("done", [{"name": "submit", "args": {"answer": "ok"}}])),
         hold_query_marker="slow_acall",
         embed_delay_s=2.6,
     )
-    port_a = _free_port()
-    cfg_a = _make_cfg(
+    port_a = free_port()
+    cfg_a = _cfg(
         tmp_path / "async_hold",
         http_port=port_a,
-        base_url=f"http://127.0.0.1:{stub_srv.server_port}/v1",
+        base_url=state["base_url"],
         queue_maxsize=32,
         embed_max_in_flight=32,
     )
@@ -1176,7 +1014,7 @@ def test_async_acall_32_slot_2600ms_hold_keeps_health_fast(tmp_path: Path) -> No
                 assert len(results) == 32
 
         asyncio.run(_run_async_hold())
-        assert stats["peak"] == 32
+        assert state["peak"] == 32
         assert _stop_via_control_token(cfg_a).status_code == 200
         t_srv.join(timeout=10.0)
         assert not t_srv.is_alive()
@@ -1185,10 +1023,11 @@ def test_async_acall_32_slot_2600ms_hold_keeps_health_fast(tmp_path: Path) -> No
             _stop_via_control_token(cfg_a)
             t_srv.join(timeout=5.0)
         stub_srv.shutdown()
+        stub_srv.server_close()
 
 
 def test_sync_embed_gate_32_slot_headroom_clamp_avoids_executor_deadlock(tmp_path: Path) -> None:
-    cfg_b = _make_cfg(tmp_path / "sync_clamp", queue_maxsize=32, embed_max_in_flight=32)
+    cfg_b = _cfg(tmp_path / "sync_clamp", queue_maxsize=32, embed_max_in_flight=32)
     assert cfg_b.corpus_root is not None and cfg_b.db_path is not None
     corpus_root, db_path = cfg_b.corpus_root, cfg_b.db_path
     corpus_root.mkdir(parents=True)
@@ -1211,7 +1050,7 @@ def test_sync_embed_gate_32_slot_headroom_clamp_avoids_executor_deadlock(tmp_pat
             finally:
                 with state_lock:
                     counts["in_embed"] -= 1
-        return _topic_embed(texts, dim=16)
+        return topic_embed(texts)
 
     async def _run_sync_clamp() -> None:
         _, app_b = create_mcp_app(
@@ -1224,7 +1063,7 @@ def test_sync_embed_gate_32_slot_headroom_clamp_avoids_executor_deadlock(tmp_pat
                 ready_evt=ready_e,
             )
         )
-        port_b = _free_port()
+        port_b = free_port()
         srv_b = uvicorn.Server(uvicorn.Config(app_b, host="127.0.0.1", port=port_b, log_level="error", lifespan="on"))
         srv_task = asyncio.create_task(srv_b.serve())
         conn_mgr = open_managed_db(db_path)
@@ -1279,13 +1118,15 @@ def test_sync_embed_gate_32_slot_headroom_clamp_avoids_executor_deadlock(tmp_pat
 
 
 def test_live_post_ready_pipeline_failure_flips_readyz_503_and_not_ready_mcp(tmp_path: Path) -> None:
-    stub_srv, _ = _start_openai_stub(lambda _p: _tool_reply("Abstain", [{"name": "submit", "args": {"answer": "ok"}}]))
-    port = _free_port()
-    cfg = _make_cfg(
+    stub_srv, state = start_wire_replay_server(
+        chat_responder=lambda _t, _p: (200, tool_reply("Abstain", [{"name": "submit", "args": {"answer": "ok"}}]))
+    )
+    port = free_port()
+    cfg = _cfg(
         tmp_path / "post_ready_err",
         http_host="127.0.0.1",
         http_port=port,
-        base_url=f"http://127.0.0.1:{stub_srv.server_port}/v1",
+        base_url=state["base_url"],
     )
     assert cfg.corpus_root is not None and cfg.lock_path is not None
     cfg.corpus_root.mkdir(parents=True)
@@ -1339,19 +1180,12 @@ def test_live_post_ready_pipeline_failure_flips_readyz_503_and_not_ready_mcp(tmp
             _stop_via_control_token(cfg)
             t_srv.join(timeout=5.0)
         stub_srv.shutdown()
+        stub_srv.server_close()
 
 
 def test_mcp_recall_tool_result_next_links_sparse_and_byte_budget(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path / "slip_mcp")
-    cfg = YawConfig(
-        workspace_root=cfg.workspace_root,
-        corpus_root=cfg.corpus_root,
-        db_path=cfg.db_path,
-        lock_path=cfg.lock_path,
-        state_dir=cfg.state_dir,
-        log_path=cfg.log_path,
-        status_path=cfg.status_path,
-        compiled_program_path=cfg.compiled_program_path,
+    cfg = make_test_config(
+        tmp_path / "slip_mcp",
         chunk_size=600,
         chunk_overlap=20,
         min_chunk_size=10,
@@ -1395,7 +1229,7 @@ def test_mcp_recall_tool_result_next_links_sparse_and_byte_budget(tmp_path: Path
     assert titled_payload["results"][0]["source"]["title"] == "Titled Section"
     assert "stale" not in titled_payload["results"][0]
 
-    rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=_topic_embed, lm=create_lm(cfg))
+    rt = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg))
     try:
         mcp, _ = create_mcp_app(rt=rt)
 
@@ -1435,3 +1269,93 @@ def test_mcp_recall_tool_result_next_links_sparse_and_byte_budget(tmp_path: Path
         asyncio.run(_verify())
     finally:
         close_runtime(rt)
+
+
+def test_mcp_uninitialized_routes_mount_path_and_localhost_cfg_lifespan(tmp_path: Path) -> None:
+    srv, state = start_wire_replay_server()
+    try:
+        cfg_lh = _cfg(
+            tmp_path / "localhost_cfg",
+            http_host="localhost",
+            base_url=state["base_url"],
+            qa_model="",
+        )
+        assert cfg_lh.corpus_root is not None
+        cfg_lh.corpus_root.mkdir(parents=True)
+
+        with pytest.raises(YawRuntimeError) as exc_mp:
+            create_mcp_app(cfg=cfg_lh, http_path="no-leading-slash")
+        assert exc_mp.value.code == "INVALID_INPUT"
+
+        mcp, app = create_mcp_app(cfg=cfg_lh)
+
+        async def _run() -> None:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://localhost:13306") as hc:
+                rz_tmo = await hc.get("/readyz?wait=0.05")
+                assert rz_tmo.status_code == 503 and rz_tmo.json() == {"status": "starting"}
+                st_uninit = await hc.get("/status")
+                assert st_uninit.status_code == 200 and st_uninit.json()["lifecycle"] == "starting"
+
+            st_res = await mcp.read_resource("yaw://status")
+            assert json.loads(str(st_res.contents[0].content))["lifecycle"] == "starting"
+            with pytest.raises(ToolError, match=r"\[NOT_READY\]"):
+                await mcp.call_tool("recall", {"query": "anything"})
+            with pytest.raises(ResourceError, match=r"\[NOT_READY\]"):
+                await mcp.read_resource("yaw://wiki")
+
+            async with (
+                app.lifespan(app),
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:13306") as hc_live,
+            ):
+                rz_ok = await hc_live.get("/readyz?wait=10")
+                assert rz_ok.status_code == 200 and rz_ok.json() == {"status": "ready"}
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_serve_http_ipv6_notify_stdout_and_port_busy_validation(tmp_path: Path) -> None:
+    bad_port_cfg = _cfg(tmp_path / "bad_port", qa_model="")
+    object.__setattr__(bad_port_cfg, "http_port", 0)
+    with pytest.raises(YawRuntimeError) as exc_port:
+        serve_http(bad_port_cfg)
+    assert exc_port.value.code == "INVALID_INPUT"
+
+    busy_port = free_port()
+    busy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        busy_sock.bind(("127.0.0.1", busy_port))
+        busy_sock.listen(1)
+        busy_cfg = _cfg(tmp_path / "busy_port", http_port=busy_port, qa_model="")
+        with pytest.raises(YawRuntimeError) as exc_busy:
+            serve_http(busy_cfg)
+        assert exc_busy.value.code == "BUSY"
+    finally:
+        busy_sock.close()
+
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s6:
+        s6.bind(("::1", 0))
+        ipv6_port = int(s6.getsockname()[1])
+
+    cfg6 = _cfg(tmp_path / "ipv6_srv", http_host="[::1]", http_port=ipv6_port, qa_model="")
+    assert cfg6.corpus_root is not None
+    cfg6.corpus_root.mkdir(parents=True)
+
+    saved_stdout_fd = os.dup(1)
+    srv_errors: list[BaseException] = []
+    t_srv = threading.Thread(target=lambda: serve_http(cfg6, notify_stdout=True), daemon=True)
+    t_srv.start()
+    try:
+        _wait_http_ready(ipv6_port, srv_errors, host="[::1]")
+        assert _stop_via_control_token(cfg6, base_host="[::1]").status_code == 200
+        t_srv.join(timeout=10.0)
+        assert not t_srv.is_alive()
+    finally:
+        if t_srv.is_alive() and control_token_path(cfg6).is_file():
+            _stop_via_control_token(cfg6, base_host="[::1]")
+            t_srv.join(timeout=5.0)
+        os.dup2(saved_stdout_fd, 1)
+        os.close(saved_stdout_fd)

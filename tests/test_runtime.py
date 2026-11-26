@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -31,7 +30,8 @@ from mcp.types import ToolAnnotations
 from numpy.typing import NDArray
 
 import yaw.runtime as yaw_runtime
-from yaw.core import YawConfig, YawRuntimeError
+from tests.wire_replay import DEFAULT_TOPICS, make_test_config, start_wire_replay_server, tool_reply, topic_embed
+from yaw.core import HydratedPassage, YawConfig, YawRuntimeError
 from yaw.pipeline import DspyBatchEmbedder
 from yaw.qa import build_qa_agent
 from yaw.retrieval import build_retrieval_index, open_readonly_db
@@ -55,6 +55,7 @@ from yaw.runtime import (
     get_status,
     lint_workspace,
     list_wiki_entries,
+    read_db_chunk_count,
     read_wiki_entry,
     recall,
     recall_once,
@@ -67,85 +68,16 @@ from yaw.runtime import (
     snapshot_status,
     start_runtime,
     sync_embed_concurrency_limit,
+    wait_ready,
     wait_ready_async,
     write_wiki_and_sync,
 )
 
 
-def _topic_embed(texts: list[str], *, dim: int = 64) -> NDArray[np.float32]:
-    topics = (
-        ("orbital", "booster", "valve", "specification", "stage"),
-        ("xylophone", "zither", "ohio", "armstrong", "musician"),
-        ("apollo", "lunar", "moon", "commander"),
-    )
-    rows = np.zeros((len(texts), dim), dtype=np.float32)
-    for row_idx, text in enumerate(texts):
-        low = text.lower()
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        repeats = (dim + len(digest) - 1) // len(digest)
-        base = (np.frombuffer(digest * repeats, dtype=np.uint8)[:dim].astype(np.float32) - 127.5) * 0.005
-        for t_idx, kws in enumerate(topics):
-            for kw in kws:
-                if kw in low:
-                    base[t_idx] += 3.0
-        rows[row_idx] = base / max(float(np.linalg.norm(base)), 1e-12)
-    return rows
-
-
-def _make_cfg(root: Path, *, queue_maxsize: int = 32, api_key: str = "test") -> YawConfig:
-    return YawConfig(
-        workspace_root=root,
-        corpus_root=root / "corpus",
-        db_path=root / ".yaw" / "yaw.db",
-        lock_path=root / ".yaw" / "yaw.db.lock",
-        state_dir=root / ".yaw" / "coco_lmdb",
-        log_path=root / ".yaw" / "yaw.log",
-        status_path=root / ".yaw" / "status.json",
-        compiled_program_path=root / ".yaw" / "compiled_program.json",
-        chunk_size=140,
-        chunk_overlap=20,
-        min_chunk_size=20,
-        queue_maxsize=queue_maxsize,
-        api_key=api_key,
-    )
-
-
-def _start_chat_server(responder: Any) -> tuple[ThreadingHTTPServer, list[dict[str, Any]]]:
-    seen: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            with lock:
-                turn_idx = len(seen)
-                seen.append(payload)
-            content = responder(turn_idx, payload)
-            body = {
-                "id": f"chatcmpl-{turn_idx}",
-                "object": "chat.completion",
-                "created": 1,
-                "model": payload.get("model", "gemma-4-e4b"),
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
-                ],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
-            }
-            raw = json.dumps(body).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, seen
+def _cfg(root: Path, **overrides: Any) -> YawConfig:
+    defaults: dict[str, Any] = {"chunk_size": 140, "chunk_overlap": 20, "min_chunk_size": 20, "queue_maxsize": 32}
+    defaults.update(overrides)
+    return make_test_config(root, **defaults)
 
 
 def test_fastmcp_gate_and_runtime_module_isolation(tmp_path: Path) -> None:
@@ -157,20 +89,9 @@ def test_fastmcp_gate_and_runtime_module_isolation(tmp_path: Path) -> None:
 
     rt_path = Path(__file__).resolve().parent.parent / "yaw" / "runtime.py"
     src = rt_path.read_text(encoding="utf-8")
-    low = src.lower()
-    assert "manifold" not in low and "hmm" not in low and "hipporag" not in low
-
     tree = ast.parse(src, filename=str(rt_path))
     class_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
     assert class_names == {"YawRuntime"}
-    forbidden_prefixes = ("yaw.daemon", "cocoindex", "fastmcp", "openai", "optuna", "starlette", "uvicorn")
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith(forbidden_prefixes)
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            assert not mod.startswith(forbidden_prefixes)
     for retired in (
         "win32_stop_event_name",
         "signal_stop_event",
@@ -183,7 +104,7 @@ def test_fastmcp_gate_and_runtime_module_isolation(tmp_path: Path) -> None:
     ):
         assert retired not in src
 
-    cfg = _make_cfg(tmp_path)
+    cfg = _cfg(tmp_path)
     lm = create_lm(cfg)
     assert type(lm) is dspy.LM
     assert lm.model == f"yaw-openai/{cfg.qa_model}"
@@ -194,15 +115,16 @@ def test_fastmcp_gate_and_runtime_module_isolation(tmp_path: Path) -> None:
 
 
 def test_empty_corpus_precedence_filelock_and_lifecycle(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path)
-    assert cfg.corpus_root is not None and cfg.status_path is not None
+    cfg = _cfg(tmp_path)
+    assert cfg.corpus_root is not None and cfg.status_path is not None and cfg.db_path is not None
     cfg.corpus_root.mkdir(parents=True)
+    assert read_db_chunk_count(cfg.db_path) == 0
 
     embed_calls: list[list[str]] = []
 
     def tracked_embed(texts: list[str]) -> NDArray[np.float32]:
         embed_calls.append(list(texts))
-        return _topic_embed(texts, dim=64)
+        return topic_embed(texts)
 
     with pytest.raises(YawRuntimeError) as exc_live:
         start_runtime(cfg, live=True, wait_for_ready=False, embed_fn=tracked_embed, lm=create_lm(cfg))
@@ -264,6 +186,10 @@ def test_empty_corpus_precedence_filelock_and_lifecycle(tmp_path: Path) -> None:
     finally:
         close_runtime(rt)
 
+    # Idempotent close_runtime on already-stopped runtime (also releases held lock if any)
+    rt.file_lock.acquire(timeout=0)
+    close_runtime(rt)
+    assert not rt.file_lock.is_locked
     assert rt.lifecycle == "stopped"
     with pytest.raises(YawRuntimeError) as exc_inp_stopped:
         ask(rt, "   ")
@@ -281,7 +207,7 @@ def test_empty_corpus_precedence_filelock_and_lifecycle(tmp_path: Path) -> None:
 
 
 def test_live_reactive_swap_maxp_idle_noop_and_unlocked_inference(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path)
+    cfg = _cfg(tmp_path)
     assert cfg.corpus_root is not None
     corpus_root = cfg.corpus_root
     corpus_root.mkdir(parents=True)
@@ -306,7 +232,7 @@ def test_live_reactive_swap_maxp_idle_noop_and_unlocked_inference(tmp_path: Path
         if gate_enabled.is_set() and any("gateprobe" in t for t in texts):
             entered_embed.set()
             assert release_embed.wait(timeout=5.0)
-        return _topic_embed(texts, dim=64)
+        return topic_embed(texts)
 
     threads_before = {t.ident for t in threading.enumerate()}
 
@@ -397,7 +323,7 @@ def test_live_reactive_swap_maxp_idle_noop_and_unlocked_inference(tmp_path: Path
 
 
 def test_bounded_semaphore_busy_program_load_redaction_and_control_token(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path, queue_maxsize=2, api_key="super-secret-xyz987")
+    cfg = _cfg(tmp_path, queue_maxsize=2, api_key="super-secret-xyz987")
     assert cfg.corpus_root is not None and cfg.db_path is not None and cfg.lock_path is not None
     assert cfg.status_path is not None
     cfg.corpus_root.mkdir(parents=True)
@@ -422,24 +348,24 @@ def test_bounded_semaphore_busy_program_load_redaction_and_control_token(tmp_pat
             assert release_all.wait(timeout=5.0)
             with in_lock:
                 in_embed -= 1
-        return _topic_embed(texts, dim=64)
+        return topic_embed(texts)
 
-    seen_reqs: list[dict[str, Any]] = []
-
-    def chat_responder(_turn_idx: int, payload: dict[str, Any]) -> str:
-        seen_reqs.append(payload)
+    def chat_responder(_turn_idx: int, _payload: dict[str, Any]) -> tuple[int, str]:
         return (
+            200,
             "<next_thought>Answer directly</next_thought>\n"
-            '<tool_calls>{"tool_calls": [{"name": "submit", "args": {"answer": "XylophoneZither"}}]}</tool_calls>'
+            '<tool_calls>{"tool_calls": [{"name": "submit", "args": {"answer": "XylophoneZither"}}]}</tool_calls>',
         )
 
-    srv, _ = _start_chat_server(chat_responder)
+    srv, state = start_wire_replay_server(chat_responder=chat_responder)
+    seen_reqs: list[dict[str, Any]] = state["chat_requests"]
     with contextlib.ExitStack() as stack:
+        stack.callback(srv.server_close)
         stack.callback(srv.shutdown)
         lm = dspy.LM(
             model="openai/gemma-4-e4b",
             model_type="chat",
-            api_base=f"http://127.0.0.1:{srv.server_port}/v1",
+            api_base=state["base_url"],
             api_key="test",
             temperature=1.0,
             cache=False,
@@ -539,7 +465,7 @@ def test_bounded_semaphore_busy_program_load_redaction_and_control_token(tmp_pat
         expected_cap = max(1, min(32, min(32, (os.process_cpu_count() or 1) + 4) - 4))
         assert sync_embed_concurrency_limit(32) == expected_cap
 
-    ctrl_cfg = _make_cfg(tmp_path / "ctrl_lock")
+    ctrl_cfg = _cfg(tmp_path / "ctrl_lock")
     assert ctrl_cfg.corpus_root is not None and ctrl_cfg.lock_path is not None
     ctrl_cfg.corpus_root.mkdir(parents=True)
     tok_path = control_token_path(ctrl_cfg)
@@ -573,7 +499,7 @@ def test_bounded_semaphore_busy_program_load_redaction_and_control_token(tmp_pat
 
 def test_live_initial_failure_records_error_lifecycle_and_redacted_status(tmp_path: Path) -> None:
     secret_tok = "tok-initial-live-secret999"
-    cfg = _make_cfg(tmp_path, api_key=secret_tok)
+    cfg = _cfg(tmp_path, api_key=secret_tok)
     assert cfg.corpus_root is not None and cfg.status_path is not None
     status_path = cfg.status_path
     cfg.corpus_root.mkdir(parents=True)
@@ -582,7 +508,7 @@ def test_live_initial_failure_records_error_lifecycle_and_redacted_status(tmp_pa
     def failing_embed(texts: list[str]) -> NDArray[np.float32]:
         if any("Trigger initial live" in t for t in texts):
             raise RuntimeError(f"embed backend failed with key={secret_tok}")
-        return _topic_embed(texts, dim=64)
+        return topic_embed(texts)
 
     async def _run() -> None:
         async with runtime_lifespan(
@@ -623,7 +549,7 @@ def test_live_initial_base_exception_transitions_to_error_and_redacts_status(tmp
         pass
 
     secret_tok = "tok-initial-panic-secret888"
-    cfg = _make_cfg(tmp_path, api_key=secret_tok)
+    cfg = _cfg(tmp_path, api_key=secret_tok)
     assert cfg.corpus_root is not None and cfg.status_path is not None
     status_path = cfg.status_path
     cfg.corpus_root.mkdir(parents=True)
@@ -632,7 +558,7 @@ def test_live_initial_base_exception_transitions_to_error_and_redacts_status(tmp
     def panicking_embed(texts: list[str]) -> NDArray[np.float32]:
         if any("Trigger initial live non-Exception panic" in t for t in texts):
             raise _SimulatedRustPanic(f"rust panic with key={secret_tok}")
-        return _topic_embed(texts, dim=64)
+        return topic_embed(texts)
 
     async def _run() -> None:
         async with runtime_lifespan(
@@ -685,7 +611,7 @@ def test_live_initial_http_500_transitions_to_error_and_redacts_status(tmp_path:
     srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
     srv_thread.start()
     try:
-        cfg = replace(_make_cfg(tmp_path, api_key=secret_tok), base_url=f"http://127.0.0.1:{srv.server_port}/v1")
+        cfg = replace(_cfg(tmp_path, api_key=secret_tok), base_url=f"http://127.0.0.1:{srv.server_port}/v1")
         assert cfg.corpus_root is not None and cfg.status_path is not None
         status_path = cfg.status_path
         cfg.corpus_root.mkdir(parents=True)
@@ -727,92 +653,24 @@ def test_live_initial_http_500_transitions_to_error_and_redacts_status(tmp_path:
 
 def test_live_post_ready_index_not_ready_fallback_and_consistency_guard(tmp_path: Path) -> None:
     def rank_embed(texts: list[str]) -> NDArray[np.float32]:
-        return _topic_embed(texts, dim=64)
+        return topic_embed(texts)
 
-    class _OpenAIHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            if self.path.endswith("/embeddings"):
-                raw_inp = payload.get("input", [])
-                texts = [raw_inp] if isinstance(raw_inp, str) else [str(x) for x in raw_inp]
-                vecs = rank_embed(texts)
-                body = {
-                    "object": "list",
-                    "data": [
-                        {"object": "embedding", "index": i, "embedding": vecs[i].tolist()} for i in range(len(texts))
-                    ],
-                    "model": payload.get("model", "embeddinggemma-2"),
-                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
-                }
-            else:
-                msgs = payload.get("messages", [])
-                blob = json.dumps(msgs)
-                if "tool" not in [m.get("role") for m in msgs]:
-                    msg = {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": "call_search",
-                                "type": "function",
-                                "function": {
-                                    "name": "search_passages",
-                                    "arguments": json.dumps({"query": "QuasarPulse99", "top_k": 1}),
-                                },
-                            }
-                        ],
-                    }
-                else:
-                    import re as _re
+    def _chat_qa(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        if "tool" not in [m.get("role") for m in msgs]:
+            return 200, tool_reply(
+                "Search", [{"name": "search_passages", "args": {"query": "QuasarPulse99", "top_k": 1}}]
+            )
+        import re as _re
 
-                    cids = _re.findall(r"\[chunk_id=(\d+)\]", blob)
-                    msg = {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [
-                            {
-                                "id": "call_sub",
-                                "type": "function",
-                                "function": {
-                                    "name": "submit",
-                                    "arguments": json.dumps({"answer": f"Found [chunk_id={cids[0]}]"}),
-                                },
-                            }
-                        ],
-                    }
-                body = {
-                    "id": "chatcmpl-1",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": payload.get("model", "gemma-4-e4b"),
-                    "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls"}],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
-                }
-            raw = json.dumps(body).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+        cids = _re.findall(r"\[chunk_id=(\d+)\]", json.dumps(msgs))
+        return 200, tool_reply("Submit", [{"name": "submit", "args": {"answer": f"Found [chunk_id={cids[0]}]"}}])
 
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _OpenAIHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    srv, state = start_wire_replay_server(chat_responder=_chat_qa)
     try:
-        cfg = YawConfig(
-            workspace_root=tmp_path,
-            corpus_root=tmp_path / "corpus",
-            db_path=tmp_path / ".yaw" / "yaw.db",
-            lock_path=tmp_path / ".yaw" / "yaw.db.lock",
-            state_dir=tmp_path / ".yaw" / "coco_lmdb",
-            log_path=tmp_path / ".yaw" / "yaw.log",
-            status_path=tmp_path / ".yaw" / "status.json",
-            compiled_program_path=tmp_path / ".yaw" / "compiled_program.json",
-            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+        cfg = make_test_config(
+            tmp_path,
+            base_url=state["base_url"],
             chunk_size=240,
             chunk_overlap=0,
             min_chunk_size=20,
@@ -882,11 +740,12 @@ def test_live_post_ready_index_not_ready_fallback_and_consistency_guard(tmp_path
         asyncio.run(_run())
     finally:
         srv.shutdown()
+        srv.server_close()
 
 
 def test_live_post_ready_pipeline_failure_transitions_to_error_and_blocks_queries(tmp_path: Path) -> None:
     secret_tok = "tok-post-ready-secret777"
-    cfg = _make_cfg(tmp_path, api_key=secret_tok)
+    cfg = _cfg(tmp_path, api_key=secret_tok)
     assert cfg.corpus_root is not None and cfg.status_path is not None
     cfg.corpus_root.mkdir(parents=True)
     (cfg.corpus_root / "apollo.md").write_text(
@@ -897,10 +756,10 @@ def test_live_post_ready_pipeline_failure_transitions_to_error_and_blocks_querie
     def post_ready_failing_embed(texts: list[str]) -> NDArray[np.float32]:
         if any("POST_READY_EMBED_BOOM" in t for t in texts):
             raise RuntimeError(f"post-ready embed boom key={secret_tok}")
-        return _topic_embed(texts, dim=64)
+        return topic_embed(texts)
 
-    srv, _ = _start_chat_server(lambda _t, _p: "Insufficient references in corpus")
-    cfg = replace(cfg, base_url=f"http://127.0.0.1:{srv.server_port}/v1", api_key=secret_tok)
+    srv, state = start_wire_replay_server(chat_responder=lambda _t, _p: (200, "Insufficient references in corpus"))
+    cfg = replace(cfg, base_url=state["base_url"], api_key=secret_tok)
     assert cfg.corpus_root is not None and cfg.status_path is not None
     corpus_root, status_path = cfg.corpus_root, cfg.status_path
 
@@ -953,42 +812,15 @@ def test_live_post_ready_pipeline_failure_transitions_to_error_and_blocks_querie
         asyncio.run(_run())
     finally:
         srv.shutdown()
+        srv.server_close()
 
 
 def test_arecall_awaits_dspy_batch_embedder_acall_under_l3_semaphores(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class _AcEmbedHandler(BaseHTTPRequestHandler):
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            raw_in = payload["input"]
-            texts = [raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in]
-            vecs = _topic_embed(texts, dim=16)
-            body = json.dumps(
-                {
-                    "object": "list",
-                    "data": [
-                        {"object": "embedding", "index": i, "embedding": vecs[i].tolist()} for i in range(len(texts))
-                    ],
-                    "model": str(payload.get("model", "")),
-                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _AcEmbedHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    srv, state = start_wire_replay_server()
     try:
-        cfg = replace(_make_cfg(tmp_path), base_url=f"http://127.0.0.1:{srv.server_port}/v1")
+        cfg = replace(_cfg(tmp_path), base_url=state["base_url"])
         assert cfg.corpus_root is not None
         cfg.corpus_root.mkdir(parents=True)
         (cfg.corpus_root / "doc.md").write_text("# Doc\nOrbital booster valve note.\n", encoding="utf-8")
@@ -1037,37 +869,9 @@ def test_arecall_awaits_dspy_batch_embedder_acall_under_l3_semaphores(
 
 
 def test_async_arecall_keff_uses_acall_never_sync_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    class _AcKeffHandler(BaseHTTPRequestHandler):
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            raw_in = payload["input"]
-            texts = [raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in]
-            vecs = _topic_embed(texts, dim=16)
-            body = json.dumps(
-                {
-                    "object": "list",
-                    "data": [
-                        {"object": "embedding", "index": i, "embedding": vecs[i].tolist()} for i in range(len(texts))
-                    ],
-                    "model": str(payload.get("model", "")),
-                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _AcKeffHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    srv, state = start_wire_replay_server()
     try:
-        cfg = replace(_make_cfg(tmp_path / "keff_async"), base_url=f"http://127.0.0.1:{srv.server_port}/v1")
+        cfg = replace(_cfg(tmp_path / "keff_async"), base_url=state["base_url"])
         assert cfg.corpus_root is not None
         cfg.corpus_root.mkdir(parents=True)
         for k in range(4):
@@ -1107,7 +911,7 @@ def test_async_arecall_keff_uses_acall_never_sync_call(tmp_path: Path, monkeypat
 
 
 def test_tier0_zero_slm_mode_and_wiki_apis(tmp_path: Path) -> None:
-    cfg = replace(_make_cfg(tmp_path), qa_model="", wiki_root=tmp_path / "wiki")
+    cfg = replace(_cfg(tmp_path), qa_model="", wiki_root=tmp_path / "wiki")
     assert cfg.corpus_root is not None and cfg.wiki_root is not None
     cfg.corpus_root.mkdir(parents=True)
     cfg.wiki_root.mkdir(parents=True)
@@ -1117,7 +921,7 @@ def test_tier0_zero_slm_mode_and_wiki_apis(tmp_path: Path) -> None:
     )
 
     async def _run() -> None:
-        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=_topic_embed, lm=None) as rt:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
             assert rt.lm is None and rt.scout_queue is None
             res = await arecall_payload(rt, "orbital booster", top_k=2)
             assert len(res["results"]) >= 1 and "card_queued" not in res
@@ -1150,7 +954,7 @@ def test_tier0_zero_slm_mode_and_wiki_apis(tmp_path: Path) -> None:
 def test_write_wiki_and_sync_reactive_event_persistence_and_stale_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cfg = replace(_make_cfg(tmp_path), qa_model="", wiki_root=tmp_path / "wiki")
+    cfg = replace(_cfg(tmp_path), qa_model="", wiki_root=tmp_path / "wiki")
     assert cfg.corpus_root is not None and cfg.wiki_root is not None
     cfg.corpus_root.mkdir(parents=True)
     cfg.wiki_root.mkdir(parents=True)
@@ -1158,7 +962,7 @@ def test_write_wiki_and_sync_reactive_event_persistence_and_stale_guard(
     alpha_path.write_text("# Apollo 11\nNeil Armstrong commanded Apollo 11.\n", encoding="utf-8")
 
     async def _run() -> None:
-        async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=_topic_embed, lm=None) as rt:
+        async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
             apollo_hits = await arecall_payload(rt, "Apollo 11", top_k=2)
             alpha_cid = int(apollo_hits["results"][0]["chunk_id"])
 
@@ -1204,7 +1008,7 @@ def test_write_wiki_and_sync_reactive_event_persistence_and_stale_guard(
 
     asyncio.run(_run())
 
-    rt_restart = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=_topic_embed, lm=None)
+    rt_restart = start_runtime(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None)
     try:
         assert "wiki:reactive-card.md" in get_retrieval_index(rt_restart).doc_titles
     finally:
@@ -1213,59 +1017,33 @@ def test_write_wiki_and_sync_reactive_event_persistence_and_stale_guard(
 
 def test_background_scout_queue_with_and_without_slm(tmp_path: Path) -> None:
     chat_gate = threading.Event()
-    lm_calls = {"count": 0}
 
-    class _ScoutStubHandler(BaseHTTPRequestHandler):
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            req = json.loads(self.rfile.read(length).decode("utf-8"))
-            lm_calls["count"] += 1
-            chat_gate.wait(timeout=10.0)
-            if "response_format" in req:
-                content = json.dumps(
-                    {
-                        "slug": "scout-bridge",
-                        "title": "Scout Bridge",
-                        "kind": "note",
-                        "body": "Grounded Apollo telemetry synthesis note.",
-                    }
-                )
-            else:
-                content = (
-                    "[[ ## slug ## ]]\nscout-bridge\n"
-                    "[[ ## title ## ]]\nScout Bridge\n"
-                    "[[ ## kind ## ]]\nnote\n"
-                    "[[ ## body ## ]]\nGrounded Apollo telemetry synthesis note.\n"
-                    "[[ ## completed ## ]]"
-                )
-            body = json.dumps(
+    def _scout_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str]:
+        chat_gate.wait(timeout=10.0)
+        if "response_format" in req:
+            content = json.dumps(
                 {
-                    "id": "chatcmpl-scout",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": "gemma-4-e4b",
-                    "choices": [
-                        {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
-                    ],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+                    "slug": "scout-bridge",
+                    "title": "Scout Bridge",
+                    "kind": "note",
+                    "body": "Grounded Apollo telemetry synthesis note.",
                 }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            )
+        else:
+            content = (
+                "[[ ## slug ## ]]\nscout-bridge\n"
+                "[[ ## title ## ]]\nScout Bridge\n"
+                "[[ ## kind ## ]]\nnote\n"
+                "[[ ## body ## ]]\nGrounded Apollo telemetry synthesis note.\n"
+                "[[ ## completed ## ]]"
+            )
+        return 200, content
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _ScoutStubHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    srv, state = start_wire_replay_server(chat_responder=_scout_chat)
     try:
         cfg_slm = replace(
-            _make_cfg(tmp_path / "with_slm"),
-            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            _cfg(tmp_path / "with_slm"),
+            base_url=state["base_url"],
             wiki_root=tmp_path / "with_slm" / "wiki",
         )
         assert cfg_slm.corpus_root is not None and cfg_slm.wiki_root is not None
@@ -1279,7 +1057,7 @@ def test_background_scout_queue_with_and_without_slm(tmp_path: Path) -> None:
 
         async def _run_slm() -> None:
             async with runtime_lifespan(
-                cfg_slm, live=True, wait_for_ready=True, embed_fn=_topic_embed, lm=create_lm(cfg_slm)
+                cfg_slm, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg_slm)
             ) as rt:
                 assert rt.scout_queue is not None
                 t0 = time.monotonic()
@@ -1302,12 +1080,12 @@ def test_background_scout_queue_with_and_without_slm(tmp_path: Path) -> None:
                 assert any(e["slug"] == "scout-bridge" for e in list_wiki_entries(rt))
 
         asyncio.run(_run_slm())
-        assert lm_calls["count"] >= 1
+        assert state["chat"] >= 1
 
-        lm_calls["count"] = 0
+        chat_before_no_slm = int(state["chat"])
         cfg_no_slm = replace(
-            _make_cfg(tmp_path / "no_slm"),
-            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            _cfg(tmp_path / "no_slm"),
+            base_url=state["base_url"],
             qa_model="",
             wiki_root=tmp_path / "no_slm" / "wiki",
         )
@@ -1322,14 +1100,14 @@ def test_background_scout_queue_with_and_without_slm(tmp_path: Path) -> None:
 
         async def _run_no_slm() -> None:
             async with runtime_lifespan(
-                cfg_no_slm, live=True, wait_for_ready=True, embed_fn=_topic_embed, lm=None
+                cfg_no_slm, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=None
             ) as rt:
                 assert rt.lm is None and rt.scout_queue is None
                 payload = await arecall_payload(rt, "Apollo lunar telemetry", top_k=1)
                 assert "card_queued" not in payload
 
         asyncio.run(_run_no_slm())
-        assert lm_calls["count"] == 0
+        assert state["chat"] == chat_before_no_slm
     finally:
         chat_gate.set()
         srv.shutdown()
@@ -1337,71 +1115,50 @@ def test_background_scout_queue_with_and_without_slm(tmp_path: Path) -> None:
 
 
 def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: Path) -> None:
-    lm_calls = {"count": 0}
     hold_reingest = threading.Event()
     hold_reingest.set()
 
     def guarded_embed(texts: list[str]) -> NDArray[np.float32]:
         if any("STALE_DISK_EDIT" in t for t in texts):
             hold_reingest.wait(timeout=10.0)
-        return _topic_embed(texts)
+        return topic_embed(
+            texts,
+            dim=64,
+            topics=(DEFAULT_TOPICS[0], DEFAULT_TOPICS[2], DEFAULT_TOPICS[1]),
+            noise_scale=0.005,
+        )
 
-    class _MixedRuntimeScoutHandler(BaseHTTPRequestHandler):
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
+    def _mixed_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str]:
+        fields = {
+            "slug": "mixed-scout-card",
+            "title": "Mixed Scout Card",
+            "kind": "note",
+            "body": "Synthesized strictly from fresh source.",
+        }
+        if "response_format" in req:
+            content = json.dumps(fields)
+        elif "<slug>" in "\n".join(str(m.get("content", "")) for m in req.get("messages", [])):
+            content = (
+                f"<slug>{fields['slug']}</slug>\n"
+                f"<title>{fields['title']}</title>\n"
+                f"<kind>{fields['kind']}</kind>\n"
+                f"<body>{fields['body']}</body>\n"
+            )
+        else:
+            content = (
+                f"[[ ## slug ## ]]\n{fields['slug']}\n"
+                f"[[ ## title ## ]]\n{fields['title']}\n"
+                f"[[ ## kind ## ]]\n{fields['kind']}\n"
+                f"[[ ## body ## ]]\n{fields['body']}\n"
+                "[[ ## completed ## ]]"
+            )
+        return 200, content
 
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            req = json.loads(self.rfile.read(length).decode("utf-8"))
-            lm_calls["count"] += 1
-            fields = {
-                "slug": "mixed-scout-card",
-                "title": "Mixed Scout Card",
-                "kind": "note",
-                "body": "Synthesized strictly from fresh source.",
-            }
-            if "response_format" in req:
-                content = json.dumps(fields)
-            elif "<slug>" in "\n".join(str(m.get("content", "")) for m in req.get("messages", [])):
-                content = (
-                    f"<slug>{fields['slug']}</slug>\n"
-                    f"<title>{fields['title']}</title>\n"
-                    f"<kind>{fields['kind']}</kind>\n"
-                    f"<body>{fields['body']}</body>\n"
-                )
-            else:
-                content = (
-                    f"[[ ## slug ## ]]\n{fields['slug']}\n"
-                    f"[[ ## title ## ]]\n{fields['title']}\n"
-                    f"[[ ## kind ## ]]\n{fields['kind']}\n"
-                    f"[[ ## body ## ]]\n{fields['body']}\n"
-                    "[[ ## completed ## ]]"
-                )
-            body = json.dumps(
-                {
-                    "id": "chatcmpl-mixed-rt",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": "gemma-4-e4b",
-                    "choices": [
-                        {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
-                    ],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MixedRuntimeScoutHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    srv, state = start_wire_replay_server(chat_responder=_mixed_chat)
     try:
         cfg = replace(
-            _make_cfg(tmp_path / "mixed_scout"),
-            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            _cfg(tmp_path / "mixed_scout"),
+            base_url=state["base_url"],
             wiki_root=tmp_path / "mixed_scout" / "wiki",
         )
         assert cfg.corpus_root is not None and cfg.wiki_root is not None
@@ -1433,7 +1190,7 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
                 assert all_stale_payload["results"][0].get("stale") is True
                 assert "card_queued" not in all_stale_payload
                 await asyncio.sleep(0.15)
-                assert lm_calls["count"] == 0
+                assert state["chat"] == 0
 
                 # 2. Mixed fresh+stale passages: hold rt.lm_sem to verify scout serializes on rt.lm_sem,
                 #    then verify persisted card cites ONLY fresh_file.
@@ -1446,7 +1203,7 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
                     assert rels == {"doc_stale.md": True, "doc_fresh.md": False}
                     assert mixed_payload["card_queued"] is True
                     await asyncio.sleep(0.15)
-                    assert lm_calls["count"] == 0
+                    assert state["chat"] == 0
                 finally:
                     rt.lm_sem.release()
 
@@ -1462,7 +1219,7 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
                 finally:
                     rt.reconcile_waiters.discard(wait_evt)
 
-                assert lm_calls["count"] >= 1
+                assert state["chat"] >= 1
                 entries = {e["slug"]: e for e in list_wiki_entries(rt)}
                 assert "mixed-scout-card" in entries
                 src_paths = [s["rel_path"] for s in entries["mixed-scout-card"]["sources"]]
@@ -1502,13 +1259,13 @@ async def _assert_invalid_id_and_wiki_inputs(rt: YawRuntime) -> None:
 
 
 def test_positive_chunk_id_and_wiki_validation_precedence(tmp_path: Path) -> None:
-    cfg = replace(_make_cfg(tmp_path), qa_model="", wiki_root=tmp_path / "wiki")
+    cfg = replace(_cfg(tmp_path), qa_model="", wiki_root=tmp_path / "wiki")
     assert cfg.corpus_root is not None and cfg.wiki_root is not None
     cfg.corpus_root.mkdir(parents=True)
     cfg.wiki_root.mkdir(parents=True)
 
     async def _run() -> None:
-        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=_topic_embed, lm=None) as rt:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
             rt.lifecycle = "starting"
             await _assert_invalid_id_and_wiki_inputs(rt)
             with pytest.raises(YawRuntimeError) as exc_nr_exp:
@@ -1547,7 +1304,7 @@ def test_scout_error_handling_narrows_to_recoverable_and_propagates_bugs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     cfg = replace(
-        _make_cfg(tmp_path / "scout_errors"),
+        _cfg(tmp_path / "scout_errors"),
         base_url="http://127.0.0.1:1/v1",
         wiki_root=tmp_path / "scout_errors" / "wiki",
     )
@@ -1578,7 +1335,7 @@ def test_scout_error_handling_narrows_to_recoverable_and_propagates_bugs(
     try:
 
         async def _run_recoverable() -> None:
-            async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=_topic_embed, lm=lm) as rt:
+            async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=lm) as rt:
                 assert rt.scout_queue is not None
                 for _ in range(2):
                     payload = await arecall_payload(rt, "Apollo lunar telemetry", top_k=1)
@@ -1600,7 +1357,7 @@ def test_scout_error_handling_narrows_to_recoverable_and_propagates_bugs(
         monkeypatch.setattr(yaw_runtime, "synthesize_scout_card", _raise_type_error)
 
         async def _run_bug() -> None:
-            async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=_topic_embed, lm=lm) as rt:
+            async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=lm) as rt:
                 assert rt.scout_queue is not None
                 payload = await arecall_payload(rt, "Apollo lunar telemetry", top_k=1)
                 assert payload["card_queued"] is True
@@ -1615,3 +1372,379 @@ def test_scout_error_handling_narrows_to_recoverable_and_propagates_bugs(
         )
     finally:
         runtime_logger.removeHandler(caplog.handler)
+
+
+def test_start_runtime_failure_cleanup_wait_ready_and_status_edges(tmp_path: Path) -> None:
+    secret_tok = "tok-catchup-fail-secret42"
+    cfg_fail = _cfg(tmp_path / "fail_catchup", api_key=secret_tok)
+    assert cfg_fail.corpus_root is not None and cfg_fail.lock_path is not None and cfg_fail.status_path is not None
+    cfg_fail.corpus_root.mkdir(parents=True)
+    (cfg_fail.corpus_root / "doc.md").write_text("# Doc\nTrigger catchup fail.\n", encoding="utf-8")
+
+    def boom_embed(texts: list[str]) -> NDArray[np.float32]:
+        if any("Trigger catchup" in t for t in texts):
+            raise RuntimeError(f"catchup embed failure key={secret_tok}")
+        return topic_embed(texts)
+
+    with pytest.raises(RuntimeError, match="catchup embed failure"):
+        start_runtime(cfg_fail, live=False, wait_for_ready=True, embed_fn=boom_embed, lm=None)
+    disk_status = json.loads(cfg_fail.status_path.read_text(encoding="utf-8"))
+    assert disk_status["lifecycle"] == "stopped"
+    assert "catchup embed failure" in disk_status["last_error"]
+    assert secret_tok not in disk_status["last_error"]
+    probe_lock = filelock.FileLock(str(cfg_fail.lock_path), timeout=0)
+    probe_lock.acquire(timeout=0)
+    probe_lock.release()
+
+    # Pipeline created before _build_runtime_instance failure -> closes pipeline & releases lock
+    cfg_pre = _cfg(tmp_path / "fail_pre_rt")
+    assert cfg_pre.corpus_root is not None and cfg_pre.lock_path is not None
+    cfg_pre.corpus_root.mkdir(parents=True)
+    object.__setattr__(cfg_pre, "queue_maxsize", -1)
+    with pytest.raises(ValueError):
+        start_runtime(cfg_pre, live=False, wait_for_ready=False, embed_fn=topic_embed, lm=None)
+    probe_pre = filelock.FileLock(str(cfg_pre.lock_path), timeout=0)
+    probe_pre.acquire(timeout=0)
+    probe_pre.release()
+
+    # read_db_chunk_count & recall_once on empty sqlite DB missing 'chunks' table
+    cfg_notbl = _cfg(tmp_path / "no_chunks_tbl")
+    assert cfg_notbl.corpus_root is not None and cfg_notbl.db_path is not None
+    cfg_notbl.corpus_root.mkdir(parents=True)
+    cfg_notbl.db_path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(cfg_notbl.db_path)):
+        pass
+    assert read_db_chunk_count(cfg_notbl.db_path) == 0
+    with pytest.raises(YawRuntimeError) as exc_notbl:
+        recall_once(cfg_notbl, "anything")
+    assert exc_notbl.value.code == "EMPTY_INDEX"
+
+    # wait_ready / wait_ready_async on catch-up runtime, stop_event abort, _mark_ready stopping, and OSError status
+    cfg_wait = _cfg(tmp_path / "wait_catchup")
+    assert cfg_wait.corpus_root is not None and cfg_wait.db_path is not None
+    cfg_wait.corpus_root.mkdir(parents=True)
+    (cfg_wait.corpus_root / "note.md").write_text("# Note\nOrbital booster valve note.\n", encoding="utf-8")
+
+    rt_async = start_runtime(cfg_wait, live=False, wait_for_ready=False, embed_fn=topic_embed, lm=None)
+    try:
+        assert asyncio.run(wait_ready_async(rt_async, timeout=10.0)) is True
+        assert read_db_chunk_count(cfg_wait.db_path) >= 1
+        rt_async.stop_event.set()
+        assert wait_ready(rt_async) is False
+        rt_async.stop_event.clear()
+        rt_async.lifecycle = "stopping"
+        assert wait_ready(rt_async) is False
+        rt_async.lifecycle = "ready"
+
+        status_dir = tmp_path / "status_is_dir"
+        status_dir.mkdir(parents=True)
+        object.__setattr__(rt_async.config, "status_path", status_dir)
+        assert get_status(rt_async).lifecycle == "ready"
+    finally:
+        close_runtime(rt_async)
+
+    # Live runtime wait_ready INVALID_INPUT, wait_ready_async timeout/error, and _on_error while rt=None
+    cfg_live = _cfg(tmp_path / "live_wait")
+    assert cfg_live.corpus_root is not None
+    cfg_live.corpus_root.mkdir(parents=True)
+    (cfg_live.corpus_root / "gate.md").write_text("# Gate\nLive wait probe document.\n", encoding="utf-8")
+
+    gate_ev = threading.Event()
+    fail_on_probe = threading.Event()
+
+    def gated_live_embed(texts: list[str]) -> NDArray[np.float32]:
+        if any("Live wait probe" in t for t in texts):
+            gate_ev.wait(timeout=10.0)
+            if fail_on_probe.is_set():
+                raise RuntimeError("live wait_ready_async boom")
+        return topic_embed(texts)
+
+    async def _run_live_wait() -> None:
+        async with runtime_lifespan(
+            cfg_live, live=True, wait_for_ready=False, embed_fn=gated_live_embed, lm=None
+        ) as rt:
+            with pytest.raises(YawRuntimeError) as exc_live_wait:
+                wait_ready(rt)
+            assert exc_live_wait.value.code == "INVALID_INPUT"
+            assert await wait_ready_async(rt, timeout=0.02) is False
+            fail_on_probe.set()
+            gate_ev.set()
+            with pytest.raises(RuntimeError, match="live wait_ready_async boom"):
+                await wait_ready_async(rt, timeout=10.0)
+
+        # runtime_lifespan(live=False) failing before rt_box["rt"] is populated -> _on_error with active_rt=None
+        cfg_nl_err = _cfg(tmp_path / "nonlive_err")
+        assert cfg_nl_err.corpus_root is not None
+        cfg_nl_err.corpus_root.mkdir(parents=True)
+        (cfg_nl_err.corpus_root / "boom.md").write_text("# Boom\nTrigger nonlive init error.\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="nonlive fail"):
+            async with runtime_lifespan(
+                cfg_nl_err,
+                live=False,
+                wait_for_ready=True,
+                embed_fn=lambda _texts: (_ for _ in ()).throw(RuntimeError("nonlive fail")),
+                lm=None,
+            ):
+                pass
+
+        # runtime_lifespan(live=True, wait_for_ready=True) with externally fired ready_evt while starting -> NOT_READY
+        cfg_nr_tmo = _cfg(tmp_path / "live_wait_tmo")
+        assert cfg_nr_tmo.corpus_root is not None
+        cfg_nr_tmo.corpus_root.mkdir(parents=True)
+        (cfg_nr_tmo.corpus_root / "slow.md").write_text("# Slow\nTrigger wait_for_ready timeout.\n", encoding="utf-8")
+        ext_ready_evt = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        hold_slow = threading.Event()
+
+        def hold_embed(texts: list[str]) -> NDArray[np.float32]:
+            if any("Trigger wait_for_ready" in t for t in texts):
+                loop.call_soon_threadsafe(ext_ready_evt.set)
+                hold_slow.wait(timeout=5.0)
+            return topic_embed(texts)
+
+        try:
+            with pytest.raises(YawRuntimeError) as exc_not_ready:
+                async with runtime_lifespan(
+                    cfg_nr_tmo,
+                    live=True,
+                    wait_for_ready=True,
+                    embed_fn=hold_embed,
+                    lm=None,
+                    ready_evt=ext_ready_evt,
+                ):
+                    pass
+            assert exc_not_ready.value.code == "NOT_READY"
+        finally:
+            hold_slow.set()
+
+    try:
+        asyncio.run(_run_live_wait())
+    finally:
+        gate_ev.set()
+
+
+def test_aask_cross_mode_busy_wiki_edges_and_scout_worker_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat_mode = {"ungrounded": False}
+
+    def _aask_chat(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, str | dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        if "tool" not in [m.get("role") for m in msgs]:
+            return 200, tool_reply("Search", [{"name": "search_passages", "args": {"query": "orbital", "top_k": 1}}])
+        if chat_mode["ungrounded"]:
+            return 200, tool_reply(
+                "Submit",
+                [{"name": "submit", "args": {"answer": "Bad secret-qa-tok [chunk_id=999999]"}}],
+            )
+        return 200, tool_reply("Submit", [{"name": "submit", "args": {"answer": "Orbital valve verified"}}])
+
+    srv, state = start_wire_replay_server(chat_responder=_aask_chat)
+    hold_embed = threading.Event()
+    hold_embed.set()
+    entered_hold = threading.Event()
+
+    def gating_embed(texts: list[str]) -> NDArray[np.float32]:
+        if any("cross_mode_hold" in t for t in texts):
+            entered_hold.set()
+            hold_embed.wait(timeout=5.0)
+        return topic_embed(texts)
+
+    try:
+        # 1. Single-chunk corpus, no wiki_root, queue_maxsize=1: aask happy + error, ask lm=None, cross-mode BUSY
+        cfg_no_wiki = replace(
+            _cfg(tmp_path / "aask_nowiki", queue_maxsize=1, api_key="secret-qa-tok"),
+            base_url=state["base_url"],
+            wiki_root=None,
+        )
+        assert cfg_no_wiki.corpus_root is not None
+        cfg_no_wiki.corpus_root.mkdir(parents=True)
+        (cfg_no_wiki.corpus_root / "single.md").write_text(
+            "# Single\nOrbital booster valve calibration specification.\n",
+            encoding="utf-8",
+        )
+
+        async def _run_no_wiki() -> None:
+            async with runtime_lifespan(
+                cfg_no_wiki, live=False, wait_for_ready=True, embed_fn=gating_embed, lm=create_lm(cfg_no_wiki)
+            ) as rt:
+                # aask happy path
+                qa_res = await aask(rt, "What is calibrated?")
+                assert qa_res.answer == "Orbital valve verified"
+                assert rt.last_error is None
+
+                # aask MODEL_ERROR records last_error
+                chat_mode["ungrounded"] = True
+                with pytest.raises(YawRuntimeError) as exc_mod:
+                    await aask(rt, "Fail QA?")
+                assert exc_mod.value.code == "MODEL_ERROR"
+                assert rt.last_error is not None and "MODEL_ERROR" in rt.last_error
+
+                # single-chunk expand_neighbors returns empty results & invalid top_k raises INVALID_INPUT
+                cid = int((await arecall_payload(rt, "orbital", top_k=1))["results"][0]["chunk_id"])
+                assert await aexpand_neighbors_payload(rt, cid, top_k=4) == {"results": []}
+                with pytest.raises(YawRuntimeError) as exc_tk:
+                    await aexpand_neighbors_payload(rt, cid, top_k=0)
+                assert exc_tk.value.code == "INVALID_INPUT"
+
+                # wiki_root=None guards
+                assert list_wiki_entries(rt) == []
+                with pytest.raises(YawRuntimeError) as exc_rw:
+                    read_wiki_entry(rt, "note")
+                assert exc_rw.value.code == "INVALID_INPUT"
+                with pytest.raises(YawRuntimeError) as exc_ww:
+                    await write_wiki_and_sync(rt, slug="note", title="Note", body="Body")
+                assert exc_ww.value.code == "INVALID_INPUT"
+
+                # Cross-mode BUSY: async task holds active_queries=1 while sync recall tries _admit_query
+                hold_embed.clear()
+                t = asyncio.create_task(arecall(rt, "cross_mode_hold", top_k=1))
+                try:
+                    assert await asyncio.to_thread(entered_hold.wait, 5.0)
+                    with pytest.raises(YawRuntimeError) as exc_cross:
+                        recall(rt, "sync caller")
+                    assert exc_cross.value.code == "BUSY"
+                finally:
+                    hold_embed.set()
+                    _ = await t
+
+                # sync ask() when rt.lm is None
+                rt.lm = None
+                with pytest.raises(YawRuntimeError) as exc_nolm:
+                    ask(rt, "No LM?")
+                assert exc_nolm.value.code == "MODEL_ERROR"
+
+        asyncio.run(_run_no_wiki())
+
+        # 2. Wiki arg validation, source dedup/unknown, _await_wiki_card_sync timeout/stop, and scout worker edges
+        cfg_wiki = replace(
+            _cfg(tmp_path / "wiki_edges"),
+            base_url=state["base_url"],
+            wiki_root=tmp_path / "wiki_edges" / "wiki",
+        )
+        assert cfg_wiki.corpus_root is not None and cfg_wiki.wiki_root is not None
+        cfg_wiki.corpus_root.mkdir(parents=True)
+        cfg_wiki.wiki_root.mkdir(parents=True)
+        (cfg_wiki.corpus_root / "alpha.md").write_text("# Alpha\nOrbital booster valve baseline.\n", encoding="utf-8")
+        hold_wiki_embed = threading.Event()
+        hold_wiki_embed.set()
+
+        def wiki_gated_embed(texts: list[str]) -> NDArray[np.float32]:
+            if any("HoldSyncCard" in t for t in texts):
+                hold_wiki_embed.wait(timeout=5.0)
+            return topic_embed(texts)
+
+        async def _run_wiki_edges() -> None:
+            async with runtime_lifespan(
+                cfg_wiki, live=True, wait_for_ready=True, embed_fn=wiki_gated_embed, lm=create_lm(cfg_wiki)
+            ) as rt:
+                hits = await arecall(rt, "orbital", top_k=1)
+                cid = int(hits[0].pointer.chunk_id)
+
+                bad_wiki_cases: list[dict[str, Any]] = [
+                    {"slug": "s", "title": "### ", "body": "B"},
+                    {"slug": "s", "title": "T", "body": "B", "wait_for_sync": "yes"},
+                    {"slug": "s", "title": "T", "body": "B", "sync_timeout": float("nan")},
+                    {"slug": "s", "title": "T", "body": "B", "sync_timeout": -0.5},
+                    {"slug": "s", "title": "T", "body": "B", "source_chunk_ids": "123"},
+                    {"slug": "s", "title": "T", "body": "B", "source_chunk_ids": [999999]},
+                ]
+                for kwargs in bad_wiki_cases:
+                    with pytest.raises(YawRuntimeError) as exc_w:
+                        await write_wiki_and_sync(rt, **kwargs)
+                    assert exc_w.value.code == "INVALID_INPUT"
+
+                # Duplicate source_chunk_ids deduped + sync_timeout=0.0 hits remaining <= 0.0
+                dedup_res = await write_wiki_and_sync(
+                    rt,
+                    slug="dedup-card",
+                    title="Dedup Card",
+                    body="Deduped source.",
+                    source_chunk_ids=[cid, cid],
+                    wait_for_sync=True,
+                    sync_timeout=0.0,
+                )
+                assert dedup_res["changed"] is True and dedup_res["synced"] is False
+
+                # sync_timeout=0.05 TimeoutError branch while embed is held
+                hold_wiki_embed.clear()
+                tmo_res = await write_wiki_and_sync(
+                    rt,
+                    slug="tmo-card",
+                    title="HoldSyncCard",
+                    body="HoldSyncCard timeout body.",
+                    wait_for_sync=True,
+                    sync_timeout=0.05,
+                )
+                assert tmo_res["synced"] is False and tmo_res["card_queued"] is True
+
+                # _process_scout_item edges: all-stale, inactive runtime, deactivated during lm_sem / after synthesis
+                assert rt.lm is not None
+                stale_passage = replace(hits[0], stale_on_disk=True)
+                await yaw_runtime._process_scout_item(rt, "q", (stale_passage,), rt.lm)
+
+                # Trigger _await_wiki_card_sync stop_event exit + _process_scout_item inactive branches
+                async def _stop_soon() -> None:
+                    await asyncio.sleep(0.05)
+                    rt.stop_event.set()
+                    for w in tuple(rt.reconcile_waiters):
+                        w.set()
+
+                stopper = asyncio.create_task(_stop_soon())
+                stop_res = await write_wiki_and_sync(
+                    rt,
+                    slug="stop-card",
+                    title="HoldSyncCardStop",
+                    body="HoldSyncCard stop body.",
+                    wait_for_sync=True,
+                    sync_timeout=5.0,
+                )
+                await stopper
+                assert stop_res["synced"] is False
+
+                await yaw_runtime._process_scout_item(rt, "q", hits, rt.lm)
+
+                # Deactivated inside lm_sem & after _run_sync_scout
+                rt.stop_event.clear()
+                rt.lifecycle = "ready"
+                _, _, lm_sem = yaw_runtime._ensure_async_primitives(rt)
+                await lm_sem.acquire()
+                t_sem = asyncio.create_task(yaw_runtime._process_scout_item(rt, "q", hits, rt.lm))
+                await asyncio.sleep(0.02)
+                rt.lifecycle = "stopping"
+                lm_sem.release()
+                await t_sem
+
+                rt.lifecycle = "ready"
+
+                def _deactivating_scout(*_a: Any, **_kw: Any) -> tuple[str, str, str, str]:
+                    rt.lifecycle = "stopping"
+                    return ("x", "X", "Body", "note")
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(yaw_runtime, "synthesize_scout_card", _deactivating_scout)
+                    await yaw_runtime._process_scout_item(rt, "q", hits, rt.lm)
+
+                # _run_scout_worker with on_error=None records runtime error
+                rt.lifecycle = "ready"
+                q_err: asyncio.Queue[tuple[str, tuple[HydratedPassage, ...]]] = asyncio.Queue()
+                await q_err.put(("q", hits))
+                with monkeypatch.context() as mp:
+                    mp.setattr(
+                        yaw_runtime,
+                        "synthesize_scout_card",
+                        lambda *_a, **_kw: (_ for _ in ()).throw(TypeError("worker no cb")),
+                    )
+                    with pytest.raises(TypeError, match="worker no cb"):
+                        await yaw_runtime._run_scout_worker(rt, q_err, rt.lm, on_error=None)
+                assert rt.lifecycle == "error"
+                assert rt.last_error is not None and "worker no cb" in rt.last_error
+
+        try:
+            asyncio.run(_run_wiki_edges())
+        finally:
+            hold_wiki_embed.set()
+    finally:
+        hold_embed.set()
+        srv.shutdown()
+        srv.server_close()

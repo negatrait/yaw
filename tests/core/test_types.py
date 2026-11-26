@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import tempfile
 import unittest
 from dataclasses import FrozenInstanceError
@@ -137,8 +139,29 @@ class TypesTests(unittest.TestCase):
             resolved = resolve_corpus_path(root, "nested/doc.md")
             self.assertEqual(resolved, sub)
 
-            with self.assertRaises(ValueError):
-                resolve_corpus_path(root, "../outside.txt")
+            for bad_rel in ("", "   ", cast(Any, None), "/abs/doc.md", "C:/abs.md", "../outside.txt"):
+                with self.assertRaises(ValueError):
+                    resolve_corpus_path(root, bad_rel)
+
+            outside = Path(tempfile.mkdtemp()).resolve()
+            try:
+                (outside / "secret.md").write_text("secret", encoding="utf-8")
+                escape_dir = root / "escape_link"
+                if os.name == "nt":
+                    subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(escape_dir), str(outside)],
+                        check=True,
+                        capture_output=True,
+                    )
+                else:
+                    escape_dir.symlink_to(outside)
+                with self.assertRaises(ValueError):
+                    resolve_corpus_path(root, "escape_link/secret.md")
+            finally:
+                if (root / "escape_link").exists():
+                    (root / "escape_link").rmdir()
+                (outside / "secret.md").unlink(missing_ok=True)
+                outside.rmdir()
 
     def test_live_error_codes_redaction_and_embedding_formatters(self):
         codes = set(get_args(ErrorCode))
@@ -171,6 +194,26 @@ class TypesTests(unittest.TestCase):
         self.assertEqual(render_document_text("Doc", "Body"), "Doc\nBody")
         self.assertEqual(format_query_for_embedding("who?"), "task: question answering | query: who?")
         self.assertEqual(format_doc_for_embedding("Body", title="Doc"), "title: Doc | text: Body")
+        self.assertEqual(format_doc_for_embedding("Body"), "title: none | text: Body")
+        self.assertEqual(redact_secrets("", "secret"), "")
+        self.assertEqual(redact_secrets("abc", "ab"), "abc")
+        self.assertEqual(normalize_ast_heading("   \n  "), "")
+        self.assertEqual(advance_markdown_fence("\t```", ("", 0)), (("", 0), False))
+        self.assertEqual(ChunkPointer(1, "p.md", "h", 1, 5).span_label, "p.md:1-5")
+        self.assertEqual(ChunkPointer(1, "p.md", "h", 1, 5, char_start=2, char_end=10).span_label, "p.md:1-5@2-10")
+
+        with self.assertRaises(TypeError):
+            format_query_for_embedding(cast(Any, 123))
+        with self.assertRaises(TypeError):
+            format_doc_for_embedding(cast(Any, 123))
+        for fn_call in (
+            lambda: format_query_for_embedding("who?", task_mode="bogus"),
+            lambda: format_query_for_embedding("task: search result | query: who?"),
+            lambda: format_doc_for_embedding("Body", task_mode="bogus"),
+            lambda: format_doc_for_embedding("title: none | text: Body"),
+        ):
+            with self.assertRaises(ValueError):
+                fn_call()
         self.assertEqual(split_lf_lines(""), [])
         self.assertEqual(split_lf_lines("a\nb\n"), ["a", "b"])
         self.assertEqual(split_lf_lines("a\nb"), ["a", "b"])
@@ -357,3 +400,14 @@ class TypesTests(unittest.TestCase):
         self.assertIsNone(markdown_heading_level(["Lead", "    ===", "Body"], 1))
         # #tag without space is paragraph continuation, not ATX interrupter.
         self.assertEqual(markdown_heading_level(["Lead", "#tag", "==="], 1), 1)
+        # Out-of-bounds, quote/fence lines, list markers, single-line, and thematic underscore edges.
+        for bad_lines, line_no in (
+            (["# Title"], 0),
+            (["# Title"], 2),
+            (["> quote"], 1),
+            (["```py"], 1),
+            (["- item", "---"], 1),
+            (["Title"], 1),
+            (["___", "---"], 1),
+        ):
+            self.assertIsNone(markdown_heading_level(bad_lines, line_no))

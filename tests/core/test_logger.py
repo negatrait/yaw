@@ -4,9 +4,15 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, override
 
-from yaw.core.logger import FIFOLineRotatingHandler, configure_logging
+from yaw.core.logger import FIFOLineRotatingHandler, configure_logging, get_logger
+
+
+class _RecursiveRepr:
+    @override
+    def __str__(self) -> str:
+        return str(self)
 
 
 class LoggerTests(unittest.TestCase):
@@ -122,6 +128,26 @@ class LoggerTests(unittest.TestCase):
                 for h in handlers:
                     h.close()
                 logging.basicConfig(handlers=[], force=True)
+
+    def test_get_logger_close_flush_and_recursion_error_propagation(self):
+        self.assertEqual(get_logger().name, "yaw")
+        self.assertEqual(get_logger("yaw.sub").name, "yaw.sub")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            log_path = Path(tmp_dir) / "close_flush.log"
+            handler = FIFOLineRotatingHandler(log_path, max_lines=10, flush_interval=5)
+            handler.emit(logging.LogRecord("yaw.test", logging.INFO, __file__, 1, "Pending line", (), None))
+            self.assertFalse(log_path.exists())
+            handler.close()
+            self.assertEqual(log_path.read_text(encoding="utf-8"), "Pending line\n")
+
+            rec_handler = FIFOLineRotatingHandler(Path(tmp_dir) / "rec.log")
+            try:
+                rec_record = logging.LogRecord("yaw.test", logging.INFO, __file__, 2, "%s", (_RecursiveRepr(),), None)
+                with self.assertRaises(RecursionError):
+                    rec_handler.emit(rec_record)
+            finally:
+                rec_handler.close()
 
 
 if __name__ == "__main__":

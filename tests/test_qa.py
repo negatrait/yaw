@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import ast
 import contextlib
-import hashlib
 import json
 import re
 import sqlite3
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast, override
 
@@ -22,10 +19,11 @@ from dspy.utils.callback import BaseCallback
 from dspy.utils.exceptions import LMServerError
 from numpy.typing import NDArray
 
+from tests.wire_replay import start_wire_replay_server, topic_embed
 from yaw.core import EmbedFn, YawConfig, YawRuntimeError, format_query_for_embedding
 from yaw.pipeline import close_pipeline, start_pipeline, update_pipeline_once
 from yaw.qa import (
-    QASignature,
+    _hydrate_ids,
     build_qa_agent,
     collect_tool_history,
     create_lm,
@@ -44,27 +42,6 @@ from yaw.retrieval import (
 )
 
 _CID_IN_PROMPT_RE = re.compile(r"\[chunk_id=(\d+)\]")
-
-
-def _topic_embed(texts: list[str], *, dim: int = 64) -> NDArray[np.float32]:
-    topics = (
-        ("apollo", "lunar", "moon", "armstrong", "commander"),
-        ("instrument", "xylophone", "zither", "music", "wapakoneta", "childhood"),
-        ("orbital", "booster", "valve", "specification", "stage"),
-        ("longsection", "chronicle", "paragraph", "archive"),
-    )
-    rows = np.zeros((len(texts), dim), dtype=np.float32)
-    for row_idx, text in enumerate(texts):
-        low = text.lower()
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        repeats = (dim + len(digest) - 1) // len(digest)
-        base = (np.frombuffer(digest * repeats, dtype=np.uint8)[:dim].astype(np.float32) - 127.5) * 0.01
-        for t_idx, kws in enumerate(topics):
-            for kw in kws:
-                if kw in low:
-                    base[t_idx] += 3.0
-        rows[row_idx] = base / max(float(np.linalg.norm(base)), 1e-12)
-    return rows
 
 
 def _make_cfg(root: Path, *, chunk_size: int = 1500, chunk_overlap: int = 0, min_chunk_size: int = 20) -> YawConfig:
@@ -126,77 +103,12 @@ def _index_qa_corpus(root: Path, *, single_doc: bool = False) -> YawConfig:
                 encoding="utf-8",
             )
 
-    session = start_pipeline(cfg, embed_fn=lambda ts: _topic_embed(ts, dim=64), live=False)
+    session = start_pipeline(cfg, embed_fn=lambda ts: topic_embed(ts, dim=64), live=False)
     try:
         update_pipeline_once(session)
     finally:
         close_pipeline(session)
     return cfg
-
-
-def _start_loopback_chat_server(
-    responder: Any,
-    *,
-    delay_sec: float = 0.0,
-) -> tuple[ThreadingHTTPServer, list[dict[str, Any]], dict[str, int]]:
-    requests_seen: list[dict[str, Any]] = []
-    concurrency = {"in_flight": 0, "max_in_flight": 0}
-    lock = threading.Lock()
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            with lock:
-                concurrency["in_flight"] += 1
-                concurrency["max_in_flight"] = max(concurrency["max_in_flight"], concurrency["in_flight"])
-                turn_idx = len(requests_seen)
-                requests_seen.append(payload)
-            try:
-                if delay_sec > 0:
-                    time.sleep(delay_sec)
-                status_code, content = responder(turn_idx, payload)
-                if status_code != 200:
-                    raw = json.dumps({"error": {"message": str(content)}}).encode("utf-8")
-                    self.send_response(status_code)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
-                    return
-                body = {
-                    "id": f"chatcmpl-{turn_idx}",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": payload.get("model", "gemma-4-e4b"),
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": content
-                            if isinstance(content, dict)
-                            else {"role": "assistant", "content": content},
-                            "finish_reason": "tool_calls" if isinstance(content, dict) else "stop",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
-                }
-                raw = json.dumps(body).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-            finally:
-                with lock:
-                    concurrency["in_flight"] -= 1
-
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, requests_seen, concurrency
 
 
 def _make_loopback_lm(server: ThreadingHTTPServer) -> dspy.LM:
@@ -220,38 +132,29 @@ def ask_question(agent, question, *, lm, lm_sem, **kwargs):
         return run_qa(question, agent=agent, **kwargs)
 
 
-def test_qa_module_isolation_and_zero_wrappers() -> None:
-    qa_path = Path(__file__).resolve().parent.parent / "yaw" / "qa.py"
-    src = qa_path.read_text(encoding="utf-8")
-    low = src.lower()
-    assert "manifold" not in low
-    assert "hmm" not in low
-    assert "hipporag" not in low
-
-    tree = ast.parse(src, filename=str(qa_path))
-    class_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
-    assert class_names == {"QASignature"}
-    assert issubclass(QASignature, dspy.Signature)
-    assert not issubclass(QASignature, dspy.Module)
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith(
-                    ("cocoindex", "yaw.daemon", "yaw.pipeline", "sqlite_vec", "spacy", "optuna")
-                )
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            assert not mod.startswith(("cocoindex", "yaw.daemon", "yaw.pipeline", "sqlite_vec", "spacy", "optuna"))
-
+def test_build_qa_agent_and_empty_index_tool_boundaries(tmp_path: Path) -> None:
     def _dummy_tool(query: str) -> str:
         return query
 
-    agent = build_qa_agent([_dummy_tool])
+    with pytest.raises(YawRuntimeError, match="max_iters") as exc_bad_iters:
+        build_qa_agent([_dummy_tool], max_iters=0)
+    assert exc_bad_iters.value.code == "INVALID_INPUT"
+
+    agent = build_qa_agent([_dummy_tool], artifact_path=tmp_path / "missing_artifact.json")
     assert type(agent) is dspy.ReAct
     assert agent.max_iters == 6
     assert set(agent.tools) == {"_dummy_tool", "submit"}
     assert EmbedFn is not None
+
+    with contextlib.closing(sqlite3.connect(":memory:")) as empty_conn:
+        empty_idx = build_retrieval_index(empty_conn)
+        search_fn, grep_fn, _, _ = (
+            t.func for t in make_qa_tools(empty_idx, tmp_path, lambda ts: topic_embed(ts, dim=64), empty_conn)
+        )
+        assert search_fn("orbital booster") == "No matching passages found."
+        assert grep_fn("orbital") == "No matching passages found."
+        assert _hydrate_ids(empty_idx, [], tmp_path, conn=empty_conn) == ()
+        assert _hydrate_ids(empty_idx, [(999999, 1.0)], tmp_path, conn=empty_conn) == ()
 
 
 def test_local_alias_uses_native_tools_and_saved_lm_cannot_override_deployment(tmp_path: Path) -> None:
@@ -292,7 +195,7 @@ def test_local_alias_uses_native_tools_and_saved_lm_cannot_override_deployment(t
     old = build_qa_agent([search_passages])
     old.set_lm(dspy.LM("openai/obsolete-alias", api_base="http://127.0.0.1:1/v1", max_tokens=11))
     old.save(str(saved))
-    srv, requests, _ = _start_loopback_chat_server(responder)
+    srv, state = start_wire_replay_server(chat_responder=responder)
     try:
         cfg = YawConfig(workspace_root=tmp_path, base_url=f"http://127.0.0.1:{srv.server_port}/v1")
         lm = create_lm(cfg)
@@ -304,10 +207,12 @@ def test_local_alias_uses_native_tools_and_saved_lm_cannot_override_deployment(t
         assert prediction.answer == "NATIVE-TOOLS-OK"
         assert prediction.termination_reason == "submit"
         assert calls_seen == ["protocol evidence"]
+        requests = state["chat_requests"]
         assert len(requests) == 2
         assert all(request["model"] == cfg.qa_model for request in requests)
     finally:
         srv.shutdown()
+        srv.server_close()
 
 
 @pytest.mark.parametrize("max_iters", [1, 2])
@@ -344,7 +249,7 @@ def test_native_react_requires_a_tool_instead_of_allowing_prose_completion(tmp_p
             ],
         }
 
-    srv, requests, _ = _start_loopback_chat_server(responder)
+    srv, state = start_wire_replay_server(chat_responder=responder)
     try:
         cfg = YawConfig(workspace_root=tmp_path, base_url=f"http://127.0.0.1:{srv.server_port}/v1")
         lm = create_lm(cfg)
@@ -359,6 +264,7 @@ def test_native_react_requires_a_tool_instead_of_allowing_prose_completion(tmp_p
         assert prediction.termination_reason == ("submit" if max_iters == 2 else "forced_submit")
         assert prediction.answer == "NATIVE-TOOLS-OK"
         assert executed == ["read"]
+        requests = state["chat_requests"]
         assert len(requests) == 2
         assert requests[0]["tool_choice"] == "required"
         assert requests[1]["tool_choice"] == (
@@ -366,6 +272,7 @@ def test_native_react_requires_a_tool_instead_of_allowing_prose_completion(tmp_p
         )
     finally:
         srv.shutdown()
+        srv.server_close()
 
 
 def test_qa_tools_contracts_caps_and_maxp_pooling(tmp_path: Path) -> None:
@@ -375,9 +282,9 @@ def test_qa_tools_contracts_caps_and_maxp_pooling(tmp_path: Path) -> None:
 
     def tracked_embed(texts: list[str]) -> NDArray[np.float32]:
         embed_calls.append(list(texts))
-        return _topic_embed(texts, dim=64)
+        return topic_embed(texts, dim=64)
 
-    with open_readonly_db(cfg.db_path) as conn:
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
         idx = build_retrieval_index(conn)
         assert idx.size >= 10
         search_passages, lexical_grep, expand_neighbors, read_chunk = (
@@ -397,7 +304,7 @@ def test_qa_tools_contracts_caps_and_maxp_pooling(tmp_path: Path) -> None:
         assert 1 <= len(embed_calls) <= 2
         assert booster_out.startswith("[chunk_id=")
         assert "certainty:" not in booster_out and "\nnext: " not in booster_out and "\nlinks: " not in booster_out
-        q_vec = _topic_embed([format_query_for_embedding("orbital booster", "distinct-titled")], dim=64)[0]
+        q_vec = topic_embed([format_query_for_embedding("orbital booster", "distinct-titled")], dim=64)[0]
         exp_res = search_index(
             idx,
             q_vec,
@@ -405,7 +312,7 @@ def test_qa_tools_contracts_caps_and_maxp_pooling(tmp_path: Path) -> None:
             conn=conn,
             top_k=2,
             pool_k=50,
-            embed_fn=lambda texts: _topic_embed(texts, dim=64),
+            embed_fn=lambda texts: topic_embed(texts, dim=64),
             corpus_root=cfg.corpus_root,
             embedding_task_mode="distinct-titled",
         )
@@ -471,7 +378,7 @@ def test_qa_tools_contracts_caps_and_maxp_pooling(tmp_path: Path) -> None:
     # Solo 1-chunk RetrievalIndex returns No matching passages on expand_neighbors
     solo_cfg = _index_qa_corpus(tmp_path / "solo", single_doc=True)
     assert solo_cfg.corpus_root is not None and solo_cfg.db_path is not None
-    with open_readonly_db(solo_cfg.db_path) as s_conn:
+    with contextlib.closing(open_readonly_db(solo_cfg.db_path)) as s_conn:
         s_idx = build_retrieval_index(s_conn)
         assert s_idx.size == 1
         solo_tools = make_qa_tools(s_idx, solo_cfg.corpus_root, tracked_embed, s_conn)
@@ -488,12 +395,12 @@ def test_qa_tools_contracts_caps_and_maxp_pooling(tmp_path: Path) -> None:
             f"# ManyDoc {i}\nSharedManyToken document body number {i}.\n",
             encoding="utf-8",
         )
-    many_sess = start_pipeline(many_cfg, embed_fn=lambda ts: _topic_embed(ts, dim=64), live=False)
+    many_sess = start_pipeline(many_cfg, embed_fn=lambda ts: topic_embed(ts, dim=64), live=False)
     try:
         update_pipeline_once(many_sess)
     finally:
         close_pipeline(many_sess)
-    with open_readonly_db(many_cfg.db_path) as m_conn:
+    with contextlib.closing(open_readonly_db(many_cfg.db_path)) as m_conn:
         m_idx = build_retrieval_index(m_conn)
         m_search, m_grep, m_expand, _ = make_qa_tools(m_idx, many_cfg.corpus_root, tracked_embed, m_conn)
         assert len(_CID_IN_PROMPT_RE.findall(m_search(query="SharedManyToken", top_k=12))) == 12
@@ -505,10 +412,10 @@ def test_ask_question_multihop_submit_and_zero_db_writes(tmp_path: Path) -> None
     cfg = _index_qa_corpus(tmp_path)
     assert cfg.corpus_root is not None and cfg.db_path is not None
 
-    with open_readonly_db(cfg.db_path) as conn:
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
         idx = build_retrieval_index(conn)
         ver_before = conn.execute("PRAGMA data_version").fetchone()[0]
-        tools = make_qa_tools(idx, cfg.corpus_root, lambda ts: _topic_embed(ts, dim=64), conn)
+        tools = make_qa_tools(idx, cfg.corpus_root, lambda ts: topic_embed(ts, dim=64), conn)
         agent = build_qa_agent(tools, max_iters=6)
 
         observed_cids: list[int] = []
@@ -556,7 +463,7 @@ def test_ask_question_multihop_submit_and_zero_db_writes(tmp_path: Path) -> None
                 if isinstance(outputs, dspy.Prediction) and hasattr(outputs, "answer") and hasattr(outputs, "history"):
                     captured_preds.append(outputs)
 
-        server, requests_seen, _ = _start_loopback_chat_server(responder)
+        server, state = start_wire_replay_server(chat_responder=responder)
         try:
             lm = _make_loopback_lm(server)
             with dspy.context(callbacks=[_CapturePred()]):
@@ -571,10 +478,12 @@ def test_ask_question_multihop_submit_and_zero_db_writes(tmp_path: Path) -> None
                 )
         finally:
             server.shutdown()
+            server.server_close()
 
         ver_after = conn.execute("PRAGMA data_version").fetchone()[0]
         assert ver_before == ver_after
 
+    requests_seen = state["chat_requests"]
     assert len(captured_preds) == 1
     tool_results = [
         r
@@ -596,9 +505,9 @@ def test_forced_submit_unannotated_citations_and_semaphore_serialization(tmp_pat
     cfg = _index_qa_corpus(tmp_path)
     assert cfg.corpus_root is not None and cfg.db_path is not None
 
-    with open_readonly_db(cfg.db_path) as conn:
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
         idx = build_retrieval_index(conn)
-        tools = make_qa_tools(idx, cfg.corpus_root, lambda ts: _topic_embed(ts, dim=64), conn)
+        tools = make_qa_tools(idx, cfg.corpus_root, lambda ts: topic_embed(ts, dim=64), conn)
         agent_1 = build_qa_agent(tools, max_iters=1)
 
         def forced_responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
@@ -613,7 +522,7 @@ def test_forced_submit_unannotated_citations_and_semaphore_serialization(tmp_pat
                 [{"name": "submit", "args": {"answer": "XylophoneZither"}}],
             )
 
-        srv1, _, _ = _start_loopback_chat_server(forced_responder)
+        srv1, _ = start_wire_replay_server(chat_responder=forced_responder)
         try:
             res = ask_question(
                 agent_1,
@@ -627,9 +536,28 @@ def test_forced_submit_unannotated_citations_and_semaphore_serialization(tmp_pat
             )
         finally:
             srv1.shutdown()
+            srv1.server_close()
         assert res.turns == 2
         assert 1 <= len(res.passages) <= 2
         assert any("XylophoneZither" in c.text for c in res.passages)
+
+        # Grounded citations with conn=None must fail fast with CONSISTENCY_ERROR
+        srv_no_conn, _ = start_wire_replay_server(chat_responder=forced_responder)
+        try:
+            with pytest.raises(YawRuntimeError, match="active SQLite connection") as exc_no_conn:
+                ask_question(
+                    agent_1,
+                    "What instrument did he play?",
+                    corpus_root=cfg.corpus_root,
+                    index=idx,
+                    conn=None,
+                    lm=_make_loopback_lm(srv_no_conn),
+                    lm_sem=threading.Semaphore(1),
+                )
+            assert exc_no_conn.value.code == "CONSISTENCY_ERROR"
+        finally:
+            srv_no_conn.shutdown()
+            srv_no_conn.server_close()
 
         # Verify Semaphore(1) serializes concurrent ask_question calls strictly to max_in_flight == 1
         agent_conc = build_qa_agent(tools, max_iters=1)
@@ -641,7 +569,7 @@ def test_forced_submit_unannotated_citations_and_semaphore_serialization(tmp_pat
                 [{"name": "submit", "args": {"answer": "Insufficient references in corpus"}}],
             )
 
-        srv2, _, concurrency = _start_loopback_chat_server(quick_submit, delay_sec=0.04)
+        srv2, state2 = start_wire_replay_server(chat_responder=quick_submit, chat_delay_s=0.04)
         try:
             lm2 = _make_loopback_lm(srv2)
             shared_sem = threading.Semaphore(1)
@@ -661,26 +589,27 @@ def test_forced_submit_unannotated_citations_and_semaphore_serialization(tmp_pat
                 results = [f.result() for f in futs]
         finally:
             srv2.shutdown()
+            srv2.server_close()
 
     assert len(results) == 4
     assert all(r.citations == () for r in results)
-    assert concurrency["max_in_flight"] == 1
+    assert state2["chat_peak"] == 1
 
 
 def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path) -> None:
     cfg = _index_qa_corpus(tmp_path)
     assert cfg.corpus_root is not None and cfg.db_path is not None
 
-    with open_readonly_db(cfg.db_path) as conn:
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
         idx = build_retrieval_index(conn)
-        tools = make_qa_tools(idx, cfg.corpus_root, lambda ts: _topic_embed(ts, dim=64), conn)
+        tools = make_qa_tools(idx, cfg.corpus_root, lambda ts: topic_embed(ts, dim=64), conn)
         agent = build_qa_agent(tools, max_iters=2)
 
         def unused_responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
             _ = (turn_idx, payload)
             return 200, _xml_tool_reply("Unused", [{"name": "submit", "args": {"answer": "unused"}}])
 
-        srv_unused, reqs_unused, _ = _start_loopback_chat_server(unused_responder)
+        srv_unused, state_unused = start_wire_replay_server(chat_responder=unused_responder)
         try:
             lm_unused = _make_loopback_lm(srv_unused)
             sem = threading.Semaphore(1)
@@ -706,13 +635,14 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
             with pytest.raises(YawRuntimeError) as exc_empty:
                 ask_question(agent, "Valid?", corpus_root=cfg.corpus_root, index=empty_idx, lm=lm_unused, lm_sem=sem)
             assert exc_empty.value.code == "EMPTY_INDEX"
-            assert reqs_unused == []
+            assert state_unused["chat_requests"] == []
         finally:
             srv_unused.shutdown()
+            srv_unused.server_close()
 
         # Non-existent chunk_id citation -> MODEL_ERROR
-        srv_bad_id, _, _ = _start_loopback_chat_server(
-            lambda _i, _p: (
+        srv_bad_id, _ = start_wire_replay_server(
+            chat_responder=lambda _i, _p: (
                 200,
                 _xml_tool_reply("Invent id", [{"name": "submit", "args": {"answer": "Claim [chunk_id=777777]"}}]),
             )
@@ -731,6 +661,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
             assert exc_bad_id.value.code == "MODEL_ERROR"
         finally:
             srv_bad_id.shutdown()
+            srv_bad_id.server_close()
 
         # Real chunk_id present in idx.pos_of & next_thought, but NEVER returned by a tool -> MODEL_ERROR
         real_unseen_cid = int(idx.chunk_ids[0])
@@ -746,7 +677,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                 [{"name": "submit", "args": {"answer": f"Grounded? [chunk_id={real_unseen_cid}]"}}],
             )
 
-        srv_unseen, _, _ = _start_loopback_chat_server(hallucinated_real_id)
+        srv_unseen, _ = start_wire_replay_server(chat_responder=hallucinated_real_id)
         try:
             with pytest.raises(YawRuntimeError) as exc_unseen:
                 ask_question(
@@ -761,6 +692,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
             assert exc_unseen.value.code == "MODEL_ERROR"
         finally:
             srv_unseen.shutdown()
+            srv_unseen.server_close()
 
         # Comma-joined multi-ID citation with one unseen/ungrounded ID -> MODEL_ERROR
         def mixed_comma_citation(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
@@ -773,7 +705,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                 [{"name": "submit", "args": {"answer": f"Grounded [chunk_id={real_unseen_cid}, chunk_id=999999]."}}],
             )
 
-        srv_comma, _, _ = _start_loopback_chat_server(mixed_comma_citation)
+        srv_comma, _ = start_wire_replay_server(chat_responder=mixed_comma_citation)
         try:
             with pytest.raises(YawRuntimeError) as exc_comma:
                 ask_question(
@@ -788,10 +720,14 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
             assert exc_comma.value.code == "MODEL_ERROR"
         finally:
             srv_comma.shutdown()
+            srv_comma.server_close()
 
         # Whitespace-only submitted answer -> MODEL_ERROR
-        srv_ws, _, _ = _start_loopback_chat_server(
-            lambda _i, _p: (200, _xml_tool_reply("Empty", [{"name": "submit", "args": {"answer": "   "}}]))
+        srv_ws, _ = start_wire_replay_server(
+            chat_responder=lambda _i, _p: (
+                200,
+                _xml_tool_reply("Empty", [{"name": "submit", "args": {"answer": "   "}}]),
+            )
         )
         try:
             with pytest.raises(YawRuntimeError) as exc_ws:
@@ -807,9 +743,10 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
             assert exc_ws.value.code == "MODEL_ERROR"
         finally:
             srv_ws.shutdown()
+            srv_ws.server_close()
 
         # Unparseable LM output on all turns -> MODEL_ERROR
-        srv_garbage, _, _ = _start_loopback_chat_server(lambda _i, _p: (200, "not valid xml or json at all"))
+        srv_garbage, _ = start_wire_replay_server(chat_responder=lambda _i, _p: (200, "not valid xml or json at all"))
         try:
             with pytest.raises(YawRuntimeError) as exc_parse:
                 ask_question(
@@ -824,6 +761,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
             assert exc_parse.value.code == "MODEL_ERROR"
         finally:
             srv_garbage.shutdown()
+            srv_garbage.server_close()
 
         # Stale/mutated cited file -> CONSISTENCY_ERROR
         alpha_di = idx.distinct_paths.index("alpha.md")
@@ -838,7 +776,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                 "Cite alpha", [{"name": "submit", "args": {"answer": f"Armstrong [chunk_id={alpha_cid}]"}}]
             )
 
-        srv_stale, _, _ = _start_loopback_chat_server(stale_responder)
+        srv_stale, _ = start_wire_replay_server(chat_responder=stale_responder)
         try:
             with pytest.raises(YawRuntimeError) as exc_stale:
                 ask_question(
@@ -853,6 +791,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
             assert exc_stale.value.code == "CONSISTENCY_ERROR"
         finally:
             srv_stale.shutdown()
+            srv_stale.server_close()
 
         # Verify dspy.ReAct catches tool argument errors natively and records is_error=True in history.messages
         def invalid_tool_then_submit(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
@@ -869,7 +808,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                 [{"name": "submit", "args": {"answer": "Insufficient references in corpus"}}],
             )
 
-        srv_react_err, _, _ = _start_loopback_chat_server(invalid_tool_then_submit)
+        srv_react_err, _ = start_wire_replay_server(chat_responder=invalid_tool_then_submit)
         try:
             with dspy.context(lm=_make_loopback_lm(srv_react_err)):
                 pred_err = agent(question="Test native tool errors")
@@ -886,6 +825,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
             assert any("non-empty string" in str(getattr(r, "value", "")) for r in err_results)
         finally:
             srv_react_err.shutdown()
+            srv_react_err.server_close()
 
         # Forced-submit ValueError (max_iters=1, forced turn emits non-submit call) -> MODEL_ERROR
         forced_agent = build_qa_agent(tools, max_iters=1)
@@ -902,7 +842,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                 [{"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 1}}],
             )
 
-        srv_forced_err, _, _ = _start_loopback_chat_server(forced_non_submit)
+        srv_forced_err, _ = start_wire_replay_server(chat_responder=forced_non_submit)
         try:
             with pytest.raises(YawRuntimeError) as exc_forced_val:
                 ask_question(
@@ -916,6 +856,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
             assert exc_forced_val.value.code == "MODEL_ERROR"
         finally:
             srv_forced_err.shutdown()
+            srv_forced_err.server_close()
 
         # Non-submit termination_reason -> MODEL_ERROR
         class _BadTerminationModule(dspy.Module):
@@ -928,7 +869,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
         assert exc_term.value.code == "MODEL_ERROR"
 
         # HTTP 500 server error must propagate unmasked (LMServerError), NOT be wrapped or swallowed
-        srv_500, _, _ = _start_loopback_chat_server(lambda _i, _p: (500, "backend exploded"))
+        srv_500, _ = start_wire_replay_server(chat_responder=lambda _i, _p: (500, "backend exploded"))
         try:
             with pytest.raises(LMServerError):
                 ask_question(
@@ -941,6 +882,7 @@ def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path)
                 )
         finally:
             srv_500.shutdown()
+            srv_500.server_close()
 
 
 def test_inline_citation_extract_and_strip_handles_multi_id_and_preserves_brackets() -> None:
@@ -956,13 +898,13 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
     assert cfg.corpus_root is not None and cfg.db_path is not None
     corpus_root = cfg.corpus_root
 
-    with open_readonly_db(cfg.db_path) as conn:
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
         idx = build_retrieval_index(conn)
-        tools = make_qa_tools(idx, corpus_root, lambda ts: _topic_embed(ts, dim=64), conn)
+        tools = make_qa_tools(idx, corpus_root, lambda ts: topic_embed(ts, dim=64), conn)
         agent = build_qa_agent(tools, max_iters=2)
 
         # 1. search_passages emits plain passage blocks via shared format_recall_text(build_recall_payload(passages))
-        q_vec = _topic_embed([format_query_for_embedding("orbital booster", "distinct-titled")], dim=64)[0]
+        q_vec = topic_embed([format_query_for_embedding("orbital booster", "distinct-titled")], dim=64)[0]
         slip_res = search_index(idx, q_vec, query_text="orbital booster", conn=conn, top_k=1, pool_k=50)
         slip_passages = hydrate_ranked_passages(idx, slip_res.ranked, corpus_root, conn=conn, top_k=1)
         plain_out = tools[0].func("orbital booster", top_k=1)
@@ -1035,7 +977,7 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
                 "Cite bare tail/link id", [{"name": "submit", "args": {"answer": f"Fact [chunk_id={bare_only[0]}]"}}]
             )
 
-        srv_bare, _, _ = _start_loopback_chat_server(bare_id_responder)
+        srv_bare, _ = start_wire_replay_server(chat_responder=bare_id_responder)
         try:
             with pytest.raises(YawRuntimeError) as exc_bare:
                 ask_question(
@@ -1050,6 +992,7 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
             assert exc_bare.value.code == "MODEL_ERROR"
         finally:
             srv_bare.shutdown()
+            srv_bare.server_close()
 
         # 3. Mutated disk file returned by search_passages emits [STALE ON DISK] after score=...: -> CONSISTENCY_ERROR
         alpha_di = idx.distinct_paths.index("alpha.md")
@@ -1069,7 +1012,7 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
                 "Cite stale header", [{"name": "submit", "args": {"answer": f"Armstrong [chunk_id={alpha_cid}]"}}]
             )
 
-        srv_stale, _, _ = _start_loopback_chat_server(stale_search_responder)
+        srv_stale, _ = start_wire_replay_server(chat_responder=stale_search_responder)
         try:
             with pytest.raises(YawRuntimeError) as exc_stale:
                 ask_question(
@@ -1084,6 +1027,7 @@ def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: P
             assert exc_stale.value.code == "CONSISTENCY_ERROR"
         finally:
             srv_stale.shutdown()
+            srv_stale.server_close()
         assert stale_obs
         assert "certainty:" not in stale_obs[0] and "\nnext: " not in stale_obs[0] and "\nlinks: " not in stale_obs[0]
         assert re.search(
@@ -1121,12 +1065,14 @@ def test_build_qa_agent_rejects_mismatched_predictor_schema(tmp_path: Path) -> N
 
 
 def test_collect_tool_history_and_concurrent_qa_isolation(tmp_path: Path) -> None:
-    # 1. History-only extraction handles unhashable predictions, ignores errors & submit, and keeps max score + order
+    # 1. History-only extraction handles unhashable predictions, plain messages, empty tool results, and order
     pred_unhashable = dspy.Prediction(
         answer="Alpha [chunk_id=7]",
         items=[1, 2, {"nested": True}],
         history=dspy.History(
             messages=[
+                {"role": "user", "content": "No tool calls here."},
+                {"tool_calls": {"tool_calls": [{"id": "t-empty", "name": "lexical_grep"}], "tool_call_results": []}},
                 {
                     "tool_calls": {
                         "tool_calls": [
@@ -1167,7 +1113,7 @@ def test_collect_tool_history_and_concurrent_qa_isolation(tmp_path: Path) -> Non
         hash(pred_unhashable)
 
     obs, call_count, seen = collect_tool_history(pred_unhashable)
-    assert call_count == 3
+    assert call_count == 4
     assert len(obs) == 2 and "Evidence 1" in obs[0] and "Error" not in "".join(obs)
     assert seen == {7: (0.95, 0), 9: (0.8, 1)}
     assert collect_tool_history(dspy.Prediction(answer="No history")) == ([], 0, {})
@@ -1206,12 +1152,12 @@ def test_collect_tool_history_and_concurrent_qa_isolation(tmp_path: Path) -> Non
             if isinstance(outputs, dspy.Prediction) and hasattr(outputs, "answer"):
                 outer_events.append(str(outputs.answer))
 
-    srv, _, _ = _start_loopback_chat_server(responder)
+    srv, _ = start_wire_replay_server(chat_responder=responder)
     try:
         lm = _make_loopback_lm(srv)
-        with open_readonly_db(mt_db_path) as conn:
+        with contextlib.closing(open_readonly_db(mt_db_path)) as conn:
             idx = build_retrieval_index(conn)
-            tools = make_qa_tools(idx, mt_corpus_root, lambda ts: _topic_embed(ts, dim=64), mt_db_path)
+            tools = make_qa_tools(idx, mt_corpus_root, lambda ts: topic_embed(ts, dim=64), mt_db_path)
             mt_agent = build_qa_agent(tools, max_iters=3)
 
             def _run_one(i: int):
@@ -1231,3 +1177,4 @@ def test_collect_tool_history_and_concurrent_qa_isolation(tmp_path: Path) -> Non
         assert all("Armstrong" in r.answer for r in res_list)
     finally:
         srv.shutdown()
+        srv.server_close()

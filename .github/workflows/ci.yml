@@ -40,8 +40,8 @@ jobs:
       - name: Format check
         run: uv run --locked ruff format --check
 
-      - name: Test suite
-        run: uv run --locked pytest -o addopts=""
+      - name: Test suite & coverage gate (>=95% yaw/)
+        run: uv run --locked pytest -o addopts="" -n auto --cov=yaw --cov-report=term-missing:skip-covered --cov-fail-under=95
 
       - name: Verify CLI version
         run: uv run --locked yaw --version

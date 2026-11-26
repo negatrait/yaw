@@ -167,6 +167,11 @@ def test_yaw_config_for_optimization(tmp_path: Path) -> None:
     assert custom.status_path == (tmp_path / "custom" / "optimize_status_custom.json").resolve()
     assert custom.compiled_program_path == (tmp_path / "custom" / "optimize_program_custom.json").resolve()
     assert resolve_coco_state_root(tmp_path / "coco_state") == (tmp_path / "coco_state" / "coco_lmdb").resolve()
+    assert resolve_coco_state_root(tmp_path / "coco_lmdb") == (tmp_path / "coco_lmdb").resolve()
+    assert resolve_coco_state_root(tmp_path / "yaw.db") == (tmp_path / "coco_lmdb").resolve()
+    plain_state_file = tmp_path / "state_marker"
+    plain_state_file.write_text("x", encoding="utf-8")
+    assert resolve_coco_state_root(plain_state_file) == (tmp_path / "coco_lmdb").resolve()
 
 
 def test_optimization_empty_db_override_raises(tmp_path: Path) -> None:
@@ -340,6 +345,7 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
         "[retrieval]\npeclet = 0.338\n",
         "[manifold]\npeclet = 0.55\n",
         "[unknown]\nfoo = 1\n",
+        "[unknown]\nchunk_size = 500\n",
         'manifold = "not_a_table"\n',
         "manifold = [1, 2, 3]\n",
         'inference = "not_a_table"\n',

@@ -109,6 +109,8 @@ def test_all_leaf_facades_advertise_and_resolve_their_public_exports():
         assert all(not value.startswith("_") for value in exports)
         for symbol in exports:
             assert getattr(module, symbol) is not None
+        with pytest.raises(AttributeError):
+            _ = module.nonexistent_public_symbol
 
 
 def test_python_module_entrypoint_exits_successfully_for_help(monkeypatch, capsys):

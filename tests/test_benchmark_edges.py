@@ -6,11 +6,9 @@ import contextlib
 import hashlib
 import json
 import re
-import threading
 from dataclasses import replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, override
+from typing import Any
 
 import dspy
 import numpy as np
@@ -18,6 +16,7 @@ import pytest
 from openai import AuthenticationError
 
 import scripts.benchmark as benchmark
+from tests.wire_replay import load_wire_template, start_wire_replay_server, tool_reply
 from yaw.core import YawConfig, YawRuntimeError
 from yaw.datasets import prepare_dataset_bundle
 from yaw.pipeline import list_user_tables
@@ -27,123 +26,49 @@ from yaw.retrieval import open_readonly_db
 _CHUNK_ID_RE = re.compile(r"\[chunk_id=(\d+)\]")
 
 
+def _wire_turn_usage() -> tuple[int, int, int]:
+    usage = load_wire_template("chat_tool_call.json")["usage"]
+    return int(usage["prompt_tokens"]), int(usage["completion_tokens"]), int(usage["total_tokens"])
+
+
 @pytest.fixture
 def benchmark_inference_server():
-    requests: list[tuple[str, str | None, dict[str, Any] | None]] = []
+    def _chat_responder(_turn_idx: int, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        assert body["model"] == "gemma-4-e4b"
+        messages = body.get("messages", [])
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+        user_text = " ".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
+        if not tool_msgs:
+            q_match = re.search(r"\[\[ ## question ## \]\]\s*(.+?)(?:\n\[\[|\Z)", user_text, re.DOTALL)
+            query_str = q_match.group(1).strip() if q_match else user_text.strip()
+            return 200, tool_reply(
+                "Search corpus passages.",
+                [{"name": "search_passages", "args": {"query": query_str, "top_k": 5}}],
+            )
+        tool_blob = "\n".join(str(m.get("content", "")) for m in tool_msgs)
+        cids = _CHUNK_ID_RE.findall(tool_blob)
+        cite_suffix = f" [chunk_id={cids[0]}]" if cids else ""
+        low_blob = tool_blob.lower()
+        if "cambridge" in low_blob and "turing" in low_blob:
+            ans = "Cambridge"
+        elif "ada wrote notes" in low_blob or "ada" in low_blob:
+            ans = "Ada"
+        else:
+            ans = "Insufficient references in corpus"
+        return 200, tool_reply(
+            "Submit grounded answer.", [{"name": "submit", "args": {"answer": f"{ans}{cite_suffix}"}}]
+        )
 
-    def _embed_text(text: str) -> list[float]:
-        low = text.lower()
-        seed = int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "little")
-        vector = np.random.default_rng(seed).standard_normal(64) * 0.05
-        for idx, kw in enumerate(("ada", "notes", "wrote", "turing", "cambridge", "worked")):
-            if kw in low:
-                vector[idx] += 2.0
-        vector /= max(float(np.linalg.norm(vector)), 1e-12)
-        return [float(x) for x in vector]
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            auth = self.headers.get("Authorization")
-            requests.append((self.path, auth, None))
-            if auth != "Bearer benchmark-key":
-                self.send_error(401)
-                return
-            self.send_error(404)
-
-        def do_POST(self) -> None:
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            auth = self.headers.get("Authorization")
-            requests.append((self.path, auth, body))
-            if auth != "Bearer benchmark-key":
-                self.send_error(401)
-                return
-
-            if self.path == "/v1/embeddings":
-                assert body["model"] == "embeddinggemma-2"
-                raw_in = body["input"]
-                texts = [raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in]
-                values = [_embed_text(text) for text in texts]
-                response: dict[str, Any] = {
-                    "object": "list",
-                    "model": body["model"],
-                    "data": [{"object": "embedding", "index": i, "embedding": v} for i, v in enumerate(values)],
-                    "usage": {"prompt_tokens": 20, "total_tokens": 20},
-                }
-            elif self.path == "/v1/chat/completions":
-                assert body["model"] == "gemma-4-e4b"
-                messages = body.get("messages", [])
-                tool_msgs = [m for m in messages if m.get("role") == "tool"]
-                user_text = " ".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
-                if not tool_msgs:
-                    q_match = re.search(r"\[\[ ## question ## \]\]\s*(.+?)(?:\n\[\[|\Z)", user_text, re.DOTALL)
-                    query_str = q_match.group(1).strip() if q_match else user_text.strip()
-                    call_name = "search_passages"
-                    call_args: dict[str, Any] = {"query": query_str, "top_k": 5}
-                else:
-                    tool_blob = "\n".join(str(m.get("content", "")) for m in tool_msgs)
-                    cids = _CHUNK_ID_RE.findall(tool_blob)
-                    cite_suffix = f" [chunk_id={cids[0]}]" if cids else ""
-                    low_blob = tool_blob.lower()
-                    if "cambridge" in low_blob and "turing" in low_blob:
-                        ans = "Cambridge"
-                    elif "ada wrote notes" in low_blob or "ada" in low_blob:
-                        ans = "Ada"
-                    else:
-                        ans = "Insufficient references in corpus"
-                    call_name = "submit"
-                    call_args = {"answer": f"{ans}{cite_suffix}"}
-
-                response = {
-                    "id": f"benchmark-chat-{len(requests)}",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": body["model"],
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": None,
-                                "tool_calls": [
-                                    {
-                                        "id": f"call_{len(requests)}",
-                                        "type": "function",
-                                        "function": {
-                                            "name": call_name,
-                                            "arguments": json.dumps(call_args),
-                                        },
-                                    }
-                                ],
-                            },
-                            "finish_reason": "tool_calls",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
-                }
-            else:
-                self.send_error(404)
-                return
-
-            raw = json.dumps(response).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            _ = format, args
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    server, state = start_wire_replay_server(
+        chat_responder=_chat_responder,
+        embed_dim=64,
+        expected_auth="benchmark-key",
+    )
     try:
-        yield f"http://127.0.0.1:{server.server_port}/v1", requests
+        yield str(state["base_url"]), state["requests"]
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(5)
 
 
 @pytest.mark.parametrize(
@@ -377,6 +302,7 @@ def test_full_native_benchmark_reports_real_ingestion_retrieval_and_restart_reus
     assert metrics["hipporag"]["retrieval"]["Recall@1"] == 1.0
     assert metrics["standard_dpr"]["retrieval"]["Recall@1"] == 1.0
     if include_qa:
+        p_turn, c_turn, t_turn = _wire_turn_usage()
         qa_block = metrics["hipporag"]["qa"]
         assert set(qa_block) == {
             "ExactMatch",
@@ -388,13 +314,13 @@ def test_full_native_benchmark_reports_real_ingestion_retrieval_and_restart_reus
         }
         assert qa_block["ExactMatch"] == 1.0
         assert qa_block["F1"] == 1.0
-        assert qa_block["total_prompt_tokens"] == 100
-        assert qa_block["total_completion_tokens"] == 40
-        assert qa_block["total_episode_tokens"] == 140
+        assert qa_block["total_prompt_tokens"] == 2 * p_turn
+        assert qa_block["total_completion_tokens"] == 2 * c_turn
+        assert qa_block["total_episode_tokens"] == 2 * t_turn
         assert qa_block["mean_turns"] > 0
-        assert report["records"][0]["prompt_tokens"] == 100
-        assert report["records"][0]["completion_tokens"] == 40
-        assert report["records"][0]["total_tokens"] == 140
+        assert report["records"][0]["prompt_tokens"] == 2 * p_turn
+        assert report["records"][0]["completion_tokens"] == 2 * c_turn
+        assert report["records"][0]["total_tokens"] == 2 * t_turn
         assert report["records"][0]["turns"] > 0
     else:
         assert metrics["hipporag"]["qa"] is None
@@ -483,6 +409,7 @@ def test_benchmark_main_persists_success_or_failure_with_disjoint_probe_queries(
             assert result["evaluation_metrics"]["hipporag"]["qa"] is None
             assert {route for route, _, _ in requests} == {"/v1/embeddings"}
         else:
+            _, _, t_turn = _wire_turn_usage()
             assert not (Path(result["index_dir"]) / "corpus").exists()
             assert len(result["embedding_probes"]) == 4
             assert result["graph"]["num_indexed_docs"] == 1
@@ -491,7 +418,7 @@ def test_benchmark_main_persists_success_or_failure_with_disjoint_probe_queries(
             assert result["evaluation_metrics"]["hipporag"]["retrieval"]["Recall@1"] == 1.0
             assert result["evaluation_metrics"]["hipporag"]["qa"]["ExactMatch"] == 1.0
             assert result["evaluation_metrics"]["hipporag"]["qa"]["F1"] == 1.0
-            assert result["evaluation_metrics"]["hipporag"]["qa"]["total_episode_tokens"] == 140
+            assert result["evaluation_metrics"]["hipporag"]["qa"]["total_episode_tokens"] == 2 * t_turn
             assert result["records"][0]["answer"] == "Cambridge"
             assert {route for route, _, _ in requests} == {"/v1/embeddings", "/v1/chat/completions"}
             with contextlib.closing(open_readonly_db(Path(result["index_dir"]) / "yaw.db")) as conn:
@@ -518,68 +445,16 @@ def test_benchmark_main_persists_success_or_failure_with_disjoint_probe_queries(
 def test_run_yaw_benchmark_and_main_fail_fast_on_qa_runtime_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class BadCiteHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if self.path == "/v1/embeddings":
-                raw_in = body["input"]
-                texts = [raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in]
-                response: dict[str, Any] = {
-                    "object": "list",
-                    "model": body["model"],
-                    "data": [
-                        {"object": "embedding", "index": i, "embedding": [1.0, 0.0, 0.0, 0.0]}
-                        for i in range(len(texts))
-                    ],
-                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
-                }
-            elif self.path == "/v1/chat/completions":
-                response = {
-                    "id": "bad-cite",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": body["model"],
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": None,
-                                "tool_calls": [
-                                    {
-                                        "id": "call_bad",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "submit",
-                                            "arguments": json.dumps({"answer": "Ada [chunk_id=999999]"}),
-                                        },
-                                    }
-                                ],
-                            },
-                            "finish_reason": "tool_calls",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-                }
-            else:
-                self.send_error(404)
-                return
-            raw = json.dumps(response).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            _ = format, args
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), BadCiteHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    server, state = start_wire_replay_server(
+        embed_dim=4,
+        embed_vec_fn=lambda _t: [1.0, 0.0, 0.0, 0.0],
+        chat_responder=lambda _i, _p: (
+            200,
+            tool_reply("Submit ungrounded id.", [{"name": "submit", "args": {"answer": "Ada [chunk_id=999999]"}}]),
+        ),
+    )
     try:
-        base_url = f"http://127.0.0.1:{server.server_port}/v1"
+        base_url = str(state["base_url"])
         monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
         monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
         (tmp_path / "yaw.toml").write_text(
@@ -627,7 +502,6 @@ def test_run_yaw_benchmark_and_main_fail_fast_on_qa_runtime_error(
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(5)
 
 
 def test_benchmark_main_fails_fast_when_integrity_fails(
@@ -722,100 +596,32 @@ def test_benchmark_resume_dir_recovers_after_crash_without_repeating_completed_q
     fail_second = True
     chat_questions: list[str] = []
 
-    def _embed_text(text: str) -> list[float]:
-        low = text.lower()
-        seed = int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "little")
-        vector = np.random.default_rng(seed).standard_normal(64) * 0.05
-        for idx, kw in enumerate(("ada", "notes", "turing", "cambridge")):
-            if kw in low:
-                vector[idx] += 2.0
-        vector /= max(float(np.linalg.norm(vector)), 1e-12)
-        return [float(x) for x in vector]
+    def _resume_chat(_turn_idx: int, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        messages = body.get("messages", [])
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+        user_text = " ".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
+        if not tool_msgs:
+            q_match = re.search(r"<question>\s*(.+?)\s*</question>", user_text, re.DOTALL) or re.search(
+                r"\[\[ ## question ## \]\]\s*(.+?)(?:\n\[\[|\Z)", user_text, re.DOTALL
+            )
+            q_str = q_match.group(1).strip() if q_match else user_text.strip()
+            chat_questions.append(q_str)
+            return 200, tool_reply(
+                "Search corpus.", [{"name": "search_passages", "args": {"query": q_str, "top_k": 5}}]
+            )
+        tool_blob = "\n".join(str(m.get("content", "")) for m in tool_msgs)
+        cids = _CHUNK_ID_RE.findall(tool_blob)
+        if fail_second and ("cambridge" in user_text.lower() or "turing" in user_text.lower()):
+            ans = "Cambridge [chunk_id=999999]"
+        elif "turing" in user_text.lower():
+            ans = f"Cambridge [chunk_id={cids[0]}]" if cids else "Cambridge"
+        else:
+            ans = f"Ada [chunk_id={cids[0]}]" if cids else "Ada"
+        return 200, tool_reply("Submit answer.", [{"name": "submit", "args": {"answer": ans}}])
 
-    class ResumeHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if self.path == "/v1/embeddings":
-                raw_in = body["input"]
-                texts = [raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in]
-                response: dict[str, Any] = {
-                    "object": "list",
-                    "model": body["model"],
-                    "data": [
-                        {"object": "embedding", "index": i, "embedding": _embed_text(t)} for i, t in enumerate(texts)
-                    ],
-                    "usage": {"prompt_tokens": 10, "total_tokens": 10},
-                }
-            elif self.path == "/v1/chat/completions":
-                messages = body.get("messages", [])
-                tool_msgs = [m for m in messages if m.get("role") == "tool"]
-                user_text = " ".join(str(m.get("content", "")) for m in messages if m.get("role") == "user")
-                if not tool_msgs:
-                    q_match = re.search(r"<question>\s*(.+?)\s*</question>", user_text, re.DOTALL) or re.search(
-                        r"\[\[ ## question ## \]\]\s*(.+?)(?:\n\[\[|\Z)", user_text, re.DOTALL
-                    )
-                    q_str = q_match.group(1).strip() if q_match else user_text.strip()
-                    chat_questions.append(q_str)
-                    call_name = "search_passages"
-                    call_args: dict[str, Any] = {"query": q_str, "top_k": 5}
-                else:
-                    tool_blob = "\n".join(str(m.get("content", "")) for m in tool_msgs)
-                    cids = _CHUNK_ID_RE.findall(tool_blob)
-                    if (
-                        fail_second
-                        and "cambridge" in user_text.lower()
-                        or (fail_second and "turing" in user_text.lower())
-                    ):
-                        ans = "Cambridge [chunk_id=999999]"
-                    elif "turing" in user_text.lower():
-                        ans = f"Cambridge [chunk_id={cids[0]}]" if cids else "Cambridge"
-                    else:
-                        ans = f"Ada [chunk_id={cids[0]}]" if cids else "Ada"
-                    call_name = "submit"
-                    call_args = {"answer": ans}
-                response = {
-                    "id": "resume-chat",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": body["model"],
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": None,
-                                "tool_calls": [
-                                    {
-                                        "id": "call_1",
-                                        "type": "function",
-                                        "function": {"name": call_name, "arguments": json.dumps(call_args)},
-                                    }
-                                ],
-                            },
-                            "finish_reason": "tool_calls",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 30, "completion_tokens": 10, "total_tokens": 40},
-                }
-            else:
-                self.send_error(404)
-                return
-            raw = json.dumps(response).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            _ = format, args
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), ResumeHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    server, state = start_wire_replay_server(embed_dim=64, chat_responder=_resume_chat)
     try:
-        base_url = f"http://127.0.0.1:{server.server_port}/v1"
+        base_url = str(state["base_url"])
         monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
         monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
         (tmp_path / "yaw.toml").write_text(
@@ -853,11 +659,12 @@ def test_benchmark_resume_dir_recovers_after_crash_without_repeating_completed_q
 
         fail_second = False
         chat_questions.clear()
+        _, _, t_turn = _wire_turn_usage()
         resumed = benchmark.main(dataset="sample", mode="eval", resume_dir=resume_dir)
         assert chat_questions == ["Where did Alan Turing work?"]
         assert len(resumed["records"]) == 2
         assert resumed["evaluation_metrics"]["hipporag"]["qa"]["ExactMatch"] == 1.0
-        assert resumed["evaluation_metrics"]["hipporag"]["qa"]["total_episode_tokens"] == 160
+        assert resumed["evaluation_metrics"]["hipporag"]["qa"]["total_episode_tokens"] == 4 * t_turn
         lines_after = [ln for ln in jsonl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
         assert len(lines_after) == 2
 
@@ -868,7 +675,6 @@ def test_benchmark_resume_dir_recovers_after_crash_without_repeating_completed_q
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(5)
 
 
 def test_benchmark_main_uses_bundle_stratification_without_pretruncation(
@@ -971,16 +777,17 @@ def test_qa_usage_tracking_survives_full_lm_history_cap(
             bundle=bundle,
         )
 
+    p_turn, c_turn, t_turn = _wire_turn_usage()
     assert len(qa_lm.history) == 1
     assert len(res["records"]) == 2
     for rec in res["records"]:
-        assert rec["prompt_tokens"] == 100
-        assert rec["completion_tokens"] == 40
-        assert rec["total_tokens"] == 140
+        assert rec["prompt_tokens"] == 2 * p_turn
+        assert rec["completion_tokens"] == 2 * c_turn
+        assert rec["total_tokens"] == 2 * t_turn
     qa_metrics = res["evaluation_metrics"]["hipporag"]["qa"]
-    assert qa_metrics["total_prompt_tokens"] == 200
-    assert qa_metrics["total_completion_tokens"] == 80
-    assert qa_metrics["total_episode_tokens"] == 280
+    assert qa_metrics["total_prompt_tokens"] == 4 * p_turn
+    assert qa_metrics["total_completion_tokens"] == 4 * c_turn
+    assert qa_metrics["total_episode_tokens"] == 4 * t_turn
 
 
 def test_benchmark_main_resolves_relative_wiki_root_against_config_workspace_across_cwd(

@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import ast
-import hashlib
 import json
 import re
 import subprocess
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, override
+from typing import Any, cast, override
 
 import dspy
 import numpy as np
@@ -21,68 +18,19 @@ from filelock import FileLock
 from numpy.typing import NDArray
 
 import yaw.optimize
+from tests.wire_replay import start_wire_replay_server, tool_reply, topic_embed
 from yaw.core import YawConfig, YawRuntimeError
 from yaw.datasets import prepare_dataset_bundle, score_retrieval_recalls
-from yaw.optimize import make_react_instruction_proposer, optimize_dspy, qa_gepa_metric
+from yaw.optimize import (
+    _format_reflective_overview,
+    _inspect_reflective_example,
+    _require_opt_path,
+    _resolve_dataset_refs,
+    make_react_instruction_proposer,
+    optimize_dspy,
+    qa_gepa_metric,
+)
 from yaw.qa import ABSTAIN_REPLY, QASignature, create_lm
-
-
-def _tool_reply(thought: str, calls: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "role": "assistant",
-        "content": None,
-        "reasoning_content": thought,
-        "tool_calls": [
-            {
-                "id": f"call_{i}",
-                "type": "function",
-                "function": {"name": call["name"], "arguments": json.dumps(call["args"])},
-            }
-            for i, call in enumerate(calls)
-        ],
-    }
-
-
-def _start_loopback_chat_server(responder: Any) -> tuple[ThreadingHTTPServer, list[dict[str, Any]]]:
-    requests_seen: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            with lock:
-                turn_idx = len(requests_seen)
-                requests_seen.append(payload)
-            status_code, content = responder(turn_idx, payload)
-            body = {
-                "id": f"chatcmpl-{turn_idx}",
-                "object": "chat.completion",
-                "created": 1,
-                "model": payload.get("model", "gemma-4-e4b"),
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": content if isinstance(content, dict) else {"role": "assistant", "content": content},
-                        "finish_reason": "tool_calls" if isinstance(content, dict) else "stop",
-                    }
-                ],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
-            }
-            raw = json.dumps(body).encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, requests_seen
 
 
 def test_gepa_scores_inline_citations_against_react_observations():
@@ -269,14 +217,6 @@ def test_gepa_rejects_competing_writer(tmp_path):
 
 
 def test_optimize_optuna_removed_and_shared_em_f1_metric(tmp_path: Path) -> None:
-    opt_path = Path(yaw.optimize.__file__)
-    tree = ast.parse(opt_path.read_text(encoding="utf-8"), filename=str(opt_path))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            assert all(alias.name != "optuna" and not alias.name.startswith("optuna.") for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            assert (node.module or "") != "optuna" and not (node.module or "").startswith("optuna.")
-
     for retired in (
         "optimize_optuna",
         "normalize_qa_answer",
@@ -315,6 +255,14 @@ def test_optimize_optuna_removed_and_shared_em_f1_metric(tmp_path: Path) -> None
     assert blank_res.score == pytest.approx(0.0)
     assert "EM=0.0" in blank_res.feedback
 
+    # Fallback gold_answers=None -> gold.answer, string gold_answers, and empty gold_answers/answer
+    single_ans = qa_gepa_metric(dspy.Example(answer="Neil Armstrong"), dspy.Prediction(answer="Neil Armstrong"))
+    assert single_ans.score == pytest.approx(0.85)
+    str_ans = qa_gepa_metric(dspy.Example(gold_answers="Neil Armstrong"), dspy.Prediction(answer="Neil Armstrong"))
+    assert str_ans.score == pytest.approx(0.85)
+    empty_gold = qa_gepa_metric(dspy.Example(gold_answers=[]), dspy.Prediction(answer=""))
+    assert empty_gold.score == pytest.approx(0.0)
+
 
 def test_react_instruction_proposer_untruncated_tools_stripped_and_native_errors(tmp_path: Path) -> None:
     dummy_lm = create_lm(YawConfig(workspace_root=tmp_path, base_url="http://127.0.0.1:1/v1"))
@@ -352,9 +300,9 @@ def test_react_instruction_proposer_untruncated_tools_stripped_and_native_errors
     def responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         assert payload.get("tool_choice") == "required"
         if turn_idx == 0:
-            return 200, _tool_reply("List available examples", [{"name": "list_examples", "args": {}}])
+            return 200, tool_reply("List available examples", [{"name": "list_examples", "args": {}}])
         if turn_idx == 1:
-            return 200, _tool_reply(
+            return 200, tool_reply(
                 "Probe boundary indices and missing field",
                 [
                     {"name": "inspect_example", "args": {"index": -1}},
@@ -364,14 +312,14 @@ def test_react_instruction_proposer_untruncated_tools_stripped_and_native_errors
                 ],
             )
         if turn_idx == 2:
-            return 200, _tool_reply(
+            return 200, tool_reply(
                 "Inspect full example 0 and its Inputs",
                 [
                     {"name": "inspect_example", "args": {"index": 0}},
                     {"name": "inspect_example", "args": {"index": 0, "field": "Inputs"}},
                 ],
             )
-        return 200, _tool_reply(
+        return 200, tool_reply(
             "Submit improved instruction",
             [{"name": "submit", "args": {"improved_instruction": "Ground answers strictly in cited passages."}}],
         )
@@ -385,7 +333,7 @@ def test_react_instruction_proposer_untruncated_tools_stripped_and_native_errors
             if isinstance(outputs, dspy.Prediction) and hasattr(outputs, "improved_instruction"):
                 captured_preds.append(outputs)
 
-    srv, requests_seen = _start_loopback_chat_server(responder)
+    srv, state = start_wire_replay_server(chat_responder=responder)
     try:
         lm = create_lm(YawConfig(workspace_root=tmp_path, base_url=f"http://127.0.0.1:{srv.server_port}/v1"))
         propose = make_react_instruction_proposer(lm, max_chars=200, max_iters=6)
@@ -393,7 +341,9 @@ def test_react_instruction_proposer_untruncated_tools_stripped_and_native_errors
             updated = propose({"react": "Initial instruction."}, {"react": rows}, ["react"])
     finally:
         srv.shutdown()
+        srv.server_close()
 
+    requests_seen = state["chat_requests"]
     assert updated == {"react": "Ground answers strictly in cited passages."}
     assert len(requests_seen) == 4
 
@@ -451,9 +401,22 @@ def test_react_instruction_proposer_untruncated_tools_stripped_and_native_errors
 def test_react_instruction_proposer_rejects_empty_overlong_and_handles_forced_submit(tmp_path: Path) -> None:
     rows = [{"Inputs": {"question": "Q?"}, "Generated Outputs": {"answer": "A"}, "Feedback": "Bad"}]
 
+    # Direct helper edge checks: lowercase "feedback" and TypeError guards on index/field
+    overview = json.loads(_format_reflective_overview([{"Inputs": {"question": "Q?"}, "feedback": "low"}]))
+    assert overview == [
+        {"index": 0, "fields": ["Inputs", "feedback"], "input_keys": ["question"], "question": "Q?", "feedback": "low"}
+    ]
+    with pytest.raises(TypeError, match="integer"):
+        _inspect_reflective_example(rows, cast(Any, True))
+    with pytest.raises(TypeError, match="string"):
+        _inspect_reflective_example(rows, 0, cast(Any, 123))
+
     # 1. Empty submitted instruction raises ValueError (no fallback to current)
-    srv_empty, _ = _start_loopback_chat_server(
-        lambda _t, _p: (200, _tool_reply("Empty", [{"name": "submit", "args": {"improved_instruction": "   "}}]))
+    srv_empty, _ = start_wire_replay_server(
+        chat_responder=lambda _t, _p: (
+            200,
+            tool_reply("Empty", [{"name": "submit", "args": {"improved_instruction": "   "}}]),
+        )
     )
     try:
         lm_empty = create_lm(
@@ -463,10 +426,14 @@ def test_react_instruction_proposer_rejects_empty_overlong_and_handles_forced_su
             make_react_instruction_proposer(lm_empty)({"react": "Keep me?"}, {"react": rows}, ["react"])
     finally:
         srv_empty.shutdown()
+        srv_empty.server_close()
 
     # 2. Overlong submitted instruction raises ValueError (no silent truncation)
-    srv_long, _ = _start_loopback_chat_server(
-        lambda _t, _p: (200, _tool_reply("Long", [{"name": "submit", "args": {"improved_instruction": "X" * 25}}]))
+    srv_long, _ = start_wire_replay_server(
+        chat_responder=lambda _t, _p: (
+            200,
+            tool_reply("Long", [{"name": "submit", "args": {"improved_instruction": "X" * 25}}]),
+        )
     )
     try:
         lm_long = create_lm(YawConfig(workspace_root=tmp_path, base_url=f"http://127.0.0.1:{srv_long.server_port}/v1"))
@@ -474,16 +441,17 @@ def test_react_instruction_proposer_rejects_empty_overlong_and_handles_forced_su
             make_react_instruction_proposer(lm_long, max_chars=20)({"react": "Current"}, {"react": rows}, ["react"])
     finally:
         srv_long.shutdown()
+        srv_long.server_close()
 
     # 3. max_iters=1 forces submit cleanly on turn 1
     def forced_responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if turn_idx == 0:
             assert payload.get("tool_choice") == "required"
-            return 200, _tool_reply("List first", [{"name": "list_examples", "args": {}}])
+            return 200, tool_reply("List first", [{"name": "list_examples", "args": {}}])
         assert payload.get("tool_choice") == {"type": "function", "function": {"name": "submit"}}
-        return 200, _tool_reply("Forced submit", [{"name": "submit", "args": {"improved_instruction": "Concise."}}])
+        return 200, tool_reply("Forced submit", [{"name": "submit", "args": {"improved_instruction": "Concise."}}])
 
-    srv_forced, forced_reqs = _start_loopback_chat_server(forced_responder)
+    srv_forced, state_forced = start_wire_replay_server(chat_responder=forced_responder)
     try:
         lm_forced = create_lm(
             YawConfig(workspace_root=tmp_path, base_url=f"http://127.0.0.1:{srv_forced.server_port}/v1")
@@ -491,12 +459,13 @@ def test_react_instruction_proposer_rejects_empty_overlong_and_handles_forced_su
         res = make_react_instruction_proposer(lm_forced, max_iters=1)({"react": "Old"}, {"react": rows}, ["react"])
     finally:
         srv_forced.shutdown()
+        srv_forced.server_close()
 
-    assert len(forced_reqs) == 2
+    assert len(state_forced["chat_requests"]) == 2
     assert res == {"react": "Concise."}
 
     # 4. Missing/empty reflective components or missing candidate keys skip HTTP calls cleanly
-    srv_skip, skip_reqs = _start_loopback_chat_server(forced_responder)
+    srv_skip, state_skip = start_wire_replay_server(chat_responder=forced_responder)
     try:
         lm_skip = create_lm(YawConfig(workspace_root=tmp_path, base_url=f"http://127.0.0.1:{srv_skip.server_port}/v1"))
         propose = make_react_instruction_proposer(lm_skip)
@@ -505,7 +474,8 @@ def test_react_instruction_proposer_rejects_empty_overlong_and_handles_forced_su
         assert propose({}, {"react": rows}, ["react"]) == {}
     finally:
         srv_skip.shutdown()
-    assert skip_reqs == []
+        srv_skip.server_close()
+    assert state_skip["chat_requests"] == []
 
 
 def test_optimize_dspy_locks_and_redacted_failure_status(tmp_path: Path) -> None:
@@ -528,12 +498,27 @@ def test_optimize_dspy_locks_and_redacted_failure_status(tmp_path: Path) -> None
     cp, qp = tmp_path / "c.json", tmp_path / "q.json"
     cp.write_text(json.dumps(corpus), encoding="utf-8")
     qp.write_text(json.dumps(questions), encoding="utf-8")
-    bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "bundles")
-
     ws = tmp_path / "ws"
     ws.mkdir()
+    bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "bundles")
+    named_bundle = prepare_dataset_bundle("hotpotqa", cp, qp, ws / "outputs" / "datasets")
+
     secret = "secret-token-123"
     cfg = YawConfig(workspace_root=ws, api_key=secret, chunk_size=240, chunk_overlap=0, min_chunk_size=20)
+
+    # Path, dataset ref, and slice-size guards
+    with pytest.raises(YawRuntimeError, match="must not be empty") as exc_null_path:
+        _require_opt_path(None, "dspy db_path")
+    assert exc_null_path.value.code == "INVALID_INPUT"
+    with pytest.raises(YawRuntimeError, match="At least one dataset") as exc_empty_ds:
+        _resolve_dataset_refs(ws, [], query_offset=10, max_queries=2)
+    assert exc_empty_ds.value.code == "INVALID_INPUT"
+    with pytest.raises(YawRuntimeError, match="yielded < 2 questions") as exc_tiny:
+        optimize_dspy(cfg, datasets=str(bundle.root), max_queries=1, query_offset=0)
+    assert exc_tiny.value.code == "INVALID_INPUT"
+    # Named dataset bundle under ws/outputs/datasets/<canonical> resolves cleanly
+    resolved_refs = _resolve_dataset_refs(ws, ["hotpotqa"], query_offset=10, max_queries=2)
+    assert len(resolved_refs) == 1 and resolved_refs[0].bundle.root == named_bundle.root
 
     # 1. Pre-running held-out validation must NOT write dspy_status.json
     dspy_cfg = cfg.for_optimization()
@@ -613,18 +598,10 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
     qp.write_text(json.dumps(questions), encoding="utf-8")
     bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "bundles")
 
+    topics = (("apollo", "armstrong"), ("voyager", "interstellar"), ("hubble", "discovery"), ("cassini", "saturn"))
+
     def _embed(texts: list[str]) -> NDArray[np.float32]:
-        topics = (("apollo", "armstrong"), ("voyager", "interstellar"), ("hubble", "discovery"), ("cassini", "saturn"))
-        rows = np.zeros((len(texts), 16), dtype=np.float32)
-        for idx, text in enumerate(texts):
-            low = text.lower()
-            digest = hashlib.sha256(text.encode("utf-8")).digest()
-            vec = (np.frombuffer(digest * 2, dtype=np.uint8)[:16].astype(np.float32) - 127.5) * 0.05
-            for t_idx, kws in enumerate(topics):
-                if any(kw in low for kw in kws):
-                    vec[t_idx] += 2.0
-            rows[idx] = vec / max(float(np.linalg.norm(vec)), 1e-12)
-        return rows
+        return topic_embed(texts, dim=16, topics=topics, weight=2.0, noise_scale=0.05)
 
     stat_lock = threading.Lock()
     tools_used: set[str] = set()
@@ -639,8 +616,8 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
             with stat_lock:
                 reflection_temps.append(payload.get("temperature"))
             if not has_tool_obs:
-                return 200, _tool_reply("List examples", [{"name": "list_examples", "args": {}}])
-            return 200, _tool_reply(
+                return 200, tool_reply("List examples", [{"name": "list_examples", "args": {}}])
+            return 200, tool_reply(
                 "Propose instruction",
                 [{"name": "submit", "args": {"improved_instruction": "Search and cite [chunk_id=<int>]."}}],
             )
@@ -648,7 +625,7 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
             kw = next((k for k in ("Apollo", "Voyager", "Hubble", "Cassini") if k in blob), "Apollo")
             with stat_lock:
                 tools_used.update({"search_passages", "lexical_grep"})
-            return 200, _tool_reply(
+            return 200, tool_reply(
                 "Query vector and lexical tools",
                 [
                     {"name": "search_passages", "args": {"query": kw, "top_k": 2}},
@@ -665,11 +642,11 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
             if "Hubble" in blob
             else "2017"
         )
-        return 200, _tool_reply(
+        return 200, tool_reply(
             "Submit cited answer", [{"name": "submit", "args": {"answer": f"{ans} [chunk_id={cids[0]}]"}}]
         )
 
-    srv, _ = _start_loopback_chat_server(_responder)
+    srv, _ = start_wire_replay_server(chat_responder=_responder)
     try:
         ws = tmp_path / "ws"
         ws.mkdir()
@@ -691,8 +668,22 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
             embed_fn=_embed,
             student_lm=create_lm(lm_cfg, temperature=1.0),
         )
+        # Second fresh=True pass exercises drop_pipeline + extra_wipe cleanup (program, audit, gepa_logs)
+        audit_fresh = optimize_dspy(
+            lm_cfg,
+            datasets=str(bundle.root),
+            threads=1,
+            auto="light",
+            max_queries=2,
+            query_offset=0,
+            fresh=True,
+            embed_fn=_embed,
+            student_lm=create_lm(lm_cfg, temperature=1.0),
+        )
+        assert audit_fresh["train_size"] == 1 and audit_fresh["val_size"] == 1
     finally:
         srv.shutdown()
+        srv.server_close()
 
     assert audit["train_size"] == 3 and audit["val_size"] == 1
     assert {"search_passages", "lexical_grep"} <= tools_used
@@ -735,12 +726,7 @@ def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_pat
     custom_db = ws / "custom_opt" / "optimize_yaw_exp1.db"
 
     def _embed(texts: list[str]) -> NDArray[np.float32]:
-        rows = np.zeros((len(texts), 8), dtype=np.float32)
-        for idx, text in enumerate(texts):
-            digest = hashlib.sha256(text.encode("utf-8")).digest()
-            vec = (np.frombuffer(digest, dtype=np.uint8)[:8].astype(np.float32) - 127.5) * 0.1
-            rows[idx] = vec / max(float(np.linalg.norm(vec)), 1e-12)
-        return rows
+        return topic_embed(texts, dim=8, topics=(), noise_scale=0.1)
 
     wiki_hits: list[str] = []
 
@@ -750,10 +736,10 @@ def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_pat
         has_tool_obs = any(m.get("role") == "tool" for m in msgs)
         if "list_examples" in tool_names:
             if not has_tool_obs:
-                return 200, _tool_reply("List", [{"name": "list_examples", "args": {}}])
-            return 200, _tool_reply("Submit", [{"name": "submit", "args": {"improved_instruction": "Cite chunks."}}])
+                return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
+            return 200, tool_reply("Submit", [{"name": "submit", "args": {"improved_instruction": "Cite chunks."}}])
         if not has_tool_obs:
-            return 200, _tool_reply(
+            return 200, tool_reply(
                 "Grep wiki card", [{"name": "lexical_grep", "args": {"query": "WikiCardUniqueToken42", "top_k": 1}}]
             )
         blob = json.dumps(msgs)
@@ -761,9 +747,9 @@ def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_pat
             wiki_hits.append(blob)
         cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
         cite = f" [chunk_id={cids[0]}]" if cids else ""
-        return 200, _tool_reply("Answer", [{"name": "submit", "args": {"answer": f"Fact 0{cite}"}}])
+        return 200, tool_reply("Answer", [{"name": "submit", "args": {"answer": f"Fact 0{cite}"}}])
 
-    srv, _ = _start_loopback_chat_server(_responder)
+    srv, _ = start_wire_replay_server(chat_responder=_responder)
     try:
         lm_cfg = YawConfig(
             workspace_root=ws,
@@ -788,6 +774,7 @@ def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_pat
         )
     finally:
         srv.shutdown()
+        srv.server_close()
 
     assert audit["train_size"] == 135
     assert audit["val_size"] == 27

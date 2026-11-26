@@ -5,11 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import threading
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import ClassVar, override
 from xml.etree import ElementTree
 
 import filelock
@@ -17,6 +14,7 @@ import numpy as np
 import pytest
 
 import scripts.watchdog as watchdog
+from tests.wire_replay import start_wire_replay_server
 from yaw.core import DaemonStatus
 
 
@@ -42,28 +40,12 @@ def _create_yaw_db(db_path: Path, num_chunks: int) -> None:
 
 @pytest.fixture
 def prometheus_server():
-    seen: list[tuple[str, str | None]] = []
-
-    class _Handler(BaseHTTPRequestHandler):
-        routes: ClassVar[list[tuple[str, str | None]]] = seen
-
-        def do_GET(self) -> None:
-            self.routes.append((self.path, self.headers.get("Authorization")))
-            body = b"# TYPE llamacpp:predicted_tokens_seconds gauge\nllamacpp:predicted_tokens_seconds 98.76\n"
-            self.send_response(200 if self.path == "/metrics" else 404)
-            self.end_headers()
-            self.wfile.write(body)
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            _ = format, args
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}/v1", seen
-    server.shutdown()
-    server.server_close()
+    server, state = start_wire_replay_server(metrics_tps=98.76)
+    try:
+        yield str(state["base_url"]), state["requests"]
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def _populate_workspace(ws: Path, base_url: str, api_key: str) -> None:
@@ -134,7 +116,7 @@ def test_snapshot_reads_real_sqlite_fts_locks_json_and_metrics(tmp_path: Path, p
     assert snap["dspy_status"]["state"] == "running"
     assert snap["dspy_gepa_audit"]["best_val_score"] == 0.78
     assert snap["llm_metrics"] == {"server_up": True, "llm_tps": 98.8}
-    assert seen == [("/metrics", "Bearer tok-123")]
+    assert [(path, auth) for path, auth, _ in seen] == [("/metrics", "Bearer tok-123")]
     assert isinstance(snap["resources"]["pipeline_ram_gb"], float)
 
 

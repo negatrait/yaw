@@ -14,22 +14,34 @@ import sys
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, override
 
+import cocoindex as coco
 import numpy as np
+import openai
 import pytest
-from cocoindex.connectorkits.fingerprint import fingerprint_str
+from cocoindex.connectorkits.fingerprint import fingerprint_object, fingerprint_str
 from cocoindex.ops.code import CodeSource
 from cocoindex.ops.text import RecursiveSplitter, detect_code_language
 from numpy.typing import NDArray
 
 import yaw.pipeline as yaw_pipeline
 import yaw.pipeline.flow as pipeline_flow
+import yaw.pipeline.session as pipeline_session
+import yaw.pipeline.targets as pipeline_targets
+from tests.wire_replay import (
+    make_test_config,
+    render_embeddings_response,
+    start_wire_replay_server,
+    topic_embed,
+    topic_embed_vec,
+)
 from yaw.core import (
     ChunkPointer,
     YawConfig,
@@ -39,28 +51,26 @@ from yaw.core import (
     split_lf_lines,
 )
 from yaw.pipeline import (
+    DspyBatchEmbedder,
     SinkMutationTracker,
+    aupdate_pipeline_once,
     chunk_file_content,
     close_pipeline,
     drop_pipeline,
     list_user_tables,
     make_dspy_embed_fn,
+    open_managed_db,
     open_pipeline_lifespan,
     reconcile_index_tables,
     start_pipeline,
     update_pipeline_once,
 )
+from yaw.pipeline.embedder import PipelineEmbedder
 from yaw.retrieval import hydrate_passage, open_readonly_db
 
 
 def _hash_embed(texts: list[str], *, dim: int = 16) -> NDArray[np.float32]:
-    rows = np.zeros((len(texts), dim), dtype=np.float32)
-    for row_idx, text in enumerate(texts):
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        vals = np.frombuffer(digest * ((dim * 4 // len(digest)) + 1), dtype=np.uint8)[:dim].astype(np.float32) - 127.5
-        norm = max(float(np.linalg.norm(vals)), 1e-12)
-        rows[row_idx] = vals / norm
-    return rows
+    return topic_embed(texts, dim=dim)
 
 
 def _make_cfg(
@@ -71,23 +81,28 @@ def _make_cfg(
     min_chunk_size: int = 20,
     embed_batch_size: int | None = None,
 ) -> YawConfig:
-    cfg = YawConfig(
-        workspace_root=root,
-        corpus_root=root / "corpus",
-        db_path=root / ".yaw" / "yaw.db",
-        lock_path=root / ".yaw" / "yaw.db.lock",
-        state_dir=root / ".yaw" / "coco_lmdb",
-        log_path=root / ".yaw" / "yaw.log",
-        status_path=root / ".yaw" / "status.json",
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        min_chunk_size=min_chunk_size,
-    )
-    return cfg if embed_batch_size is None else replace(cfg, embed_batch_size=embed_batch_size)
+    overrides: dict[str, Any] = {
+        "chunk_size": chunk_size,
+        "chunk_overlap": chunk_overlap,
+        "min_chunk_size": min_chunk_size,
+    }
+    if embed_batch_size is not None:
+        overrides["embed_batch_size"] = embed_batch_size
+    return make_test_config(root, **overrides)
 
 
-def _open_ro(db_path: Path) -> sqlite3.Connection:
-    return open_readonly_db(db_path)
+def _open_ro(db_path: Path) -> contextlib.closing[sqlite3.Connection]:
+    return contextlib.closing(open_readonly_db(db_path))
+
+
+@contextlib.contextmanager
+def _wire_server(**kwargs: Any) -> Generator[tuple[ThreadingHTTPServer, dict[str, Any]]]:
+    srv, state = start_wire_replay_server(**kwargs)
+    try:
+        yield srv, state
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_declarative_five_table_schema_edit_and_delete(tmp_path: Path) -> None:
@@ -337,51 +352,10 @@ def test_live_mode_reconciles_disk_changes_and_allows_concurrent_wal_reads(tmp_p
 
 
 def test_loopback_dspy_embedder_pipeline(tmp_path: Path) -> None:
-    seen_inputs: list[str] = []
-
-    class _EmbedHandler(BaseHTTPRequestHandler):
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            raw_in = payload["input"]
-            texts = [raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in]
-            seen_inputs.extend(texts)
-            vecs = _hash_embed(texts, dim=10) * 3.0  # Unnormalized to verify pipeline normalizes to L2=1
-            body = json.dumps(
-                {
-                    "object": "list",
-                    "data": [
-                        {"object": "embedding", "index": i, "embedding": vecs[i].tolist()} for i in range(len(texts))
-                    ],
-                    "model": payload.get("model", "embeddinggemma-2"),
-                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _EmbedHandler)
-    port = server.server_address[1]
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    srv_thread.start()
-    try:
-        cfg = _make_cfg(tmp_path)
-        cfg = YawConfig(
-            workspace_root=cfg.workspace_root,
-            corpus_root=cfg.corpus_root,
-            db_path=cfg.db_path,
-            lock_path=cfg.lock_path,
-            state_dir=cfg.state_dir,
-            log_path=cfg.log_path,
-            status_path=cfg.status_path,
-            base_url=f"http://127.0.0.1:{port}/v1",
+    with _wire_server(embed_dim=10, embed_vec_fn=lambda t: topic_embed_vec(t, dim=10) * 3.0) as (_srv, state):
+        cfg = make_test_config(
+            tmp_path,
+            base_url=state["base_url"],
             api_key="test-token",
             provider="openai",
             embedding_model="embeddinggemma-2",
@@ -395,16 +369,14 @@ def test_loopback_dspy_embedder_pipeline(tmp_path: Path) -> None:
         session = start_pipeline(cfg, embed_fn=embed_fn, live=False)
         try:
             update_pipeline_once(session)
-            assert any(s.startswith("title: Photonic Core | text: # Photonic Core\n") for s in seen_inputs)
+            assert any(s.startswith("title: Photonic Core | text: # Photonic Core\n") for s in state["embed_inputs"])
+            assert state["embeddings"] >= 1
             with _open_ro(cfg.db_path) as conn:
                 blob = conn.execute("SELECT embedding_f16 FROM chunks").fetchone()[0]
                 vec = np.frombuffer(blob, dtype="<f2").astype(np.float32)
                 assert abs(float(np.linalg.norm(vec)) - 1.0) < 5e-3
         finally:
             close_pipeline(session)
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def test_batch_pipeline_propagates_component_failures(tmp_path: Path) -> None:
@@ -755,52 +727,15 @@ def test_live_pipeline_watch_non_worker_error_notifies_and_unblocks_ready_event(
 
 
 def test_dspy_batch_embedder_acall_batches_errors_and_drop_pipeline(tmp_path: Path) -> None:
-    seen_calls: list[list[str]] = []
-
-    class _EmbedHandler(BaseHTTPRequestHandler):
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            assert payload.get("encoding_format") == "float"
-            assert payload.get("model") == "acall-model"
-            raw_in = payload["input"]
-            texts = [raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in]
-            seen_calls.append(list(texts))
-            vecs = (_hash_embed(texts, dim=8) * 2.0).astype(np.float32)
-            # Emit reversed index order + base64 payload for "b64" inputs to verify dspy.Embedder handling
-            items = [
-                {
-                    "object": "embedding",
-                    "index": i,
-                    "embedding": (
-                        base64.b64encode(vecs[i].astype("<f4").tobytes()).decode("ascii")
-                        if "b64" in texts[i]
-                        else vecs[i].tolist()
-                    ),
-                }
-                for i in reversed(range(len(texts)))
-            ]
-            body = json.dumps(
-                {
-                    "object": "list",
-                    "data": items,
-                    "model": str(payload.get("model", "")),
-                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    with _loopback_embed_server_handler(_EmbedHandler) as port:
-        cfg = replace(
-            _make_http_cfg(tmp_path / "acall_ok", port=port, embedding_model="acall-model"),
+    with _wire_server(embed_dim=8, embed_vec_fn=lambda t: topic_embed_vec(t, dim=8) * 2.0) as (_srv, state):
+        cfg = make_test_config(
+            tmp_path / "acall_ok",
+            base_url=state["base_url"],
+            api_key="test-token",
+            provider="openai",
+            embedding_model="acall-model",
+            embedding_task_mode="distinct-titled",
+            min_chunk_size=10,
             embed_batch_size=2,
         )
         embedder = make_dspy_embed_fn(cfg)
@@ -810,6 +745,7 @@ def test_dspy_batch_embedder_acall_batches_errors_and_drop_pipeline(tmp_path: Pa
             assert empty.shape == (0, 0)
             v1 = await embedder.acall(["one", "two", "b64-three"])
             v2 = await embedder.acall(["four"])
+            await embedder.aclose()
             return v1, v2
 
         v1, v2 = asyncio.run(_check_acall())
@@ -818,7 +754,23 @@ def test_dspy_batch_embedder_acall_batches_errors_and_drop_pipeline(tmp_path: Pa
         assert np.allclose(np.linalg.norm(v1, axis=1), 1.0, atol=1e-5)
         assert np.allclose(v1, _hash_embed(["one", "two", "b64-three"], dim=8), atol=1e-5)
         assert np.allclose(v2, embedder(["four"]), atol=1e-5)
-        assert seen_calls == [["one", "two"], ["b64-three"], ["four"], ["four"]]
+        sent_batches = [
+            req[2]["input"] for req in state["requests"] if req[0].endswith("/embeddings") and req[2] is not None
+        ]
+        assert sent_batches == [["one", "two"], ["b64-three"], ["four"], ["four"]]
+
+        # Exercise base64 wire shape via wire_replay + DspyBatchEmbedder._decode_embeddings_response
+        client = openai.OpenAI(base_url=state["base_url"], api_key="test-token")
+        try:
+            b64_resp = client.embeddings.create(model="acall-model", input=["alpha", "beta"], encoding_format="base64")
+        finally:
+            client.close()
+        decoded = DspyBatchEmbedder._decode_embeddings_response(b64_resp, 2)
+        assert np.allclose(
+            DspyBatchEmbedder._normalize_batch(decoded), _hash_embed(["alpha", "beta"], dim=8), atol=1e-5
+        )
+        rendered_b64 = render_embeddings_response(["alpha"], dim=8, encoding_format="base64")
+        assert isinstance(rendered_b64["data"][0]["embedding"], str)
 
         assert cfg.corpus_root is not None and cfg.db_path is not None
         cfg.corpus_root.mkdir(parents=True)
@@ -857,7 +809,15 @@ def test_dspy_batch_embedder_acall_batches_errors_and_drop_pipeline(tmp_path: Pa
             self.wfile.write(body)
 
     with _loopback_embed_server_handler(_ErrHandler) as err_port:
-        err_cfg = _make_http_cfg(tmp_path / "acall_err", port=err_port, embedding_model="err-model")
+        err_cfg = make_test_config(
+            tmp_path / "acall_err",
+            base_url=f"http://127.0.0.1:{err_port}/v1",
+            api_key="test-token",
+            provider="openai",
+            embedding_model="err-model",
+            embedding_task_mode="distinct-titled",
+            min_chunk_size=10,
+        )
         err_emb = make_dspy_embed_fn(err_cfg)
 
         with pytest.raises(Exception) as sync_exc:
@@ -869,6 +829,7 @@ def test_dspy_batch_embedder_acall_batches_errors_and_drop_pipeline(tmp_path: Pa
             with pytest.raises(Exception) as async_exc:
                 await err_emb.acall(["boom"])
             assert type(async_exc.value).__name__ == "InternalServerError"
+            await err_emb.aclose()
 
         asyncio.run(_check_err())
         assert err_attempts == 2
@@ -939,91 +900,34 @@ def test_memo_hit_and_cross_file_batching(tmp_path: Path) -> None:
         close_pipeline(sess)
 
 
-def _make_http_cfg(root: Path, *, port: int, embedding_model: str, min_chunk_size: int = 10) -> YawConfig:
-    base = _make_cfg(root, min_chunk_size=min_chunk_size)
-    return YawConfig(
-        workspace_root=base.workspace_root,
-        corpus_root=base.corpus_root,
-        db_path=base.db_path,
-        lock_path=base.lock_path,
-        state_dir=base.state_dir,
-        log_path=base.log_path,
-        status_path=base.status_path,
-        chunk_size=base.chunk_size,
-        chunk_overlap=base.chunk_overlap,
-        min_chunk_size=base.min_chunk_size,
-        base_url=f"http://127.0.0.1:{port}/v1",
+def _make_http_cfg(root: Path, *, base_url: str, embedding_model: str, min_chunk_size: int = 10) -> YawConfig:
+    return make_test_config(
+        root,
+        base_url=base_url,
         api_key="test-token",
         provider="openai",
         embedding_model=embedding_model,
         embedding_task_mode="distinct-titled",
+        chunk_size=300,
+        chunk_overlap=40,
+        min_chunk_size=min_chunk_size,
     )
-
-
-@contextlib.contextmanager
-def _loopback_embed_server(
-    handler_fn: Callable[[str, list[str]], NDArray[np.float32]],
-) -> Generator[int]:
-    class _EmbedHandler(BaseHTTPRequestHandler):
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            assert payload.get("encoding_format") == "float"
-            raw_in = payload["input"]
-            texts = [raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in]
-            model = str(payload.get("model", ""))
-            vecs = handler_fn(model, texts)
-            body = json.dumps(
-                {
-                    "object": "list",
-                    "data": [
-                        {"object": "embedding", "index": i, "embedding": vecs[i].tolist()} for i in range(len(texts))
-                    ],
-                    "model": model,
-                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _EmbedHandler)
-    port = int(server.server_address[1])
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield port
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5.0)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_embedding_requests_obey_configured_batch_size(tmp_path: Path, asynchronous: bool) -> None:
-    requests: list[list[str]] = []
-
-    def receive(_model: str, texts: list[str]) -> NDArray[np.float32]:
-        requests.append(texts)
-        return _hash_embed(texts, dim=8)
-
     # Same shape as optimizer query pre-embedding: distinct inputs, not document chunks.
     texts = [format_query_for_embedding(f"Question {i}: " + "routing " * 35) for i in range(16)]
-    with _loopback_embed_server(receive) as port:
+    with _wire_server(embed_dim=8) as (_srv, state):
         cfg = replace(
-            _make_http_cfg(tmp_path, port=port, embedding_model="budget-model"),
+            _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="budget-model"),
             chunk_size=1000,
             embed_batch_size=3,
         )
         embed = make_dspy_embed_fn(cfg)
         vectors = asyncio.run(asyncio.to_thread(embed, texts)) if asynchronous else embed(texts)
 
+    requests = [r[2]["input"] for r in state["requests"] if r[0].endswith("/embeddings") and r[2] is not None]
     assert [text for batch in requests for text in batch] == texts
     assert all(len(batch) <= cfg.embed_batch_size for batch in requests)
     assert np.allclose(vectors, _hash_embed(texts, dim=8))
@@ -1085,22 +989,17 @@ def test_indivisible_native_chunk_fails_instead_of_manual_resplitting() -> None:
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_batching_preserves_long_queries_and_ignores_chunk_size(tmp_path: Path, asynchronous: bool) -> None:
-    requests: list[list[str]] = []
-
-    def receive(_model: str, texts: list[str]) -> NDArray[np.float32]:
-        requests.append(texts)
-        return _hash_embed(texts, dim=8)
-
     texts = ["a" * 350, "b" * 350, format_query_for_embedding("long query " * 500), "tail"]
-    with _loopback_embed_server(receive) as port:
+    with _wire_server(embed_dim=8) as (_srv, state):
         base = replace(
-            _make_http_cfg(tmp_path, port=port, embedding_model="budget-model"),
+            _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="budget-model"),
             embed_batch_size=2,
         )
         for chunk_size in (100, 5000):
-            requests.clear()
+            state["requests"].clear()
             embed = make_dspy_embed_fn(replace(base, chunk_size=chunk_size))
             vectors = asyncio.run(asyncio.to_thread(embed, texts)) if asynchronous else embed(texts)
+            requests = [r[2]["input"] for r in state["requests"] if r[0].endswith("/embeddings") and r[2] is not None]
             assert requests == [texts[:2], texts[2:]]
             assert np.allclose(vectors, _hash_embed(texts, dim=8))
 
@@ -1133,15 +1032,9 @@ def test_embedding_settings_have_one_authoritative_section(tmp_path: Path) -> No
 
 @pytest.mark.parametrize("batch_size", [1, 3, 70])
 def test_native_pipeline_batch_size_is_configured(tmp_path: Path, batch_size: int) -> None:
-    requests: list[list[str]] = []
-
-    def receive(_model: str, texts: list[str]) -> NDArray[np.float32]:
-        requests.append(texts)
-        return _hash_embed(texts, dim=8)
-
-    with _loopback_embed_server(receive) as port:
+    with _wire_server(embed_dim=8) as (_srv, state):
         cfg = replace(
-            _make_http_cfg(tmp_path, port=port, embedding_model="batch-model"),
+            _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="batch-model"),
             chunk_size=1000,
             embed_batch_size=batch_size,
         )
@@ -1162,6 +1055,7 @@ def test_native_pipeline_batch_size_is_configured(tmp_path: Path, batch_size: in
                 assert conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == len(pieces)
         finally:
             close_pipeline(session)
+        requests = [r[2]["input"] for r in state["requests"] if r[0].endswith("/embeddings") and r[2] is not None]
     assert sum(map(len, requests)) == len(pieces)
     assert max(map(len, requests)) <= batch_size
     assert all(len(text.encode("utf-8")) <= 1100 for batch in requests for text in batch)
@@ -1172,19 +1066,15 @@ def test_native_pipeline_batch_size_is_configured(tmp_path: Path, batch_size: in
 
 
 def test_batch_size_changes_only_http_grouping_not_chunks(tmp_path: Path) -> None:
-    requests: list[list[str]] = []
-
-    def receive(_model: str, texts: list[str]) -> NDArray[np.float32]:
-        requests.append(list(texts))
-        return _hash_embed(texts, dim=8)
-
     payloads: list[Counter[str]] = []
     snapshots: list[list[Any]] = []
-    with _loopback_embed_server(receive) as port:
+    with _wire_server(embed_dim=8) as (_srv, state):
         for batch_size in (1, 16):
-            requests.clear()
+            state["requests"].clear()
             cfg = replace(
-                _make_http_cfg(tmp_path / str(batch_size), port=port, embedding_model="grouping-model"),
+                _make_http_cfg(
+                    tmp_path / str(batch_size), base_url=state["base_url"], embedding_model="grouping-model"
+                ),
                 chunk_size=1000,
                 embed_batch_size=batch_size,
             )
@@ -1202,6 +1092,7 @@ def test_batch_size_changes_only_http_grouping_not_chunks(tmp_path: Path) -> Non
                     snapshots.append(conn.execute("SELECT * FROM chunks ORDER BY chunk_id").fetchall())
             finally:
                 close_pipeline(session)
+            requests = [r[2]["input"] for r in state["requests"] if r[0].endswith("/embeddings") and r[2] is not None]
             payloads.append(Counter(text for batch in requests for text in batch))
             assert max(map(len, requests)) <= batch_size
             if batch_size == 16:
@@ -1214,28 +1105,10 @@ def test_batch_size_changes_only_http_grouping_not_chunks(tmp_path: Path) -> Non
 
 @pytest.mark.parametrize("max_in_flight", [1, 2])
 def test_http_concurrency_is_shared_by_queries_and_ingestion(tmp_path: Path, max_in_flight: int) -> None:
-    lock = threading.Lock()
-    saturated = threading.Event()
     release = threading.Event()
-    active = peak = 0
-
-    def receive(_model: str, texts: list[str]) -> NDArray[np.float32]:
-        nonlocal active, peak
-        with lock:
-            active += 1
-            peak = max(peak, active)
-            if active >= max_in_flight:
-                saturated.set()
-        try:
-            assert release.wait(timeout=10)
-            return _hash_embed(texts, dim=8)
-        finally:
-            with lock:
-                active -= 1
-
-    with _loopback_embed_server(receive) as port:
+    with _wire_server(embed_dim=8, embed_gate=release) as (_srv, state):
         cfg = replace(
-            _make_http_cfg(tmp_path, port=port, embedding_model="concurrency-model"),
+            _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="concurrency-model"),
             embed_batch_size=2,
             embed_max_in_flight=max_in_flight,
         )
@@ -1250,7 +1123,10 @@ def test_http_concurrency_is_shared_by_queries_and_ingestion(tmp_path: Path, max
                 futures = [pool.submit(update_pipeline_once, session)]
                 futures.extend(pool.submit(embed, [format_query_for_embedding(f"Question {i}")]) for i in range(4))
                 try:
-                    assert saturated.wait(timeout=10)
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline and state["in_flight"] < max_in_flight:
+                        time.sleep(0.01)
+                    assert state["in_flight"] >= max_in_flight
                 finally:
                     release.set()
                 for future in futures:
@@ -1258,19 +1134,14 @@ def test_http_concurrency_is_shared_by_queries_and_ingestion(tmp_path: Path, max
         finally:
             release.set()
             close_pipeline(session)
-    assert peak == max_in_flight
+        assert state["peak"] == max_in_flight
 
 
 def test_model_change_invalidates_memo_cache(tmp_path: Path) -> None:
-    seen_calls: list[tuple[str, list[str]]] = []
+    active_vec = [np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)]
 
-    def _by_model(model: str, texts: list[str]) -> NDArray[np.float32]:
-        seen_calls.append((model, list(texts)))
-        vec = np.array([0.0, 1.0, 0.0, 0.0] if "model-b" in model else [1.0, 0.0, 0.0, 0.0], dtype=np.float32)
-        return np.tile(vec, (len(texts), 1))
-
-    with _loopback_embed_server(_by_model) as port:
-        cfg_a = _make_http_cfg(tmp_path, port=port, embedding_model="model-a")
+    with _wire_server(embed_dim=4, embed_vec_fn=lambda _t: active_vec[0]) as (_srv, state):
+        cfg_a = _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="model-a")
         assert cfg_a.corpus_root is not None and cfg_a.db_path is not None
         cfg_a.corpus_root.mkdir(parents=True)
         (cfg_a.corpus_root / "alpha.md").write_text(
@@ -1284,22 +1155,31 @@ def test_model_change_invalidates_memo_cache(tmp_path: Path) -> None:
         finally:
             close_pipeline(s1)
 
-        calls_a = [c for c in seen_calls if "model-a" in c[0] and any("waveguide" in t for t in c[1])]
+        calls_a = [
+            r[2]
+            for r in state["requests"]
+            if r[2] is not None and r[2].get("model") == "model-a" and any("waveguide" in t for t in r[2]["input"])
+        ]
         assert len(calls_a) == 1
         with _open_ro(cfg_a.db_path) as conn:
             blob_a = conn.execute("SELECT embedding_f16 FROM chunks").fetchone()[0]
             assert np.allclose(np.frombuffer(blob_a, dtype="<f2").astype(np.float32), [1.0, 0.0, 0.0, 0.0], atol=1e-3)
             assert conn.execute("SELECT embedding_model FROM rabitq_index WHERE id = 1").fetchone()[0] == "model-a"
 
-        count_before_b = len(seen_calls)
-        cfg_b = _make_http_cfg(tmp_path, port=port, embedding_model="model-b")
+        count_before_b = len(state["requests"])
+        active_vec[0] = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+        cfg_b = _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="model-b")
         s2 = start_pipeline(cfg_b, embed_fn=make_dspy_embed_fn(cfg_b), live=False)
         try:
             update_pipeline_once(s2)
         finally:
             close_pipeline(s2)
 
-        calls_b = [c for c in seen_calls[count_before_b:] if "model-b" in c[0] and any("waveguide" in t for t in c[1])]
+        calls_b = [
+            r[2]
+            for r in state["requests"][count_before_b:]
+            if r[2] is not None and r[2].get("model") == "model-b" and any("waveguide" in t for t in r[2]["input"])
+        ]
         assert len(calls_b) == 1
         assert cfg_b.db_path is not None
         with _open_ro(cfg_b.db_path) as conn:
@@ -1309,15 +1189,8 @@ def test_model_change_invalidates_memo_cache(tmp_path: Path) -> None:
 
 
 def test_restart_memo_hit_with_make_dspy_embed_fn(tmp_path: Path) -> None:
-    http_calls: list[list[str]] = []
-
-    def _deterministic_embed(model: str, texts: list[str]) -> NDArray[np.float32]:
-        _ = model
-        http_calls.append(list(texts))
-        return _hash_embed(texts, dim=8)
-
-    with _loopback_embed_server(_deterministic_embed) as port:
-        cfg = _make_http_cfg(tmp_path, port=port, embedding_model="model-a")
+    with _wire_server(embed_dim=8) as (_srv, state):
+        cfg = _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="model-a")
         assert cfg.corpus_root is not None and cfg.db_path is not None
         cfg.corpus_root.mkdir(parents=True)
         (cfg.corpus_root / "alpha.md").write_text(
@@ -1331,7 +1204,7 @@ def test_restart_memo_hit_with_make_dspy_embed_fn(tmp_path: Path) -> None:
         finally:
             close_pipeline(s1)
 
-        calls_after_first = len(http_calls)
+        calls_after_first = state["embeddings"]
         assert calls_after_first > 0
         with _open_ro(cfg.db_path) as conn:
             rows_first = conn.execute(
@@ -1349,7 +1222,7 @@ def test_restart_memo_hit_with_make_dspy_embed_fn(tmp_path: Path) -> None:
         finally:
             close_pipeline(s2)
 
-        assert len(http_calls) == calls_after_first
+        assert state["embeddings"] == calls_after_first
         with _open_ro(cfg.db_path) as conn:
             rows_second = conn.execute(
                 "SELECT chunk_id, rel_path, embedding_f16 FROM chunks ORDER BY chunk_id"
@@ -1504,7 +1377,7 @@ def test_dspy_batch_embedder_pooled_keepalive_waves_azure_and_aclose(
 ) -> None:
     with _keepalive_embed_server() as (port, stats):
         cfg = replace(
-            _make_http_cfg(tmp_path / "pooled", port=port, embedding_model="pooled-model"),
+            _make_http_cfg(tmp_path / "pooled", base_url=f"http://127.0.0.1:{port}/v1", embedding_model="pooled-model"),
             embed_batch_size=2,
         )
         embedder = make_dspy_embed_fn(cfg)
@@ -1546,7 +1419,10 @@ def test_dspy_batch_embedder_pooled_keepalive_waves_azure_and_aclose(
         asyncio.run(_run_pooled())
 
     # Azure provider fallback routes through self._embedder.acall and normalizes batch
-    az_cfg = replace(_make_http_cfg(tmp_path / "azure", port=1, embedding_model="az-deploy"), provider="azure")
+    az_cfg = replace(
+        _make_http_cfg(tmp_path / "azure", base_url="http://127.0.0.1:1/v1", embedding_model="az-deploy"),
+        provider="azure",
+    )
     az_embedder = make_dspy_embed_fn(az_cfg)
     az_calls: list[list[str]] = []
 
@@ -2096,3 +1972,415 @@ def test_default_excluded_patterns_prune_root_and_nested_cocoindex_dirs(tmp_path
     with _open_ro(cfg.db_path) as conn:
         rels = sorted({str(r[0]) for r in conn.execute("SELECT rel_path FROM chunks").fetchall()})
     assert rels == ["keep.py", "src/builder.py"]
+
+
+def test_pipeline_module_dir_and_unknown_attr() -> None:
+    exported = dir(yaw_pipeline)
+    assert "start_pipeline" in exported
+    assert "reconcile_index_tables" in exported
+    with pytest.raises(AttributeError):
+        _ = yaw_pipeline.nonexistent_pipeline_symbol
+
+
+def test_embedder_edge_and_failure_paths(tmp_path: Path) -> None:
+    with _wire_server(embed_dim=4, embed_vec_fn=lambda _t: [0.0, 0.0, 0.0, 0.0]) as (_srv, state):
+        cfg = _make_http_cfg(tmp_path, base_url=state["base_url"], embedding_model="zero-model")
+        dspy_emb = make_dspy_embed_fn(cfg)
+        empty_out = dspy_emb([])
+        assert empty_out.shape == (0, 0)
+
+        assert np.allclose(DspyBatchEmbedder._normalize_batch([3.0, 4.0]), [[0.6, 0.8]], atol=1e-6)
+        with pytest.raises(YawRuntimeError) as exc_nan:
+            DspyBatchEmbedder._normalize_batch([[np.nan, 1.0]])
+        assert exc_nan.value.code == "MODEL_ERROR"
+
+        with pytest.raises(YawRuntimeError) as exc_zero_http:
+            dspy_emb(["zero-vector"])
+        assert exc_zero_http.value.code == "MODEL_ERROR"
+
+        client = openai.OpenAI(base_url=state["base_url"], api_key="test-token")
+        try:
+            resp = client.embeddings.create(model="zero-model", input=["one"], encoding_format="base64")
+        finally:
+            client.close()
+        with pytest.raises(YawRuntimeError) as exc_cnt:
+            DspyBatchEmbedder._decode_embeddings_response(resp, 2)
+        assert exc_cnt.value.code == "MODEL_ERROR"
+
+    async def _exercise_pipeline_embedder() -> None:
+        pe_empty = PipelineEmbedder(lambda ts: np.zeros((len(ts), 4), dtype=np.float32), batch_size=4, max_in_flight=1)
+        assert await pe_empty._embed_batch([]) == []
+
+        pe_1d = PipelineEmbedder(lambda _ts: np.array([3.0, 4.0], dtype=np.float32), batch_size=4, max_in_flight=1)
+        res_1d = await pe_1d._embed_batch(["single"])
+        assert len(res_1d) == 1 and np.allclose(res_1d[0], [0.6, 0.8], atol=1e-6)
+
+        pe_short = PipelineEmbedder(lambda _ts: np.ones((1, 4), dtype=np.float32), batch_size=4, max_in_flight=1)
+        with pytest.raises(coco.RetryWithSmallerBatch):
+            await pe_short._embed_batch(["a", "b"])
+
+        pe_two = PipelineEmbedder(lambda _ts: np.ones((2, 4), dtype=np.float32), batch_size=4, max_in_flight=1)
+        with pytest.raises(YawRuntimeError) as exc_single:
+            await pe_two._embed_batch(["only-one"])
+        assert exc_single.value.code == "MODEL_ERROR"
+
+        pe_nan = PipelineEmbedder(
+            lambda _ts: np.array([[np.nan, 1.0]], dtype=np.float32), batch_size=4, max_in_flight=1
+        )
+        with pytest.raises(YawRuntimeError) as exc_pnan:
+            await pe_nan._embed_batch(["a"])
+        assert exc_pnan.value.code == "MODEL_ERROR"
+
+        pe_zero = PipelineEmbedder(lambda _ts: np.zeros((1, 4), dtype=np.float32), batch_size=4, max_in_flight=1)
+        with pytest.raises(YawRuntimeError) as exc_pzero:
+            await pe_zero._embed_batch(["a"])
+        assert exc_pzero.value.code == "MODEL_ERROR"
+
+        dims = iter([4, 8])
+        pe_drift = PipelineEmbedder(
+            lambda ts: np.ones((len(ts), next(dims)), dtype=np.float32), batch_size=4, max_in_flight=1
+        )
+        assert len(await pe_drift._embed_batch(["first"])) == 1
+        with pytest.raises(YawRuntimeError) as exc_drift:
+            await pe_drift._embed_batch(["second"])
+        assert exc_drift.value.code == "MODEL_ERROR"
+
+    asyncio.run(_exercise_pipeline_embedder())
+
+
+def test_flow_bounded_island_and_edge_inputs() -> None:
+    assert chunk_file_content("empty.md", "") == ()
+    assert chunk_file_content("ws.md", "   \n\t\n  ") == ()
+    nbsp_chunks = chunk_file_content(
+        "nbsp.txt", "hello\n\n" + ("\u00a0" * 40) + "\n\nworld\n", chunk_size=30, chunk_overlap=0, min_chunk_size=1
+    )
+    assert [c.body for c in nbsp_chunks] == ["hello", "world"]
+
+    flat_js = chunk_file_content("flat.js", "function f() {\nreturn 1;\n}\n", chunk_size=200, min_chunk_size=1)
+    assert len(flat_js) == 1 and flat_js[0].title == "function f()"
+
+    huge_lines = "\n".join(f"line {i:05d}" for i in range(10_050))
+    huge_md = f"# Huge Section\n{huge_lines}\n"
+    huge_chunks = chunk_file_content("huge.md", huge_md, chunk_size=1000, chunk_overlap=0, min_chunk_size=10)
+    assert len(huge_chunks) > 5
+    assert all(c.title == "Huge Section" for c in huge_chunks)
+    assert all(1 <= (c.ast_island_end - c.ast_island_start + 1) <= 9999 for c in huge_chunks)
+    assert any(c.ast_island_start > 1 for c in huge_chunks)
+
+    # Boundary probes on internal frame helpers with real CodeSource & line spans
+    py_text = "def f():\n    x = 1\n"
+    py_lines = split_lf_lines(py_text)
+    py_src = CodeSource(py_text, language=detect_code_language(filename="f.py"))
+    py_spans = pipeline_flow._compute_line_positions(py_lines)
+    assert pipeline_flow._probe_opening_frames(py_lines, py_spans, py_src, [], 1, is_markdown=False) == []
+    assert pipeline_flow._probe_opening_frames(py_lines, py_spans, py_src, [2], 1, is_markdown=False) == [1]
+    assert pipeline_flow._probe_code_candidates(py_lines, [py_spans[0], None], py_src, [1, 2], 1) is None
+
+    md_text = "# Heading\nBody line.\n"
+    md_lines = split_lf_lines(md_text)
+    md_src = CodeSource(md_text, language=detect_code_language(filename="f.md"))
+    assert pipeline_flow._probe_markdown_candidates(md_lines, [None, None], md_src, [1, 2], 1) is None
+
+
+def test_targets_edge_and_schema_reconcile(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Invalid SQLite identifier"):
+        pipeline_targets.validate_identifier("bad-table!")
+
+    pipeline_targets._bump_sink_tracker(coco.ContextProvider())
+
+    empty_mgr = open_managed_db(tmp_path / "empty.db")
+    try:
+        corpus_dir = tmp_path / "corpus"
+        corpus_dir.mkdir(parents=True)
+        assert (
+            reconcile_index_tables(
+                empty_mgr,
+                embedding_model="m",
+                task_mode="distinct-titled",
+                corpus_root=corpus_dir,
+            )
+            is False
+        )
+        row_handler = pipeline_targets._FtsRowHandler(empty_mgr, "chunk_fts")
+        row_handler._apply(coco.ContextProvider(), [])
+        with pytest.raises(TypeError):
+            row_handler.reconcile("bad_key", ("t", "b"), (), False)
+        assert row_handler.reconcile((1,), coco.NON_EXISTENCE, (), False) is None
+        fp = fingerprint_object(("t", "b"))
+        assert row_handler.reconcile((1,), ("t", "b"), [fp], False) is None
+        with pytest.raises(TypeError):
+            pipeline_targets._FtsTableHandler().reconcile("bad_key", "mode", (), False)
+    finally:
+        empty_mgr.close()
+
+    cfg = _make_cfg(tmp_path / "reconcile_edge")
+    assert cfg.corpus_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    doc = cfg.corpus_root / "alpha.md"
+    doc.write_text("# Alpha\nCobalt telemetry.\n", encoding="utf-8")
+    sess = start_pipeline(cfg, embed_fn=lambda ts: _hash_embed(ts, dim=8), live=False)
+    try:
+        update_pipeline_once(sess)
+        doc.unlink()
+        update_pipeline_once(sess)
+        # Empty clean DB returns False on repeated reconcile
+        assert (
+            reconcile_index_tables(
+                sess.conn_mgr,
+                embedding_model=cfg.embedding_model,
+                task_mode=cfg.embedding_task_mode,
+                corpus_root=cfg.corpus_root,
+            )
+            is False
+        )
+
+        # Recreate missing columns in rabitq_index and citation_graph -> reconcile drops & rebuilds cleanly
+        doc.write_text("# Alpha\nRestored telemetry.\n", encoding="utf-8")
+        update_pipeline_once(sess)
+        with sess.conn_mgr.transaction() as conn:
+            conn.execute('DROP TABLE "rabitq_index"')
+            conn.execute('CREATE TABLE "rabitq_index" (id INTEGER PRIMARY KEY)')
+            conn.execute('DROP TABLE "citation_graph"')
+            conn.execute('CREATE TABLE "citation_graph" (id INTEGER PRIMARY KEY)')
+        assert (
+            reconcile_index_tables(
+                sess.conn_mgr,
+                embedding_model=cfg.embedding_model,
+                task_mode=cfg.embedding_task_mode,
+                corpus_root=cfg.corpus_root,
+            )
+            is True
+        )
+    finally:
+        close_pipeline(sess)
+
+
+def test_session_catchup_lifespan_and_error_propagation(tmp_path: Path) -> None:
+    # 1. open_pipeline_lifespan(..., live=False) + aupdate_pipeline_once(session with app) + close_pipeline idempotence
+    cfg_life = _make_cfg(tmp_path / "life_catchup")
+    assert cfg_life.corpus_root is not None and cfg_life.db_path is not None
+    cfg_life.corpus_root.mkdir(parents=True)
+    (cfg_life.corpus_root / "seed.md").write_text("# Seed\nInitial catchup lifespan doc.\n", encoding="utf-8")
+    reconciled: list[tuple[bool, bool]] = []
+
+    async def _on_rec(changed: bool, is_initial: bool) -> None:
+        reconciled.append((changed, is_initial))
+
+    async def _run_catchup_lifespan() -> None:
+        assert cfg_life.corpus_root is not None and cfg_life.db_path is not None
+        async with open_pipeline_lifespan(
+            cfg_life,
+            embed_fn=lambda ts: _hash_embed(ts, dim=8),
+            live=False,
+            on_reconciled=_on_rec,
+        ) as sess:
+            assert sess.ready_event is not None and sess.ready_event.is_set()
+            assert sess.app is not None and sess.env is not None
+            assert reconciled == [(True, True)]
+            (cfg_life.corpus_root / "second.md").write_text("# Second\nAdded via aupdate.\n", encoding="utf-8")
+            await aupdate_pipeline_once(sess)
+            with _open_ro(cfg_life.db_path) as conn:
+                assert conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == 2
+            close_pipeline(sess)
+            close_pipeline(sess)  # Idempotent when env already closed
+
+    asyncio.run(_run_catchup_lifespan())
+
+    # 2. Catch-up session aupdate_pipeline_once (app is None) and error propagation on both sync & async update
+    cfg_err = _make_cfg(tmp_path / "err_catchup")
+    assert cfg_err.corpus_root is not None
+    cfg_err.corpus_root.mkdir(parents=True)
+    (cfg_err.corpus_root / "a.md").write_text("# A\nBody A.\n", encoding="utf-8")
+    fail_flag = [False]
+
+    def _maybe_fail(ts: list[str]) -> NDArray[np.float32]:
+        if fail_flag[0]:
+            raise RuntimeError("embed failed")
+        return _hash_embed(ts, dim=8)
+
+    catchup_sess = start_pipeline(cfg_err, embed_fn=_maybe_fail, live=False)
+    try:
+        asyncio.run(aupdate_pipeline_once(catchup_sess))
+        fail_flag[0] = True
+        (cfg_err.corpus_root / "b.md").write_text("# B\nBody B.\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="embed failed"):
+            update_pipeline_once(catchup_sess)
+        with pytest.raises(RuntimeError, match="embed failed"):
+            update_pipeline_once(catchup_sess)
+        with pytest.raises(RuntimeError, match="embed failed"):
+            asyncio.run(aupdate_pipeline_once(catchup_sess))
+    finally:
+        close_pipeline(catchup_sess)
+
+
+def test_session_watch_and_thread_error_helpers(tmp_path: Path) -> None:
+    async def _run_session_helpers() -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def _blocking() -> str:
+            entered.set()
+            assert release.wait(timeout=5.0)
+            finished.set()
+            return "ok"
+
+        task = asyncio.create_task(pipeline_session._to_thread_joined(_blocking))
+        await asyncio.to_thread(entered.wait, 5.0)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+
+        loop = asyncio.get_running_loop()
+        ready_ev = asyncio.Event()
+        delivered: list[Exception] = []
+
+        def _bg_deliver() -> None:
+            pipeline_session._deliver_component_error(RuntimeError("from-bg"), loop, ready_ev, delivered.append)
+
+        bg_thread = threading.Thread(target=_bg_deliver, daemon=True)
+        bg_thread.start()
+        await asyncio.wait_for(ready_ev.wait(), timeout=5.0)
+        bg_thread.join(timeout=5.0)
+        assert len(delivered) == 1 and "from-bg" in str(delivered[0])
+
+        holder: dict[str, Any] = {"session": None, "error": None}
+        handler = pipeline_session._make_component_error_handler(holder, threading.Lock(), loop)
+        dummy_ctx: Any = SimpleNamespace()
+        with pytest.raises(asyncio.CancelledError):
+            handler(asyncio.CancelledError(), dummy_ctx)
+        with pytest.raises(RuntimeError, match="pre-session"):
+            handler(RuntimeError("pre-session"), dummy_ctx)
+        assert isinstance(holder["error"], RuntimeError)
+
+        # Watch snapshot error paths + _finalize_watch_result + _record_async_results + _stop_live_handle
+        cfg_stub = _make_cfg(tmp_path / "stub_sess")
+        stub_sess = start_pipeline(cfg_stub, embed_fn=lambda ts: _hash_embed(ts, dim=8), live=False)
+        try:
+            stub_sess.ready_event = asyncio.Event()
+
+            async def _err_snaps() -> Any:
+                yield SimpleNamespace(
+                    status=SimpleNamespace(name="SYNCING"),
+                    stats=SimpleNamespace(total=SimpleNamespace(num_errors=1, num_in_progress=1)),
+                )
+                yield SimpleNamespace(
+                    status=SimpleNamespace(name="READY"),
+                    stats=SimpleNamespace(total=SimpleNamespace(num_errors=1, num_in_progress=0)),
+                )
+
+            had_errs = await pipeline_session._consume_watch_snapshots(
+                stub_sess,
+                _err_snaps(),
+                SinkMutationTracker(),
+                [None],
+                [False],
+                None,
+            )
+            assert had_errs == 1
+
+            async def _clean_snaps() -> Any:
+                yield SimpleNamespace(
+                    status=SimpleNamespace(name="SYNCING"),
+                    stats=SimpleNamespace(total=SimpleNamespace(num_errors=0, num_in_progress=1)),
+                )
+
+            assert (
+                await pipeline_session._consume_watch_snapshots(
+                    stub_sess,
+                    _clean_snaps(),
+                    SinkMutationTracker(),
+                    [None],
+                    [False],
+                    None,
+                )
+                == 0
+            )
+
+            pipeline_session._finalize_watch_result(stub_sess, 2, asyncio.current_task())
+            assert isinstance(stub_sess.error, YawRuntimeError) and stub_sess.error.code == "CONSISTENCY_ERROR"
+
+            with pytest.raises(KeyboardInterrupt):
+                pipeline_session._finalize_watch_result(stub_sess, KeyboardInterrupt(), asyncio.current_task())
+
+            stub_sess.error = None
+            stub_sess.ready_event.clear()
+            rec_errs: list[Exception] = []
+            pipeline_session._record_async_results(stub_sess, [RuntimeError("worker-boom")], rec_errs.append)
+            assert len(rec_errs) == 1 and stub_sess.ready_event.is_set()
+            with pytest.raises(KeyboardInterrupt):
+                pipeline_session._record_async_results(stub_sess, [KeyboardInterrupt()], None)
+
+            stub_sess.error = None
+            stub_sess.ready_event.clear()
+
+            class _FailingHandle:
+                def __init__(self, exc: BaseException) -> None:
+                    self._exc = exc
+
+                async def result(self) -> None:
+                    raise self._exc
+
+            async def _noop_watch() -> None:
+                await asyncio.sleep(10)
+
+            stop_errs: list[Exception] = []
+            watch_t = asyncio.create_task(_noop_watch())
+            bad_handle_rt: Any = _FailingHandle(RuntimeError("shutdown-boom"))
+            await pipeline_session._stop_live_handle(
+                stub_sess,
+                bad_handle_rt,
+                watch_t,
+                loop,
+                stop_errs.append,
+                inflight_reconcile=[None],
+                stop_requested=[False],
+            )
+            assert len(stop_errs) == 1 and stub_sess.ready_event.is_set()
+        finally:
+            close_pipeline(stub_sess)
+
+    asyncio.run(_run_session_helpers())
+
+    # Cancelling _stop_live_handle while handle.result() raises CancelledError propagates CancelledError (L398)
+    async def _cancel_stop_handle() -> None:
+        class _CancellingHandle:
+            def __init__(self) -> None:
+                self.entered = asyncio.Event()
+
+            async def result(self) -> None:
+                self.entered.set()
+                await asyncio.sleep(10)
+
+        async def _noop_watch() -> None:
+            await asyncio.sleep(10)
+
+        cfg_c = _make_cfg(tmp_path / "cancel_stop")
+        sess_c = start_pipeline(cfg_c, embed_fn=lambda ts: _hash_embed(ts, dim=8), live=False)
+        try:
+            h = _CancellingHandle()
+            h_any: Any = h
+            wt = asyncio.create_task(_noop_watch())
+            stop_t = asyncio.create_task(
+                pipeline_session._stop_live_handle(
+                    sess_c,
+                    h_any,
+                    wt,
+                    asyncio.get_running_loop(),
+                    None,
+                    inflight_reconcile=[None],
+                    stop_requested=[False],
+                )
+            )
+            await h.entered.wait()
+            stop_t.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stop_t
+        finally:
+            close_pipeline(sess_c)
+
+    asyncio.run(_cancel_stop_handle())

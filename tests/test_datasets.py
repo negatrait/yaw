@@ -3,7 +3,9 @@
 import ast
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
+from typing import Any, cast
 
 import pytest
 from cocoindex.resources.file import PatternFilePathMatcher
@@ -20,6 +22,7 @@ from yaw.datasets import (
     document_filename,
     document_identity,
     document_shard_path,
+    document_text,
     extract_gold_answers,
     get_gold_docs,
     load_dataset_bundle,
@@ -756,3 +759,273 @@ def test_manifest_direct_bundle_slice_custom_title_and_body_keys(
     ]
     read_names = {p.name for p in opened}
     assert all(f"dist_{i}.md" not in read_names for i in range(1, 6))
+
+
+@pytest.mark.parametrize(
+    ("raw_input", "expected_questions_file"),
+    [
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("nonexistent_dataset_name", None),
+        (Path("/tmp/hotpotqa.json"), "hotpotqa.json"),
+        ("nq_rear.json", "nq_rear.json"),
+        ("hotpotqa_v2.json", "hotpotqa.json"),
+    ],
+)
+def test_dataset_spec_and_category_edges(raw_input: str | Path | None, expected_questions_file: str | None) -> None:
+    spec = dataset_spec(raw_input)
+    assert spec.get("questions_file") == expected_questions_file
+
+    assert normalize_category_key("") == ""
+    assert normalize_category_key("!!!") == ""
+    assert normalize_category_key("custom_topic_area") == "Custom Topic Area"
+
+
+@pytest.mark.parametrize(
+    ("corpus_payload", "questions_payload", "match"),
+    [
+        ({"not": "a_list"}, [{"question": "Q", "answer": "A"}], "JSON arrays"),
+        ([{"title": "T", "text": "B"}], ["not_an_object"], "JSON arrays"),
+        (["not_a_mapping"], [{"question": "Q", "answer": "A"}], "must be an object"),
+        ([{"title": "T"}], [{"question": "Q", "answer": "A"}], "missing document fields"),
+        ([{"title": "T", "text": None}], [{"question": "Q", "answer": "A"}], "must be strings"),
+        ([{"idx": "", "title": "T", "text": "B"}], [{"question": "Q", "answer": "A"}], "Empty document ID"),
+    ],
+)
+def test_prepare_dataset_bundle_rejects_malformed_inputs(
+    tmp_path: Path, corpus_payload: Any, questions_payload: Any, match: str
+) -> None:
+    c_path = tmp_path / "corpus.json"
+    q_path = tmp_path / "questions.json"
+    c_path.write_text(json.dumps(corpus_payload), encoding="utf-8")
+    q_path.write_text(json.dumps(questions_payload), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        prepare_dataset_bundle("sample", c_path, q_path, tmp_path / "out")
+
+
+def test_bundle_preparation_resolution_and_validation_edges(tmp_path: Path) -> None:
+    docs = [
+        {"doc_id": "d1", "title": "", "text": "Untitled body."},
+        {"doc_id": "d1", "title": "", "text": "Untitled body."},
+        {"doc_id": "d2", "title": "Title 2", "text": "Body 2."},
+    ]
+    qs = [{"question": "Q1?", "answer": "A1"}]
+    bundle = prepare_sharded_dataset_bundle(
+        "sample", docs, qs, tmp_path / "ws" / "outputs" / "datasets", id_key="doc_id", sharded=False
+    )
+    assert len(bundle.documents) == 2
+    assert bundle.read_docs_by_ids([]) == {}
+    rows = bundle.read_documents()
+    assert rows[0]["doc_id"] == "d1" and rows[0]["text"] == "Untitled body."
+
+    with pytest.raises(ValueError, match="must be strings"):
+        document_text({"title": 123, "text": "ok"})
+    assert document_identity({"idx": "fallback_id", "title": "T", "text": "B"}, id_key="missing_key") == "fallback_id"
+
+    for bad_name in ("", "sub/dir", ".."):
+        with pytest.raises(ValueError, match="single directory name"):
+            prepare_sharded_dataset_bundle(bad_name, docs, qs, tmp_path / "bad_name")
+
+    for bad_qs in ("not_a_sequence", [[("k", "v")]]):
+        with pytest.raises(ValueError, match="Evaluation questions"):
+            prepare_sharded_dataset_bundle("sample", docs, cast(Any, bad_qs), tmp_path / "bad_qs")
+
+    # Unmanaged file in documents/ triggers failure during sync
+    (bundle.documents_root / "stray.md").write_text("# Stray\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unmanaged files"):
+        prepare_sharded_dataset_bundle(
+            "sample", docs, qs, tmp_path / "ws" / "outputs" / "datasets", id_key="doc_id", sharded=False
+        )
+    (bundle.documents_root / "stray.md").unlink()
+
+    # resolve_dataset_bundle via manifest.json, bad path, missing named dataset, and workspace_root
+    ws = tmp_path / "ws"
+    assert resolve_dataset_bundle(bundle.manifest_path).dataset == "sample"
+    assert resolve_dataset_bundle("sample", workspace_root=ws).root == bundle.root
+    with pytest.raises(ValueError, match="Expected a prepared bundle"):
+        resolve_dataset_bundle("not/a/bundle.txt")
+    with pytest.raises(FileNotFoundError, match="Prepared dataset missing"):
+        resolve_dataset_bundle("hotpotqa", workspace_root=ws)
+
+    # load_dataset_files via project_root and max_queries bounds
+    with pytest.raises(ValueError, match="max_queries must be positive"):
+        load_dataset_files("sample", project_root=ws, max_queries=0)
+    s_loaded, _ = load_dataset_files("sample", project_root=ws, max_queries=1)
+    assert len(s_loaded) == 1
+
+    # validate_dataset_bundle edge errors: changed metadata, duplicate ID, wrong version, missing manifest
+    changed = replace(bundle, title_key="other_title")
+    with pytest.raises(ValueError, match="Dataset bundle changed"):
+        validate_dataset_bundle(changed)
+
+    manifest = json.loads(bundle.manifest_path.read_text(encoding="utf-8"))
+    dup_doc = dict(manifest["documents"][0])
+    manifest["documents"].append(dup_doc)
+    bundle.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    dup_bundle = replace(bundle, documents=(*bundle.documents, bundle.documents[0]))
+    with pytest.raises(ValueError, match="Duplicate document ID"):
+        validate_dataset_bundle(dup_bundle)
+
+    manifest["version"] = 1
+    bundle.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported dataset manifest version"):
+        load_dataset_bundle(bundle.root)
+    with pytest.raises(ValueError, match="Unsupported dataset manifest version"):
+        validate_dataset_bundle(bundle)
+
+    bundle.manifest_path.unlink()
+    with pytest.raises(ValueError, match="Dataset manifest missing"):
+        validate_dataset_bundle(bundle)
+
+
+def test_gold_extraction_slicing_and_erb_error_paths(tmp_path: Path) -> None:
+    # extract_gold_answers variants + failures
+    assert extract_gold_answers({"answers": ["A1", "A1", "A2"]}) == ["A1", "A2"]
+    assert extract_gold_answers({"gold_answers": ["G1"]}) == ["G1"]
+    assert extract_gold_answers({"reference": "Ref1"}) == ["Ref1"]
+    assert extract_gold_answers({"obj": "Obj", "possible_answers": 42}) == ["Obj", "42"]
+    with pytest.raises(ValueError, match="must contain an answer field"):
+        extract_gold_answers({"question": "No answer?"})
+    with pytest.raises(ValueError, match="must not be null"):
+        extract_gold_answers({"question": "Null?", "answer": None})
+
+    # Mapping gold_docs, missing supporting fields, and popqa min_docs_per_query pooling/padding
+    assert get_gold_docs([{"gold_docs": [{"title": "T", "text": "Body."}]}], "hotpotqa") == [["T\nBody."]]
+    with pytest.raises(ValueError, match="supporting_facts"):
+        get_gold_docs([{"question": "Q?", "answer": "A"}], "hotpotqa")
+
+    pop_corpus = [{"title": f"Pop {i}", "text": f"Pop body {i}.", "idx": f"p{i}"} for i in range(7)]
+    pop_samples = [
+        {
+            "question": "Q0?",
+            "answer": "A0",
+            "paragraphs": [{"title": "Pop 0", "text": "Pop body 0.", "is_supporting": True}],
+        },
+        {"question": "Q1?", "answer": "A1"},
+        {
+            "question": "Q2?",
+            "answer": "A2",
+            "paragraphs": [
+                {"title": "Pop 1", "text": "Pop body 1.", "is_supporting": True},
+                {"title": "Pop 2", "text": "Pop body 2.", "is_supporting": True},
+                {"title": "Pop 3", "text": "Pop body 3.", "is_supporting": True},
+                {"title": "Pop 4", "text": "Pop body 4.", "is_supporting": True},
+            ],
+        },
+        {
+            "question": "Q3?",
+            "answer": "A3",
+            "paragraphs": [{"title": "Pop 5", "text": "Pop body 5.", "is_supporting": True}],
+        },
+    ]
+    pop_ids, pop_qs, pop_golds, _ = build_benchmark_slice(
+        "popqa", pop_samples, pop_corpus, max_queries=1, index_queries=2
+    )
+    assert pop_qs == ["Q0?"]
+    assert pop_golds == [["Pop 0\nPop body 0."]]
+    assert len(pop_ids) == 4  # minimum_docs = 2 * 2, stops cleanly on reaching cap
+
+    pop_pad_ids, _, _, _ = build_benchmark_slice("popqa", pop_samples[:1], pop_corpus, max_queries=1, index_queries=2)
+    assert len(pop_pad_ids) == 4  # padded from unused corpus rows when sample passages < minimum_docs
+
+    # build_bundle_benchmark_slice on non-full-corpus bundle (hotpotqa), offset, out-of-range, and invalid bounds
+    hp_docs = [
+        {"idx": "d1", "title": "Doc 1", "text": "Alpha sentence."},
+        {"idx": "d2", "title": "Doc 2", "text": "Beta sentence."},
+        {"idx": "d3", "title": "Doc 3", "text": "Gamma sentence."},
+    ]
+    hp_qs = [
+        {
+            "question": "Q1?",
+            "answer": "A1",
+            "supporting_facts": [["Doc 1", 0]],
+            "context": [["Doc 1", ["Alpha sentence."]]],
+        },
+        {
+            "question": "Q2?",
+            "answer": "A2",
+            "supporting_facts": [["Doc 2", 0]],
+            "context": [["Doc 2", ["Beta sentence."]]],
+        },
+    ]
+    hp_bundle = prepare_sharded_dataset_bundle("hotpotqa", hp_docs, hp_qs, tmp_path, sharded=False)
+    for bad_kw in ({"max_queries": 0}, {"index_queries": 0}, {"query_offset": -1}):
+        with pytest.raises(ValueError):
+            build_bundle_benchmark_slice(hp_bundle, **cast(dict[str, Any], bad_kw))
+    ids_hp, q_hp, gd_hp, ga_hp, probe_hp = build_bundle_benchmark_slice(hp_bundle, max_queries=1, query_offset=1)
+    assert q_hp == ["Q2?"]
+    assert gd_hp == [["Doc 2\nBeta sentence."]]
+    assert ga_hp == [["A2"]]
+    assert "d2" in ids_hp
+    assert probe_hp
+    _, q_empty, _, _, _ = build_bundle_benchmark_slice(hp_bundle, max_queries=1, query_offset=10)
+    assert q_empty == []
+
+    # _select_slice_samples category quota fallback (unmatched categories) and partial-quota backfill
+    erb_docs = [{"idx": f"ed{i}", "title": f"ED {i}", "text": f"Body {i}."} for i in range(4)]
+    erb_unmatched = [
+        {
+            "id": f"uq{i}",
+            "question": f"UQ{i}?",
+            "answer": "A",
+            "question_type": "UnmatchedCat",
+            "expected_doc_ids": ["ed0"],
+        }
+        for i in range(3)
+    ]
+    b_unmatched = prepare_sharded_dataset_bundle("enterprise_rag_bench_dev", erb_docs, erb_unmatched, tmp_path / "u")
+    _, uq, _, _, _ = build_bundle_benchmark_slice(b_unmatched, max_queries=2)
+    assert uq == ["UQ0?", "UQ1?"]
+
+    erb_partial = [
+        {"id": "pq0", "question": "PQ0?", "answer": "A", "question_type": "High Level", "expected_doc_ids": ["ed0"]},
+        {"id": "pq1", "question": "PQ1?", "answer": "A", "question_type": "UnmatchedCat", "expected_doc_ids": ["ed1"]},
+        {"id": "pq2", "question": "PQ2?", "answer": "A", "question_type": "UnmatchedCat", "expected_doc_ids": ["ed2"]},
+    ]
+    b_partial = prepare_sharded_dataset_bundle("enterprise_rag_bench_dev", erb_docs, erb_partial, tmp_path / "p")
+    _, pq, _, _, _ = build_bundle_benchmark_slice(b_partial, max_queries=2)
+    assert len(pq) == 2 and "PQ0?" in pq
+
+    # Multi-bundle scope with zero matched documents raises ValueError
+    with pytest.raises(ValueError, match="matched zero documents"):
+        resolve_slice_corpus_scope([(hp_bundle, ["missing"]), (b_partial, ["missing"])])
+
+    # ERB partition error paths
+    valid_doc = [{"doc_id": "g1", "title": "G1", "content": "Body 1.", "source_type": "wiki"}]
+    valid_q = [{"question": "Q?", "answer": "A", "question_type": "basic", "expected_doc_ids": ["g1"]}]
+    with pytest.raises(ValueError, match="questions must not be empty"):
+        partition_enterprise_rag_bench(valid_doc, [])
+    with pytest.raises(ValueError, match="missing question_type"):
+        partition_enterprise_rag_bench(valid_doc, [{"question": "Q?", "answer": "A", "expected_doc_ids": ["g1"]}])
+    with pytest.raises(ValueError, match="missing doc_id"):
+        partition_enterprise_rag_bench([{"title": "T", "content": "B"}], valid_q)
+    with pytest.raises(ValueError, match="category_quotas"):
+        partition_enterprise_rag_bench(valid_doc, valid_q, category_quotas={"Basic": [5, 0]})
+    with pytest.raises(ValueError, match="missing document IDs"):
+        partition_enterprise_rag_bench(
+            valid_doc,
+            [{"question": "Q?", "answer": "A", "question_type": "basic", "expected_doc_ids": ["missing"]}],
+            category_quotas={"Basic": [1, 0]},
+        )
+    with pytest.raises(ValueError, match="max_distractors"):
+        partition_enterprise_rag_bench(valid_doc, valid_q, category_quotas={"Basic": [1, 0]}, max_distractors=-1)
+
+
+def test_doc_matching_segments_and_metrics_edges() -> None:
+    seg1 = "First segment with enough text here."
+    seg2 = "Second segment with enough text here."
+    gold_full = f"Title Header\n{seg1} middle words {seg2}"
+    assert doc_matches_gold(f"{seg1}\n[... lines 10-20 omitted ...]\n{seg2}", gold_full)
+    assert doc_matches_gold(f"Wrong Title\n{seg1}\n[... lines 10-20 omitted ...]\n{seg2}", gold_full)
+    assert not doc_matches_gold("Short line\n[... lines 10-20 omitted ...]\nTiny", gold_full)
+    assert doc_matches_gold(f"Leading wrapper {seg1} middle words {seg2} trailing", gold_full)
+    assert not doc_matches_gold("", gold_full)
+    assert not doc_matches_gold("[... lines 1-5 omitted ...]", gold_full)
+
+    with pytest.raises(ValueError, match="k_list"):
+        score_retrieval_recalls([["doc"]], [["doc"]], k_list=())
+    assert score_retrieval_recalls([[]], [["doc"]], k_list=(1,)) == ({"Recall@1": 0.0}, [{"Recall@1": 0.0}])
+    assert score_retrieval_recalls([], [], k_list=(1,)) == ({"Recall@1": 0.0}, [])
+    with pytest.raises(ValueError, match="same length"):
+        score_qa_em_f1([["a"]], ["a", "b"])

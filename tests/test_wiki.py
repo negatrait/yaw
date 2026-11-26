@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
+import contextlib
 import json
 import math
 import os
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Generator
+from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, override
+from typing import Any
 
 import dspy
 import numpy as np
@@ -18,10 +18,11 @@ import yaml
 from cocoindex.connectorkits.fingerprint import fingerprint_str
 from numpy.typing import NDArray
 
+import yaw.wiki as yaw_wiki
+from tests.wire_replay import make_test_config, start_wire_replay_server, topic_embed
 from yaw.core import (
     ChunkPointer,
     HydratedPassage,
-    YawConfig,
     YawRuntimeError,
     format_query_for_embedding,
 )
@@ -52,47 +53,18 @@ from yaw.wiki import (
 )
 
 
-def _topic_embed(texts: list[str], *, dim: int = 32) -> NDArray[np.float32]:
-    topics = (
-        ("cobalt", "lunar", "rover", "battery"),
-        ("quartz", "arctic", "turbine", "telemetry"),
-        ("obsidian", "synthesis", "bridge", "notes"),
-    )
-    rows = np.zeros((len(texts), dim), dtype=np.float32)
-    for row_idx, text in enumerate(texts):
-        low = text.lower()
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        repeats = (dim + len(digest) - 1) // len(digest)
-        base = (np.frombuffer(digest * repeats, dtype=np.uint8)[:dim].astype(np.float32) - 127.5) * 0.01
-        for t_idx, kws in enumerate(topics):
-            for kw in kws:
-                if kw in low:
-                    base[t_idx] += 3.0
-        rows[row_idx] = base / max(float(np.linalg.norm(base)), 1e-12)
-    return rows
+def _topic_embed(texts: list[str]) -> NDArray[np.float32]:
+    return topic_embed(texts, dim=32)
 
 
-def _make_cfg(
-    root: Path,
-    *,
-    wiki_root: Path | None = None,
-    chunk_size: int = 400,
-    chunk_overlap: int = 40,
-    min_chunk_size: int = 20,
-) -> YawConfig:
-    return YawConfig(
-        workspace_root=root,
-        corpus_root=root / "corpus",
-        wiki_root=wiki_root,
-        db_path=root / ".yaw" / "yaw.db",
-        lock_path=root / ".yaw" / "yaw.db.lock",
-        state_dir=root / ".yaw" / "coco_lmdb",
-        log_path=root / ".yaw" / "yaw.log",
-        status_path=root / ".yaw" / "status.json",
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        min_chunk_size=min_chunk_size,
-    )
+@contextlib.contextmanager
+def _wire_server(**kwargs: Any) -> Generator[tuple[ThreadingHTTPServer, dict[str, Any]]]:
+    srv, state = start_wire_replay_server(**kwargs)
+    try:
+        yield srv, state
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_wiki_card_render_parse_fenced_immunity_and_slug_validation(tmp_path: Path) -> None:
@@ -201,7 +173,7 @@ def test_dual_root_indexing_colliding_names_and_corpus_memo_isolation(tmp_path: 
         embed_calls.extend(texts)
         return _topic_embed(texts)
 
-    cfg = _make_cfg(tmp_path, wiki_root=wiki_dir)
+    cfg = make_test_config(tmp_path, wiki_root=wiki_dir, chunk_size=400, chunk_overlap=40, min_chunk_size=20)
     session = start_pipeline(cfg, embed_fn=tracked_embed, live=False)
     try:
         update_pipeline_once(session)
@@ -237,7 +209,7 @@ def test_dual_root_indexing_colliding_names_and_corpus_memo_isolation(tmp_path: 
         close_pipeline(session)
 
     assert cfg.db_path is not None
-    with open_readonly_db(cfg.db_path) as conn:
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
         rows = conn.execute("SELECT chunk_id, rel_path, title FROM chunks ORDER BY rel_path").fetchall()
         assert len(rows) == 3
         rel_paths = [str(r[1]) for r in rows]
@@ -282,7 +254,7 @@ def test_dual_root_indexing_colliding_names_and_corpus_memo_isolation(tmp_path: 
 
 def test_lint_wiki_detects_preserved_mtime_drift_post_reindex_drift_and_collisions(tmp_path: Path) -> None:
     # Unconfigured wiki_root -> ok=True, 0 cards.
-    cfg_no_wiki = _make_cfg(tmp_path)
+    cfg_no_wiki = make_test_config(tmp_path, chunk_size=400, chunk_overlap=40, min_chunk_size=20)
     empty_report = lint_wiki(cfg_no_wiki)
     assert empty_report.ok is True
     assert empty_report.cards_checked == 0
@@ -293,7 +265,7 @@ def test_lint_wiki_detects_preserved_mtime_drift_post_reindex_drift_and_collisio
     wiki_dir.mkdir(parents=True)
 
     # Empty wiki_root -> ok=True, 0 cards.
-    cfg = _make_cfg(tmp_path, wiki_root=wiki_dir)
+    cfg = make_test_config(tmp_path, wiki_root=wiki_dir, chunk_size=400, chunk_overlap=40, min_chunk_size=20)
     assert lint_wiki(cfg).ok is True
     assert lint_wiki(cfg).cards_checked == 0
 
@@ -429,6 +401,24 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
                 "kind": "note",
                 "body": "ABSTAIN",
             },
+            {
+                "slug": "bad-title-slug",
+                "title": "###",
+                "kind": "note",
+                "body": "Valid body.",
+            },
+            {
+                "slug": "../escape",
+                "title": "Escaped Slug",
+                "kind": "note",
+                "body": "Valid body.",
+            },
+            {
+                "slug": "blank-kind-slug",
+                "title": "Blank Kind",
+                "kind": "   ",
+                "body": "Grounded summary.",
+            },
         ]
     )
 
@@ -452,50 +442,23 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
             "[[ ## completed ## ]]\n"
         )
 
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            req_payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            content = _format_reply(next(card_replies), req_payload)
-            body = json.dumps(
-                {
-                    "id": "chatcmpl-test",
-                    "object": "chat.completion",
-                    "model": "mock-scout",
-                    "choices": [
-                        {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
-                    ],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    def _chat_responder(_turn: int, req_payload: dict[str, Any]) -> tuple[int, str]:
+        return 200, _format_reply(next(card_replies), req_payload)
 
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = format, args
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        cfg = YawConfig(
-            workspace_root=tmp_path,
-            base_url=f"http://127.0.0.1:{server.server_port}/v1",
-            qa_model="openai/mock-scout",
-        )
+    with _wire_server(chat_responder=_chat_responder) as (_srv, state):
+        cfg = make_test_config(tmp_path, base_url=state["base_url"], qa_model="openai/mock-scout")
         lm: dspy.LM = create_lm(cfg)
         card_out = synthesize_scout_card("What powers the rover?", [hp], lm)
         assert card_out == ("cobalt-rover-note", "Cobalt Rover Note", "Cobalt powers the rover.", "note")
-        abstained = synthesize_scout_card("Unknown topic?", [hp], lm)
-        assert abstained is None
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2.0)
+        assert synthesize_scout_card("Unknown topic?", [hp], lm) is None
+        assert synthesize_scout_card("Blank title?", [hp], lm) is None
+        assert synthesize_scout_card("Escaping slug?", [hp], lm) is None
+        assert synthesize_scout_card("Blank kind?", [hp], lm) == (
+            "blank-kind-slug",
+            "Blank Kind",
+            "Grounded summary.",
+            "note",
+        )
 
 
 def test_scout_rejects_all_stale_and_filters_mixed_passages(tmp_path: Path) -> None:
@@ -511,77 +474,41 @@ def test_scout_rejects_all_stale_and_filters_mixed_passages(tmp_path: Path) -> N
     assert should_queue_scout(weak_sr, [stale_hp, empty_hp]) is False
     assert should_queue_scout(weak_sr, [stale_hp, fresh_hp]) is True
 
-    captured_bodies: list[str] = []
-
-    class _MixedScoutHandler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length).decode("utf-8")
-            captured_bodies.append(raw)
-            req_payload = json.loads(raw)
-            fields = {
-                "slug": "fresh-only-card",
-                "title": "Fresh Only Card",
-                "kind": "note",
-                "body": "Fresh rover synthesis.",
-            }
-            if isinstance(req_payload.get("response_format"), dict):
-                content = json.dumps(fields)
-            elif "<slug>" in "\n".join(str(m.get("content", "")) for m in req_payload.get("messages", [])):
-                content = (
-                    f"<slug>{fields['slug']}</slug>\n"
-                    f"<title>{fields['title']}</title>\n"
-                    f"<kind>{fields['kind']}</kind>\n"
-                    f"<body>{fields['body']}</body>\n"
-                )
-            else:
-                content = (
-                    f"[[ ## slug ## ]]\n{fields['slug']}\n"
-                    f"[[ ## title ## ]]\n{fields['title']}\n"
-                    f"[[ ## kind ## ]]\n{fields['kind']}\n"
-                    f"[[ ## body ## ]]\n{fields['body']}\n"
-                    "[[ ## completed ## ]]"
-                )
-            body = json.dumps(
-                {
-                    "id": "chatcmpl-mixed",
-                    "object": "chat.completion",
-                    "model": "mock-scout",
-                    "choices": [
-                        {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
-                    ],
-                    "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
-                }
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = format, args
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _MixedScoutHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        cfg = YawConfig(
-            workspace_root=tmp_path, base_url=f"http://127.0.0.1:{server.server_port}/v1", qa_model="openai/m"
+    def _mixed_responder(_turn: int, req_payload: dict[str, Any]) -> tuple[int, str]:
+        fields = {
+            "slug": "fresh-only-card",
+            "title": "Fresh Only Card",
+            "kind": "note",
+            "body": "Fresh rover synthesis.",
+        }
+        if isinstance(req_payload.get("response_format"), dict):
+            return 200, json.dumps(fields)
+        if "<slug>" in "\n".join(str(m.get("content", "")) for m in req_payload.get("messages", [])):
+            return 200, (
+                f"<slug>{fields['slug']}</slug>\n"
+                f"<title>{fields['title']}</title>\n"
+                f"<kind>{fields['kind']}</kind>\n"
+                f"<body>{fields['body']}</body>\n"
+            )
+        return 200, (
+            f"[[ ## slug ## ]]\n{fields['slug']}\n"
+            f"[[ ## title ## ]]\n{fields['title']}\n"
+            f"[[ ## kind ## ]]\n{fields['kind']}\n"
+            f"[[ ## body ## ]]\n{fields['body']}\n"
+            "[[ ## completed ## ]]"
         )
+
+    with _wire_server(chat_responder=_mixed_responder) as (_srv, state):
+        cfg = make_test_config(tmp_path, base_url=state["base_url"], qa_model="openai/m")
         lm: dspy.LM = create_lm(cfg)
         assert synthesize_scout_card("Rover?", [stale_hp, empty_hp], lm) is None
-        assert captured_bodies == []
+        assert state["chat_requests"] == []
         res = synthesize_scout_card("Rover?", [stale_hp, empty_hp, fresh_hp], lm)
         assert res == ("fresh-only-card", "Fresh Only Card", "Fresh rover synthesis.", "note")
-        assert len(captured_bodies) == 1
-        assert "FRESH_ROVER_EVIDENCE" in captured_bodies[0]
-        assert "STALE_MARKER_TEXT" not in captured_bodies[0]
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2.0)
+        assert len(state["chat_requests"]) == 1
+        sent_text = json.dumps(state["chat_requests"][0])
+        assert "FRESH_ROVER_EVIDENCE" in sent_text
+        assert "STALE_MARKER_TEXT" not in sent_text
 
 
 def test_tmp_exclusions_across_matcher_cards_pipeline_and_malformed_yaml(tmp_path: Path) -> None:
@@ -605,7 +532,7 @@ def test_tmp_exclusions_across_matcher_cards_pipeline_and_malformed_yaml(tmp_pat
     (wiki_dir / "a" / "dir.tmp" / "card.md").write_text("# Tmp Dir\nShould be ignored.\n", encoding="utf-8")
     write_wiki_card(wiki_dir, "valid", "Valid Card", "Cobalt lunar rover summary.")
 
-    cfg = _make_cfg(tmp_path, wiki_root=wiki_dir)
+    cfg = make_test_config(tmp_path, wiki_root=wiki_dir, chunk_size=400, chunk_overlap=40, min_chunk_size=20)
     session = start_pipeline(cfg, embed_fn=_topic_embed, live=False)
     try:
         update_pipeline_once(session)
@@ -613,7 +540,7 @@ def test_tmp_exclusions_across_matcher_cards_pipeline_and_malformed_yaml(tmp_pat
         close_pipeline(session)
 
     assert cfg.db_path is not None
-    with open_readonly_db(cfg.db_path) as conn:
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
         wiki_rels = [
             str(r[0])
             for r in conn.execute("SELECT rel_path FROM chunks WHERE rel_path LIKE 'wiki:%' ORDER BY rel_path")
@@ -690,7 +617,7 @@ def test_wiki_card_synced_returns_false_during_chunk_id_reload_race(tmp_path: Pa
     (corpus_dir / "note.md").write_text("# Source Note\nInitial source line.\n", encoding="utf-8")
     write_wiki_card(wiki_dir, "sync-note", "Sync Note", "Initial wiki card body text.")
 
-    cfg = _make_cfg(tmp_path, wiki_root=wiki_dir)
+    cfg = make_test_config(tmp_path, wiki_root=wiki_dir, chunk_size=400, chunk_overlap=40, min_chunk_size=20)
     assert cfg.db_path is not None
     session = start_pipeline(cfg, embed_fn=_topic_embed, live=False)
     try:
@@ -714,3 +641,144 @@ def test_wiki_card_synced_returns_false_during_chunk_id_reload_race(tmp_path: Pa
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro2:
         fresh_index = build_retrieval_index(ro2)
     assert rt_mod._is_wiki_card_synced(cfg.db_path, fresh_index, "wiki:sync-note.md", corpus_dir, wiki_dir) is True
+
+
+def test_wiki_module_dir_and_unknown_attr() -> None:
+    exported = dir(yaw_wiki)
+    assert "lint_wiki" in exported
+    assert "synthesize_scout_card" in exported
+    with pytest.raises(AttributeError):
+        _ = yaw_wiki.nonexistent_wiki_symbol
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "err_match"),
+    [
+        ("---\nkind: note\n---", "missing an H1 heading"),
+        ("---\nkind: note\n# Heading\n", "missing closing YAML frontmatter"),
+        ("---\n- item\n---\n\n# Heading\n", "must be a mapping"),
+        ("---\ntitle: Forbidden\n---\n\n# Heading\n", "not in YAML frontmatter"),
+        ("---\nsources: bad\n---\n\n# Heading\n", "'sources' must be a list"),
+        ("---\nsources:\n  - bad\n---\n\n# Heading\n", "source entry must be a mapping"),
+        (
+            "---\nsources:\n  - rel_path: '   '\n    start_line: 1\n"
+            "    end_line: 1\n    source_hash: abc\n---\n\n# H\n",
+            "missing valid 'rel_path'",
+        ),
+        (
+            "---\nsources:\n  - rel_path: a.md\n    start_line: true\n"
+            "    end_line: 1\n    source_hash: abc\n---\n\n# H\n",
+            "invalid 'start_line'",
+        ),
+        (
+            "---\nsources:\n  - rel_path: a.md\n    start_line: 2\n    end_line: 1\n    source_hash: abc\n---\n\n# H\n",
+            "invalid 'end_line'",
+        ),
+        (
+            "---\nsources:\n  - rel_path: a.md\n    start_line: 1\n    end_line: 1\n    source_hash: 123\n---\n\n# H\n",
+            "invalid 'source_hash'",
+        ),
+        ("---\nstale: 'yes'\n---\n\n# Heading\n", "'stale' must be a boolean"),
+        ("---\nkind: '  '\n---\n\n# Heading\n", "'kind' must be a non-empty string"),
+        ("---\nupdated_at: 123\n---\n\n# Heading\n", "'updated_at' must be a string"),
+        ("---\nkind: note\n---\n\n## Only H2\n", "missing an H1 heading"),
+    ],
+)
+def test_wiki_card_malformed_inputs(tmp_path: Path, raw_text: str, err_match: str) -> None:
+    wiki_dir = tmp_path / "wiki"
+    wiki_dir.mkdir(parents=True)
+    card_path = wiki_dir / "bad.md"
+    card_path.write_text(raw_text, encoding="utf-8")
+    with pytest.raises(ValueError, match=err_match):
+        parse_wiki_card(card_path, wiki_dir)
+
+
+def test_wiki_card_edge_and_failure_paths(tmp_path: Path) -> None:
+    for slug in (".md", "sub/.md"):
+        with pytest.raises(ValueError, match="must not be empty"):
+            validate_wiki_slug(slug)
+
+    assert render_wiki_card("Empty Body", "", updated_at="2026-11-26T00:00:00Z").endswith("# Empty Body\n")
+    with pytest.raises(ValueError, match="title"):
+        render_wiki_card("   ", "body")
+    bad_body: Any = 123
+    with pytest.raises(TypeError, match="body"):
+        render_wiki_card("Title", bad_body)
+    with pytest.raises(ValueError, match="kind"):
+        render_wiki_card("Title", "body", kind="  ")
+
+    wiki_dir = tmp_path / "wiki"
+    assert list_wiki_cards(wiki_dir) == []
+    file_as_root = tmp_path / "not_a_dir"
+    file_as_root.write_text("x", encoding="utf-8")
+    with pytest.raises(YawRuntimeError) as exc_dir:
+        list_wiki_cards(file_as_root)
+    assert exc_dir.value.code == "CONSISTENCY_ERROR"
+
+    wiki_dir.mkdir(parents=True)
+    with pytest.raises(ValueError, match="title"):
+        write_wiki_card(wiki_dir, "bad", "   ", "body")
+    with pytest.raises(ValueError, match="kind"):
+        write_wiki_card(wiki_dir, "bad", "Title", "body", kind="  ")
+
+    # Plain card without frontmatter, empty YAML frontmatter, and null sources.
+    plain_path = wiki_dir / "plain.md"
+    plain_path.write_text("# Plain Heading\n\nPlain body.\n", encoding="utf-8")
+    plain_card = parse_wiki_card(plain_path, wiki_dir)
+    assert plain_card.title == "Plain Heading"
+    assert plain_card.sources == ()
+
+    empty_yaml = wiki_dir / "empty-yaml.md"
+    empty_yaml.write_text("---\n\n---\n\n# Empty YAML\n\nBody.\n", encoding="utf-8")
+    assert parse_wiki_card(empty_yaml, wiki_dir).kind == "note"
+
+    null_sources = wiki_dir / "null-sources.md"
+    null_sources.write_text("---\nkind: note\nsources: null\n---\n\n# Null Sources\n\nBody.\n", encoding="utf-8")
+    assert parse_wiki_card(null_sources, wiki_dir).sources == ()
+
+    # Overwriting an existing corrupt card succeeds.
+    corrupt_path = wiki_dir / "corrupt.md"
+    corrupt_path.write_text("---\nkind: [unterminated\n---\n", encoding="utf-8")
+    _, wrote_corrupt = write_wiki_card(wiki_dir, "corrupt", "Recovered", "Clean body.")
+    assert wrote_corrupt is True
+    assert parse_wiki_card(corrupt_path, wiki_dir).title == "Recovered"
+
+    # Bad UTF-8 triggers CONSISTENCY_ERROR in both parse_wiki_card and read_wiki_card.
+    bad_utf8 = wiki_dir / "bad-utf8.md"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x00")
+    for fn in (lambda: parse_wiki_card(bad_utf8, wiki_dir), lambda: read_wiki_card(wiki_dir, "bad-utf8")):
+        with pytest.raises(YawRuntimeError) as exc_utf8:
+            fn()
+        assert exc_utf8.value.code == "CONSISTENCY_ERROR"
+
+
+def test_lint_wiki_edge_paths(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir(parents=True)
+    missing_wiki = tmp_path / "missing_wiki"
+    missing_report = lint_wiki(make_test_config(tmp_path, wiki_root=missing_wiki))
+    assert missing_report.ok is True and missing_report.cards_checked == 0
+
+    file_wiki = tmp_path / "wiki_file"
+    file_wiki.write_text("not a dir", encoding="utf-8")
+    with pytest.raises(YawRuntimeError) as exc_nondir:
+        lint_wiki(make_test_config(tmp_path, wiki_root=file_wiki))
+    assert exc_nondir.value.code == "CONSISTENCY_ERROR"
+
+    wiki_dir = tmp_path / "wiki"
+    wiki_dir.mkdir(parents=True)
+    write_wiki_card(
+        wiki_dir,
+        "bad-source",
+        "Bad Source",
+        "Cites escaping and missing sources.",
+        sources=[
+            WikiCardSource(rel_path="../escape.md", start_line=1, end_line=1, source_hash="0" * 16),
+            WikiCardSource(rel_path="missing.md", start_line=1, end_line=1, source_hash="0" * 16),
+        ],
+    )
+    report = lint_wiki(make_test_config(tmp_path, wiki_root=wiki_dir))
+    assert report.ok is False
+    assert report.stale_cards == ("bad-source.md",)
+    assert len(report.issues) == 2
+    assert all(issue.code == "STALE_SOURCE" and issue.severity == "error" for issue in report.issues)
