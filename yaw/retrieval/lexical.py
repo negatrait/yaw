@@ -15,9 +15,9 @@ from numpy.typing import NDArray
 
 from yaw.core import YawRuntimeError, is_strict_int
 
-from .db import snapshot_tx
+from .db import iter_sql_in_batches, snapshot_tx
 from .graph import match_title_keys
-from .types import CACHE_LOCK, CACHE_MAX_ENTRIES, CJK_RUN_RE, WORD_TOK_RE, RetrievalIndex
+from .types import CACHE_LOCK, CJK_RUN_RE, WORD_TOK_RE, RetrievalIndex, trim_fifo_cache
 
 _ASCII_NORM_TRANS = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
 _ITEM0 = operator.itemgetter(0)
@@ -162,9 +162,7 @@ def fetch_vocab_docs(conn: sqlite3.Connection, terms: Sequence[str], target: dic
     if not missing:
         return
     fetched: dict[str, int] = {}
-    for start in range(0, len(missing), 500):
-        batch_t = missing[start : start + 500]
-        ph = ",".join("?" * len(batch_t))
+    for batch_t, ph in iter_sql_in_batches(missing):
         for term_s, doc_cnt in conn.execute(
             f"SELECT term, doc FROM main.chunk_vocab WHERE term IN ({ph})",
             batch_t,
@@ -173,8 +171,7 @@ def fetch_vocab_docs(conn: sqlite3.Connection, terms: Sequence[str], target: dic
     with CACHE_LOCK:
         for k in missing:
             target.setdefault(k, fetched.get(k, 0))
-        while len(target) > CACHE_MAX_ENTRIES:
-            target.pop(next(iter(target)))
+        trim_fifo_cache(target)
 
 
 def umlaut_primary_variants(tok: str) -> list[str]:

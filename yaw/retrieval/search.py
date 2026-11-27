@@ -15,7 +15,7 @@ from numpy.typing import NDArray
 
 from yaw.core import EmbedFn, YawRuntimeError, format_doc_for_embedding, require_strict_int
 
-from .db import decode_f16_batch, norm_entity_text, snapshot_tx, validate_chunk_embedding_bytes
+from .db import decode_f16_batch, iter_sql_in_batches, norm_entity_text, snapshot_tx, validate_chunk_embedding_bytes
 from .graph import build_diffusion_operators
 from .hydration import dedup_ranked_positions, fetch_chunk_pointers, hydrate_passage
 from .lexical import eligible_mask, extract_multilingual_anchors, extract_title_references, lexical_search
@@ -58,9 +58,7 @@ def fetch_point_vectors(
         return
     missing_cids = [int(idx.chunk_ids[p]) for p in missing]
     fetched: dict[int, bytes] = {}
-    for start in range(0, len(missing_cids), 500):
-        batch = missing_cids[start : start + 500]
-        ph = ",".join("?" for _ in batch)
+    for batch, ph in iter_sql_in_batches(missing_cids):
         for cid_val, blob in conn.execute(
             f"SELECT chunk_id, embedding_f16 FROM chunks WHERE chunk_id IN ({ph})",
             batch,

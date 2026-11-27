@@ -30,6 +30,7 @@ from yaw.core import (
     require_path,
     require_strict_int,
     write_text_atomic,
+    write_via_temp_atomic,
 )
 
 if TYPE_CHECKING:
@@ -131,12 +132,12 @@ def _acquire_file_lock(cfg: YawConfig) -> filelock.FileLock:
     return lock
 
 
-def _cleanup_control_files(tmp_path: Path, tok_path: Path, file_lock: filelock.FileLock) -> None:
-    with contextlib.suppress(OSError):
-        tmp_path.unlink(missing_ok=True)
-        tok_path.unlink(missing_ok=True)
-    if file_lock.is_locked:
-        file_lock.release()
+def _write_secret_file(path: Path, payload: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
 
 
 @contextlib.contextmanager
@@ -145,17 +146,14 @@ def acquire_daemon_control(cfg: YawConfig) -> Generator[tuple[filelock.FileLock,
     file_lock = _acquire_file_lock(cfg)
     tok_path = control_token_path(cfg)
     token = secrets.token_hex(32)
-    tmp_path = tok_path.with_name(f".{tok_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, token.encode("ascii"))
-        finally:
-            os.close(fd)
-        tmp_path.replace(tok_path)
+        write_via_temp_atomic(tok_path, lambda tmp: _write_secret_file(tmp, token.encode("ascii")))
         yield file_lock, token
     finally:
-        _cleanup_control_files(tmp_path, tok_path, file_lock)
+        with contextlib.suppress(OSError):
+            tok_path.unlink(missing_ok=True)
+        if file_lock.is_locked:
+            file_lock.release()
 
 
 def sync_embed_concurrency_limit(embed_max_in_flight: int) -> int:

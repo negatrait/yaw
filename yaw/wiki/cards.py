@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -12,6 +11,7 @@ from typing import Any
 import yaml
 
 from yaw.core import (
+    CTRL_CHAR_RE,
     YawRuntimeError,
     advance_markdown_fence,
     is_strict_int,
@@ -26,7 +26,6 @@ from yaw.core import (
 
 _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
-_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +56,7 @@ def validate_wiki_slug(slug: str) -> str:
     """Validate and normalize a relative wiki card slug without the `.md` suffix."""
     if not isinstance(slug, str) or not slug.strip():
         raise ValueError("Wiki card slug must be a non-empty string.")
-    if _CTRL_CHAR_RE.search(slug):
+    if CTRL_CHAR_RE.search(slug):
         raise ValueError(f"Control characters not allowed in wiki slug: {slug!r}")
     norm = slug.strip().replace("\\", "/")
     if norm.startswith("/") or norm.endswith("/") or ":" in norm:

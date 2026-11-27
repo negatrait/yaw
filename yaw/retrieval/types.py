@@ -6,7 +6,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import scipy.sparse as sp
@@ -14,6 +14,13 @@ from numpy.typing import NDArray
 
 CACHE_LOCK = threading.Lock()
 CACHE_MAX_ENTRIES = 4_096
+
+
+def trim_fifo_cache(cache: dict[Any, Any], max_entries: int = CACHE_MAX_ENTRIES) -> None:
+    """Evict oldest insertion-ordered keys from `cache` while size exceeds `max_entries`."""
+    while len(cache) > max_entries:
+        cache.pop(next(iter(cache)))
+
 
 CJK_RANGE = r"\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af"
 CJK_RUN_RE = re.compile(f"[{CJK_RANGE}]+")

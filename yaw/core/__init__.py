@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     )
     from .logger import FIFOLineRotatingHandler, configure_logging, get_logger
     from .types import (
+        CTRL_CHAR_RE,
         DASH_RE,
         EMBEDDING_TASK_MODES,
         WIKI_REL_PREFIX,
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     )
 
 _PUBLIC_API: dict[str, str] = {
+    "CTRL_CHAR_RE": ".types",
     "ChunkPointer": ".types",
     "DASH_RE": ".types",
     "DEFAULT_EXCLUDED_PATTERNS": ".config",
@@ -109,6 +111,7 @@ _PUBLIC_API: dict[str, str] = {
 }
 
 __all__ = [
+    "CTRL_CHAR_RE",
     "ChunkPointer",
     "DASH_RE",
     "DEFAULT_EXCLUDED_PATTERNS",

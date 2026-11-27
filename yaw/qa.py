@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -164,26 +163,23 @@ def build_qa_agent(
     """Construct bare `dspy.ReAct(QASignature)` with optional validated artifact and `tool_choice='required'`."""
     import dspy
 
+    from .wiki import load_validated_dspy_artifact
+
     if not is_strict_int(max_iters, min_value=1):
         raise YawRuntimeError("INVALID_INPUT", "max_iters must be >= 1.")
     agent = dspy.ReAct(
         globals().get("QASignature") or __getattr__("QASignature"), tools=list(tools), max_iters=max_iters
     )
-    if artifact_path is not None and artifact_path.is_file():
-        try:
-            payload = json.loads(artifact_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise YawRuntimeError(
-                "INVALID_INPUT", f"Invalid compiled QA program JSON at {artifact_path}: {exc}"
-            ) from exc
-        if not isinstance(payload, dict) or "react" not in payload or "generate_action" in payload:
-            raise YawRuntimeError(
-                "INVALID_INPUT",
-                f"Compiled QA program at {artifact_path} has incompatible predictor schema "
-                "(expected 'react' without 'generate_action').",
-            )
-        agent.load(str(artifact_path))
-        agent.set_lm(None)
+    load_validated_dspy_artifact(
+        agent,
+        artifact_path,
+        label="compiled QA program",
+        schema_ok=lambda p: "react" in p and "generate_action" not in p,
+        schema_error=(
+            f"Compiled QA program at {artifact_path} has incompatible predictor schema "
+            "(expected 'react' without 'generate_action')."
+        ),
+    )
     agent.react.update_config(tool_choice="required")
     return agent
 

@@ -239,6 +239,7 @@ class TypesTests(unittest.TestCase):
 
     def test_retired_legacy_types_removed(self):
         expected_all = [
+            "CTRL_CHAR_RE",
             "ChunkPointer",
             "DASH_RE",
             "DaemonStatus",

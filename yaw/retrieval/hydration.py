@@ -26,13 +26,14 @@ from yaw.core import (
     leading_frontmatter_end,
     normalize_ast_heading,
     normalize_lf,
+    resolve_corpus_path,
     resolve_h1_at,
     split_lf_lines,
     strip_wiki_rel_path,
 )
 
-from .db import open_readonly_db, snapshot_tx
-from .types import CACHE_LOCK, CACHE_MAX_ENTRIES, ChunkColumns, RetrievalIndex
+from .db import iter_sql_in_batches, open_readonly_db, snapshot_tx
+from .types import CACHE_LOCK, ChunkColumns, RetrievalIndex, trim_fifo_cache
 
 _MAX_HYDRATE_SPAN = 10_000
 _MARKDOWN_SUFFIXES = (".md", ".markdown", ".mdx")
@@ -103,9 +104,7 @@ def _fetch_meta_by_chunk_ids(
         return {}
     meta: dict[int, tuple[str, str]] = {}
     with snapshot_tx(conn, require_fts=False):
-        for start in range(0, len(uniq_cids), 500):
-            batch = uniq_cids[start : start + 500]
-            ph = ",".join("?" * len(batch))
+        for batch, ph in iter_sql_in_batches(uniq_cids):
             for cid_val, src_hash, title in conn.execute(
                 f"SELECT chunk_id, source_hash, title FROM chunks WHERE chunk_id IN ({ph})",
                 batch,
@@ -242,23 +241,17 @@ def _resolve_cached_path(
             if (cached := path_cache.get(p_key)) is not None:
                 return cached
             resolved_root = path_cache.get((p_key[0], ""))
-    if not isinstance(rel, str) or not rel.strip():
-        raise ValueError("Relative corpus path must be a non-empty string.")
-    norm = rel.replace("\\", "/")
-    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":") or ".." in norm.split("/"):
-        raise ValueError(f"Invalid relative corpus path: {rel!r}")
-    root_str = os.fspath(resolved_root) if resolved_root is not None else os.path.realpath(os.fspath(base_root))
-    cand = os.path.realpath(f"{root_str.rstrip(os.sep)}{os.sep}{norm}")
-    root_nc = os.path.normcase(root_str)
-    if os.path.commonpath((root_nc, os.path.normcase(cand))) != root_nc:
-        raise ValueError(f"Path escapes corpus root: {rel!r}")
-    target = Path(cand)
+        if resolved_root is None:
+            resolved_root = Path(os.path.realpath(os.fspath(base_root)))
+    target = resolve_corpus_path(
+        resolved_root if resolved_root is not None else base_root, rel, resolved_root=resolved_root is not None
+    )
     if p_key is not None and path_cache is not None:
         with CACHE_LOCK:
-            path_cache[(p_key[0], "")] = resolved_root if resolved_root is not None else Path(root_str)
+            if resolved_root is not None:
+                path_cache[(p_key[0], "")] = resolved_root
             path_cache[p_key] = target
-            while len(path_cache) > CACHE_MAX_ENTRIES:
-                path_cache.pop(next(iter(path_cache)))
+            trim_fifo_cache(path_cache)
     return target
 
 

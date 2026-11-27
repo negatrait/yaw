@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
@@ -124,7 +125,7 @@ def split_lf_lines(text: str) -> list[str]:
     return text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
 
 
-_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 DASH_RE = re.compile(r"[\u2010-\u2015\u2212]")
 _LEADING_ATX_RE = re.compile(r"^#+\s*")
 _CLOSING_ATX_RE = re.compile(r"(?:^|\s+)#+$")
@@ -270,11 +271,19 @@ def resolve_corpus_path(corpus_root: Path | str, rel_path: str, *, resolved_root
         raise ValueError(f"Absolute path not allowed: {rel_path!r}")
     if ".." in norm.split("/"):
         raise ValueError(f"Parent traversal not allowed: {rel_path!r}")
-    root = corpus_root if (resolved_root and isinstance(corpus_root, Path)) else Path(corpus_root).resolve()
-    resolved = (root / norm).resolve()
-    if not resolved.is_relative_to(root):
-        raise ValueError(f"Path escapes corpus root: {rel_path!r}")
-    return resolved
+    root_str = (
+        os.fspath(corpus_root)
+        if (resolved_root and isinstance(corpus_root, Path))
+        else os.path.realpath(os.fspath(corpus_root))
+    )
+    cand = os.path.realpath(f"{root_str.rstrip(os.sep)}{os.sep}{norm}")
+    root_nc = os.path.normcase(root_str)
+    try:
+        if os.path.commonpath((root_nc, os.path.normcase(cand))) != root_nc:
+            raise ValueError(f"Path escapes corpus root: {rel_path!r}")
+    except ValueError:
+        raise ValueError(f"Path escapes corpus root: {rel_path!r}") from None
+    return Path(cand)
 
 
 def require_corpus_dir(corpus_root: Path | str) -> Path:
@@ -299,7 +308,7 @@ def make_wiki_rel_path(rel_path: str) -> str:
     """Normalize `\\` to `/` and prefix a validated relative wiki path with `wiki:`."""
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise ValueError("Relative wiki path must be a non-empty string.")
-    if _CTRL_CHAR_RE.search(rel_path):
+    if CTRL_CHAR_RE.search(rel_path):
         raise ValueError(f"Control characters not allowed in wiki path: {rel_path!r}")
     norm = rel_path.replace("\\", "/")
     if norm.startswith(WIKI_REL_PREFIX):
@@ -481,6 +490,7 @@ def strip_inline_citations(text: str) -> str:
 
 
 __all__ = [
+    "CTRL_CHAR_RE",
     "ChunkPointer",
     "DASH_RE",
     "DaemonStatus",

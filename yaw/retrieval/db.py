@@ -7,7 +7,7 @@ import re
 import sqlite3
 import threading
 from array import array
-from collections.abc import Generator
+from collections.abc import Generator, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,14 @@ import numpy as np
 from yaw.core import DASH_RE, YawRuntimeError, is_strict_int
 
 from .types import CJK_RUN_RE, POSS_RE, ChunkColumns, empty_chunk_columns
+
+
+def iter_sql_in_batches[T](items: Sequence[T], batch_size: int = 500) -> Iterator[tuple[Sequence[T], str]]:
+    """Yield `(slice, '?,?,...')` placeholder pairs respecting SQLite parameter limits."""
+    for start in range(0, len(items), batch_size):
+        batch = items[start : start + batch_size]
+        yield batch, ",".join("?" * len(batch))
+
 
 _CONN_LOCKS_GUARD = threading.Lock()
 _CONN_LOCKS: dict[int, threading.RLock] = {}

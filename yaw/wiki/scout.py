@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import dspy
 import dspy.lm15 as lm15
@@ -61,18 +62,36 @@ class ScoutCardSignature(dspy.Signature):
     body: str = dspy.OutputField(desc="Concise Markdown body citing [chunk_id=<int>], or 'ABSTAIN' if insufficient.")
 
 
-def build_scout_predictor(*, artifact_path: Path | None = None) -> dspy.Predict:
-    """Instantiate bare `dspy.Predict(ScoutCardSignature)` and optionally load a validated compiled JSON."""
-    predictor = dspy.Predict(ScoutCardSignature)
+def load_validated_dspy_artifact(
+    predictor: Any,
+    artifact_path: Path | None,
+    *,
+    label: str,
+    schema_ok: Callable[[dict[str, Any]], bool],
+    schema_error: str,
+) -> None:
+    """Validate and load a compiled DSPy JSON artifact onto `predictor`, decoupling its LM."""
     if artifact_path is not None and artifact_path.is_file():
         try:
             payload = json.loads(artifact_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise YawRuntimeError("INVALID_INPUT", f"Invalid compiled scout JSON at {artifact_path}: {exc}") from exc
-        if not isinstance(payload, dict) or not isinstance(payload.get("signature"), dict) or "react" in payload:
-            raise YawRuntimeError("INVALID_INPUT", f"Compiled scout at {artifact_path} lacks 'signature' schema.")
+            raise YawRuntimeError("INVALID_INPUT", f"Invalid {label} JSON at {artifact_path}: {exc}") from exc
+        if not isinstance(payload, dict) or not schema_ok(payload):
+            raise YawRuntimeError("INVALID_INPUT", schema_error)
         predictor.load(str(artifact_path))
         predictor.set_lm(None)
+
+
+def build_scout_predictor(*, artifact_path: Path | None = None) -> dspy.Predict:
+    """Instantiate bare `dspy.Predict(ScoutCardSignature)` and optionally load a validated compiled JSON."""
+    predictor = dspy.Predict(ScoutCardSignature)
+    load_validated_dspy_artifact(
+        predictor,
+        artifact_path,
+        label="compiled scout",
+        schema_ok=lambda p: isinstance(p.get("signature"), dict) and "react" not in p,
+        schema_error=f"Compiled scout at {artifact_path} lacks 'signature' schema.",
+    )
     return predictor
 
 
