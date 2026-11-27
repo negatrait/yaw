@@ -20,16 +20,28 @@ from numpy.typing import NDArray
 import yaw.optimize
 from tests.wire_replay import start_wire_replay_server, tool_reply, topic_embed
 from yaw.core import YawConfig, YawRuntimeError, require_path
-from yaw.datasets import prepare_dataset_bundle, score_retrieval_recalls
+from yaw.datasets import (
+    DEFAULT_GEPA_DATASETS,
+    doc_matches_gold,
+    prepare_dataset_bundle,
+    prepare_sharded_dataset_bundle,
+    score_retrieval_recalls,
+    select_disjoint_dev_indices,
+)
 from yaw.optimize import (
+    _build_train_val_splits,
+    _corpus_recall_5,
     _format_reflective_overview,
     _inspect_reflective_example,
+    _load_slice,
     _resolve_dataset_refs,
     make_react_instruction_proposer,
     optimize_dspy,
     qa_gepa_metric,
+    scout_gepa_metric,
 )
-from yaw.qa import ABSTAIN_REPLY, QASignature, create_lm
+from yaw.qa import ABSTAIN_REPLY, QASignature, build_qa_agent
+from yaw.wiki import build_scout_predictor, create_lm, lint_wiki
 
 
 def test_gepa_scores_inline_citations_against_react_observations():
@@ -164,15 +176,22 @@ def test_optimizers_reject_held_out_overlap_before_indexing(tmp_path):
     cfg = YawConfig(workspace_root=tmp_path)
     with pytest.raises(YawRuntimeError, match="held-out"):
         optimize_dspy(cfg, datasets="2wikimultihopqa", query_offset=0)
-    for held_ds in ("enterprise_rag_bench_bench", "nq"):
+    for held_ds in ("enterprise_rag_bench_bench", "enterprise_rag_bench_bench@disjoint:5:1", "nq"):
         for off in (0, 10):
             with pytest.raises(YawRuntimeError, match="held-out") as exc_held:
                 optimize_dspy(cfg, datasets=held_ds, query_offset=off)
             assert exc_held.value.code == "INVALID_INPUT"
-    for bad_off, bad_max in ((162, 1), (150, 20)):
+    for bad_off, bad_max in ((1, 10), (162, 1), (150, 20)):
         with pytest.raises(YawRuntimeError, match="162") as exc_erb:
             optimize_dspy(cfg, datasets="enterprise_rag_bench_dev", query_offset=bad_off, max_queries=bad_max)
         assert exc_erb.value.code == "INVALID_INPUT"
+    for bad_spec in ("hotpotqa:bad:2", "hotpotqa@disjoint:0:0", "lveval@disjoint:5:1", "hotpotqa:10:0"):
+        with pytest.raises(YawRuntimeError) as exc_spec:
+            optimize_dspy(cfg, datasets=bad_spec)
+        assert exc_spec.value.code == "INVALID_INPUT"
+    with pytest.raises(YawRuntimeError, match="stage") as exc_stage:
+        optimize_dspy(cfg, datasets="sample", stage=cast(Any, "invalid"))
+    assert exc_stage.value.code == "INVALID_INPUT"
     with pytest.raises(
         YawRuntimeError, match=r"Prepared dataset bundle not found.*scripts\.download_datasets --dataset"
     ) as exc_missing:
@@ -225,6 +244,7 @@ def test_optimize_optuna_removed_and_shared_em_f1_metric(tmp_path: Path) -> None
         "compute_recall_at_k",
         "_SPAN_HEADER_RE",
         "evaluate_optimization",
+        "_index_bundle_slices",
     ):
         assert not hasattr(yaw.optimize, retired)
 
@@ -233,10 +253,14 @@ def test_optimize_optuna_removed_and_shared_em_f1_metric(tmp_path: Path) -> None
             sys.executable,
             "-c",
             (
-                "import sys\n"
+                "import ast, inspect, sys\n"
                 "import yaw.optimize\n"
                 "assert 'optuna' not in sys.modules\n"
                 "assert not hasattr(yaw.optimize, 'optimize_optuna')\n"
+                "src = inspect.getsource(yaw.optimize)\n"
+                "tree = ast.parse(src)\n"
+                "mods = [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module]\n"
+                "assert not any(m == 'yaw.pipeline' or m.startswith('yaw.pipeline.') for m in mods)\n"
             ),
             str(tmp_path),
         ],
@@ -606,7 +630,7 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
     tools_used: set[str] = set()
     reflection_temps: list[float | None] = []
 
-    def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any] | str]:
         msgs = payload.get("messages", [])
         tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
         has_tool_obs = any(m.get("role") == "tool" for m in msgs)
@@ -620,6 +644,20 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
                 "Propose instruction",
                 [{"name": "submit", "args": {"improved_instruction": "Search and cite [chunk_id=<int>]."}}],
             )
+        if not tool_names:
+            cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
+            cid = cids[0] if cids else "1"
+            card = {
+                "slug": f"bridge-note-{cid}",
+                "pref_label": "Apollo 11",
+                "alt_labels": "lunar mission, armstrong flight",
+                "related_titles": "Apollo 11",
+                "kind": "concept",
+                "body": f"Synthesized reference [chunk_id={cid}].",
+            }
+            if "response_format" in payload:
+                return 200, json.dumps(card)
+            return 200, "\n".join([*(f"[[ ## {k} ## ]]\n{v}" for k, v in card.items()), "[[ ## completed ## ]]"])
         if not has_tool_obs:
             kw = next((k for k in ("Apollo", "Voyager", "Hubble", "Cassini") if k in blob), "Apollo")
             with stat_lock:
@@ -697,7 +735,7 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
     audit_disk = json.loads(audit_path.read_text(encoding="utf-8"))
     assert audit_disk["agent_mode"] == "react"
     assert audit_disk["max_iters"] == lm_cfg.react_max_iters
-    assert audit_disk["wiki_root"] is None
+    assert audit_disk["wiki_root"] == str((opt_dir / "wiki").resolve())
     status_data = json.loads((opt_dir / "dspy_status.json").read_text(encoding="utf-8"))
     assert status_data["state"] == "completed"
 
@@ -729,7 +767,7 @@ def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_pat
 
     wiki_hits: list[str] = []
 
-    def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any] | str]:
         msgs = payload.get("messages", [])
         tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
         has_tool_obs = any(m.get("role") == "tool" for m in msgs)
@@ -737,6 +775,21 @@ def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_pat
             if not has_tool_obs:
                 return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
             return 200, tool_reply("Submit", [{"name": "submit", "args": {"improved_instruction": "Cite chunks."}}])
+        if not tool_names:
+            blob = json.dumps(msgs)
+            cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
+            cid = cids[0] if cids else "1"
+            card = {
+                "slug": f"erb-bridge-{cid}",
+                "pref_label": "Doc 0",
+                "alt_labels": "fact zero, erb bridge",
+                "related_titles": "Doc 0",
+                "kind": "concept",
+                "body": f"Fact note [chunk_id={cid}].",
+            }
+            if "response_format" in payload:
+                return 200, json.dumps(card)
+            return 200, "\n".join([*(f"[[ ## {k} ## ]]\n{v}" for k, v in card.items()), "[[ ## completed ## ]]"])
         if not has_tool_obs:
             return 200, tool_reply(
                 "Grep wiki card", [{"name": "lexical_grep", "args": {"query": "WikiCardUniqueToken42", "top_k": 1}}]
@@ -780,9 +833,562 @@ def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_pat
     assert audit["agent_mode"] == "react"
     assert audit["max_iters"] == 3
     assert audit["wiki_root"] == str(wiki_dir.resolve())
+    assert (wiki_dir / "note.md").is_file()
     assert wiki_hits
     assert custom_db.is_file()
     assert (custom_db.parent / "optimize_program_exp1.json").is_file()
     assert (custom_db.parent / "optimize_status_exp1.json").is_file()
     disk_audit = json.loads((custom_db.parent / "dspy_gepa_audit.json").read_text(encoding="utf-8"))
     assert disk_audit == audit
+
+
+def test_scout_gepa_metric_scoring_and_guards() -> None:
+    abstain_gold = dspy.Example(
+        query="What is the secret launch code?",
+        passages="[chunk_id=10] (note.md:1-2) score=0.400:\nPublic Mission\nApollo 11 launched in 1969.",
+        existing_slugs="none",
+        source_titles={10: "Public Mission"},
+        fresh_ids=[10],
+        gold_docs=[],
+        gold_answers=["Insufficient references in corpus"],
+        should_abstain=True,
+    )
+    assert scout_gepa_metric(abstain_gold, dspy.Prediction(body="ABSTAIN")).score == pytest.approx(1.0)
+    bad_abstain = scout_gepa_metric(abstain_gold, dspy.Prediction(body="Apollo launched in 1969 [chunk_id=10]."))
+    assert bad_abstain.score == pytest.approx(0.0)
+    assert "ABSTAIN" in bad_abstain.feedback
+
+    gold = dspy.Example(
+        query="How are uneven prompt lengths scheduled?",
+        passages=(
+            "[chunk_id=10] (cb.md:1-3) score=0.400:\n"
+            "Continuous Batching\n"
+            "Dynamic iteration scheduling packs variable sequence requests together."
+        ),
+        existing_slugs="existing-note",
+        source_titles={10: "Continuous Batching", 20: "Distractor"},
+        fresh_ids=[10, 20],
+        gold_docs=["Continuous Batching\nDynamic iteration scheduling packs variable sequence requests together."],
+        gold_answers=["continuous batching"],
+        should_abstain=False,
+        chunk_size=500,
+    )
+    perfect = scout_gepa_metric(
+        gold,
+        dspy.Prediction(
+            slug="continuous-batching-bridge",
+            pref_label="Continuous Batching",
+            alt_labels="dynamic iteration scheduling, variable sequence requests",
+            related_titles="Continuous Batching",
+            kind="concept",
+            body="Iteration scheduling packs variable requests [chunk_id=10].",
+        ),
+    )
+    assert perfect.score == pytest.approx(1.0)
+
+    # Hard validity gate failures -> 0.0
+    assert scout_gepa_metric(gold, dspy.Prediction(body="   ")).score == pytest.approx(0.0)
+    assert scout_gepa_metric(gold, dspy.Prediction(body="ABSTAIN")).score == pytest.approx(0.0)
+    assert scout_gepa_metric(
+        gold,
+        dspy.Prediction(slug="../escape", pref_label="Bad", alt_labels="x", related_titles="none", body="x"),
+    ).score == pytest.approx(0.0)
+    assert scout_gepa_metric(
+        gold,
+        dspy.Prediction(
+            slug="ok-slug",
+            pref_label="Continuous Batching",
+            alt_labels="dynamic scheduling",
+            related_titles="Continuous Batching",
+            body="Cites ungrounded [chunk_id=999].",
+        ),
+    ).score == pytest.approx(0.0)
+    assert scout_gepa_metric(
+        gold,
+        dspy.Prediction(
+            slug="ok-slug",
+            pref_label="Continuous Batching",
+            alt_labels="dynamic scheduling",
+            related_titles="Continuous Batching",
+            body=("Long prose " * 50) + "[chunk_id=10]",
+        ),
+    ).score == pytest.approx(0.0)
+
+    # Missing related_titles, missing alt_labels, colliding slug, and omitted inline [chunk_id]
+    partial = scout_gepa_metric(
+        gold,
+        dspy.Prediction(
+            slug="existing-note",
+            pref_label="Scheduling Note",
+            alt_labels="none",
+            related_titles="Wrong Title",
+            body="Generic summary without citations.",
+        ),
+    )
+    assert 0.0 <= partial.score < 0.2
+    assert "related_titles" in partial.feedback
+    assert "skos:altLabel" in partial.feedback
+    assert "[chunk_id=<int>]" in partial.feedback
+    assert "collides" in partial.feedback
+
+
+def test_optimize_dspy_disjoint_default_mix_165_plus_33_and_singletons(tmp_path: Path) -> None:
+    ds_root = tmp_path / "outputs" / "datasets"
+    ds_root.mkdir(parents=True)
+
+    # 1. enterprise_rag_bench_dev: 135 train + 27 val = 162
+    erb_docs = [{"idx": f"ed{i}", "title": f"ERB Doc {i}", "text": f"ERB body {i}."} for i in range(10)]
+    erb_qs = [
+        {
+            "id": f"eq_{i}",
+            "question": f"ERB question {i}?",
+            "answer": f"ERB answer {i}",
+            "question_type": "Basic",
+            "expected_doc_ids": [f"ed{i % 10}"],
+            "split": "train" if i < 135 else "val",
+        }
+        for i in range(162)
+    ]
+    prepare_sharded_dataset_bundle("enterprise_rag_bench_dev", erb_docs, erb_qs, ds_root, sharded=False)
+
+    # 2. Five 1000-like retrieval bundles with shared hub traps at indices 0..1 and singletons at indices 2..9
+    for ds_name in ("musique", "nq", "popqa", "hotpotqa", "2wikimultihopqa"):
+        docs = [{"idx": f"{ds_name}_hub", "title": f"{ds_name} Hub", "text": f"Shared hub for {ds_name}."}]
+        docs.extend(
+            {"idx": f"{ds_name}_d{i}", "title": f"{ds_name} Title {i}", "text": f"Singleton body {i} for {ds_name}."}
+            for i in range(2, 12)
+        )
+        qs: list[dict[str, Any]] = [
+            {
+                "question": f"{ds_name} hub q{i}?",
+                "answer": "Hub ans",
+                "paragraphs": [
+                    {"title": f"{ds_name} Hub", "text": f"Shared hub for {ds_name}.", "is_supporting": True}
+                ],
+            }
+            for i in range(2)
+        ]
+        qs.extend(
+            {
+                "question": f"{ds_name} singleton q{i}?",
+                "answer": f"Ans {i}",
+                "paragraphs": [
+                    {
+                        "title": f"{ds_name} Title {i}",
+                        "text": f"Singleton body {i} for {ds_name}.",
+                        "is_supporting": True,
+                    }
+                ],
+            }
+            for i in range(2, 12)
+        )
+        prepare_sharded_dataset_bundle(ds_name, docs, qs, ds_root, sharded=False)
+
+    # 3. narrativeqa: 10 stories (story_0..story_9) with 6 questions each; only stories 0 & 1 selected
+    nqa_docs = [{"idx": f"s{st}_0", "title": f"Story {st}", "text": f"Story {st} text."} for st in range(10)]
+    nqa_qs = [
+        {"question": f"NQA s{st} q{k}?", "answer": f"NQA ans {st}", "document": {"id": f"s{st}"}}
+        for st in range(10)
+        for k in range(6)
+    ]
+    prepare_sharded_dataset_bundle("narrativeqa", nqa_docs, nqa_qs, ds_root, sharded=False)
+
+    refs = _resolve_dataset_refs(tmp_path, list(DEFAULT_GEPA_DATASETS), query_offset=0, max_queries=162)
+    loaded = [_load_slice(r) for r in refs]
+    trainset, valset = _build_train_val_splits(loaded)
+    assert len(trainset) == 165
+    assert len(valset) == 33
+    assert len(trainset) + len(valset) == 198
+
+    # Verify narrativeqa scoped strictly to stories 0 and 1 (not stories 2..9)
+    nqa_ref = next(r for r in refs if r.canonical == "narrativeqa")
+    nqa_doc_ids = next(doc_ids for r, (doc_ids, _, _, _, _) in zip(refs, loaded, strict=True) if r is nqa_ref)
+    assert set(nqa_doc_ids) == {"s0_0", "s1_0"}
+
+    # Verify singleton selections avoided the shared-hub trap at indices 0..1 and stayed disjoint from remaining queries
+    for ds_name in ("musique", "nq", "popqa", "hotpotqa", "2wikimultihopqa"):
+        ref = next(r for r in refs if r.canonical == ds_name)
+        tr_idx, va_idx = select_disjoint_dev_indices(ref.bundle, train_count=5, val_count=1)
+        assert tr_idx == [2, 3, 4, 5, 6]
+        assert va_idx == [7]
+
+    # Explicit @disjoint and :offset:count slice specs resolve cleanly
+    slice_refs = _resolve_dataset_refs(
+        tmp_path, ["hotpotqa@disjoint:2:1", "popqa:disjoint:2:1", "musique:10:2"], query_offset=0, max_queries=5
+    )
+    slice_loaded = [_load_slice(r) for r in slice_refs]
+    s_tr, s_va = _build_train_val_splits(slice_loaded)
+    assert len(s_tr) == 5 and len(s_va) == 3
+
+
+def test_optimize_dspy_4_stage_end_to_end_gate_g3_and_stage_modes(tmp_path: Path) -> None:
+    corpus = [
+        {
+            "idx": "cb",
+            "title": "Continuous Batching",
+            "text": "Iteration-level scheduling packs incoming decoder requests extra0 extra1.",
+        },
+        *[
+            {
+                "idx": f"pad_{i}",
+                "title": f"Static Padding {i}",
+                "text": f"Static buffer {tag} slot capacity {i}.",
+            }
+            for i, tag in enumerate(("alpha", "beta", "gamma", "delta", "epsilon"))
+        ],
+        *[
+            {
+                "idx": f"arch_{i}",
+                "title": f"Archive Log {i}",
+                "text": f"Mineral survey archive record {tag} {i}.",
+            }
+            for i, tag in enumerate(("zeta", "eta", "theta", "iota", "kappa", "lambda"))
+        ],
+        {
+            "idx": "kv",
+            "title": "Paged Attention",
+            "text": "Paged attention virtual memory blocks eliminate KV cache fragmentation.",
+        },
+    ]
+    questions = [
+        {
+            "question": "uneven prompt lengths q0 q1 q2",
+            "answer": "Iteration-level scheduling",
+            "gold_docs": [
+                "Continuous Batching\nIteration-level scheduling packs incoming decoder requests extra0 extra1."
+            ],
+        },
+        {
+            "question": "What eliminates KV cache fragmentation?",
+            "answer": "Paged attention",
+            "gold_docs": ["Paged Attention\nPaged attention virtual memory blocks eliminate KV cache fragmentation."],
+        },
+        {
+            "question": "What is the undisclosed Mars launch frequency?",
+            "answer": "Insufficient references in corpus",
+            "expected_doc_ids": [],
+        },
+        {
+            "question": "Which protocol reduces KV cache fragmentation?",
+            "answer": "Paged attention",
+            "gold_docs": ["Paged Attention\nPaged attention virtual memory blocks eliminate KV cache fragmentation."],
+        },
+    ]
+    cp, qp = tmp_path / "g3_c.json", tmp_path / "g3_q.json"
+    cp.write_text(json.dumps(corpus), encoding="utf-8")
+    qp.write_text(json.dumps(questions), encoding="utf-8")
+    bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "bundles")
+
+    topics = (
+        ("uneven", "static"),
+        ("prompt", "requests"),
+        ("lengths",),
+        ("q0",),
+        ("q1",),
+        ("q2",),
+        ("extra0",),
+        ("extra1",),
+        ("alpha",),
+        ("beta",),
+        ("gamma",),
+        ("delta",),
+        ("epsilon",),
+        ("zeta",),
+        ("eta",),
+        ("theta",),
+        ("iota",),
+        ("kappa",),
+        ("lambda",),
+        ("mineral",),
+        ("survey",),
+        ("continuous", "batching", "iteration", "scheduling"),
+        ("paged", "attention", "fragmentation"),
+    )
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=64, topics=topics, weight=1.0, noise_scale=0.0005)
+
+    def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any] | str]:
+        msgs = payload.get("messages", [])
+        tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
+        blob = json.dumps(msgs)
+        has_tool_obs = any(m.get("role") == "tool" for m in msgs)
+        if "list_examples" in tool_names:
+            if not has_tool_obs:
+                return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
+            return 200, tool_reply(
+                "Submit",
+                [{"name": "submit", "args": {"improved_instruction": "Ground citations strictly with [chunk_id]."}}],
+            )
+        if not tool_names:
+            cids = [int(c) for c in re.findall(r"\[chunk_id=(\d+)\]", blob)]
+            if "Mars launch frequency" in blob:
+                card = {
+                    "slug": "mars-abstain",
+                    "pref_label": "Mars Launch",
+                    "alt_labels": "none",
+                    "related_titles": "none",
+                    "kind": "concept",
+                    "body": "ABSTAIN",
+                }
+            else:
+                cb_match = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*cb\.md:", blob)
+                cid = int(cb_match.group(1)) if cb_match else (cids[-1] if cids else 1)
+                card = {
+                    "slug": "continuous-batching-uneven-prompts",
+                    "pref_label": "Continuous Batching for Uneven Prompt Lengths",
+                    "alt_labels": "uneven prompt lengths, q0 q1 q2, iteration scheduling",
+                    "related_titles": "Continuous Batching",
+                    "kind": "concept",
+                    "body": (
+                        f"Continuous batching handles uneven prompt lengths via iteration scheduling [chunk_id={cid}]."
+                    ),
+                }
+            if "response_format" in payload:
+                return 200, json.dumps(card)
+            return 200, "\n".join([*(f"[[ ## {k} ## ]]\n{v}" for k, v in card.items()), "[[ ## completed ## ]]"])
+        if not has_tool_obs:
+            q = "Paged attention" if "fragmentation" in blob else "Continuous Batching"
+            return 200, tool_reply("Search", [{"name": "search_passages", "args": {"query": q, "top_k": 5}}])
+        cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
+        cite = f" [chunk_id={cids[0]}]" if cids else ""
+        if "Mars launch frequency" in blob:
+            ans = ABSTAIN_REPLY
+        elif "fragmentation" in blob:
+            ans = f"Paged attention{cite}"
+        else:
+            ans = f"Iteration-level scheduling{cite}"
+        return 200, tool_reply("Answer", [{"name": "submit", "args": {"answer": ans}}])
+
+    srv, _ = start_wire_replay_server(chat_responder=_responder)
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        cfg = YawConfig(
+            workspace_root=ws,
+            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            chunk_size=500,
+            chunk_overlap=0,
+            min_chunk_size=20,
+            react_max_iters=3,
+        )
+        audit = optimize_dspy(
+            cfg,
+            datasets=str(bundle.root),
+            max_metric_calls=2,
+            max_queries=4,
+            query_offset=0,
+            fresh=True,
+            stage="all",
+            embed_fn=_embed,
+            student_lm=create_lm(cfg, temperature=1.0),
+        )
+
+        assert audit["stage"] == "all"
+        assert audit["scout_train_size"] >= 1
+        assert audit["scout_program_path"] is not None
+        assert audit["program_path"] is not None
+        assert audit["trainset_pass1_r5"] is not None
+        assert audit["trainset_pass2_r5"] is not None
+        assert audit["trainset_pass2_r5"] > audit["trainset_pass1_r5"]
+
+        scout_path = Path(audit["scout_program_path"])
+        qa_path = Path(audit["program_path"])
+        wiki_dir = Path(audit["wiki_root"])
+        assert scout_path.is_file()
+        assert qa_path.is_file()
+        assert wiki_dir.is_dir() and any(wiki_dir.glob("*.md"))
+
+        # Both saved artifacts reload cleanly and decouple LM state (set_lm(None))
+        reloaded_scout = build_scout_predictor(artifact_path=scout_path)
+        reloaded_qa = build_qa_agent([], max_iters=3, artifact_path=qa_path)
+        assert reloaded_scout.get_lm() is None
+        assert reloaded_qa.get_lm() is None
+
+        # Synthesized wiki card passes provenance lint against corpus
+        lint_report = lint_wiki(
+            replace_cfg := YawConfig(workspace_root=ws, corpus_root=bundle.documents_root, wiki_root=wiki_dir)
+        )
+        assert replace_cfg.wiki_root == wiki_dir
+        assert lint_report.ok
+
+        # Staged execution: stage="scout" then stage="qa" (fresh=False)
+        ws_staged = tmp_path / "ws_staged"
+        ws_staged.mkdir()
+        cfg_staged = YawConfig(
+            workspace_root=ws_staged,
+            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            chunk_size=500,
+            chunk_overlap=0,
+            min_chunk_size=20,
+            react_max_iters=3,
+        )
+        scout_only = optimize_dspy(
+            cfg_staged,
+            datasets=str(bundle.root),
+            max_metric_calls=2,
+            max_queries=4,
+            query_offset=0,
+            fresh=True,
+            stage="scout",
+            embed_fn=_embed,
+            student_lm=create_lm(cfg_staged, temperature=1.0),
+        )
+        assert scout_only["stage"] == "scout"
+        assert scout_only["program_path"] is None
+        assert scout_only["scout_program_path"] is not None
+        assert Path(scout_only["scout_program_path"]).is_file()
+
+        qa_only = optimize_dspy(
+            cfg_staged,
+            datasets=str(bundle.root),
+            max_metric_calls=2,
+            max_queries=4,
+            query_offset=0,
+            fresh=False,
+            stage="qa",
+            embed_fn=_embed,
+            student_lm=create_lm(cfg_staged, temperature=1.0),
+        )
+        assert qa_only["stage"] == "qa"
+        assert qa_only["program_path"] is not None
+        assert Path(qa_only["program_path"]).is_file()
+        assert Path(qa_only["scout_program_path"]).is_file()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_goal_c_wiki_card_never_inflates_corpus_recall_without_lifting_corpus_doc(tmp_path: Path) -> None:
+    gold_doc = "Continuous Batching\nzqzq99xcalibrationlattice99"
+    assert (
+        _corpus_recall_5(
+            {"results": [{"text": gold_doc, "stale": False, "source": {"rel_posix_path": "wiki:leak.md"}}]},
+            [gold_doc],
+        )
+        == 0.0
+    )
+    assert (
+        _corpus_recall_5(
+            {"results": [{"text": gold_doc, "stale": False, "source": {"rel_posix_path": "cb.md"}}]},
+            [gold_doc],
+        )
+        == 1.0
+    )
+
+    corpus = [
+        {"idx": "cb", "title": "Continuous Batching", "text": "zqzq99xcalibrationlattice99"},
+        *[
+            {"idx": f"pad_{i}", "title": f"Static Padding {i}", "text": f"Static buffer {tag} slot capacity {i}."}
+            for i, tag in enumerate(("alpha", "beta", "gamma", "delta", "epsilon"))
+        ],
+        *[
+            {"idx": f"arch_{i}", "title": f"Archive Log {i}", "text": f"Mineral survey archive record {tag} {i}."}
+            for i, tag in enumerate(("zeta", "eta", "theta", "iota", "kappa", "lambda"))
+        ],
+        {
+            "idx": "kv",
+            "title": "Paged Attention",
+            "text": "Paged attention virtual memory blocks eliminate KV cache fragmentation.",
+        },
+    ]
+    questions = [
+        {"question": "uneven prompt lengths q0 q1 q2", "answer": "Zirconium calibration", "gold_docs": [gold_doc]},
+        {
+            "question": "What eliminates KV cache fragmentation?",
+            "answer": "Paged attention",
+            "gold_docs": ["Paged Attention\nPaged attention virtual memory blocks eliminate KV cache fragmentation."],
+        },
+    ]
+    cp, qp = tmp_path / "gc_c.json", tmp_path / "gc_q.json"
+    cp.write_text(json.dumps(corpus), encoding="utf-8")
+    qp.write_text(json.dumps(questions), encoding="utf-8")
+    bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "bundles")
+    topics = (
+        ("uneven", "static"),
+        ("prompt", "requests"),
+        ("lengths",),
+        ("q0",),
+        ("q1",),
+        ("q2",),
+        ("extra0",),
+        ("extra1",),
+        ("alpha",),
+        ("beta",),
+        ("gamma",),
+        ("delta",),
+        ("epsilon",),
+        ("zeta",),
+        ("eta",),
+        ("theta",),
+        ("iota",),
+        ("kappa",),
+        ("lambda",),
+        ("mineral",),
+        ("survey",),
+        ("continuous", "batching", "iteration", "scheduling"),
+        ("paged", "attention", "fragmentation"),
+    )
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=64, topics=topics, weight=1.0, noise_scale=0.0005)
+
+    def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any] | str]:
+        msgs = payload.get("messages", [])
+        tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
+        blob = json.dumps(msgs)
+        has_tool_obs = any(m.get("role") == "tool" for m in msgs)
+        if "list_examples" in tool_names:
+            if not has_tool_obs:
+                return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
+            return 200, tool_reply("Submit", [{"name": "submit", "args": {"improved_instruction": "Cite strictly."}}])
+        if not tool_names:
+            cids = [int(c) for c in re.findall(r"\[chunk_id=(\d+)\]", blob)]
+            pad_match = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*pad_0\.md:", blob)
+            cid = int(pad_match.group(1)) if pad_match else (cids[0] if cids else 1)
+            card = {
+                "slug": "uneven-prompts-no-lift",
+                "pref_label": "Uneven Prompt Card",
+                "alt_labels": "uneven prompt lengths, q0 q1 q2",
+                "related_titles": "none",
+                "kind": "concept",
+                "body": f"zqzq99xcalibrationlattice99 [chunk_id={cid}].",
+            }
+            if "response_format" in payload:
+                return 200, json.dumps(card)
+            return 200, "\n".join([*(f"[[ ## {k} ## ]]\n{v}" for k, v in card.items()), "[[ ## completed ## ]]"])
+        if not has_tool_obs:
+            return 200, tool_reply("Search", [{"name": "search_passages", "args": {"query": "Paged", "top_k": 5}}])
+        return 200, tool_reply("Answer", [{"name": "submit", "args": {"answer": "Paged attention"}}])
+
+    srv, _ = start_wire_replay_server(chat_responder=_responder)
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        cfg = YawConfig(
+            workspace_root=ws,
+            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            chunk_size=500,
+            chunk_overlap=0,
+            min_chunk_size=20,
+            react_max_iters=3,
+        )
+        audit = optimize_dspy(
+            cfg,
+            datasets=str(bundle.root),
+            max_metric_calls=2,
+            max_queries=2,
+            query_offset=0,
+            fresh=True,
+            stage="all",
+            embed_fn=_embed,
+            student_lm=create_lm(cfg, temperature=1.0),
+        )
+        assert audit["trainset_pass1_r5"] == 0.0
+        assert audit["trainset_pass2_r5"] == 0.0
+        wiki_files = list(Path(audit["wiki_root"]).glob("*.md"))
+        assert wiki_files
+        assert any(doc_matches_gold(p.read_text(encoding="utf-8"), gold_doc) for p in wiki_files)
+    finally:
+        srv.shutdown()
+        srv.server_close()

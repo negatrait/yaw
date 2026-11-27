@@ -13,12 +13,12 @@
 | Layer | Modules | Role & Dependency Ceiling |
 | --- | --- | --- |
 | `L0` | `yaw/core/` (`config.py`, `types.py`, `logger.py`) | Python stdlib only (`0` third-party/DB/HTTP imports); frozen dataclasses, TOML/env config (`YawConfig`), atomic I/O, `FIFOLineRotatingHandler` (500-line FIFO). |
-| `L1` | `yaw/datasets.py`, `yaw/retrieval/` | Pure NumPy/SciPy/`sqlite3` read-only retrieval kernel + v2 dataset bundles. |
-| `L2` | `yaw/pipeline/`, `yaw/wiki/` | CocoIndex 1.2.0 SQLite/FTS5 indexer (`yaw/pipeline/`) and provenance-verified Markdown Librarian cards (`yaw/wiki/`). |
-| `L3` | `yaw/qa.py` | Bare `dspy.ReAct` over 4 read-only disk-hydration tools with inline `[chunk_id=<int>]` + `wiki:` drift enforcement. |
-| `L4` | `yaw/runtime.py` | Async-only `runtime_lifespan` lifecycle, `FileLock` + `0o600` control token, lock-free `RetrievalIndex` reload, `async_query_sem` (`32`), Lazy Librarian wiki verification/scouting, Tier-0 zero-SLM mode (`qa_model = ""`). |
-| `L5` | `yaw/mcp_server.py`, `yaw/optimize.py` | FastMCP Streamable HTTP adapter and offline `dspy.GEPA` prompt optimizer. |
-| `L6` | `yaw/cli.py` | Thin CLI dispatcher (`--version`, `daemon`, `recall`, `qa`, `lint`, `optimize`, `config`), lazy-importing `yaw.optimize`. |
+| `L1` | `yaw/datasets.py`, `yaw/retrieval/` | Pure NumPy/SciPy/`sqlite3` read-only retrieval kernel + v2 dataset bundles and singleton disjoint slicing (`select_disjoint_dev_indices`). |
+| `L2` | `yaw/pipeline/`, `yaw/wiki/` | CocoIndex 1.2.0 SQLite/FTS5 indexer (`yaw/pipeline/`) and provenance-verified SKOS-bridging Markdown Librarian cards, `create_lm`, and `ScoutCardSignature` (`yaw/wiki/`). |
+| `L3` | `yaw/runtime.py` | Single canonical engine: async-only `runtime_lifespan` lifecycle, `FileLock` + `0o600` control token, lock-free `RetrievalIndex` reload, `async_query_sem` (`32`), `call_on_loop`, Lazy SKOS Librarian wiki verification/scouting (`wait_for_scout_idle`), Tier-0 zero-SLM mode (`qa_model = ""`). |
+| `L4` | `yaw/qa.py` | Thin bare `dspy.ReAct` delegating all 4 read-only disk-hydration tools (`search_passages`, `lexical_grep`, `expand_neighbors`, `read_chunk`) through `L3 YawRuntime` (`call_on_loop`) with inline `[chunk_id=<int>]` + `wiki:` drift enforcement (`MAX_RECALL_TOP_K = 20`). |
+| `L5` | `yaw/mcp_server.py`, `yaw/optimize.py` | FastMCP Streamable HTTP adapter (public `4+4` MCP + token-authenticated `/_internal/*` daemon routes) and 4-stage `dspy.GEPA` prompt/scout optimizer over `runtime_lifespan`. |
+| `L6` | `yaw/cli.py` | Thin CLI dispatcher and daemon HTTP client (`--version`, `daemon`, `recall`, `qa`, `lint`, `optimize`, `config`), lazy-importing `yaw.optimize`. |
 | `L7` | `yaw/__main__.py` | Entrypoint (`python -m yaw`). |
 
 Intermediate `yaw/__init__.py` stays strictly `0`-statement empty; leaf packages export explicit `_PUBLIC_API` lazy-import tables without `_`-private exports.
@@ -40,10 +40,11 @@ CocoIndex `sqlite.mount_table_target` + custom `_FtsTableHandler` + `reconcile_i
 - **Bounded-Memory Reconciliation (`yaw/pipeline/targets.py`):**
   - Clean no-op checks verify table schemas, `COUNT(*)`, metadata, and streaming hashes with zero `ChunkColumns` allocation.
   - Dirty builds reuse `pass1` digests across in-place edits so `chunks` is scanned at most twice (`batch_size = 16_384`), building exact Gram `eigvalsh` `d_eff`, SoA `codes_blob`, and 64-way disk-spilled radix PMI + COO `np.lexsort` citation CSRs under a `512 MiB` pre-flight SQLite BLOB guard.
-  - Transient runtime artifacts stay under ignored `.yaw/` (`db_path`, `lock_path`, `state_dir`, `log_path`, `status_path`).
+  - Transient runtime and compiled DSPy artifacts stay under ignored `.yaw/` (`db_path`, `lock_path`, `control.token`, `state_dir`, `log_path`, `status_path`, `compiled_program_path`, `compiled_scout_path`).
 
 ## 4. Runtime Snapshot Isolation & CLI Lifecycle
 
+- **Single Canonical Engine:** Every live query, MCP call, CLI `recall`/`qa`, benchmark run, and GEPA optimization executes through `L3 yaw/runtime.py` (`runtime_lifespan(..., live=True)`), isolated solely by `YawConfig` paths. There are zero offline SQLite `recall` or QA bypasses.
 - **Lock-Free Index Swap:** `YawRuntime` rebuilds `RetrievalIndex` over `?mode=ro` URI connections (`busy_timeout=30000`, `query_only=ON`) outside `index_lock` on CocoIndex `SinkMutationTracker` reconciliation without polling `PRAGMA data_version`, then swaps `rt.retrieval_index` atomically inside `index_lock`.
 - **Snapshot Consistency:** All SQLite read paths enter `snapshot_tx(conn, require_fts=...)` (`BEGIN DEFERRED` under a per-connection `RLock`). If a prior live `RetrievalIndex` snapshot outlives deleted/replaced `chunks` rows mid-reindex, `hydrate_ranked_passages(..., strict=False)` returns `stale_on_disk=True` (`text=""`) cleanly instead of raising mid-query.
-- **Signals & Shutdown:** `yaw daemon` coordinates startup via `YAW_LISTENING`, `/readyz?wait=30`, `FileLock`, and authenticated `/_internal/stop`. During optimization, the first `SIGINT` / `SIGTERM` / `SIGBREAK` triggers clean shutdown; a second signal exits immediately.
+- **Daemon-Only CLI & Signals:** `yaw daemon` coordinates startup via `YAW_LISTENING`, `/readyz?wait=30`, `FileLock`, `0o600` `.yaw/control.token`, and authenticated `/_internal/stop`. `yaw recall` and `yaw qa` call loopback `POST /_internal/recall` and `POST /_internal/qa` on the running daemon and fail fast with `[NOT_READY]` when stopped. During optimization, the first `SIGINT` / `SIGTERM` / `SIGBREAK` triggers clean shutdown; a second signal exits immediately.

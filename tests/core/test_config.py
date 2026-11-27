@@ -33,10 +33,12 @@ _SECTION_HEADER_RE = re.compile(r"^\[([a-z][a-z0-9_]*)\]\s*$")
 
 def test_yaw_config_defaults() -> None:
     cfg = YawConfig()
-    assert len(fields(YawConfig)) == 32
+    assert len(fields(YawConfig)) == 33
     assert cfg.corpus_root is not None and cfg.corpus_root.name == "corpus"
     assert cfg.wiki_root is None
     assert cfg.state_dir is not None and cfg.state_dir.name == "coco_lmdb"
+    assert cfg.compiled_program_path is not None and cfg.compiled_program_path.name == "compiled_program.json"
+    assert cfg.compiled_scout_path is not None and cfg.compiled_scout_path.name == "compiled_scout.json"
     assert cfg.included_patterns == DEFAULT_INCLUDED_PATTERNS
     assert cfg.excluded_patterns == DEFAULT_EXCLUDED_PATTERNS
     assert cfg.chunk_size == 1000
@@ -153,6 +155,7 @@ def test_yaw_config_for_optimization(tmp_path: Path) -> None:
     assert opt.status_path is not None and opt.status_path.name == "dspy_status.json"
     assert opt.state_dir is not None and opt.state_dir.name == "coco_lmdb"
     assert opt.compiled_program_path is not None and opt.compiled_program_path.name == "optimize_program.json"
+    assert opt.compiled_scout_path is not None and opt.compiled_scout_path.name == "optimize_scout.json"
     assert opt.embedding_model == cfg.embedding_model
     assert opt.qa_model == cfg.qa_model
     assert opt.optimize_auto == cfg.optimize_auto
@@ -161,11 +164,13 @@ def test_yaw_config_for_optimization(tmp_path: Path) -> None:
     unsuffixed = cfg.for_optimization(tmp_path / "custom" / "optimize_yaw.db")
     assert unsuffixed.status_path == (tmp_path / "custom" / "dspy_status.json").resolve()
     assert unsuffixed.compiled_program_path == (tmp_path / "custom" / "optimize_program.json").resolve()
+    assert unsuffixed.compiled_scout_path == (tmp_path / "custom" / "optimize_scout.json").resolve()
 
     custom = cfg.for_optimization(tmp_path / "custom" / "optimize_yaw_custom.db")
     assert custom.db_path == (tmp_path / "custom" / "optimize_yaw_custom.db").resolve()
     assert custom.status_path == (tmp_path / "custom" / "optimize_status_custom.json").resolve()
     assert custom.compiled_program_path == (tmp_path / "custom" / "optimize_program_custom.json").resolve()
+    assert custom.compiled_scout_path == (tmp_path / "custom" / "optimize_scout_custom.json").resolve()
     assert resolve_coco_state_root(tmp_path / "coco_state") == (tmp_path / "coco_state" / "coco_lmdb").resolve()
     assert resolve_coco_state_root(tmp_path / "coco_lmdb") == (tmp_path / "coco_lmdb").resolve()
     assert resolve_coco_state_root(tmp_path / "yaw.db") == (tmp_path / "coco_lmdb").resolve()
@@ -193,6 +198,7 @@ def test_optimization_custom_database_has_stable_paths(tmp_path: Path) -> None:
     assert first.status_path == (database.parent / "optimize_status_experiment.json")
     assert first.state_dir == (database.parent / "coco_lmdb")
     assert first.compiled_program_path == (database.parent / "optimize_program_experiment.json")
+    assert first.compiled_scout_path == (database.parent / "optimize_scout_experiment.json")
 
 
 def test_parse_dataset_list() -> None:
@@ -331,7 +337,7 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
     assert toml_pairs.isdisjoint(commented_optional)
 
     expected_pairs = {(sec, field_name) for field_name, sec in config_mod._FIELD_TO_SECTION.items()}
-    assert len(config_mod._FIELD_TO_SECTION) == 31
+    assert len(config_mod._FIELD_TO_SECTION) == 32
     assert (toml_pairs | commented_optional) == expected_pairs
 
 

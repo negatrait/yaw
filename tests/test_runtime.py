@@ -8,10 +8,12 @@ import contextlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import stat
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,7 +34,7 @@ import yaw.runtime as yaw_runtime
 from tests.wire_replay import DEFAULT_TOPICS, make_test_config, start_wire_replay_server, tool_reply, topic_embed
 from yaw.core import YawConfig, YawRuntimeError, redact_secrets, require_path
 from yaw.pipeline import DspyBatchEmbedder
-from yaw.qa import build_qa_agent, create_lm
+from yaw.qa import aask_runtime, build_qa_agent, make_qa_tools
 from yaw.retrieval import (
     build_retrieval_index,
     dump_recall_json,
@@ -41,28 +43,33 @@ from yaw.retrieval import (
     open_readonly_db,
 )
 from yaw.runtime import (
+    MAX_RECALL_TOP_K,
     YawRuntime,
     acquire_daemon_control,
     aexpand_neighbors_payload,
+    alexical_grep_payload,
     aread_chunk_payload,
     arecall_payload,
-    ask_once,
+    call_on_loop,
     control_token_path,
     get_retrieval_index,
     get_status,
     list_wiki_entries,
+    prepare_scout_context,
     read_db_chunk_count,
     read_wiki_entry,
-    recall_once_payload,
     reload_retrieval_index,
+    reload_scout_predictor,
     resolve_program_path,
+    resolve_scout_path,
     runtime_lifespan,
     snapshot_status,
     sync_embed_concurrency_limit,
+    wait_for_scout_idle,
     wait_ready_async,
     write_wiki_and_sync,
 )
-from yaw.wiki import lint_wiki
+from yaw.wiki import create_lm, lint_wiki
 
 
 def _cfg(root: Path, **overrides: Any) -> YawConfig:
@@ -141,14 +148,14 @@ def test_empty_corpus_precedence_filelock_and_lifecycle(tmp_path: Path) -> None:
             assert disk_st["lifecycle"] == "ready"
             assert disk_st["num_chunks"] == 0
 
-            # Empty ready corpus: arecall_payload returns {"results": []}, ask_once raises EMPTY_INDEX
+            # Empty ready corpus: arecall_payload returns {"results": []}, aask_runtime raises EMPTY_INDEX
             probe_count = len(embed_calls)
             assert await arecall_payload(rt, "anything", top_k=5) == {"results": []}
             assert format_recall_text({"results": []}) == "No matching passages found."
             assert json.loads(dump_recall_json({"results": []})) == {"results": []}
             assert len(embed_calls) == probe_count
             with pytest.raises(YawRuntimeError) as exc_empty:
-                ask_once(cfg, "What happened?")
+                await aask_runtime(rt, "What happened?")
             assert exc_empty.value.code == "EMPTY_INDEX"
 
             # Validation precedence: INVALID_INPUT wins BEFORE NOT_READY and SHUTTING_DOWN
@@ -408,8 +415,7 @@ def test_bounded_semaphore_busy_program_load_redaction_and_control_token(tmp_pat
                 alt_cfg = replace(cfg, compiled_program_path=None, db_path=alt_dir / "yaw.db")
                 assert resolve_program_path(alt_cfg) is None
 
-                qa_cfg = replace(cfg, base_url=state["base_url"])
-                qa_res_no_fallback = ask_once(qa_cfg, "What instrument?")
+                qa_res_no_fallback = await aask_runtime(rt, "What instrument?")
                 assert qa_res_no_fallback.answer == "XylophoneZither"
                 assert "CUSTOM_OPT_INSTR_MARKER" not in json.dumps(seen_reqs[-1]["messages"])
 
@@ -420,7 +426,7 @@ def test_bounded_semaphore_busy_program_load_redaction_and_control_token(tmp_pat
                 comp_agent.save(str(cfg.compiled_program_path), save_program=False)
                 assert resolve_program_path(cfg) == cfg.compiled_program_path
 
-                qa_res_comp = ask_once(qa_cfg, "What instrument?")
+                qa_res_comp = await aask_runtime(rt, "What instrument?")
                 assert qa_res_comp.answer == "XylophoneZither"
                 assert "CUSTOM_COMPILED_MARKER" in json.dumps(seen_reqs[-1]["messages"])
 
@@ -671,9 +677,9 @@ def test_live_post_ready_index_not_ready_fallback_and_consistency_guard(tmp_path
             encoding="utf-8",
         )
 
-        with pytest.raises(YawRuntimeError) as exc_empty:
-            recall_once_payload(cfg, "QuasarPulse99", top_k=1)
-        assert exc_empty.value.code == "EMPTY_INDEX"
+        with pytest.raises(YawRuntimeError) as exc_empty, contextlib.closing(open_readonly_db(db_path)):
+            pass
+        assert exc_empty.value.code == "INDEX_NOT_READY"
 
         async def _run() -> None:
             async with runtime_lifespan(
@@ -683,11 +689,11 @@ def test_live_post_ready_index_not_ready_fallback_and_consistency_guard(tmp_path
                 gen0 = rt.index_generation
                 assert idx0.size >= 2 and gen0 >= 1
 
-                once_payload = recall_once_payload(cfg, "QuasarPulse99", top_k=1)
-                assert once_payload["results"][0]["source"]["rel_posix_path"] == "doc_lex.md"
-                assert isinstance(once_payload["log_bf"], float) and isinstance(once_payload["coverage"], float)
-                assert "certainty: log_bf=" in format_recall_text(once_payload)
-                qa_res = ask_once(cfg, "Which doc matches QuasarPulse99?")
+                rec_payload = await arecall_payload(rt, "QuasarPulse99", top_k=1)
+                assert rec_payload["results"][0]["source"]["rel_posix_path"] == "doc_lex.md"
+                assert isinstance(rec_payload["log_bf"], float) and isinstance(rec_payload["coverage"], float)
+                assert "certainty: log_bf=" in format_recall_text(rec_payload)
+                qa_res = await aask_runtime(rt, "Which doc matches QuasarPulse99?")
                 assert qa_res.passages[0].pointer.rel_posix_path == "doc_lex.md"
 
                 with contextlib.closing(open_readonly_db(db_path)) as ro_conn:
@@ -696,9 +702,13 @@ def test_live_post_ready_index_not_ready_fallback_and_consistency_guard(tmp_path
                         expected_embedding_model=cfg.embedding_model,
                         expected_task_mode=cfg.embedding_task_mode,
                     )
-                with pytest.raises(YawRuntimeError) as exc_mm:
-                    recall_once_payload(replace(cfg, embedding_model="mismatched-model"), "QuasarPulse99", top_k=1)
-                assert exc_mm.value.code == "INDEX_NOT_READY"
+                    with pytest.raises(YawRuntimeError) as exc_mm:
+                        build_retrieval_index(
+                            ro_conn,
+                            expected_embedding_model="mismatched-model",
+                            expected_task_mode=cfg.embedding_task_mode,
+                        )
+                    assert exc_mm.value.code == "INDEX_NOT_READY"
 
                 # 1. Transient post-ready INDEX_NOT_READY falls back to prior idx0 without advancing index_generation
                 with contextlib.closing(sqlite3.connect(db_path)) as rw_conn:
@@ -920,11 +930,11 @@ def test_tier0_zero_slm_mode_and_wiki_apis(tmp_path: Path) -> None:
             assert (await aread_chunk_payload(rt, cid))["results"][0]["chunk_id"] == cid
             assert isinstance((await aexpand_neighbors_payload(rt, cid, top_k=4))["results"], list)
             assert lint_wiki(cfg).ok is True
+            with pytest.raises(YawRuntimeError) as exc_once:
+                await aask_runtime(rt, "Who?")
+            assert exc_once.value.code == "MODEL_ERROR"
 
     asyncio.run(_run())
-    with pytest.raises(YawRuntimeError) as exc_once:
-        ask_once(cfg, "Who?")
-    assert exc_once.value.code == "MODEL_ERROR"
 
 
 def test_write_wiki_and_sync_reactive_event_persistence_and_stale_guard(
@@ -1000,16 +1010,20 @@ def test_background_scout_queue_with_and_without_slm(tmp_path: Path) -> None:
             content = json.dumps(
                 {
                     "slug": "scout-bridge",
-                    "title": "Scout Bridge",
-                    "kind": "note",
+                    "pref_label": "Scout Bridge",
+                    "alt_labels": "apollo telemetry, booster bridge",
+                    "related_titles": "Apollo Note 0",
+                    "kind": "concept",
                     "body": "Grounded Apollo telemetry synthesis note.",
                 }
             )
         else:
             content = (
                 "[[ ## slug ## ]]\nscout-bridge\n"
-                "[[ ## title ## ]]\nScout Bridge\n"
-                "[[ ## kind ## ]]\nnote\n"
+                "[[ ## pref_label ## ]]\nScout Bridge\n"
+                "[[ ## alt_labels ## ]]\napollo telemetry, booster bridge\n"
+                "[[ ## related_titles ## ]]\nApollo Note 0\n"
+                "[[ ## kind ## ]]\nconcept\n"
                 "[[ ## body ## ]]\nGrounded Apollo telemetry synthesis note.\n"
                 "[[ ## completed ## ]]"
             )
@@ -1107,8 +1121,10 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
     def _mixed_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str]:
         fields = {
             "slug": "mixed-scout-card",
-            "title": "Mixed Scout Card",
-            "kind": "note",
+            "pref_label": "Mixed Scout Card",
+            "alt_labels": "shared rover telemetry, fresh apollo",
+            "related_titles": "Fresh",
+            "kind": "concept",
             "body": "Synthesized strictly from fresh source.",
         }
         if "response_format" in req:
@@ -1116,14 +1132,18 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
         elif "<slug>" in "\n".join(str(m.get("content", "")) for m in req.get("messages", [])):
             content = (
                 f"<slug>{fields['slug']}</slug>\n"
-                f"<title>{fields['title']}</title>\n"
+                f"<pref_label>{fields['pref_label']}</pref_label>\n"
+                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
+                f"<related_titles>{fields['related_titles']}</related_titles>\n"
                 f"<kind>{fields['kind']}</kind>\n"
                 f"<body>{fields['body']}</body>\n"
             )
         else:
             content = (
                 f"[[ ## slug ## ]]\n{fields['slug']}\n"
-                f"[[ ## title ## ]]\n{fields['title']}\n"
+                f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
+                f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
+                f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
                 f"[[ ## kind ## ]]\n{fields['kind']}\n"
                 f"[[ ## body ## ]]\n{fields['body']}\n"
                 "[[ ## completed ## ]]"
@@ -1389,7 +1409,7 @@ def test_runtime_lifespan_failure_cleanup_wait_ready_and_status_edges(tmp_path: 
     probe_pre.acquire(timeout=0)
     probe_pre.release()
 
-    # read_db_chunk_count & recall_once_payload on empty sqlite DB missing 'chunks' table
+    # read_db_chunk_count & build_retrieval_index on empty sqlite DB missing 'chunks' table
     cfg_notbl = _cfg(tmp_path / "no_chunks_tbl")
     assert cfg_notbl.corpus_root is not None and cfg_notbl.db_path is not None
     cfg_notbl.corpus_root.mkdir(parents=True)
@@ -1397,9 +1417,23 @@ def test_runtime_lifespan_failure_cleanup_wait_ready_and_status_edges(tmp_path: 
     with contextlib.closing(sqlite3.connect(cfg_notbl.db_path)):
         pass
     assert read_db_chunk_count(cfg_notbl.db_path) == 0
-    with pytest.raises(YawRuntimeError) as exc_notbl:
-        recall_once_payload(cfg_notbl, "anything")
-    assert exc_notbl.value.code == "EMPTY_INDEX"
+    with contextlib.closing(open_readonly_db(cfg_notbl.db_path)) as empty_ro:
+        assert build_retrieval_index(empty_ro).size == 0
+
+    # runtime_lifespan ready_timeout=None waits cleanly until initial indexing is ready
+    cfg_none_tmo = _cfg(tmp_path / "none_ready_tmo")
+    assert cfg_none_tmo.corpus_root is not None
+    cfg_none_tmo.corpus_root.mkdir(parents=True)
+    (cfg_none_tmo.corpus_root / "note.md").write_text("# Note\nReady timeout None check.\n", encoding="utf-8")
+
+    async def _run_none_tmo() -> None:
+        async with runtime_lifespan(
+            cfg_none_tmo, live=True, wait_for_ready=True, ready_timeout=None, embed_fn=topic_embed, lm=None
+        ) as rt_none:
+            assert get_status(rt_none).lifecycle == "ready"
+            assert await wait_ready_async(rt_none, timeout=None) is True
+
+    asyncio.run(_run_none_tmo())
 
     # wait_ready_async on catch-up runtime, stop_event abort, _mark_ready stopping, and OSError status
     cfg_wait = _cfg(tmp_path / "wait_catchup")
@@ -1492,7 +1526,7 @@ def test_runtime_lifespan_failure_cleanup_wait_ready_and_status_edges(tmp_path: 
         gate_ev.set()
 
 
-def test_ask_once_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_aask_runtime_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     chat_mode = {"ungrounded": False}
 
     def _ask_chat(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, str | dict[str, Any]]:
@@ -1508,7 +1542,7 @@ def test_ask_once_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, monkeyp
 
     srv, state = start_wire_replay_server(chat_responder=_ask_chat)
     try:
-        # 1. Single-chunk corpus, no wiki_root, queue_maxsize=1: ask_once happy + error, lm=None, expand_neighbors empty
+        # 1. Single-chunk corpus, no wiki_root, queue_maxsize=1: aask_runtime happy/error, grep, allow_scout=False
         cfg_no_wiki = replace(
             _cfg(tmp_path / "ask_nowiki", queue_maxsize=1, api_key="secret-qa-tok"),
             base_url=state["base_url"],
@@ -1525,22 +1559,34 @@ def test_ask_once_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, monkeyp
             async with runtime_lifespan(
                 cfg_no_wiki, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg_no_wiki)
             ) as rt:
-                # ask_once happy path (without holding runtime lock differently)
-                qa_res = await asyncio.to_thread(ask_once, cfg_no_wiki, "What is calibrated?")
+                qa_res = await aask_runtime(rt, "What is calibrated?")
                 assert qa_res.answer == "Orbital valve verified"
 
-                # ask_once MODEL_ERROR on ungrounded answer
+                # aask_runtime INVALID_INPUT & MODEL_ERROR on ungrounded answer
+                with pytest.raises(YawRuntimeError) as exc_blank:
+                    await aask_runtime(rt, "   ")
+                assert exc_blank.value.code == "INVALID_INPUT"
+
                 chat_mode["ungrounded"] = True
                 with pytest.raises(YawRuntimeError) as exc_mod:
-                    await asyncio.to_thread(ask_once, cfg_no_wiki, "Fail QA?")
+                    await aask_runtime(rt, "Fail QA?")
                 assert exc_mod.value.code == "MODEL_ERROR"
 
+                # alexical_grep_payload & allow_scout=False
+                grep_res = await alexical_grep_payload(rt, "calibration", top_k=5)
+                assert len(grep_res["results"]) == 1
+                rec_no_scout = await arecall_payload(rt, "orbital", top_k=1, allow_scout=False)
+                assert "card_queued" not in rec_no_scout
+
                 # single-chunk expand_neighbors returns empty results & invalid top_k raises INVALID_INPUT
-                cid = int((await arecall_payload(rt, "orbital", top_k=1))["results"][0]["chunk_id"])
+                cid = int(rec_no_scout["results"][0]["chunk_id"])
                 assert await aexpand_neighbors_payload(rt, cid, top_k=4) == {"results": []}
                 with pytest.raises(YawRuntimeError) as exc_tk:
                     await aexpand_neighbors_payload(rt, cid, top_k=0)
                 assert exc_tk.value.code == "INVALID_INPUT"
+                with pytest.raises(YawRuntimeError) as exc_tk2:
+                    await aexpand_neighbors_payload(rt, cid, top_k=MAX_RECALL_TOP_K + 1)
+                assert exc_tk2.value.code == "INVALID_INPUT"
 
                 # wiki_root=None guards
                 assert list_wiki_entries(rt) == []
@@ -1708,14 +1754,18 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
         elif "<slug>" in "\n".join(str(m.get("content", "")) for m in req.get("messages", [])):
             content = (
                 f"<slug>{fields['slug']}</slug>\n"
-                f"<title>{fields['title']}</title>\n"
+                f"<pref_label>{fields['pref_label']}</pref_label>\n"
+                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
+                f"<related_titles>{fields['related_titles']}</related_titles>\n"
                 f"<kind>{fields['kind']}</kind>\n"
                 f"<body>{fields['body']}</body>\n"
             )
         else:
             content = (
                 f"[[ ## slug ## ]]\n{fields['slug']}\n"
-                f"[[ ## title ## ]]\n{fields['title']}\n"
+                f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
+                f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
+                f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
                 f"[[ ## kind ## ]]\n{fields['kind']}\n"
                 f"[[ ## body ## ]]\n{fields['body']}\n"
                 "[[ ## completed ## ]]"
@@ -1733,7 +1783,6 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
         cfg.corpus_root.mkdir(parents=True)
         cfg.wiki_root.mkdir(parents=True)
 
-        # Corpus docs covering multi-hop / next_candidates + human-authored fresh card + stale card
         source_body = "# Core Spec\nApollo thruster primary valve operates at nominal pressure."
         (cfg.corpus_root / "core.md").write_text(source_body + "\n", encoding="utf-8")
         (cfg.corpus_root / "hop.md").write_text(
@@ -1761,8 +1810,7 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
             sources=[WikiCardSource(rel_path="core.md", start_line=1, end_line=2, source_hash="0" * 64)],
         )
 
-        # 1. Read-time lazy wiki card staleness in Tier-0 recall_once_payload, arecall_payload,
-        #    aread_chunk_payload, and aexpand_neighbors_payload
+        # 1. Read-time lazy wiki card staleness in arecall_payload, aread_chunk_payload, aexpand_neighbors_payload
         async def _verify_read_time_staleness() -> None:
             async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
                 rec = await arecall_payload(rt, "Outdated card referencing drifted Apollo", top_k=5)
@@ -1784,10 +1832,6 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
                     if item["source"]["rel_posix_path"] == "wiki:stale-target.md":
                         assert item.get("stale") is True and item["text"] == ""
 
-                once_rec = recall_once_payload(cfg, "Outdated card referencing drifted Apollo", top_k=5)
-                once_stale = [r for r in once_rec["results"] if r["source"]["rel_posix_path"] == "wiki:stale-target.md"]
-                assert once_stale and once_stale[0].get("stale") is True and once_stale[0]["text"] == ""
-
                 # Transitive stale source: write_wiki_and_sync rejects a wiki: card whose cited corpus file drifted
                 with pytest.raises(YawRuntimeError) as exc_trans_stale:
                     await write_wiki_and_sync(
@@ -1799,7 +1843,7 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
                     )
                 assert exc_trans_stale.value.code == "CONSISTENCY_ERROR"
 
-                # _prepare_scout_context hydrates fresh next_candidates while excluding stale wiki: next_candidates
+                # prepare_scout_context hydrates fresh next_candidates, excludes stale wiki:, and maps H1 source_titles
                 assert cfg.corpus_root is not None and cfg.db_path is not None
                 top_hp = hydrate_chunk_ids(rt.retrieval_index, [(fresh_cid, 1.0)], cfg.corpus_root, conn=cfg.db_path)
                 hop_cid = next(
@@ -1807,13 +1851,15 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
                     for i in range(rt.retrieval_index.size)
                     if rt.retrieval_index.rel_path_at(i) == "hop.md"
                 )
-                ctx_passages, ctx_slugs = yaw_runtime._prepare_scout_context(
+                ctx_passages, ctx_slugs, ctx_titles = prepare_scout_context(
                     rt, top_hp, ((hop_cid, 0.8), (stale_cid, 0.7))
                 )
                 ctx_rels = [hp.pointer.rel_posix_path for hp in ctx_passages]
                 assert "core.md" in ctx_rels and "hop.md" in ctx_rels
                 assert "wiki:stale-target.md" not in ctx_rels
                 assert {"human-fresh", "stale-target"} <= set(ctx_slugs)
+                assert ctx_titles.get(fresh_cid) == "Core Spec"
+                assert ctx_titles.get(hop_cid) == "Secondary Valve Hop"
 
         asyncio.run(_verify_read_time_staleness())
 
@@ -1827,12 +1873,13 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
                 cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg)
             ) as rt:
                 assert rt.scout_queue is not None
-                # Attempted collision with fresh human-fresh card must NOT overwrite disk content
                 replies.append(
                     {
                         "slug": "human-fresh",
-                        "title": "Scout Overwrite Attempt",
-                        "kind": "note",
+                        "pref_label": "Scout Overwrite Attempt",
+                        "alt_labels": "none",
+                        "related_titles": "Core Spec",
+                        "kind": "concept",
                         "body": "OVERWRITE_SHOULD_BE_BLOCKED",
                     }
                 )
@@ -1841,26 +1888,26 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
                 assert p1.get("card_queued") is True
                 p1_dup = await arecall_payload(rt, q1.upper(), top_k=3)
                 assert "card_queued" not in p1_dup
-                await asyncio.wait_for(rt.scout_queue.join(), timeout=10.0)
+                await wait_for_scout_idle(rt, timeout=10.0)
                 assert "OVERWRITE_SHOULD_BE_BLOCKED" not in read_wiki_card(wiki_dir, "human-fresh")
                 assert "Authoritative human card" in read_wiki_card(wiki_dir, "human-fresh")
                 assert "human-fresh" in prompts_seen[-1]
 
-                # Hallucinated inline chunk_id must be rejected cleanly without creating bogus card
                 replies.append(
                     {
                         "slug": "bogus-cite",
-                        "title": "Bogus Cite",
-                        "kind": "note",
+                        "pref_label": "Bogus Cite",
+                        "alt_labels": "none",
+                        "related_titles": "none",
+                        "kind": "concept",
                         "body": "Claims phantom source [chunk_id=999999].",
                     }
                 )
                 p_bogus = await arecall_payload(rt, "Calibration log entry manifold booster", top_k=1)
                 assert p_bogus.get("card_queued") is True
-                await asyncio.wait_for(rt.scout_queue.join(), timeout=10.0)
+                await wait_for_scout_idle(rt, timeout=10.0)
                 assert not (wiki_dir / "bogus-cite.md").exists()
 
-                # Corpus edit bumps index_generation -> resets query dedup AND allows stale-target refresh
                 gen_before = rt.index_generation
                 assert cfg.corpus_root is not None
                 (cfg.corpus_root / "gen_bump.md").write_text(
@@ -1875,17 +1922,18 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
                 replies.append(
                     {
                         "slug": "stale-target",
-                        "title": "Refreshed Stale Target",
-                        "kind": "note",
+                        "pref_label": "Refreshed Stale Target",
+                        "alt_labels": "drifted apollo alias",
+                        "related_titles": "Core Spec",
+                        "kind": "synthesis",
                         "body": "Refreshed grounded synthesis from current core.",
                     }
                 )
                 p1_after_bump = await arecall_payload(rt, q1, top_k=3)
                 assert p1_after_bump.get("card_queued") is True
-                await asyncio.wait_for(rt.scout_queue.join(), timeout=10.0)
+                await wait_for_scout_idle(rt, timeout=15.0)
                 assert "Refreshed grounded synthesis" in read_wiki_card(wiki_dir, "stale-target")
 
-                # Obsolete-generation scout item & out-of-order generation race must never trigger LM or reset seen_gen
                 chat_count_before_obsolete = int(state["chat"])
                 seen_gen_before = rt.scout_seen_gen
                 seen_queries_before = set(rt.scout_seen_queries)
@@ -1920,6 +1968,258 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
                 assert rt.scout_seen_queries == seen_queries_before
 
         asyncio.run(_verify_scout_lifecycle())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize("queue_maxsize", [1, 2])
+def test_gate_g1_concurrent_call_on_loop_and_aask_runtime_no_deadlock(tmp_path: Path, queue_maxsize: int) -> None:
+    cfg_base = _cfg(tmp_path / f"g1_q{queue_maxsize}", queue_maxsize=queue_maxsize)
+    assert cfg_base.corpus_root is not None
+    cfg_base.corpus_root.mkdir(parents=True)
+    (cfg_base.corpus_root / "alpha.md").write_text(
+        "# Alpha Booster\nOrbital booster valve pressure limit is 42 bar.\n",
+        encoding="utf-8",
+    )
+    (cfg_base.corpus_root / "beta.md").write_text(
+        "# Beta Turbine\nSee Alpha Booster. Auxiliary turbine runs at 1800 rpm.\n",
+        encoding="utf-8",
+    )
+
+    cid_re = re.compile(r"\[chunk_id=(\d+)\]")
+
+    def _g1_chat(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        tool_count = sum(1 for m in msgs if m.get("role") == "tool")
+        cids = [int(m) for m in cid_re.findall(json.dumps(msgs))]
+        if tool_count == 0:
+            return 200, tool_reply(
+                "Search and grep",
+                [
+                    {"name": "search_passages", "args": {"query": "Orbital booster", "top_k": 2}},
+                    {"name": "lexical_grep", "args": {"query": "turbine", "top_k": 2}},
+                ],
+            )
+        if tool_count <= 2 and cids:
+            return 200, tool_reply(
+                "Expand and read",
+                [
+                    {"name": "expand_neighbors", "args": {"chunk_id": cids[0], "top_k": 2}},
+                    {"name": "read_chunk", "args": {"chunk_id": cids[0]}},
+                ],
+            )
+        return 200, tool_reply(
+            "Submit",
+            [{"name": "submit", "args": {"answer": f"42 bar [chunk_id={cids[0]}]"}}],
+        )
+
+    srv, state = start_wire_replay_server(chat_responder=_g1_chat)
+    try:
+        cfg = replace(cfg_base, base_url=state["base_url"])
+        rt_holder: list[YawRuntime] = []
+
+        async def _run() -> None:
+            async with runtime_lifespan(
+                cfg, live=True, wait_for_ready=True, ready_timeout=None, embed_fn=topic_embed, lm=create_lm(cfg)
+            ) as rt:
+                rt_holder.append(rt)
+                # Re-entrancy inside rt.async_loop thread must fail fast with CONSISTENCY_ERROR
+                with pytest.raises(YawRuntimeError) as exc_reentrant:
+                    call_on_loop(rt, arecall_payload(rt, "Orbital booster", top_k=1))
+                assert exc_reentrant.value.code == "CONSISTENCY_ERROR"
+
+                # Concurrent ThreadPoolExecutor(4) calling admitted QA tools + arecall_payload under queue_maxsize=1..2
+                tools = make_qa_tools(rt, allow_scout=False, _admitted=True)
+
+                def _worker(idx: int) -> str:
+                    out = str(tools[idx % 2].func("Orbital booster" if idx % 2 == 0 else "turbine", top_k=2))
+                    rec = call_on_loop(
+                        rt, arecall_payload(rt, "Orbital booster", top_k=1, allow_scout=False, _admitted=True)
+                    )
+                    assert len(rec["results"]) == 1
+                    return out
+
+                def _run_pool() -> list[str]:
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        return [f.result() for f in [pool.submit(_worker, i) for i in range(4)]]
+
+                pool_outs = await asyncio.to_thread(_run_pool)
+                assert all("[chunk_id=" in o for o in pool_outs)
+
+                # Concurrent aask_runtime episodes under tight queue_maxsize=1..2 avoid deadlock or BUSY starvation
+                qa_tasks = [asyncio.create_task(aask_runtime(rt, f"Question {i}?")) for i in range(queue_maxsize)]
+                qa_results = await asyncio.gather(*qa_tasks)
+                assert len(qa_results) == queue_maxsize
+                assert all("42 bar" in r.answer for r in qa_results)
+
+        asyncio.run(_run())
+        # Closed/stopped loop rejects call_on_loop with NOT_READY
+        with pytest.raises(YawRuntimeError) as exc_closed:
+            call_on_loop(rt_holder[0], arecall_payload(rt_holder[0], "Orbital booster", top_k=1))
+        assert exc_closed.value.code == "NOT_READY"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_gate_g2_skos_vocabulary_gap_citation_edge_and_pass2_lift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    g2_topics: tuple[tuple[str, ...], ...] = (
+        ("prompt", "lengths", "requests", "variable"),
+        ("continuous", "batching", "iteration", "scheduling"),
+        ("unrelated", "archive", "telemetry", "mineral"),
+        ("static", "padding", "uneven", "buffer"),
+    )
+
+    def g2_embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=64, topics=g2_topics, weight=3.0, noise_scale=0.0002)
+
+    cid_re = re.compile(r"\[chunk_id=(\d+)\]\s+\(continuous_batching\.md:")
+
+    def _g2_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str]:
+        msgs_json = json.dumps(req.get("messages", []))
+        m = cid_re.search(msgs_json)
+        assert m is not None, f"Expected continuous_batching.md chunk_id in scout prompt: {msgs_json}"
+        cb_cid = int(m.group(1))
+        fields = {
+            "slug": "continuous-batching-uneven-prompts",
+            "pref_label": "Continuous Batching for Uneven Prompt Lengths",
+            "alt_labels": "uneven prompt lengths, variable prompt length batching",
+            "related_titles": "Continuous Batching",
+            "kind": "concept",
+            "body": (
+                f"Continuous batching handles uneven prompt lengths via iteration-level scheduling [chunk_id={cb_cid}]."
+            ),
+        }
+        if "response_format" in req:
+            return 200, json.dumps(fields)
+        sys_prompt = "\n".join(str(msg.get("content", "")) for msg in req.get("messages", []))
+        if "<slug>" in sys_prompt:
+            return 200, (
+                f"<slug>{fields['slug']}</slug>\n"
+                f"<pref_label>{fields['pref_label']}</pref_label>\n"
+                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
+                f"<related_titles>{fields['related_titles']}</related_titles>\n"
+                f"<kind>{fields['kind']}</kind>\n"
+                f"<body>{fields['body']}</body>\n"
+            )
+        return 200, (
+            f"[[ ## slug ## ]]\n{fields['slug']}\n"
+            f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
+            f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
+            f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
+            f"[[ ## kind ## ]]\n{fields['kind']}\n"
+            f"[[ ## body ## ]]\n{fields['body']}\n"
+            "[[ ## completed ## ]]"
+        )
+
+    srv, state = start_wire_replay_server(chat_responder=_g2_chat)
+    try:
+        cfg = replace(
+            _cfg(tmp_path / "g2_skos"),
+            base_url=state["base_url"],
+            wiki_root=tmp_path / "g2_skos" / "wiki",
+        )
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        cfg.wiki_root.mkdir(parents=True)
+
+        # Target corpus doc omits "uneven", "prompt", and "lengths" completely
+        (cfg.corpus_root / "continuous_batching.md").write_text(
+            "# Continuous Batching\n"
+            "Iteration-level scheduling packs incoming decoder requests into active slots without fixed barriers.\n",
+            encoding="utf-8",
+        )
+        # 9 distractors share "uneven" (df=9 > d_query=8) so Pass-1 has weak certainty (coverage < 0.5) and p1_rank > 1
+        for i in range(9):
+            (cfg.corpus_root / f"distractor_{i}.md").write_text(
+                f"# Static Padding Notes {i}\nUneven buffer padding wastes static slot capacity {i}.\n",
+                encoding="utf-8",
+            )
+        (cfg.corpus_root / "distractor_9.md").write_text(
+            "# Archive Record 9\nUnrelated archive telemetry mineral log 9.\n",
+            encoding="utf-8",
+        )
+
+        async def _run() -> None:
+            async with runtime_lifespan(
+                cfg, live=True, wait_for_ready=True, ready_timeout=None, embed_fn=g2_embed, lm=create_lm(cfg)
+            ) as rt:
+                # Reload scout predictor cleanly (no compiled file yet -> fresh Predict)
+                assert resolve_scout_path(cfg) is None
+                reloaded = reload_scout_predictor(rt)
+                assert isinstance(reloaded, dspy.Predict)
+
+                # Pass-1: vocabulary-gap query has weak certainty (coverage < 0.5) and ranks continuous_batching.md > 1
+                p1 = await arecall_payload(rt, "uneven prompt lengths", top_k=3)
+                assert p1.get("card_queued") is True
+                p1_corpus = [
+                    r["source"]["rel_posix_path"]
+                    for r in p1["results"]
+                    if not str(r["source"]["rel_posix_path"]).startswith("wiki:")
+                ]
+                p1_rank = (
+                    p1_corpus.index("continuous_batching.md") + 1
+                    if "continuous_batching.md" in p1_corpus
+                    else len(p1_corpus) + 1
+                )
+                assert p1_rank > 1, f"Expected Pass-1 vocabulary gap rank > 1, got {p1_corpus}"
+
+                # Drain scout + await live CocoIndex watch & citation_graph rebuild
+                assert await wait_for_scout_idle(rt, timeout=30.0) is True
+                assert lint_wiki(cfg).ok is True
+
+                # Verify SKOS card content and real citation_graph edge wiki: -> continuous_batching.md
+                card_text = read_wiki_entry(rt, "continuous-batching-uneven-prompts")
+                assert "**Aliases (`skos:altLabel`):**" in card_text
+                assert "**Related (`skos:related`):** Continuous Batching" in card_text
+                assert "[chunk_id=" in card_text
+
+                idx = get_retrieval_index(rt)
+                wiki_rel = "wiki:continuous-batching-uneven-prompts.md"
+                assert wiki_rel in idx.distinct_paths
+                wiki_di = idx.distinct_paths.index(wiki_rel)
+                cb_di = idx.distinct_paths.index("continuous_batching.md")
+                assert idx.citation_graph is not None
+                cg = idx.citation_graph
+                wiki_positions = np.flatnonzero(idx.path_idx == wiki_di).tolist()
+                targets = [dst for pos in wiki_positions for dst in cg.fx[cg.fi[pos] : cg.fi[pos + 1]].tolist()]
+                assert cb_di in targets, f"Expected citation_graph edge {wiki_rel} -> continuous_batching.md"
+
+                # Pass-2: same query lifts ground-truth corpus doc strictly higher via SKOS bridge + citation diffusion
+                p2 = await arecall_payload(rt, "uneven prompt lengths", top_k=3)
+                p2_corpus = [
+                    r["source"]["rel_posix_path"]
+                    for r in p2["results"]
+                    if not str(r["source"]["rel_posix_path"]).startswith("wiki:")
+                ]
+                assert "continuous_batching.md" in p2_corpus
+                p2_rank = p2_corpus.index("continuous_batching.md") + 1
+                assert p2_rank < p1_rank, f"Expected Pass-2 rank lift ({p1_rank} -> {p2_rank}), got {p2_corpus}"
+                assert p2_rank == 1
+
+            # wait_for_scout_idle raises immediately on scout_task crash instead of timing out
+            def _boom(*_a: Any, **_kw: Any) -> Any:
+                raise TypeError("immediate scout worker crash")
+
+            monkeypatch.setattr(yaw_runtime, "synthesize_scout_card", _boom)
+            raised_in_wait = False
+            with pytest.raises(TypeError, match="immediate scout worker crash"):
+                async with runtime_lifespan(
+                    cfg, live=True, wait_for_ready=True, ready_timeout=None, embed_fn=g2_embed, lm=create_lm(cfg)
+                ) as rt_crash:
+                    p_crash = await arecall_payload(rt_crash, "trigger crash probe", top_k=1)
+                    assert p_crash.get("card_queued") is True
+                    try:
+                        await wait_for_scout_idle(rt_crash, timeout=10.0)
+                    except TypeError:
+                        raised_in_wait = True
+                        raise
+            assert raised_in_wait is True
+
+        asyncio.run(_run())
     finally:
         srv.shutdown()
         srv.server_close()

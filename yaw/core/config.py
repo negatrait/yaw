@@ -44,6 +44,7 @@ _DEFAULT_RELATIVE_PATHS: dict[str, str] = {
     "log_path": ".yaw/yaw.log",
     "status_path": ".yaw/status.json",
     "compiled_program_path": ".yaw/compiled_program.json",
+    "compiled_scout_path": ".yaw/compiled_scout.json",
 }
 _OPTIONAL_PATH_FIELDS: frozenset[str] = frozenset({"wiki_root"})
 _OPTIMIZATION_KEY_ALIASES: dict[str, str] = {
@@ -218,6 +219,7 @@ class YawConfig:
     log_path: Path | None = None
     status_path: Path | None = None
     compiled_program_path: Path | None = None
+    compiled_scout_path: Path | None = None
 
     # Ingestion settings ([ingestion])
     included_patterns: tuple[str, ...] = DEFAULT_INCLUDED_PATTERNS
@@ -278,7 +280,8 @@ class YawConfig:
         """Derive an isolated configuration for DSPy prompt optimization."""
         base_dir = (Path(self.db_path) if self.db_path else Path(".yaw/yaw.db")).parent
         if db_override is None:
-            opt_db, status_name, prog_name = base_dir / "optimize_yaw.db", "dspy_status.json", "optimize_program.json"
+            opt_db = base_dir / "optimize_yaw.db"
+            status_name, prog_name, scout_name = "dspy_status.json", "optimize_program.json", "optimize_scout.json"
         else:
             if not (raw_path := str(db_override).strip()):
                 raise _invalid("for_optimization(): Optimization database path cannot be empty.")
@@ -287,6 +290,7 @@ class YawConfig:
             suffix = opt_db.stem.removeprefix("optimize_yaw").removeprefix("yaw_optimize").lstrip("_")
             status_name = f"optimize_status_{suffix}.json" if suffix else "dspy_status.json"
             prog_name = f"optimize_program_{suffix}.json" if suffix else "optimize_program.json"
+            scout_name = f"optimize_scout_{suffix}.json" if suffix else "optimize_scout.json"
         return replace(
             self,
             corpus_root=self.workspace_root,
@@ -296,6 +300,7 @@ class YawConfig:
             status_path=base_dir / status_name,
             state_dir=base_dir / "coco_lmdb",
             compiled_program_path=base_dir / prog_name,
+            compiled_scout_path=base_dir / scout_name,
         )
 
 

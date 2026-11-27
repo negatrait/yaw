@@ -24,7 +24,16 @@ if TYPE_CHECKING:
         lint_wiki,
         verify_wiki_passages_freshness,
     )
-    from .scout import ScoutCardSignature, is_fresh_passage, should_queue_scout, synthesize_scout_card
+    from .scout import (
+        ScoutCardSignature,
+        build_scout_predictor,
+        create_lm,
+        evaluate_scout_prediction,
+        is_fresh_passage,
+        parse_csv_items,
+        should_queue_scout,
+        synthesize_scout_card,
+    )
 
 _PUBLIC_API: dict[str, str] = {
     "LintIssue": ".lint",
@@ -32,6 +41,9 @@ _PUBLIC_API: dict[str, str] = {
     "ScoutCardSignature": ".scout",
     "WikiCard": ".cards",
     "WikiCardSource": ".cards",
+    "build_scout_predictor": ".scout",
+    "create_lm": ".scout",
+    "evaluate_scout_prediction": ".scout",
     "find_stale_card_sources": ".lint",
     "is_fresh_passage": ".scout",
     "is_ignored_wiki_rel": ".cards",
@@ -39,6 +51,7 @@ _PUBLIC_API: dict[str, str] = {
     "iter_wiki_card_paths": ".cards",
     "lint_wiki": ".lint",
     "list_wiki_cards": ".cards",
+    "parse_csv_items": ".scout",
     "parse_wiki_card": ".cards",
     "read_wiki_card": ".cards",
     "render_wiki_card": ".cards",
@@ -55,6 +68,9 @@ __all__ = [
     "ScoutCardSignature",
     "WikiCard",
     "WikiCardSource",
+    "build_scout_predictor",
+    "create_lm",
+    "evaluate_scout_prediction",
     "find_stale_card_sources",
     "is_fresh_passage",
     "is_ignored_wiki_rel",
@@ -62,6 +78,7 @@ __all__ = [
     "iter_wiki_card_paths",
     "lint_wiki",
     "list_wiki_cards",
+    "parse_csv_items",
     "parse_wiki_card",
     "read_wiki_card",
     "render_wiki_card",

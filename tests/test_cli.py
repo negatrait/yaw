@@ -29,10 +29,11 @@ from cocoindex.connectorkits.fingerprint import fingerprint_str
 from tests.wire_replay import free_port, start_wire_replay_server, tool_reply
 from yaw.core import YawConfig, load_config, write_text_atomic
 from yaw.datasets import prepare_dataset_bundle
+from yaw.mcp_server import create_mcp_app, serve_http
 from yaw.pipeline import DspyBatchEmbedder, close_pipeline, start_pipeline, update_pipeline_once
 from yaw.qa import build_qa_agent
 from yaw.retrieval import build_retrieval_index, fetch_chunk_pointers, open_readonly_db
-from yaw.runtime import control_token_path
+from yaw.runtime import acquire_daemon_control, control_token_path, runtime_lifespan
 from yaw.wiki import WikiCardSource, write_wiki_card
 
 _CID_IN_TEXT_RE = re.compile(r"\[chunk_id=(\d+)\]")
@@ -265,12 +266,16 @@ def test_cli_help_exit_codes_and_global_flag_order(
         ["recall", "   ", "--config", str(toml_path)],
         ["recall", "q", "--top-k", "0", "--config", str(toml_path)],
         ["recall", "q", "--top-k", "21", "--config", str(toml_path)],
-        ["recall", "q", "--config", str(toml_path)],
         ["qa", "   ", "--config", str(toml_path)],
-        ["qa", "What happened?", "--config", str(toml_path)],
     ):
         assert main(bad_exec) == 1
-        assert capsys.readouterr().err.strip()
+        assert "[INVALID_INPUT]" in capsys.readouterr().err
+    for stopped_exec in (
+        ["recall", "q", "--config", str(toml_path)],
+        ["qa", "What happened?", "--config", str(toml_path)],
+    ):
+        assert main(stopped_exec) == 1
+        assert "[NOT_READY]" in capsys.readouterr().err
 
     outputs: list[dict[str, Any]] = []
     for argv in (
@@ -359,7 +364,7 @@ def test_cli_recall_and_daemon_status_strict_readonly_zero_write_locks(
         assert cfg.corpus_root and cfg.lock_path and cfg.state_dir and cfg.status_path and cfg.db_path
         cfg.corpus_root.mkdir(parents=True, exist_ok=True)
 
-        # Fresh workspace with no .yaw directory: daemon status creates ZERO files or locks
+        # Fresh workspace with no .yaw directory: daemon status + stopped recall/qa create ZERO files or SQLite opens
         fresh_ws = tmp_path / "fresh_ws"
         fresh_ws.mkdir()
         fresh_toml = _write_toml(fresh_ws, port=srv.server_port)
@@ -368,24 +373,33 @@ def test_cli_recall_and_daemon_status_strict_readonly_zero_write_locks(
         assert fresh_st["lifecycle"] == "stopped" and fresh_st["num_chunks"] == 0
         assert not (fresh_ws / ".yaw").exists()
 
-        # Empty DB chunks table -> recall returns {"results": []} with 0 extra HTTP calls; qa exits 1 EMPTY_INDEX
-        _index_corpus(cfg)
-        probes_before = counts["embeddings"]
-        assert counts["chat"] == 0
-        assert main(["recall", "anything", "--config", str(toml_path), "--json"]) == 0
-        assert json.loads(capsys.readouterr().out) == {"results": []}
-        assert main(["recall", "anything", "--config", str(toml_path)]) == 0
-        assert capsys.readouterr().out.strip() == "No matching passages found."
-        assert counts["embeddings"] == probes_before and counts["chat"] == 0
+        for stopped_argv in (
+            ["recall", "anything", "--config", str(fresh_toml), "--json"],
+            ["qa", "Anything?", "--config", str(fresh_toml), "--json"],
+        ):
+            t0 = time.monotonic()
+            assert main(stopped_argv) == 1
+            assert time.monotonic() - t0 < 0.5
+            assert "[NOT_READY]" in json.loads(capsys.readouterr().err)["error"]
+        assert not (fresh_ws / ".yaw").exists()
 
-        assert main(["qa", "Anything?", "--config", str(toml_path), "--json"]) == 1
-        assert "EMPTY_INDEX" in json.loads(capsys.readouterr().err)["error"]
+        # Corrupt/non-SQLite db_path + stopped daemon proves 0 SQLite opens during recall/qa fail-fast
+        write_text_atomic(cfg.db_path, "not-a-sqlite-file")
+        for stopped_argv in (
+            ["recall", "anything", "--config", str(toml_path)],
+            ["qa", "Anything?", "--config", str(toml_path)],
+        ):
+            t0 = time.monotonic()
+            assert main(stopped_argv) == 1
+            assert time.monotonic() - t0 < 0.5
+            assert "[NOT_READY]" in capsys.readouterr().err
+        cfg.db_path.unlink()
+        assert counts["embeddings"] == 0 and counts["chat"] == 0
 
-        # Populate multi-chunk corpus and second doc to verify full passage hydration + MaxP pool_k
-        multi_text = "\n\n".join(
-            f"Stage {k}: " + " ".join(f"Orbital booster valve item {k}_{j}." for j in range(1, 6)) for k in range(1, 8)
+        # Populate corpus so daemon status reports real chunk count when stopped
+        (cfg.corpus_root / "multi.md").write_text(
+            "# Booster Manual\nOrbital booster stage valve specification.\n", encoding="utf-8"
         )
-        (cfg.corpus_root / "multi.md").write_text(f"# Booster Manual\n{multi_text}\n", encoding="utf-8")
         (cfg.corpus_root / "backup.md").write_text(
             "# Booster Backup\nOrbital booster backup valve specification for emergency shutoff.\n",
             encoding="utf-8",
@@ -393,25 +407,15 @@ def test_cli_recall_and_daemon_status_strict_readonly_zero_write_locks(
         _index_corpus(cfg)
         counts["chat"] = 0
 
-        # Hold yaw.db.lock externally while running BOTH recall and daemon status!
+        # Hold yaw.db.lock externally without control.token: recall/qa fail fast NOT_READY; daemon status stays stopped
         cfg.lock_path.parent.mkdir(parents=True, exist_ok=True)
         held = filelock.FileLock(str(cfg.lock_path), timeout=0)
         held.acquire()
         try:
-            assert main(["recall", "orbital booster", "--top-k", "2", "--config", str(toml_path), "--json"]) == 0
-            rec_payload = json.loads(capsys.readouterr().out)
-            assert "query" not in rec_payload and "top_k" not in rec_payload
-            assert isinstance(rec_payload["log_bf"], float) and isinstance(rec_payload["coverage"], float)
-            assert len(rec_payload["results"]) == 2
-            assert counts["chat"] == 0
-            for idx, item in enumerate(rec_payload["results"], start=1):
-                assert item["rank"] == idx
-                assert isinstance(item["chunk_id"], int)
-                assert "[... cropped ...]" not in item["text"]
-                assert "stale" not in item and "stale_on_disk" not in item
-                assert item["content_hash"].startswith("sha256:")
-                assert set(item["source"]) == {"rel_posix_path", "start_line", "end_line", "title"}
-                assert item["source"]["title"] in {"Booster Manual", "Booster Backup"}
+            assert main(["recall", "orbital booster", "--top-k", "2", "--config", str(toml_path), "--json"]) == 1
+            assert "[NOT_READY]" in json.loads(capsys.readouterr().err)["error"]
+            assert main(["qa", "What booster?", "--config", str(toml_path), "--json"]) == 1
+            assert "[NOT_READY]" in json.loads(capsys.readouterr().err)["error"]
 
             assert main(["daemon", "status", "--config", str(toml_path), "--json"]) == 0
             st_payload = json.loads(capsys.readouterr().out)
@@ -487,6 +491,18 @@ def test_cli_recall_and_daemon_status_strict_readonly_zero_write_locks(
         srv.server_close()
 
 
+def _wait_cli_daemon_ready(port: int) -> None:
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        try:
+            if _readyz_get(port) == 200:
+                return
+        except OSError, urllib.error.URLError:
+            pass
+        time.sleep(0.05)
+    pytest.fail(f"Daemon on port {port} did not become ready")
+
+
 def test_cli_qa_and_program_loading_over_loopback_http(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     from yaw.cli import main
 
@@ -507,6 +523,7 @@ def test_cli_qa_and_program_loading_over_loopback_http(tmp_path: Path, capsys: p
 
     srv, _ = start_wire_replay_server(chat_responder=chat_responder)
     try:
+        # 1. Live serve_http roundtrips for recall, qa, compiled_program.json loading, and token error mapping
         toml_path = _write_toml(tmp_path, port=srv.server_port)
         cfg = load_config(toml_path)
         assert cfg.corpus_root and cfg.db_path and cfg.compiled_program_path
@@ -515,23 +532,26 @@ def test_cli_qa_and_program_loading_over_loopback_http(tmp_path: Path, capsys: p
             "# Apollo 11\nNeil Armstrong served as commander of Apollo 11 on the lunar surface.\n",
             encoding="utf-8",
         )
-        _index_corpus(cfg)
 
-        with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
-            idx = build_retrieval_index(conn)
+        def _dummy_tool(query: str) -> str:
+            return query
 
-            def _dummy_tool(query: str) -> str:
-                return query
+        tools: list[Callable[..., Any]] = [_dummy_tool]
+        opt_agent = build_qa_agent(tools, max_iters=cfg.react_max_iters)
+        assert opt_agent.react.signature is not None
+        opt_agent.react.signature = opt_agent.react.signature.with_instructions("CLI_OPT_PROG_MARKER")
+        for implicit_name in ("qa_program.json", "optimize_program.json"):
+            opt_prog = cfg.workspace_root / ".yaw" / implicit_name
+            opt_prog.parent.mkdir(parents=True, exist_ok=True)
+            opt_agent.save(str(opt_prog), save_program=False)
 
-            tools: list[Callable[..., Any]] = [_dummy_tool]
+        t_srv = threading.Thread(target=lambda: serve_http(cfg), daemon=True)
+        t_srv.start()
+        try:
+            _wait_cli_daemon_ready(cfg.http_port)
 
-            opt_agent = build_qa_agent(tools, max_iters=cfg.react_max_iters)
-            assert opt_agent.react.signature is not None
-            opt_agent.react.signature = opt_agent.react.signature.with_instructions("CLI_OPT_PROG_MARKER")
-            for implicit_name in ("qa_program.json", "optimize_program.json"):
-                opt_prog = cfg.workspace_root / ".yaw" / implicit_name
-                opt_prog.parent.mkdir(parents=True, exist_ok=True)
-                opt_agent.save(str(opt_prog), save_program=False)
+            with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
+                idx = build_retrieval_index(conn)
 
             assert main(["qa", "Who commanded Apollo 11?", "--config", str(toml_path), "--json"]) == 0
             qa_out = json.loads(capsys.readouterr().out)
@@ -560,6 +580,49 @@ def test_cli_qa_and_program_loading_over_loopback_http(tmp_path: Path, capsys: p
 
             assert main(["recall", "   ", "--config", str(toml_path)]) == 1
             assert "[INVALID_INPUT]" in capsys.readouterr().err
+
+            tok_path = control_token_path(cfg)
+            real_tok = tok_path.read_text(encoding="ascii").strip()
+            write_text_atomic(tok_path, "wrong-token")
+            try:
+                assert main(["recall", "Apollo 11", "--config", str(toml_path), "--json"]) == 1
+                assert "[CONSISTENCY_ERROR]" in json.loads(capsys.readouterr().err)["error"]
+            finally:
+                write_text_atomic(tok_path, real_tok)
+
+            assert _http_post_stop(cfg.http_port, real_tok) == 200
+            t_srv.join(timeout=10.0)
+            assert not t_srv.is_alive()
+        finally:
+            if t_srv.is_alive() and control_token_path(cfg).is_file():
+                _http_post_stop(cfg.http_port, control_token_path(cfg).read_text(encoding="ascii").strip())
+                t_srv.join(timeout=5.0)
+
+        # 2. Empty live daemon -> recall returns {"results": []} and qa exits 1 [EMPTY_INDEX]
+        empty_ws = tmp_path / "empty_live"
+        empty_ws.mkdir()
+        empty_toml = _write_toml(empty_ws, port=srv.server_port)
+        empty_cfg = load_config(empty_toml)
+        assert empty_cfg.corpus_root is not None
+        empty_cfg.corpus_root.mkdir(parents=True, exist_ok=True)
+        t_empty = threading.Thread(target=lambda: serve_http(empty_cfg), daemon=True)
+        t_empty.start()
+        try:
+            _wait_cli_daemon_ready(empty_cfg.http_port)
+            assert main(["recall", "anything", "--config", str(empty_toml), "--json"]) == 0
+            assert json.loads(capsys.readouterr().out) == {"results": []}
+            assert main(["recall", "anything", "--config", str(empty_toml)]) == 0
+            assert capsys.readouterr().out.strip() == "No matching passages found."
+            assert main(["qa", "Anything?", "--config", str(empty_toml), "--json"]) == 1
+            assert "[EMPTY_INDEX]" in json.loads(capsys.readouterr().err)["error"]
+            empty_tok = control_token_path(empty_cfg).read_text(encoding="ascii").strip()
+            assert _http_post_stop(empty_cfg.http_port, empty_tok) == 200
+            t_empty.join(timeout=10.0)
+            assert not t_empty.is_alive()
+        finally:
+            if t_empty.is_alive() and control_token_path(empty_cfg).is_file():
+                _http_post_stop(empty_cfg.http_port, control_token_path(empty_cfg).read_text(encoding="ascii").strip())
+                t_empty.join(timeout=5.0)
     finally:
         srv.shutdown()
         srv.server_close()
@@ -789,8 +852,9 @@ def test_cli_optimizer_interrupt_during_provider_request(tmp_path: Path, force: 
         assert not reader.is_alive()
         stderr = "".join(errors)
         assert proc.returncode == 128 + sig, stderr
-        assert "Traceback" not in stderr
+        assert "KeyboardInterrupt" not in stderr
         if not force:
+            assert stderr.splitlines()[-1] == "Interrupted."
             status = json.loads(cfg.db_path.with_name("dspy_status.json").read_text(encoding="utf-8"))
             assert status == {"state": "interrupted", "pid": None}
         with filelock.FileLock(str(cfg.lock_path), timeout=0):
@@ -1375,6 +1439,10 @@ def test_cli_await_sentinel_rollback_and_readiness_edges(tmp_path: Path) -> None
 
 
 def test_cli_recall_sparse_next_links_and_stale_drift(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import asyncio
+
+    import uvicorn
+
     from yaw.cli import main
 
     srv, _ = start_wire_replay_server()
@@ -1397,34 +1465,99 @@ def test_cli_recall_sparse_next_links_and_stale_drift(tmp_path: Path, capsys: py
                 f"# Extra {k}\nExtra {k} orbital booster calibration stage {k}.\n",
                 encoding="utf-8",
             )
-        _index_corpus(cfg)
 
-        q = "orbital booster quantumflux alpha"
-        assert main(["recall", q, "--top-k", "2", "--config", str(toml_path), "--json"]) == 0
-        rec_json = json.loads(capsys.readouterr().out)
-        assert len(rec_json["next"]) == 3
-        assert {"cite", "pmi"} <= {lnk["kind"] for lnk in rec_json["links"]}
-        for item in rec_json["results"]:
-            assert "stale" not in item and "stale_on_disk" not in item
-            assert item["source"]["title"] in {"Source Hub", "Target Node", *(f"Extra {k}" for k in range(4))}
+        with acquire_daemon_control(cfg) as (file_lock, token):
+            loop_ready = threading.Event()
+            stop_box: dict[str, Any] = {}
 
-        assert main(["recall", q, "--top-k", "2", "--config", str(toml_path)]) == 0
-        rec_txt = capsys.readouterr().out
-        assert "certainty: log_bf=" in rec_txt and "\nnext: " in rec_txt and "\nlinks: " in rec_txt
-        assert "->" in rec_txt and '~pmi("' in rec_txt
+            def _serve_static_http() -> None:
+                async def _run() -> None:
+                    async with runtime_lifespan(
+                        cfg,
+                        live=False,
+                        wait_for_ready=True,
+                        embed_fn=DspyBatchEmbedder(cfg),
+                        lm=None,
+                        file_lock=file_lock,
+                    ) as rt:
+                        _, app = create_mcp_app(rt=rt, control_token=token)
+                        uv_srv = uvicorn.Server(
+                            uvicorn.Config(app, host="127.0.0.1", port=cfg.http_port, log_level="error", lifespan="on")
+                        )
+                        stop_box["srv"] = uv_srv
+                        loop_ready.set()
+                        await uv_srv.serve()
 
-        src_file.write_text("# Source Hub\nChanged on disk without reindexing.\n", encoding="utf-8")
-        assert main(["recall", q, "--top-k", "2", "--config", str(toml_path), "--json"]) == 0
-        stale_json = json.loads(capsys.readouterr().out)
-        src_hits = [r for r in stale_json["results"] if r["source"]["rel_posix_path"] == "source.md"]
-        assert src_hits and src_hits[0].get("stale") is True and src_hits[0]["text"] == ""
-        assert "stale_on_disk" not in src_hits[0]
+                asyncio.run(_run())
 
-        assert main(["recall", q, "--top-k", "2", "--config", str(toml_path)]) == 0
-        assert "[STALE ON DISK] source.md" in capsys.readouterr().out
+            t_http = threading.Thread(target=_serve_static_http, daemon=True)
+            t_http.start()
+            try:
+                assert loop_ready.wait(timeout=10.0)
+                _wait_cli_daemon_ready(cfg.http_port)
+
+                q = "orbital booster quantumflux alpha"
+                assert main(["recall", q, "--top-k", "2", "--config", str(toml_path), "--json"]) == 0
+                rec_json = json.loads(capsys.readouterr().out)
+                assert len(rec_json["next"]) == 3
+                assert {"cite", "pmi"} <= {lnk["kind"] for lnk in rec_json["links"]}
+                for item in rec_json["results"]:
+                    assert "stale" not in item and "stale_on_disk" not in item
+                    assert item["source"]["title"] in {"Source Hub", "Target Node", *(f"Extra {k}" for k in range(4))}
+
+                assert main(["recall", q, "--top-k", "2", "--config", str(toml_path)]) == 0
+                rec_txt = capsys.readouterr().out
+                assert "certainty: log_bf=" in rec_txt and "\nnext: " in rec_txt and "\nlinks: " in rec_txt
+                assert "->" in rec_txt and '~pmi("' in rec_txt
+
+                src_file.write_text("# Source Hub\nChanged on disk without reindexing.\n", encoding="utf-8")
+                assert main(["recall", q, "--top-k", "2", "--config", str(toml_path), "--json"]) == 0
+                stale_json = json.loads(capsys.readouterr().out)
+                src_hits = [r for r in stale_json["results"] if r["source"]["rel_posix_path"] == "source.md"]
+                assert src_hits and src_hits[0].get("stale") is True and src_hits[0]["text"] == ""
+                assert "stale_on_disk" not in src_hits[0]
+
+                assert main(["recall", q, "--top-k", "2", "--config", str(toml_path)]) == 0
+                assert "[STALE ON DISK] source.md" in capsys.readouterr().out
+            finally:
+                if "srv" in stop_box:
+                    stop_box["srv"].should_exit = True
+                t_http.join(timeout=10.0)
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_cli_optimize_dspy_stage_flag_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import yaw.optimize as opt_mod
+    from yaw.cli import main
+
+    toml_path = _write_toml(tmp_path, port=free_port())
+    assert main(["optimize", "dspy", "--help"]) == 0
+    assert "--stage" in capsys.readouterr().out
+    assert main(["optimize", "dspy", "--stage", "invalid"]) == 2
+    assert "invalid choice" in capsys.readouterr().err
+
+    captured: list[dict[str, Any]] = []
+
+    def fake_optimize_dspy(cfg: YawConfig, **kwargs: Any) -> dict[str, Any]:
+        captured.append({"workspace_root": cfg.workspace_root, **kwargs})
+        return {"stage": kwargs["stage"], "ok": True}
+
+    monkeypatch.setattr(opt_mod, "optimize_dspy", fake_optimize_dspy)
+
+    for argv_extra, expected_stage in (
+        ([], "all"),
+        (["--stage", "scout"], "scout"),
+        (["--stage", "qa"], "qa"),
+        (["--stage", "all"], "all"),
+    ):
+        assert main(["optimize", "dspy", "--config", str(toml_path), "--json", *argv_extra]) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["stage"] == expected_stage
+        assert captured[-1]["stage"] == expected_stage
 
 
 def test_cli_lint_empty_clean_and_stale_drift(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

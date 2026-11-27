@@ -17,7 +17,7 @@ Now that `yaw 1.0.0` ships a clean, streaming, zero-fallback engine on plain SQL
 
 ## 3. Autonomous Librarian Triage & Provenance-Locked Relations
 - Turn `yaw lint` `STALE_SOURCE` drift reports into bounded, reviewable wiki card maintenance (re-anchoring valid claims to new `source_hash` spans, recording `superseded_by` links, or retiring invalidated cards).
-- Add lightweight closed-world cross-document relations (`altLabel`, `implements`, `supersedes`, `contradicts`) inside `yaw.db` where **every edge requires a physical `source_hash` receipt** so terminology drift across code and RFCs connects without ungrounded LLM hallucination.
+- Extend plain-Markdown SKOS-bridging wiki cards (`skos:altLabel`, `skos:related`) with typed provenance-locked cross-document relations (`implements`, `supersedes`, `contradicts`) where **every edge requires a physical `source_hash` receipt** so terminology drift across code and RFCs connects without ungrounded LLM hallucination or extra ontology libraries.
 
 ## 4. Sub-20ms `2M+` Recall Kernel & Full-Corpus ERB Verification
 - Pure Python/NumPy hits a `~237–251 ms` GIL wall at `N = 2,083,651, D = 768`.

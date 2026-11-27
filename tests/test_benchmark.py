@@ -16,11 +16,16 @@ from typing import Any, override
 import numpy as np
 from numpy.typing import NDArray
 
+import scripts.benchmark as benchmark_mod
 from scripts.benchmark import (
     BASELINES,
     DATASET_REGISTRY,
     DATASETS,
+    _build_arg_parser,
+    _compute_pass_delta,
+    _resolve_resume_path,
     _score_dpr_batched,
+    _validate_passes,
     build_benchmark_slice,
     check_benchmark_integrity,
     get_gold_answers,
@@ -739,6 +744,52 @@ class PaperParityGateTests(unittest.TestCase):
             )
             with self.assertRaises(RuntimeError):
                 _score_dpr_batched(conn, idx, q_vecs, pool_k, batch_size=37, query_tile=4)
+
+    def test_benchmark_cli_flags_and_canonical_engine_imports(self) -> None:
+        source = Path(benchmark_mod.__file__).read_text(encoding="utf-8")
+        for forbidden in ("start_pipeline", "update_pipeline_once", "close_pipeline", "search_index", "make_qa_tools"):
+            self.assertNotIn(forbidden, source)
+
+        parser = _build_arg_parser()
+        default_args = parser.parse_args([])
+        self.assertEqual(default_args.passes, 1)
+        self.assertIsNone(default_args.enable_scout)
+        self.assertFalse(default_args.disjoint)
+
+        enabled_args = parser.parse_args(["--passes", "2", "--enable-scout", "--disjoint"])
+        self.assertEqual(enabled_args.passes, 2)
+        self.assertIs(enabled_args.enable_scout, True)
+        self.assertTrue(enabled_args.disjoint)
+
+        disabled_args = parser.parse_args(["--no-enable-scout"])
+        self.assertIs(disabled_args.enable_scout, False)
+
+        self.assertEqual(_validate_passes(2), 2)
+        for bad in (0, -1, True):
+            with self.assertRaises(ValueError):
+                _validate_passes(bad)
+
+        ckpt_dir = Path("resume")
+        self.assertIsNone(_resolve_resume_path(None, "musique", 1, 1))
+        self.assertEqual(_resolve_resume_path(ckpt_dir, "musique", 1, 1), ckpt_dir / "musique_records.jsonl")
+        self.assertEqual(_resolve_resume_path(ckpt_dir, "musique", 2, 2), ckpt_dir / "musique_pass2_records.jsonl")
+
+        delta = _compute_pass_delta(
+            {
+                "retrieval": {"Recall@1": 0.0, "Recall@2": 0.5, "Recall@5": 1.0},
+                "qa": {"ExactMatch": 0.0, "F1": 0.25},
+                "graph": {"num_wiki_docs": 0},
+            },
+            {
+                "retrieval": {"Recall@1": 1.0, "Recall@2": 1.0, "Recall@5": 1.0},
+                "qa": {"ExactMatch": 1.0, "F1": 1.0},
+                "graph": {"num_wiki_docs": 1},
+            },
+        )
+        self.assertEqual(
+            delta,
+            {"Recall@1": 1.0, "Recall@2": 0.5, "Recall@5": 0.0, "ExactMatch": 1.0, "F1": 0.75, "num_wiki_docs": 1},
+        )
 
 
 if __name__ == "__main__":

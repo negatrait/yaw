@@ -1,13 +1,16 @@
-"""Unmocked integration tests for bare dspy.ReAct QA tools, grounding, and error boundaries."""
+"""Unmocked integration tests for L4 yaw/qa.py delegation over L3 YawRuntime, grounding, and error boundaries."""
 
 from __future__ import annotations
 
+import ast
+import asyncio
 import contextlib
 import json
 import re
-import sqlite3
 import threading
+from collections.abc import AsyncGenerator, Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast, override
@@ -17,103 +20,91 @@ import numpy as np
 import pytest
 from dspy.utils.callback import BaseCallback
 from dspy.utils.exceptions import LMServerError
-from numpy.typing import NDArray
 
-from tests.wire_replay import start_wire_replay_server, topic_embed
+from tests.wire_replay import make_test_config, start_wire_replay_server, tool_reply, topic_embed
 from yaw.core import (
     EmbedFn,
+    QAResult,
     YawConfig,
     YawRuntimeError,
     extract_inline_chunk_ids,
-    format_query_for_embedding,
     strip_inline_citations,
 )
-from yaw.pipeline import close_pipeline, start_pipeline, update_pipeline_once
-from yaw.qa import ask_question as run_qa
 from yaw.qa import (
+    ABSTAIN_REPLY,
+    aask_runtime,
     build_qa_agent,
     collect_tool_history,
-    create_lm,
     make_qa_tools,
 )
+from yaw.qa import ask_question as run_qa
 from yaw.retrieval import (
     build_recall_payload,
-    build_retrieval_index,
+    empty_retrieval_index,
     format_recall_text,
-    hydrate_chunk_ids,
     hydrate_ranked_passages,
     open_readonly_db,
     search_index,
 )
+from yaw.runtime import (
+    MAX_RECALL_TOP_K,
+    YawRuntime,
+    arecall_payload,
+    get_retrieval_index,
+    runtime_lifespan,
+)
+from yaw.wiki import WikiCardSource, create_lm, write_wiki_card
 
 _CID_IN_PROMPT_RE = re.compile(r"\[chunk_id=(\d+)\]")
 
 
-def _make_cfg(root: Path, *, chunk_size: int = 1500, chunk_overlap: int = 0, min_chunk_size: int = 20) -> YawConfig:
-    return YawConfig(
-        workspace_root=root,
-        corpus_root=root / "corpus",
-        db_path=root / ".yaw" / "yaw.db",
-        lock_path=root / ".yaw" / "yaw.db.lock",
-        state_dir=root / ".yaw" / "coco_lmdb",
-        log_path=root / ".yaw" / "yaw.log",
-        status_path=root / ".yaw" / "status.json",
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        min_chunk_size=min_chunk_size,
-    )
+def _make_cfg(root: Path, **overrides: Any) -> YawConfig:
+    defaults: dict[str, Any] = {
+        "chunk_size": 1500,
+        "chunk_overlap": 0,
+        "min_chunk_size": 20,
+        "queue_maxsize": 32,
+    }
+    defaults.update(overrides)
+    return make_test_config(root, **defaults)
 
 
-def _index_qa_corpus(root: Path, *, single_doc: bool = False) -> YawConfig:
-    cfg = _make_cfg(root)
-    assert cfg.corpus_root is not None
-    cfg.corpus_root.mkdir(parents=True, exist_ok=True)
+def _populate_qa_corpus(corpus_root: Path, *, single_doc: bool = False) -> None:
+    corpus_root.mkdir(parents=True, exist_ok=True)
     if single_doc:
-        (cfg.corpus_root / "solo.md").write_text(
+        (corpus_root / "solo.md").write_text(
             "# Solo Note\nNeil Armstrong was the Apollo 11 lunar module commander.\n",
             encoding="utf-8",
         )
-    else:
-        (cfg.corpus_root / "alpha.md").write_text(
-            "# Apollo 11 Mission\nNeil Armstrong served as the Apollo 11 Lunar Module commander on the Moon.\n",
+        return
+    (corpus_root / "alpha.md").write_text(
+        "# Apollo 11 Mission\nNeil Armstrong served as the Apollo 11 Lunar Module commander on the Moon.\n",
+        encoding="utf-8",
+    )
+    para_a = " ".join(f"Sentence {i}: Neil Armstrong grew up in Ohio (WapakonetaArchiveAlpha)." for i in range(1, 21))
+    para_b = "Neil Armstrong played the XylophoneZither during childhood in Ohio. " + " ".join(
+        f"Music note {i} from childhood collection." for i in range(1, 28)
+    )
+    (corpus_root / "bridge.md").write_text(f"# Wapakoneta Musician\n{para_a}\n\n{para_b}\n", encoding="utf-8")
+    multi_paras = [
+        f"Section {k}: " + " ".join(f"Orbital booster calibration item {k}_{j}." for j in range(1, 30))
+        for k in range(1, 8)
+    ]
+    (corpus_root / "multi.json").write_text(
+        json.dumps({"title": "Booster Manual", "text": "\n\n".join(multi_paras)}),
+        encoding="utf-8",
+    )
+    (corpus_root / "booster_backup.md").write_text(
+        "# Booster Backup\n"
+        "See Booster Manual. Orbital booster backup valve specification for emergency stage separation.\n",
+        encoding="utf-8",
+    )
+    for bg_i in range(6):
+        (corpus_root / f"geology_{bg_i}.md").write_text(
+            f"# Geology Field Note {bg_i}\n"
+            f"Basalt and limestone mineral sample {bg_i} cataloged at survey station {bg_i}.\n",
             encoding="utf-8",
         )
-        para_a = " ".join(
-            f"Sentence {i}: Neil Armstrong grew up in Ohio (WapakonetaArchiveAlpha)." for i in range(1, 21)
-        )
-        para_b = "Neil Armstrong played the XylophoneZither during childhood in Ohio. " + " ".join(
-            f"Music note {i} from childhood collection." for i in range(1, 28)
-        )
-        (cfg.corpus_root / "bridge.md").write_text(
-            f"# Wapakoneta Musician\n{para_a}\n\n{para_b}\n",
-            encoding="utf-8",
-        )
-        multi_paras = [
-            f"Section {k}: " + " ".join(f"Orbital booster calibration item {k}_{j}." for j in range(1, 30))
-            for k in range(1, 8)
-        ]
-        (cfg.corpus_root / "multi.json").write_text(
-            json.dumps({"title": "Booster Manual", "text": "\n\n".join(multi_paras)}),
-            encoding="utf-8",
-        )
-        (cfg.corpus_root / "booster_backup.md").write_text(
-            "# Booster Backup\n"
-            "See Booster Manual. Orbital booster backup valve specification for emergency stage separation.\n",
-            encoding="utf-8",
-        )
-        for bg_i in range(6):
-            (cfg.corpus_root / f"geology_{bg_i}.md").write_text(
-                f"# Geology Field Note {bg_i}\n"
-                f"Basalt and limestone mineral sample {bg_i} cataloged at survey station {bg_i}.\n",
-                encoding="utf-8",
-            )
-
-    session = start_pipeline(cfg, embed_fn=lambda ts: topic_embed(ts, dim=64), live=False)
-    try:
-        update_pipeline_once(session)
-    finally:
-        close_pipeline(session)
-    return cfg
 
 
 def _make_loopback_lm(server: ThreadingHTTPServer) -> dspy.LM:
@@ -132,12 +123,46 @@ def _xml_tool_reply(thought: str, calls: list[dict[str, Any]]) -> str:
     return f"<next_thought>{thought}</next_thought>\n<tool_calls>{json.dumps({'tool_calls': calls})}</tool_calls>"
 
 
-def ask_question(agent, question, *, lm, lm_sem, **kwargs):
+@contextlib.asynccontextmanager
+async def _open_qa_runtime(
+    cfg: YawConfig,
+    *,
+    live: bool = False,
+    embed_fn: EmbedFn | None = None,
+    lm: dspy.LM | None = None,
+) -> AsyncGenerator[YawRuntime]:
+    fn = embed_fn or (lambda ts: topic_embed(ts, dim=64))
+    async with runtime_lifespan(cfg, live=live, wait_for_ready=True, embed_fn=fn, lm=lm) as rt:
+        yield rt
+
+
+def _run_on_worker[T](fn: Callable[[], T]) -> T:
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(fn).result()
+
+
+def _ask_sync(
+    agent: dspy.Module, question: str, *, rt: YawRuntime, lm: dspy.LM, lm_sem: threading.Semaphore, **kw: Any
+) -> QAResult:
     with lm_sem, dspy.context(lm=lm):
-        return run_qa(question, agent=agent, **kwargs)
+        return run_qa(question, rt=rt, agent=agent, **kw)
 
 
-def test_build_qa_agent_and_empty_index_tool_boundaries(tmp_path: Path) -> None:
+def test_qa_delegation_ast_and_empty_index_tool_boundaries(tmp_path: Path) -> None:
+    qa_src = (Path(__file__).resolve().parent.parent / "yaw" / "qa.py").read_text(encoding="utf-8")
+    tree = ast.parse(qa_src)
+    imported_names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) for alias in node.names}
+    for forbidden in (
+        "search_index",
+        "lexical_search",
+        "expand_citation_neighbors",
+        "hydrate_ranked_passages",
+        "create_lm",
+    ):
+        assert forbidden not in imported_names
+    assert MAX_RECALL_TOP_K == 20
+    assert ABSTAIN_REPLY == "Insufficient references in corpus"
+
     def _dummy_tool(query: str) -> str:
         return query
 
@@ -151,15 +176,17 @@ def test_build_qa_agent_and_empty_index_tool_boundaries(tmp_path: Path) -> None:
     assert set(agent.tools) == {"_dummy_tool", "submit"}
     assert EmbedFn is not None
 
-    with contextlib.closing(sqlite3.connect(":memory:")) as empty_conn:
-        empty_idx = build_retrieval_index(empty_conn)
-        search_fn, grep_fn, _, _ = (
-            t.func for t in make_qa_tools(empty_idx, tmp_path, lambda ts: topic_embed(ts, dim=64), empty_conn)
-        )
-        assert search_fn("orbital booster") == "No matching passages found."
-        assert grep_fn("orbital") == "No matching passages found."
-        assert hydrate_chunk_ids(empty_idx, [], tmp_path, conn=empty_conn) == ()
-        assert hydrate_chunk_ids(empty_idx, [(999999, 1.0)], tmp_path, conn=empty_conn, strict=False) == ()
+    cfg = _make_cfg(tmp_path)
+    assert cfg.corpus_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+
+    async def _run() -> None:
+        async with _open_qa_runtime(cfg, lm=None) as rt:
+            search_fn, grep_fn, _, _ = (t.func for t in make_qa_tools(rt))
+            assert await asyncio.to_thread(search_fn, "orbital booster") == "No matching passages found."
+            assert await asyncio.to_thread(grep_fn, "orbital") == "No matching passages found."
+
+    asyncio.run(_run())
 
 
 def test_local_alias_uses_native_tools_and_saved_lm_cannot_override_deployment(tmp_path: Path) -> None:
@@ -188,10 +215,7 @@ def test_local_alias_uses_native_tools_and_saved_lm_cannot_override_deployment(t
                 {
                     "id": f"native_{turn}",
                     "type": "function",
-                    "function": {
-                        "name": name,
-                        "arguments": json.dumps(args),
-                    },
+                    "function": {"name": name, "arguments": json.dumps(args)},
                 }
             ],
         }
@@ -232,7 +256,6 @@ def test_native_react_requires_a_tool_instead_of_allowing_prose_completion(tmp_p
     def responder(turn: int, payload: dict[str, Any]) -> tuple[int, str | dict[str, Any]]:
         choice = payload.get("tool_choice", "auto")
         if choice == "auto":
-            # Valid native Chat response, but not a valid ReAct action.
             return 200, "I have gathered sufficient information to answer the question."
         has_evidence = any(message["role"] == "tool" for message in payload["messages"])
         if choice == "required" and not has_evidence:
@@ -246,10 +269,7 @@ def test_native_react_requires_a_tool_instead_of_allowing_prose_completion(tmp_p
                 {
                     "id": f"required_{turn}",
                     "type": "function",
-                    "function": {
-                        "name": name,
-                        "arguments": json.dumps(args),
-                    },
+                    "function": {"name": name, "arguments": json.dumps(args)},
                 }
             ],
         }
@@ -259,7 +279,6 @@ def test_native_react_requires_a_tool_instead_of_allowing_prose_completion(tmp_p
         cfg = YawConfig(workspace_root=tmp_path, base_url=f"http://127.0.0.1:{srv.server_port}/v1")
         lm = create_lm(cfg)
         agent = build_qa_agent([read_evidence], max_iters=max_iters)
-        # A saved, older program may carry the permissive default explicitly.
         agent.react.update_config(tool_choice="auto")
         path = tmp_path / "permissive.json"
         agent.save(str(path))
@@ -281,212 +300,208 @@ def test_native_react_requires_a_tool_instead_of_allowing_prose_completion(tmp_p
 
 
 def test_qa_tools_contracts_caps_and_maxp_pooling(tmp_path: Path) -> None:
-    cfg = _index_qa_corpus(tmp_path / "main")
+    cfg = _make_cfg(tmp_path / "main")
     assert cfg.corpus_root is not None and cfg.db_path is not None
+    _populate_qa_corpus(cfg.corpus_root)
     embed_calls: list[list[str]] = []
 
-    def tracked_embed(texts: list[str]) -> NDArray[np.float32]:
+    def tracked_embed(texts: list[str]) -> Any:
         embed_calls.append(list(texts))
         return topic_embed(texts, dim=64)
 
-    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
-        idx = build_retrieval_index(conn)
-        assert idx.size >= 10
-        search_passages, lexical_grep, expand_neighbors, read_chunk = (
-            tool.func for tool in make_qa_tools(idx, cfg.corpus_root, tracked_embed, conn)
-        )
+    async def _run_main() -> None:
+        async with _open_qa_runtime(cfg, embed_fn=tracked_embed, lm=None) as rt:
+            idx = get_retrieval_index(rt)
+            assert idx.size >= 10
+            search_passages, lexical_grep, expand_neighbors, read_chunk = (
+                t.func for t in make_qa_tools(rt, allow_scout=False)
+            )
 
-        # Blank/non-string queries and invalid top_k fail fast without invoking embedder
-        for bad_q in ("", "   "):
-            with pytest.raises(ValueError, match="query"):
-                search_passages(bad_q)
-            with pytest.raises(ValueError, match="query"):
-                lexical_grep(bad_q)
-        assert len(embed_calls) == 0
+            def _exercise_tools() -> None:
+                for bad_q in ("", "   "):
+                    with pytest.raises(ValueError, match="query"):
+                        search_passages(bad_q)
+                    with pytest.raises(ValueError, match="query"):
+                        lexical_grep(bad_q)
+                calls_before = len(embed_calls)
 
-        # MaxP pooling must pass pool_k >= 50 so multi.json (7 chunks) does not starve booster_backup.md
-        booster_out = search_passages("orbital booster", top_k=2)
-        assert 1 <= len(embed_calls) <= 2
-        assert booster_out.startswith("[chunk_id=")
-        assert "certainty:" not in booster_out and "\nnext: " not in booster_out and "\nlinks: " not in booster_out
-        q_vec = topic_embed([format_query_for_embedding("orbital booster", "distinct-titled")], dim=64)[0]
-        exp_res = search_index(
-            idx,
-            q_vec,
-            query_text="orbital booster",
-            conn=conn,
-            top_k=2,
-            pool_k=50,
-            embed_fn=lambda texts: topic_embed(texts, dim=64),
-            corpus_root=cfg.corpus_root,
-            embedding_task_mode="distinct-titled",
-        )
-        exp_passages = hydrate_ranked_passages(idx, exp_res.ranked, cfg.corpus_root, conn=conn, top_k=2)
-        assert booster_out == format_recall_text(build_recall_payload(exp_passages))
-        assert "multi.json" in booster_out
-        assert len(set(_CID_IN_PROMPT_RE.findall(booster_out))) == 2
+                booster_out = search_passages("orbital booster", top_k=2)
+                assert 1 <= len(embed_calls) - calls_before <= 2
+                assert "certainty: log_bf=" in booster_out
+                assert "multi.json" in booster_out
+                assert len(set(_CID_IN_PROMPT_RE.findall(booster_out))) == 2
 
-        # Reject invalid top_k and return uncropped passage for valid top_k
-        for bad_k in (0, -1, True):
-            with pytest.raises(ValueError, match="top_k"):
-                search_passages("WapakonetaArchiveAlpha", top_k=bad_k)
-            with pytest.raises(ValueError, match="top_k"):
-                lexical_grep("WapakonetaArchiveAlpha", top_k=bad_k)
+                for bad_k in (0, -1, 21, True):
+                    with pytest.raises(ValueError, match="top_k"):
+                        search_passages("WapakonetaArchiveAlpha", top_k=bad_k)
+                    with pytest.raises(ValueError, match="top_k"):
+                        lexical_grep("WapakonetaArchiveAlpha", top_k=bad_k)
 
-        alpha_search = search_passages("WapakonetaArchiveAlpha", top_k=1)
-        assert len(_CID_IN_PROMPT_RE.findall(alpha_search)) == 1
-        assert "[... cropped ...]" not in alpha_search
+                alpha_search = search_passages("WapakonetaArchiveAlpha", top_k=1)
+                assert len(_CID_IN_PROMPT_RE.findall(alpha_search)) == 1
+                assert "[... cropped ...]" not in alpha_search
 
-        # lexical_grep must invoke ZERO embed calls, respect large top_k without clamping, and return uncropped text
-        calls_before_grep = len(embed_calls)
-        assert lexical_grep("DefinitelyAbsentTokenZeta999", top_k=5) == "No matching passages found."
-        grep_hit = lexical_grep("XylophoneZither", top_k=5)
-        assert len(embed_calls) == calls_before_grep
-        assert "bridge.md" in grep_hit and "XylophoneZither" in grep_hit
+                calls_before_grep = len(embed_calls)
+                assert lexical_grep("DefinitelyAbsentTokenZeta999", top_k=5) == "No matching passages found."
+                grep_hit = lexical_grep("XylophoneZither", top_k=5)
+                assert len(embed_calls) == calls_before_grep
+                assert "bridge.md" in grep_hit and "XylophoneZither" in grep_hit
 
-        with pytest.raises(ValueError, match="top_k"):
-            lexical_grep("WapakonetaArchiveAlpha", top_k=99)
-        grep_long = lexical_grep("WapakonetaArchiveAlpha", top_k=25)
-        assert len(embed_calls) == calls_before_grep
-        assert "[... cropped ...]" not in grep_long
-        assert len(_CID_IN_PROMPT_RE.findall(grep_long)) >= 1
+                with pytest.raises(ValueError, match="top_k"):
+                    lexical_grep("WapakonetaArchiveAlpha", top_k=99)
+                grep_long = lexical_grep("WapakonetaArchiveAlpha", top_k=MAX_RECALL_TOP_K)
+                assert len(embed_calls) == calls_before_grep
+                assert "[... cropped ...]" not in grep_long
+                assert len(_CID_IN_PROMPT_RE.findall(grep_long)) >= 1
 
-        # Identify chunk 1 and chunk 2 of bridge.md to verify expand_neighbors and read_chunk
-        bridge_di = idx.distinct_paths.index("bridge.md")
-        bridge_cids = [int(idx.chunk_ids[i]) for i in np.flatnonzero(idx.path_idx == bridge_di)]
-        assert len(bridge_cids) >= 2
-        long_cid = int(_CID_IN_PROMPT_RE.findall(grep_long)[0])
+                bridge_di = idx.distinct_paths.index("bridge.md")
+                bridge_cids = [int(idx.chunk_ids[i]) for i in np.flatnonzero(idx.path_idx == bridge_di)]
+                assert len(bridge_cids) >= 2
+                long_cid = int(_CID_IN_PROMPT_RE.findall(grep_long)[0])
 
-        with pytest.raises(ValueError, match="999999"):
-            expand_neighbors(999999)
-        with pytest.raises(ValueError, match="chunk_id"):
-            expand_neighbors(cast(Any, True))
-        for bad_k in (0, True):
-            with pytest.raises(ValueError, match="top_k"):
-                expand_neighbors(long_cid, top_k=bad_k)
-        nbr_out = expand_neighbors(long_cid, top_k=3)
-        assert "[... cropped ...]" not in nbr_out
-        nbr_cids = [int(x) for x in _CID_IN_PROMPT_RE.findall(nbr_out)]
-        assert long_cid not in nbr_cids
-        assert any(cid in nbr_cids for cid in bridge_cids if cid != long_cid)
+                with pytest.raises(ValueError, match="999999"):
+                    expand_neighbors(999999)
+                with pytest.raises(ValueError, match="chunk_id"):
+                    expand_neighbors(cast(Any, True))
+                for bad_k in (0, 21, True):
+                    with pytest.raises(ValueError, match="top_k"):
+                        expand_neighbors(long_cid, top_k=bad_k)
+                nbr_out = expand_neighbors(long_cid, top_k=3)
+                assert "[... cropped ...]" not in nbr_out
+                nbr_cids = [int(x) for x in _CID_IN_PROMPT_RE.findall(nbr_out)]
+                assert long_cid not in nbr_cids
+                assert any(cid in nbr_cids for cid in bridge_cids if cid != long_cid)
 
-        # read_chunk respects score=1.000 header, raises on invalid IDs, and returns full uncropped passage
-        with pytest.raises(ValueError, match="-1"):
-            read_chunk(-1)
-        with pytest.raises(ValueError, match="999999"):
-            read_chunk(999999)
-        with pytest.raises(ValueError, match="chunk_id"):
-            read_chunk(cast(Any, True))
-        chunk_plain = read_chunk(long_cid)
-        assert f"[chunk_id={long_cid}]" in chunk_plain and "score=1.000:" in chunk_plain
+                with pytest.raises(ValueError, match="chunk_id"):
+                    read_chunk(-1)
+                with pytest.raises(ValueError, match="999999"):
+                    read_chunk(999999)
+                with pytest.raises(ValueError, match="chunk_id"):
+                    read_chunk(cast(Any, True))
+                chunk_plain = read_chunk(long_cid)
+                assert f"[chunk_id={long_cid}]" in chunk_plain and "score=1.000:" in chunk_plain
+
+            await asyncio.to_thread(_exercise_tools)
+            expected_payload = await arecall_payload(rt, "orbital booster", top_k=2, allow_scout=False)
+            assert (await asyncio.to_thread(search_passages, "orbital booster", top_k=2)) == format_recall_text(
+                expected_payload
+            )
+
+    asyncio.run(_run_main())
 
     # Solo 1-chunk RetrievalIndex returns No matching passages on expand_neighbors
-    solo_cfg = _index_qa_corpus(tmp_path / "solo", single_doc=True)
-    assert solo_cfg.corpus_root is not None and solo_cfg.db_path is not None
-    with contextlib.closing(open_readonly_db(solo_cfg.db_path)) as s_conn:
-        s_idx = build_retrieval_index(s_conn)
-        assert s_idx.size == 1
-        solo_tools = make_qa_tools(s_idx, solo_cfg.corpus_root, tracked_embed, s_conn)
-        assert solo_tools[2](chunk_id=int(s_idx.chunk_ids[0])) == "No matching passages found."
-        with pytest.raises(ValueError, match="top_k"):
-            solo_tools[2](chunk_id=int(s_idx.chunk_ids[0]), top_k=0)
+    solo_cfg = _make_cfg(tmp_path / "solo")
+    assert solo_cfg.corpus_root is not None
+    _populate_qa_corpus(solo_cfg.corpus_root, single_doc=True)
 
-    # Verify top_k > 10 is honored without clamping to 10 across search_passages, lexical_grep, and expand_neighbors
+    async def _run_solo() -> None:
+        async with _open_qa_runtime(solo_cfg, lm=None) as s_rt:
+            s_idx = get_retrieval_index(s_rt)
+            assert s_idx.size == 1
+            solo_tools = make_qa_tools(s_rt)
+            assert (
+                await asyncio.to_thread(solo_tools[2], chunk_id=int(s_idx.chunk_ids[0]))
+                == "No matching passages found."
+            )
+            with pytest.raises(ValueError, match="top_k"):
+                await asyncio.to_thread(solo_tools[2], chunk_id=int(s_idx.chunk_ids[0]), top_k=0)
+
+    asyncio.run(_run_solo())
+
+    # Verify top_k > 10 up to MAX_RECALL_TOP_K (20) is honored without clamping to 10
     many_cfg = _make_cfg(tmp_path / "many")
-    assert many_cfg.corpus_root is not None and many_cfg.db_path is not None
+    assert many_cfg.corpus_root is not None
     many_cfg.corpus_root.mkdir(parents=True)
     for i in range(13):
         (many_cfg.corpus_root / f"doc_{i:02d}.md").write_text(
             f"# ManyDoc {i}\nSharedManyToken document body number {i}.\n",
             encoding="utf-8",
         )
-    many_sess = start_pipeline(many_cfg, embed_fn=lambda ts: topic_embed(ts, dim=64), live=False)
-    try:
-        update_pipeline_once(many_sess)
-    finally:
-        close_pipeline(many_sess)
-    with contextlib.closing(open_readonly_db(many_cfg.db_path)) as m_conn:
-        m_idx = build_retrieval_index(m_conn)
-        m_search, m_grep, m_expand, _ = make_qa_tools(m_idx, many_cfg.corpus_root, tracked_embed, m_conn)
-        assert len(_CID_IN_PROMPT_RE.findall(m_search(query="SharedManyToken", top_k=12))) == 12
-        assert len(_CID_IN_PROMPT_RE.findall(m_grep(query="SharedManyToken", top_k=12))) == 12
-        assert len(_CID_IN_PROMPT_RE.findall(m_expand(chunk_id=int(m_idx.chunk_ids[0]), top_k=12))) == 12
+
+    async def _run_many() -> None:
+        async with _open_qa_runtime(many_cfg, lm=None) as m_rt:
+            m_idx = get_retrieval_index(m_rt)
+            m_search, m_grep, m_expand, _ = make_qa_tools(m_rt)
+
+            def _check_12() -> None:
+                assert len(_CID_IN_PROMPT_RE.findall(m_search(query="SharedManyToken", top_k=12))) == 12
+                assert len(_CID_IN_PROMPT_RE.findall(m_grep(query="SharedManyToken", top_k=12))) == 12
+                assert len(_CID_IN_PROMPT_RE.findall(m_expand(chunk_id=int(m_idx.chunk_ids[0]), top_k=12))) == 12
+
+            await asyncio.to_thread(_check_12)
+
+    asyncio.run(_run_many())
 
 
 def test_ask_question_multihop_submit_and_zero_db_writes(tmp_path: Path) -> None:
-    cfg = _index_qa_corpus(tmp_path)
+    cfg = _make_cfg(tmp_path)
     assert cfg.corpus_root is not None and cfg.db_path is not None
+    _populate_qa_corpus(cfg.corpus_root)
+    observed_cids: list[int] = []
 
-    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
-        idx = build_retrieval_index(conn)
-        ver_before = conn.execute("PRAGMA data_version").fetchone()[0]
-        tools = make_qa_tools(idx, cfg.corpus_root, lambda ts: topic_embed(ts, dim=64), conn)
-        agent = build_qa_agent(tools, max_iters=6)
-
-        observed_cids: list[int] = []
-
-        def responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
-            prompt_blob = json.dumps(payload.get("messages", []))
-            for raw_cid in _CID_IN_PROMPT_RE.findall(prompt_blob):
-                cid = int(raw_cid)
-                if cid not in observed_cids:
-                    observed_cids.append(cid)
-            if turn_idx == 0:
-                return 200, _xml_tool_reply(
-                    "Search Apollo mission and grep unique instrument",
-                    [
-                        {"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 3}},
-                        {"name": "lexical_grep", "args": {"query": "XylophoneZither", "top_k": 2}},
-                    ],
-                )
-            if turn_idx == 1:
-                seed_cid = observed_cids[0]
-                return 200, _xml_tool_reply(
-                    "Expand neighbors and read sibling context",
-                    [
-                        {"name": "expand_neighbors", "args": {"chunk_id": seed_cid, "top_k": 2}},
-                        {"name": "read_chunk", "args": {"chunk_id": seed_cid}},
-                    ],
-                )
-            c1, c2 = observed_cids[0], observed_cids[1]
+    def responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
+        prompt_blob = json.dumps(payload.get("messages", []))
+        for raw_cid in _CID_IN_PROMPT_RE.findall(prompt_blob):
+            cid = int(raw_cid)
+            if cid not in observed_cids:
+                observed_cids.append(cid)
+        if turn_idx == 0:
             return 200, _xml_tool_reply(
-                "Submit multi-hop grounded answer",
+                "Search Apollo mission and grep unique instrument",
                 [
-                    {
-                        "name": "submit",
-                        "args": {"answer": f"Neil Armstrong played XylophoneZither [chunk_id={c1}] [chunk_id={c2}]."},
-                    }
+                    {"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 3}},
+                    {"name": "lexical_grep", "args": {"query": "XylophoneZither", "top_k": 2}},
                 ],
             )
+        if turn_idx == 1:
+            seed_cid = observed_cids[0]
+            return 200, _xml_tool_reply(
+                "Expand neighbors and read sibling context",
+                [
+                    {"name": "expand_neighbors", "args": {"chunk_id": seed_cid, "top_k": 2}},
+                    {"name": "read_chunk", "args": {"chunk_id": seed_cid}},
+                ],
+            )
+        c1, c2 = observed_cids[0], observed_cids[1]
+        return 200, _xml_tool_reply(
+            "Submit multi-hop grounded answer",
+            [
+                {
+                    "name": "submit",
+                    "args": {"answer": f"Neil Armstrong played XylophoneZither [chunk_id={c1}] [chunk_id={c2}]."},
+                }
+            ],
+        )
 
-        captured_preds: list[dspy.Prediction] = []
+    captured_preds: list[dspy.Prediction] = []
 
-        class _CapturePred(BaseCallback):
-            @override
-            def on_module_end(self, call_id: str, outputs: Any | None, exception: BaseException | None = None) -> None:
-                _ = (call_id, exception)
-                if isinstance(outputs, dspy.Prediction) and hasattr(outputs, "answer") and hasattr(outputs, "history"):
-                    captured_preds.append(outputs)
+    class _CapturePred(BaseCallback):
+        @override
+        def on_module_end(self, call_id: str, outputs: Any | None, exception: BaseException | None = None) -> None:
+            _ = (call_id, exception)
+            if isinstance(outputs, dspy.Prediction) and hasattr(outputs, "answer") and hasattr(outputs, "history"):
+                captured_preds.append(outputs)
 
-        server, state = start_wire_replay_server(chat_responder=responder)
-        try:
-            lm = _make_loopback_lm(server)
-            with dspy.context(callbacks=[_CapturePred()]):
-                res = ask_question(
-                    agent,
-                    "What unusual instrument did the Apollo 11 commander play?",
-                    corpus_root=cfg.corpus_root,
-                    index=idx,
-                    conn=conn,
-                    lm=lm,
-                    lm_sem=threading.Semaphore(1),
-                )
-        finally:
-            server.shutdown()
-            server.server_close()
+    server, state = start_wire_replay_server(chat_responder=responder)
+    try:
+        lm = _make_loopback_lm(server)
 
-        ver_after = conn.execute("PRAGMA data_version").fetchone()[0]
-        assert ver_before == ver_after
+        async def _run() -> QAResult:
+            async with _open_qa_runtime(cfg, lm=lm) as rt:
+                assert cfg.db_path is not None
+                with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+                    ver_before = ro_conn.execute("PRAGMA data_version").fetchone()[0]
+                with dspy.context(callbacks=[_CapturePred()]):
+                    res = await aask_runtime(rt, "What unusual instrument did the Apollo 11 commander play?")
+                with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+                    ver_after = ro_conn.execute("PRAGMA data_version").fetchone()[0]
+                assert ver_before == ver_after
+                return res
+
+        res = asyncio.run(_run())
+    finally:
+        server.shutdown()
+        server.server_close()
 
     requests_seen = state["chat_requests"]
     assert len(captured_preds) == 1
@@ -507,94 +522,64 @@ def test_ask_question_multihop_submit_and_zero_db_writes(tmp_path: Path) -> None
 
 
 def test_forced_submit_unannotated_citations_and_semaphore_serialization(tmp_path: Path) -> None:
-    cfg = _index_qa_corpus(tmp_path)
-    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg = _make_cfg(tmp_path)
+    assert cfg.corpus_root is not None
+    _populate_qa_corpus(cfg.corpus_root)
 
-    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
-        idx = build_retrieval_index(conn)
-        tools = make_qa_tools(idx, cfg.corpus_root, lambda ts: topic_embed(ts, dim=64), conn)
-        agent_1 = build_qa_agent(tools, max_iters=1)
-
-        def forced_responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
-            _ = payload
-            if turn_idx == 0:
-                return 200, _xml_tool_reply(
-                    "Retrieve passages first",
-                    [{"name": "lexical_grep", "args": {"query": "XylophoneZither", "top_k": 4}}],
-                )
+    def forced_responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
+        _ = payload
+        if turn_idx == 0:
             return 200, _xml_tool_reply(
-                "Submit concise unannotated answer",
-                [{"name": "submit", "args": {"answer": "XylophoneZither"}}],
+                "Retrieve passages first",
+                [{"name": "lexical_grep", "args": {"query": "XylophoneZither", "top_k": 4}}],
             )
+        return 200, _xml_tool_reply(
+            "Submit concise unannotated answer",
+            [{"name": "submit", "args": {"answer": "XylophoneZither"}}],
+        )
 
-        srv1, _ = start_wire_replay_server(chat_responder=forced_responder)
-        try:
-            res = ask_question(
-                agent_1,
-                "What instrument did he play?",
-                corpus_root=cfg.corpus_root,
-                index=idx,
-                conn=conn,
-                lm=_make_loopback_lm(srv1),
-                lm_sem=threading.Semaphore(1),
-                max_citations=2,
-            )
-        finally:
-            srv1.shutdown()
-            srv1.server_close()
-        assert res.turns == 2
-        assert 1 <= len(res.passages) <= 2
-        assert any("XylophoneZither" in c.text for c in res.passages)
+    def quick_submit(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
+        _ = (turn_idx, payload)
+        return 200, _xml_tool_reply(
+            "Direct insufficient answer",
+            [{"name": "submit", "args": {"answer": "Insufficient references in corpus"}}],
+        )
 
-        # Grounded citations with conn=None must fail fast with CONSISTENCY_ERROR
-        srv_no_conn, _ = start_wire_replay_server(chat_responder=forced_responder)
-        try:
-            with pytest.raises(YawRuntimeError, match="active SQLite connection") as exc_no_conn:
-                ask_question(
-                    agent_1,
-                    "What instrument did he play?",
-                    corpus_root=cfg.corpus_root,
-                    index=idx,
-                    conn=None,
-                    lm=_make_loopback_lm(srv_no_conn),
-                    lm_sem=threading.Semaphore(1),
-                )
-            assert exc_no_conn.value.code == "CONSISTENCY_ERROR"
-        finally:
-            srv_no_conn.shutdown()
-            srv_no_conn.server_close()
+    srv1, _ = start_wire_replay_server(chat_responder=forced_responder)
+    srv2, state2 = start_wire_replay_server(chat_responder=quick_submit, chat_delay_s=0.04)
+    try:
+        lm1 = _make_loopback_lm(srv1)
+        lm2 = _make_loopback_lm(srv2)
 
-        # Verify Semaphore(1) serializes concurrent ask_question calls strictly to max_in_flight == 1
-        agent_conc = build_qa_agent(tools, max_iters=1)
+        async def _run() -> list[QAResult]:
+            async with _open_qa_runtime(cfg, lm=lm1) as rt:
+                tools = make_qa_tools(rt)
+                agent_1 = build_qa_agent(tools, max_iters=1)
 
-        def quick_submit(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
-            _ = (turn_idx, payload)
-            return 200, _xml_tool_reply(
-                "Direct insufficient answer",
-                [{"name": "submit", "args": {"answer": "Insufficient references in corpus"}}],
-            )
-
-        srv2, state2 = start_wire_replay_server(chat_responder=quick_submit, chat_delay_s=0.04)
-        try:
-            lm2 = _make_loopback_lm(srv2)
-            shared_sem = threading.Semaphore(1)
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                futs = [
-                    pool.submit(
-                        ask_question,
-                        agent_conc,
-                        f"Question {i}?",
-                        corpus_root=cfg.corpus_root,
-                        index=idx,
-                        lm=lm2,
-                        lm_sem=shared_sem,
+                def _call_forced() -> QAResult:
+                    return _ask_sync(
+                        agent_1,
+                        "What instrument did he play?",
+                        rt=rt,
+                        lm=lm1,
+                        lm_sem=threading.Semaphore(1),
+                        max_citations=2,
                     )
-                    for i in range(4)
-                ]
-                results = [f.result() for f in futs]
-        finally:
-            srv2.shutdown()
-            srv2.server_close()
+
+                res = await asyncio.to_thread(_call_forced)
+                assert res.turns == 2
+                assert 1 <= len(res.passages) <= 2
+                assert any("XylophoneZither" in c.text for c in res.passages)
+
+                rt.lm = lm2
+                return await asyncio.gather(*(aask_runtime(rt, f"Question {i}?") for i in range(4)))
+
+        results = asyncio.run(_run())
+    finally:
+        srv1.shutdown()
+        srv1.server_close()
+        srv2.shutdown()
+        srv2.server_close()
 
     assert len(results) == 4
     assert all(r.citations == () for r in results)
@@ -602,292 +587,291 @@ def test_forced_submit_unannotated_citations_and_semaphore_serialization(tmp_pat
 
 
 def test_ask_question_grounding_consistency_and_error_boundaries(tmp_path: Path) -> None:
-    cfg = _index_qa_corpus(tmp_path)
-    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg = _make_cfg(tmp_path)
+    assert cfg.corpus_root is not None
+    _populate_qa_corpus(cfg.corpus_root)
 
-    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
-        idx = build_retrieval_index(conn)
-        tools = make_qa_tools(idx, cfg.corpus_root, lambda ts: topic_embed(ts, dim=64), conn)
-        agent = build_qa_agent(tools, max_iters=2)
+    async def _run() -> None:
+        async with _open_qa_runtime(cfg, lm=None) as rt:
+            idx = get_retrieval_index(rt)
+            tools = make_qa_tools(rt)
+            agent = build_qa_agent(tools, max_iters=2)
 
-        def unused_responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
-            _ = (turn_idx, payload)
-            return 200, _xml_tool_reply("Unused", [{"name": "submit", "args": {"answer": "unused"}}])
-
-        srv_unused, state_unused = start_wire_replay_server(chat_responder=unused_responder)
-        try:
-            lm_unused = _make_loopback_lm(srv_unused)
-            sem = threading.Semaphore(1)
-
-            with pytest.raises(YawRuntimeError) as exc_blank:
-                ask_question(agent, "   ", corpus_root=cfg.corpus_root, index=idx, lm=lm_unused, lm_sem=sem)
-            assert exc_blank.value.code == "INVALID_INPUT"
-
-            with pytest.raises(YawRuntimeError) as exc_mc:
-                ask_question(
-                    agent,
-                    "Valid question?",
-                    corpus_root=cfg.corpus_root,
-                    index=idx,
-                    lm=lm_unused,
-                    lm_sem=sem,
-                    max_citations=0,
+            srv_unused, state_unused = start_wire_replay_server(
+                chat_responder=lambda _i, _p: (
+                    200,
+                    _xml_tool_reply("Unused", [{"name": "submit", "args": {"answer": "unused"}}]),
                 )
-            assert exc_mc.value.code == "INVALID_INPUT"
-
-            with contextlib.closing(sqlite3.connect(":memory:")) as empty_conn:
-                empty_idx = build_retrieval_index(empty_conn)
-            with pytest.raises(YawRuntimeError) as exc_empty:
-                ask_question(agent, "Valid?", corpus_root=cfg.corpus_root, index=empty_idx, lm=lm_unused, lm_sem=sem)
-            assert exc_empty.value.code == "EMPTY_INDEX"
-            assert state_unused["chat_requests"] == []
-        finally:
-            srv_unused.shutdown()
-            srv_unused.server_close()
-
-        # Non-existent chunk_id citation -> MODEL_ERROR
-        srv_bad_id, _ = start_wire_replay_server(
-            chat_responder=lambda _i, _p: (
-                200,
-                _xml_tool_reply("Invent id", [{"name": "submit", "args": {"answer": "Claim [chunk_id=777777]"}}]),
             )
-        )
-        try:
-            with pytest.raises(YawRuntimeError) as exc_bad_id:
-                ask_question(
-                    agent,
-                    "Who commanded?",
-                    corpus_root=cfg.corpus_root,
-                    index=idx,
-                    conn=conn,
-                    lm=_make_loopback_lm(srv_bad_id),
-                    lm_sem=threading.Semaphore(1),
+            try:
+                lm_unused = _make_loopback_lm(srv_unused)
+                sem = threading.Semaphore(1)
+                with pytest.raises(YawRuntimeError) as exc_blank:
+                    await asyncio.to_thread(_ask_sync, agent, "   ", rt=rt, lm=lm_unused, lm_sem=sem)
+                assert exc_blank.value.code == "INVALID_INPUT"
+
+                with pytest.raises(YawRuntimeError) as exc_mc:
+                    await asyncio.to_thread(
+                        _ask_sync, agent, "Valid question?", rt=rt, lm=lm_unused, lm_sem=sem, max_citations=0
+                    )
+                assert exc_mc.value.code == "INVALID_INPUT"
+
+                with pytest.raises(YawRuntimeError) as exc_empty:
+                    await asyncio.to_thread(
+                        _ask_sync,
+                        agent,
+                        "Valid?",
+                        rt=rt,
+                        lm=lm_unused,
+                        lm_sem=sem,
+                        index_snapshot=empty_retrieval_index(),
+                    )
+                assert exc_empty.value.code == "EMPTY_INDEX"
+                assert state_unused["chat_requests"] == []
+            finally:
+                srv_unused.shutdown()
+                srv_unused.server_close()
+
+            srv_bad_id, _ = start_wire_replay_server(
+                chat_responder=lambda _i, _p: (
+                    200,
+                    _xml_tool_reply("Invent id", [{"name": "submit", "args": {"answer": "Claim [chunk_id=777777]"}}]),
                 )
-            assert exc_bad_id.value.code == "MODEL_ERROR"
-        finally:
-            srv_bad_id.shutdown()
-            srv_bad_id.server_close()
+            )
+            try:
+                with pytest.raises(YawRuntimeError) as exc_bad_id:
+                    await asyncio.to_thread(
+                        _ask_sync,
+                        agent,
+                        "Who commanded?",
+                        rt=rt,
+                        lm=_make_loopback_lm(srv_bad_id),
+                        lm_sem=threading.Semaphore(1),
+                    )
+                assert exc_bad_id.value.code == "MODEL_ERROR"
+            finally:
+                srv_bad_id.shutdown()
+                srv_bad_id.server_close()
 
-        # Real chunk_id present in idx.pos_of & next_thought, but NEVER returned by a tool -> MODEL_ERROR
-        real_unseen_cid = int(idx.chunk_ids[0])
+            real_unseen_cid = int(idx.chunk_ids[0])
 
-        def hallucinated_real_id(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
-            if turn_idx == 0:
+            def hallucinated_real_id(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
+                if turn_idx == 0:
+                    return 200, _xml_tool_reply(
+                        f"Thinking about [chunk_id={real_unseen_cid}] without reading it",
+                        [{"name": "read_chunk", "args": {"chunk_id": 999999}}],
+                    )
                 return 200, _xml_tool_reply(
-                    f"Thinking about [chunk_id={real_unseen_cid}] without reading it",
-                    [{"name": "read_chunk", "args": {"chunk_id": 999999}}],
+                    f"Still referencing unseen [chunk_id={real_unseen_cid}]",
+                    [{"name": "submit", "args": {"answer": f"Grounded? [chunk_id={real_unseen_cid}]"}}],
                 )
-            return 200, _xml_tool_reply(
-                f"Still referencing unseen [chunk_id={real_unseen_cid}]",
-                [{"name": "submit", "args": {"answer": f"Grounded? [chunk_id={real_unseen_cid}]"}}],
-            )
 
-        srv_unseen, _ = start_wire_replay_server(chat_responder=hallucinated_real_id)
-        try:
-            with pytest.raises(YawRuntimeError) as exc_unseen:
-                ask_question(
-                    agent,
-                    "Test ungrounded real id",
-                    corpus_root=cfg.corpus_root,
-                    index=idx,
-                    conn=conn,
-                    lm=_make_loopback_lm(srv_unseen),
-                    lm_sem=threading.Semaphore(1),
-                )
-            assert exc_unseen.value.code == "MODEL_ERROR"
-        finally:
-            srv_unseen.shutdown()
-            srv_unseen.server_close()
+            srv_unseen, _ = start_wire_replay_server(chat_responder=hallucinated_real_id)
+            try:
+                with pytest.raises(YawRuntimeError) as exc_unseen:
+                    await asyncio.to_thread(
+                        _ask_sync,
+                        agent,
+                        "Test ungrounded real id",
+                        rt=rt,
+                        lm=_make_loopback_lm(srv_unseen),
+                        lm_sem=threading.Semaphore(1),
+                    )
+                assert exc_unseen.value.code == "MODEL_ERROR"
+            finally:
+                srv_unseen.shutdown()
+                srv_unseen.server_close()
 
-        # Comma-joined multi-ID citation with one unseen/ungrounded ID -> MODEL_ERROR
-        def mixed_comma_citation(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
-            if turn_idx == 0:
+            def mixed_comma_citation(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
+                if turn_idx == 0:
+                    return 200, _xml_tool_reply(
+                        "Read first", [{"name": "read_chunk", "args": {"chunk_id": real_unseen_cid}}]
+                    )
                 return 200, _xml_tool_reply(
-                    "Read first", [{"name": "read_chunk", "args": {"chunk_id": real_unseen_cid}}]
-                )
-            return 200, _xml_tool_reply(
-                "Cite seen and ungrounded id together",
-                [{"name": "submit", "args": {"answer": f"Grounded [chunk_id={real_unseen_cid}, chunk_id=999999]."}}],
-            )
-
-        srv_comma, _ = start_wire_replay_server(chat_responder=mixed_comma_citation)
-        try:
-            with pytest.raises(YawRuntimeError) as exc_comma:
-                ask_question(
-                    agent,
-                    "Test comma-joined ungrounded citation",
-                    corpus_root=cfg.corpus_root,
-                    index=idx,
-                    conn=conn,
-                    lm=_make_loopback_lm(srv_comma),
-                    lm_sem=threading.Semaphore(1),
-                )
-            assert exc_comma.value.code == "MODEL_ERROR"
-        finally:
-            srv_comma.shutdown()
-            srv_comma.server_close()
-
-        # Whitespace-only submitted answer -> MODEL_ERROR
-        srv_ws, _ = start_wire_replay_server(
-            chat_responder=lambda _i, _p: (
-                200,
-                _xml_tool_reply("Empty", [{"name": "submit", "args": {"answer": "   "}}]),
-            )
-        )
-        try:
-            with pytest.raises(YawRuntimeError) as exc_ws:
-                ask_question(
-                    agent,
-                    "Empty answer test?",
-                    corpus_root=cfg.corpus_root,
-                    index=idx,
-                    conn=conn,
-                    lm=_make_loopback_lm(srv_ws),
-                    lm_sem=threading.Semaphore(1),
-                )
-            assert exc_ws.value.code == "MODEL_ERROR"
-        finally:
-            srv_ws.shutdown()
-            srv_ws.server_close()
-
-        # Unparseable LM output on all turns -> MODEL_ERROR
-        srv_garbage, _ = start_wire_replay_server(chat_responder=lambda _i, _p: (200, "not valid xml or json at all"))
-        try:
-            with pytest.raises(YawRuntimeError) as exc_parse:
-                ask_question(
-                    agent,
-                    "Malformed output test?",
-                    corpus_root=cfg.corpus_root,
-                    index=idx,
-                    conn=conn,
-                    lm=_make_loopback_lm(srv_garbage),
-                    lm_sem=threading.Semaphore(1),
-                )
-            assert exc_parse.value.code == "MODEL_ERROR"
-        finally:
-            srv_garbage.shutdown()
-            srv_garbage.server_close()
-
-        # Stale/mutated cited file -> CONSISTENCY_ERROR
-        alpha_di = idx.distinct_paths.index("alpha.md")
-        alpha_cid = int(idx.chunk_ids[int(np.flatnonzero(idx.path_idx == alpha_di)[0])])
-        corpus_root = cfg.corpus_root
-
-        def stale_responder(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
-            if turn_idx == 0:
-                return 200, _xml_tool_reply("Read alpha", [{"name": "read_chunk", "args": {"chunk_id": alpha_cid}}])
-            (corpus_root / "alpha.md").write_text("# Mutated\nChanged after read!\n", encoding="utf-8")
-            return 200, _xml_tool_reply(
-                "Cite alpha", [{"name": "submit", "args": {"answer": f"Armstrong [chunk_id={alpha_cid}]"}}]
-            )
-
-        srv_stale, _ = start_wire_replay_server(chat_responder=stale_responder)
-        try:
-            with pytest.raises(YawRuntimeError) as exc_stale:
-                ask_question(
-                    agent,
-                    "Who commanded Apollo 11?",
-                    corpus_root=cfg.corpus_root,
-                    index=idx,
-                    conn=conn,
-                    lm=_make_loopback_lm(srv_stale),
-                    lm_sem=threading.Semaphore(1),
-                )
-            assert exc_stale.value.code == "CONSISTENCY_ERROR"
-        finally:
-            srv_stale.shutdown()
-            srv_stale.server_close()
-
-        # Verify dspy.ReAct catches tool argument errors natively and records is_error=True in history.messages
-        def invalid_tool_then_submit(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
-            if turn_idx == 0:
-                return 200, _xml_tool_reply(
-                    "Invoke tools with invalid args",
+                    "Cite seen and ungrounded id together",
                     [
-                        {"name": "read_chunk", "args": {"chunk_id": 999999}},
-                        {"name": "search_passages", "args": {"query": "", "top_k": 0}},
+                        {
+                            "name": "submit",
+                            "args": {"answer": f"Grounded [chunk_id={real_unseen_cid}, chunk_id=999999]."},
+                        }
                     ],
                 )
-            return 200, _xml_tool_reply(
-                "Submit after observing native tool errors",
-                [{"name": "submit", "args": {"answer": "Insufficient references in corpus"}}],
+
+            srv_comma, _ = start_wire_replay_server(chat_responder=mixed_comma_citation)
+            try:
+                with pytest.raises(YawRuntimeError) as exc_comma:
+                    await asyncio.to_thread(
+                        _ask_sync,
+                        agent,
+                        "Test comma-joined ungrounded citation",
+                        rt=rt,
+                        lm=_make_loopback_lm(srv_comma),
+                        lm_sem=threading.Semaphore(1),
+                    )
+                assert exc_comma.value.code == "MODEL_ERROR"
+            finally:
+                srv_comma.shutdown()
+                srv_comma.server_close()
+
+            srv_ws, _ = start_wire_replay_server(
+                chat_responder=lambda _i, _p: (
+                    200,
+                    _xml_tool_reply("Empty", [{"name": "submit", "args": {"answer": "   "}}]),
+                )
             )
+            try:
+                with pytest.raises(YawRuntimeError) as exc_ws:
+                    await asyncio.to_thread(
+                        _ask_sync,
+                        agent,
+                        "Empty answer test?",
+                        rt=rt,
+                        lm=_make_loopback_lm(srv_ws),
+                        lm_sem=threading.Semaphore(1),
+                    )
+                assert exc_ws.value.code == "MODEL_ERROR"
+            finally:
+                srv_ws.shutdown()
+                srv_ws.server_close()
 
-        srv_react_err, _ = start_wire_replay_server(chat_responder=invalid_tool_then_submit)
-        try:
-            with dspy.context(lm=_make_loopback_lm(srv_react_err)):
-                pred_err = agent(question="Test native tool errors")
-            tool_results = [
-                res
-                for msg in pred_err.history.messages
-                if isinstance(msg, dict) and (tc := msg.get("tool_calls")) is not None
-                for res in (getattr(getattr(tc, "tool_call_results", None), "tool_call_results", None) or ())
-            ]
-            err_results = [r for r in tool_results if getattr(r, "is_error", False)]
-            assert len(err_results) == 2
-            assert all("[INVALID" not in str(getattr(r, "value", "")) for r in err_results)
-            assert any("Unknown chunk_id=999999" in str(getattr(r, "value", "")) for r in err_results)
-            assert any("non-empty string" in str(getattr(r, "value", "")) for r in err_results)
-        finally:
-            srv_react_err.shutdown()
-            srv_react_err.server_close()
+            srv_garbage, _ = start_wire_replay_server(
+                chat_responder=lambda _i, _p: (200, "not valid xml or json at all")
+            )
+            try:
+                with pytest.raises(YawRuntimeError) as exc_parse:
+                    await asyncio.to_thread(
+                        _ask_sync,
+                        agent,
+                        "Malformed output test?",
+                        rt=rt,
+                        lm=_make_loopback_lm(srv_garbage),
+                        lm_sem=threading.Semaphore(1),
+                    )
+                assert exc_parse.value.code == "MODEL_ERROR"
+            finally:
+                srv_garbage.shutdown()
+                srv_garbage.server_close()
 
-        # Forced-submit ValueError (max_iters=1, forced turn emits non-submit call) -> MODEL_ERROR
-        forced_agent = build_qa_agent(tools, max_iters=1)
+            alpha_di = idx.distinct_paths.index("alpha.md")
+            alpha_cid = int(idx.chunk_ids[int(np.flatnonzero(idx.path_idx == alpha_di)[0])])
+            assert cfg.corpus_root is not None
+            corpus_root = cfg.corpus_root
 
-        def forced_non_submit(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
-            _ = payload
-            if turn_idx == 0:
+            def stale_responder(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
+                if turn_idx == 0:
+                    return 200, _xml_tool_reply("Read alpha", [{"name": "read_chunk", "args": {"chunk_id": alpha_cid}}])
+                (corpus_root / "alpha.md").write_text("# Mutated\nChanged after read!\n", encoding="utf-8")
                 return 200, _xml_tool_reply(
-                    "Search once",
-                    [{"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 2}}],
+                    "Cite alpha", [{"name": "submit", "args": {"answer": f"Armstrong [chunk_id={alpha_cid}]"}}]
                 )
-            return 200, _xml_tool_reply(
-                "Refuse to submit",
-                [{"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 1}}],
-            )
 
-        srv_forced_err, _ = start_wire_replay_server(chat_responder=forced_non_submit)
-        try:
-            with pytest.raises(YawRuntimeError) as exc_forced_val:
-                ask_question(
-                    forced_agent,
-                    "Who commanded Apollo 11?",
-                    corpus_root=cfg.corpus_root,
-                    index=idx,
-                    lm=_make_loopback_lm(srv_forced_err),
-                    lm_sem=threading.Semaphore(1),
+            srv_stale, _ = start_wire_replay_server(chat_responder=stale_responder)
+            try:
+                with pytest.raises(YawRuntimeError) as exc_stale:
+                    await asyncio.to_thread(
+                        _ask_sync,
+                        agent,
+                        "Who commanded Apollo 11?",
+                        rt=rt,
+                        lm=_make_loopback_lm(srv_stale),
+                        lm_sem=threading.Semaphore(1),
+                    )
+                assert exc_stale.value.code == "CONSISTENCY_ERROR"
+            finally:
+                srv_stale.shutdown()
+                srv_stale.server_close()
+
+            def invalid_tool_then_submit(turn_idx: int, _p: dict[str, Any]) -> tuple[int, str]:
+                if turn_idx == 0:
+                    return 200, _xml_tool_reply(
+                        "Invoke tools with invalid args",
+                        [
+                            {"name": "read_chunk", "args": {"chunk_id": 999999}},
+                            {"name": "search_passages", "args": {"query": "", "top_k": 0}},
+                        ],
+                    )
+                return 200, _xml_tool_reply(
+                    "Submit after observing native tool errors",
+                    [{"name": "submit", "args": {"answer": "Insufficient references in corpus"}}],
                 )
-            assert exc_forced_val.value.code == "MODEL_ERROR"
-        finally:
-            srv_forced_err.shutdown()
-            srv_forced_err.server_close()
 
-        # Non-submit termination_reason -> MODEL_ERROR
-        class _BadTerminationModule(dspy.Module):
-            def forward(self, question: str) -> dspy.Prediction:
-                _ = question
-                return dspy.Prediction(answer="Armstrong", termination_reason="max_iters")
+            srv_react_err, _ = start_wire_replay_server(chat_responder=invalid_tool_then_submit)
+            try:
 
-        with pytest.raises(YawRuntimeError) as exc_term:
-            run_qa("Who commanded Apollo 11?", index=idx, corpus_root=cfg.corpus_root, agent=_BadTerminationModule())
-        assert exc_term.value.code == "MODEL_ERROR"
+                def _run_react_err() -> Any:
+                    with dspy.context(lm=_make_loopback_lm(srv_react_err)):
+                        return agent(question="Test native tool errors")
 
-        # HTTP 500 server error must propagate unmasked (LMServerError), NOT be wrapped or swallowed
-        srv_500, _ = start_wire_replay_server(chat_responder=lambda _i, _p: (500, "backend exploded"))
-        try:
-            with pytest.raises(LMServerError):
-                ask_question(
-                    agent,
-                    "Server down test?",
-                    corpus_root=cfg.corpus_root,
-                    index=idx,
-                    lm=_make_loopback_lm(srv_500),
-                    lm_sem=threading.Semaphore(1),
+                pred_err = await asyncio.to_thread(_run_react_err)
+                tool_results = [
+                    res
+                    for msg in pred_err.history.messages
+                    if isinstance(msg, dict) and (tc := msg.get("tool_calls")) is not None
+                    for res in (getattr(getattr(tc, "tool_call_results", None), "tool_call_results", None) or ())
+                ]
+                err_results = [r for r in tool_results if getattr(r, "is_error", False)]
+                assert len(err_results) == 2
+                assert all("[INVALID" not in str(getattr(r, "value", "")) for r in err_results)
+                assert any("Unknown chunk_id=999999" in str(getattr(r, "value", "")) for r in err_results)
+                assert any("non-empty string" in str(getattr(r, "value", "")) for r in err_results)
+            finally:
+                srv_react_err.shutdown()
+                srv_react_err.server_close()
+
+            forced_agent = build_qa_agent(tools, max_iters=1)
+
+            def forced_non_submit(turn_idx: int, _payload: dict[str, Any]) -> tuple[int, str]:
+                if turn_idx == 0:
+                    return 200, _xml_tool_reply(
+                        "Search once",
+                        [{"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 2}}],
+                    )
+                return 200, _xml_tool_reply(
+                    "Refuse to submit",
+                    [{"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 1}}],
                 )
-        finally:
-            srv_500.shutdown()
-            srv_500.server_close()
+
+            srv_forced_err, _ = start_wire_replay_server(chat_responder=forced_non_submit)
+            try:
+                with pytest.raises(YawRuntimeError) as exc_forced_val:
+                    await asyncio.to_thread(
+                        _ask_sync,
+                        forced_agent,
+                        "Who commanded Apollo 11?",
+                        rt=rt,
+                        lm=_make_loopback_lm(srv_forced_err),
+                        lm_sem=threading.Semaphore(1),
+                    )
+                assert exc_forced_val.value.code == "MODEL_ERROR"
+            finally:
+                srv_forced_err.shutdown()
+                srv_forced_err.server_close()
+
+            class _BadTerminationModule(dspy.Module):
+                def forward(self, question: str) -> dspy.Prediction:
+                    _ = question
+                    return dspy.Prediction(answer="Armstrong", termination_reason="max_iters")
+
+            with pytest.raises(YawRuntimeError) as exc_term:
+                await asyncio.to_thread(run_qa, "Who commanded Apollo 11?", rt=rt, agent=_BadTerminationModule())
+            assert exc_term.value.code == "MODEL_ERROR"
+
+            srv_500, _ = start_wire_replay_server(chat_responder=lambda _i, _p: (500, "backend exploded"))
+            try:
+                with pytest.raises(LMServerError):
+                    await asyncio.to_thread(
+                        _ask_sync,
+                        agent,
+                        "Server down test?",
+                        rt=rt,
+                        lm=_make_loopback_lm(srv_500),
+                        lm_sem=threading.Semaphore(1),
+                    )
+            finally:
+                srv_500.shutdown()
+                srv_500.server_close()
+
+    asyncio.run(_run())
 
 
 def test_inline_citation_extract_and_strip_handles_multi_id_and_preserves_brackets() -> None:
@@ -899,145 +883,144 @@ def test_inline_citation_extract_and_strip_handles_multi_id_and_preserves_bracke
 
 
 def test_qa_certainty_next_links_bare_ids_and_stale_marker_contracts(tmp_path: Path) -> None:
-    cfg = _index_qa_corpus(tmp_path / "u4_qa")
+    cfg = _make_cfg(tmp_path / "u4_qa")
     assert cfg.corpus_root is not None and cfg.db_path is not None
+    _populate_qa_corpus(cfg.corpus_root)
     corpus_root = cfg.corpus_root
 
-    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
-        idx = build_retrieval_index(conn)
-        tools = make_qa_tools(idx, corpus_root, lambda ts: topic_embed(ts, dim=64), conn)
-        agent = build_qa_agent(tools, max_iters=2)
+    async def _run() -> None:
+        async with _open_qa_runtime(cfg, lm=None) as rt:
+            idx = get_retrieval_index(rt)
+            tools = make_qa_tools(rt, allow_scout=False)
+            agent = build_qa_agent(tools, max_iters=2)
 
-        # 1. search_passages emits plain passage blocks via shared format_recall_text(build_recall_payload(passages))
-        q_vec = topic_embed([format_query_for_embedding("orbital booster", "distinct-titled")], dim=64)[0]
-        slip_res = search_index(idx, q_vec, query_text="orbital booster", conn=conn, top_k=1, pool_k=50)
-        slip_passages = hydrate_ranked_passages(idx, slip_res.ranked, corpus_root, conn=conn, top_k=1)
-        plain_out = tools[0].func("orbital booster", top_k=1)
-        assert plain_out == format_recall_text(build_recall_payload(slip_passages))
-        assert plain_out.startswith("[chunk_id=")
-        assert "certainty:" not in plain_out and "\nnext: " not in plain_out and "\nlinks: " not in plain_out
+            assert cfg.db_path is not None
+            with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
+                q_vec = topic_embed(["task: question answering | query: orbital booster"], dim=64)[0]
+                slip_res = search_index(idx, q_vec, query_text="orbital booster", conn=conn, top_k=1, pool_k=50)
+                slip_passages = hydrate_ranked_passages(idx, slip_res.ranked, corpus_root, conn=conn, top_k=1)
 
-        # 2. format_recall_text(build_recall_payload(..., index, search_result)) emits certainty/next/links;
-        #    collect_tool_history and ask_question reject bare IDs from next/links with MODEL_ERROR
-        slip_obs = format_recall_text(build_recall_payload(slip_passages, index=idx, search_result=slip_res))
-        assert slip_obs.startswith("certainty: log_bf=") and "\nnext: " in slip_obs and "\nlinks: " in slip_obs
-        seen_headers = {int(c) for c in _CID_IN_PROMPT_RE.findall(slip_obs)}
-        next_cids = [int(n) for n in re.findall(r"(?:next:|,)\s*(\d+)\s+\"[^\"]+\"\s+\(", slip_obs)]
-        link_cids = [
-            int(m) for pair in re.findall(r'(?:links:|,)\s*(\d+)(?:->|~pmi\("[^"]*"\)~)(\d+)', slip_obs) for m in pair
-        ]
-        bare_only = [cid for cid in (*next_cids, *link_cids) if cid not in seen_headers]
-        assert bare_only, f"Expected bare ID in next/links outside headers: {slip_obs}"
-        history_msgs = [
-            {
-                "tool_calls": {
-                    "tool_calls": [{"id": "c1", "name": "recall"}],
-                    "tool_call_results": [{"tool_call_id": "c1", "value": slip_obs}],
+            slip_obs = format_recall_text(build_recall_payload(slip_passages, index=idx, search_result=slip_res))
+            assert slip_obs.startswith("certainty: log_bf=") and "\nnext: " in slip_obs and "\nlinks: " in slip_obs
+            seen_headers = {int(c) for c in _CID_IN_PROMPT_RE.findall(slip_obs)}
+            next_cids = [int(n) for n in re.findall(r"(?:next:|,)\s*(\d+)\s+\"[^\"]+\"\s+\(", slip_obs)]
+            link_cids = [
+                int(m)
+                for pair in re.findall(r'(?:links:|,)\s*(\d+)(?:->|~pmi\("[^"]*"\)~)(\d+)', slip_obs)
+                for m in pair
+            ]
+            bare_only = [cid for cid in (*next_cids, *link_cids) if cid not in seen_headers]
+            assert bare_only, f"Expected bare ID in next/links outside headers: {slip_obs}"
+            history_msgs = [
+                {
+                    "tool_calls": {
+                        "tool_calls": [{"id": "c1", "name": "recall"}],
+                        "tool_call_results": [{"tool_call_id": "c1", "value": slip_obs}],
+                    }
                 }
-            }
-        ]
-        _, _, seen_map = collect_tool_history(dspy.Prediction(history=dspy.History(messages=history_msgs)))
-        assert set(seen_map) == seen_headers
+            ]
+            _, _, seen_map = collect_tool_history(dspy.Prediction(history=dspy.History(messages=history_msgs)))
+            assert set(seen_map) == seen_headers
 
-        extra_cid = next(int(c) for c in idx.chunk_ids if int(c) not in seen_headers and int(c) != bare_only[0])
-        pmi_obs = format_recall_text(
-            build_recall_payload(
-                slip_passages,
-                index=idx,
-                next_candidates=slip_res.next_candidates,
-                links=(
-                    ("cite", next(iter(seen_headers)), bare_only[0], ""),
-                    ("pmi", bare_only[0], extra_cid, "booster"),
-                ),
+            extra_cid = next(int(c) for c in idx.chunk_ids if int(c) not in seen_headers and int(c) != bare_only[0])
+            pmi_obs = format_recall_text(
+                build_recall_payload(
+                    slip_passages,
+                    index=idx,
+                    next_candidates=slip_res.next_candidates,
+                    links=(
+                        ("cite", next(iter(seen_headers)), bare_only[0], ""),
+                        ("pmi", bare_only[0], extra_cid, "booster"),
+                    ),
+                )
             )
-        )
-        assert f'~pmi("booster")~{extra_cid}' in pmi_obs
-        pmi_msgs = [
-            {
-                "tool_calls": {
-                    "tool_calls": [{"id": "c2", "name": "recall"}],
-                    "tool_call_results": [{"tool_call_id": "c2", "value": pmi_obs}],
+            assert f'~pmi("booster")~{extra_cid}' in pmi_obs
+            pmi_msgs = [
+                {
+                    "tool_calls": {
+                        "tool_calls": [{"id": "c2", "name": "recall"}],
+                        "tool_call_results": [{"tool_call_id": "c2", "value": pmi_obs}],
+                    }
                 }
-            }
-        ]
-        _, _, pmi_seen = collect_tool_history(dspy.Prediction(history=dspy.History(messages=pmi_msgs)))
-        assert set(pmi_seen) == seen_headers
+            ]
+            _, _, pmi_seen = collect_tool_history(dspy.Prediction(history=dspy.History(messages=pmi_msgs)))
+            assert set(pmi_seen) == seen_headers
 
-        def slip_search(query: str, top_k: int = 1) -> str:
-            """Return sparse slip output for bare-ID grounding boundary test."""
-            _ = (query, top_k)
-            return slip_obs
+            def slip_search(query: str, top_k: int = 1) -> str:
+                """Return sparse slip output for bare-ID grounding boundary test."""
+                _ = (query, top_k)
+                return slip_obs
 
-        slip_agent = build_qa_agent([slip_search], max_iters=2)
+            slip_agent = build_qa_agent([slip_search], max_iters=2)
 
-        def bare_id_responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
-            msgs = payload.get("messages", [])
-            if turn_idx == 0:
+            def bare_id_responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
+                msgs = payload.get("messages", [])
+                if turn_idx == 0:
+                    return 200, _xml_tool_reply(
+                        "Search top 1", [{"name": "slip_search", "args": {"query": "orbital booster", "top_k": 1}}]
+                    )
+                tool_obs = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "tool")
+                assert tool_obs == slip_obs
                 return 200, _xml_tool_reply(
-                    "Search top 1", [{"name": "slip_search", "args": {"query": "orbital booster", "top_k": 1}}]
+                    "Cite bare tail/link id",
+                    [{"name": "submit", "args": {"answer": f"Fact [chunk_id={bare_only[0]}]"}}],
                 )
-            tool_obs = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "tool")
-            assert tool_obs == slip_obs
-            return 200, _xml_tool_reply(
-                "Cite bare tail/link id", [{"name": "submit", "args": {"answer": f"Fact [chunk_id={bare_only[0]}]"}}]
+
+            srv_bare, _ = start_wire_replay_server(chat_responder=bare_id_responder)
+            try:
+                with pytest.raises(YawRuntimeError) as exc_bare:
+                    await asyncio.to_thread(
+                        _ask_sync,
+                        slip_agent,
+                        "Which backup valve spec?",
+                        rt=rt,
+                        lm=_make_loopback_lm(srv_bare),
+                        lm_sem=threading.Semaphore(1),
+                    )
+                assert exc_bare.value.code == "MODEL_ERROR"
+            finally:
+                srv_bare.shutdown()
+                srv_bare.server_close()
+
+            alpha_di = idx.distinct_paths.index("alpha.md")
+            alpha_cid = int(idx.chunk_ids[int(np.flatnonzero(idx.path_idx == alpha_di)[0])])
+            (corpus_root / "alpha.md").write_text("# Mutated\nChanged before search_passages!\n", encoding="utf-8")
+            stale_obs: list[str] = []
+
+            def stale_search_responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
+                msgs = payload.get("messages", [])
+                if turn_idx == 0:
+                    return 200, _xml_tool_reply(
+                        "Search Apollo",
+                        [{"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 2}}],
+                    )
+                tool_obs = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "tool")
+                stale_obs.append(tool_obs)
+                return 200, _xml_tool_reply(
+                    "Cite stale header", [{"name": "submit", "args": {"answer": f"Armstrong [chunk_id={alpha_cid}]"}}]
+                )
+
+            srv_stale, _ = start_wire_replay_server(chat_responder=stale_search_responder)
+            try:
+                with pytest.raises(YawRuntimeError) as exc_stale:
+                    await asyncio.to_thread(
+                        _ask_sync,
+                        agent,
+                        "Who commanded Apollo 11?",
+                        rt=rt,
+                        lm=_make_loopback_lm(srv_stale),
+                        lm_sem=threading.Semaphore(1),
+                    )
+                assert exc_stale.value.code == "CONSISTENCY_ERROR"
+            finally:
+                srv_stale.shutdown()
+                srv_stale.server_close()
+            assert stale_obs
+            assert re.search(
+                rf"\[chunk_id={alpha_cid}\] \([^)]+\) score=[^:\n]+:\n\[STALE ON DISK\] alpha\.md", stale_obs[0]
             )
 
-        srv_bare, _ = start_wire_replay_server(chat_responder=bare_id_responder)
-        try:
-            with pytest.raises(YawRuntimeError) as exc_bare:
-                ask_question(
-                    slip_agent,
-                    "Which backup valve spec?",
-                    corpus_root=corpus_root,
-                    index=idx,
-                    conn=conn,
-                    lm=_make_loopback_lm(srv_bare),
-                    lm_sem=threading.Semaphore(1),
-                )
-            assert exc_bare.value.code == "MODEL_ERROR"
-        finally:
-            srv_bare.shutdown()
-            srv_bare.server_close()
-
-        # 3. Mutated disk file returned by search_passages emits [STALE ON DISK] after score=...: -> CONSISTENCY_ERROR
-        alpha_di = idx.distinct_paths.index("alpha.md")
-        alpha_cid = int(idx.chunk_ids[int(np.flatnonzero(idx.path_idx == alpha_di)[0])])
-        (corpus_root / "alpha.md").write_text("# Mutated\nChanged before search_passages!\n", encoding="utf-8")
-        stale_obs: list[str] = []
-
-        def stale_search_responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
-            msgs = payload.get("messages", [])
-            if turn_idx == 0:
-                return 200, _xml_tool_reply(
-                    "Search Apollo", [{"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 2}}]
-                )
-            tool_obs = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "tool")
-            stale_obs.append(tool_obs)
-            return 200, _xml_tool_reply(
-                "Cite stale header", [{"name": "submit", "args": {"answer": f"Armstrong [chunk_id={alpha_cid}]"}}]
-            )
-
-        srv_stale, _ = start_wire_replay_server(chat_responder=stale_search_responder)
-        try:
-            with pytest.raises(YawRuntimeError) as exc_stale:
-                ask_question(
-                    agent,
-                    "Who commanded Apollo 11?",
-                    corpus_root=corpus_root,
-                    index=idx,
-                    conn=conn,
-                    lm=_make_loopback_lm(srv_stale),
-                    lm_sem=threading.Semaphore(1),
-                )
-            assert exc_stale.value.code == "CONSISTENCY_ERROR"
-        finally:
-            srv_stale.shutdown()
-            srv_stale.server_close()
-        assert stale_obs
-        assert "certainty:" not in stale_obs[0] and "\nnext: " not in stale_obs[0] and "\nlinks: " not in stale_obs[0]
-        assert re.search(
-            rf"\[chunk_id={alpha_cid}\] \([^)]+\) score=[^:\n]+:\n\[STALE ON DISK\] alpha\.md", stale_obs[0]
-        )
+    asyncio.run(_run())
 
 
 def test_build_qa_agent_rejects_mismatched_predictor_schema(tmp_path: Path) -> None:
@@ -1070,7 +1053,6 @@ def test_build_qa_agent_rejects_mismatched_predictor_schema(tmp_path: Path) -> N
 
 
 def test_collect_tool_history_and_concurrent_qa_isolation(tmp_path: Path) -> None:
-    # 1. History-only extraction handles unhashable predictions, plain messages, empty tool results, and order
     pred_unhashable = dspy.Prediction(
         answer="Alpha [chunk_id=7]",
         items=[1, 2, {"nested": True}],
@@ -1123,11 +1105,9 @@ def test_collect_tool_history_and_concurrent_qa_isolation(tmp_path: Path) -> Non
     assert seen == {7: (0.95, 0), 9: (0.8, 1)}
     assert collect_tool_history(dspy.Prediction(answer="No history")) == ([], 0, {})
 
-    # 2. Multi-threaded isolation under concurrent ReAct executions + outer callback preservation
-    cfg = _index_qa_corpus(tmp_path / "mt")
-    assert cfg.corpus_root is not None and cfg.db_path is not None
-    mt_corpus_root = cfg.corpus_root
-    mt_db_path = cfg.db_path
+    cfg = _make_cfg(tmp_path / "mt")
+    assert cfg.corpus_root is not None
+    _populate_qa_corpus(cfg.corpus_root)
 
     def responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, str]:
         msgs = payload.get("messages", [])
@@ -1160,23 +1140,23 @@ def test_collect_tool_history_and_concurrent_qa_isolation(tmp_path: Path) -> Non
     srv, _ = start_wire_replay_server(chat_responder=responder)
     try:
         lm = _make_loopback_lm(srv)
-        with contextlib.closing(open_readonly_db(mt_db_path)) as conn:
-            idx = build_retrieval_index(conn)
-            tools = make_qa_tools(idx, mt_corpus_root, lambda ts: topic_embed(ts, dim=64), mt_db_path)
-            mt_agent = build_qa_agent(tools, max_iters=3)
 
-            def _run_one(i: int):
-                with dspy.context(lm=lm, callbacks=[_OuterCB()]):
-                    return run_qa(
-                        f"THREAD_{i}: Who commanded Apollo 11?",
-                        index=idx,
-                        corpus_root=mt_corpus_root,
-                        agent=mt_agent,
-                        conn=mt_db_path,
-                    )
+        async def _run_concurrent() -> list[QAResult]:
+            async with _open_qa_runtime(cfg, lm=lm) as rt:
+                tools = make_qa_tools(rt)
+                mt_agent = build_qa_agent(tools, max_iters=3)
 
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                res_list = [f.result() for f in [pool.submit(_run_one, i) for i in range(4)]]
+                def _run_one(i: int) -> QAResult:
+                    with dspy.context(lm=lm, callbacks=[_OuterCB()]):
+                        return run_qa(f"THREAD_{i}: Who commanded Apollo 11?", rt=rt, agent=mt_agent)
+
+                def _pool_exec() -> list[QAResult]:
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        return [f.result() for f in [pool.submit(_run_one, i) for i in range(4)]]
+
+                return await asyncio.to_thread(_pool_exec)
+
+        res_list = asyncio.run(_run_concurrent())
         assert len(res_list) == 4
         assert len(outer_events) == 4
         assert all("Armstrong" in r.answer for r in res_list)
@@ -1187,9 +1167,6 @@ def test_collect_tool_history_and_concurrent_qa_isolation(tmp_path: Path) -> Non
 
 def test_qa_tools_and_ask_question_enforce_wiki_card_provenance_drift(tmp_path: Path) -> None:
     from cocoindex.connectorkits.fingerprint import fingerprint_str
-
-    from tests.wire_replay import tool_reply
-    from yaw.wiki import WikiCardSource, write_wiki_card
 
     corpus_dir = tmp_path / "corpus"
     wiki_dir = tmp_path / "wiki"
@@ -1210,73 +1187,56 @@ def test_qa_tools_and_ask_question_enforce_wiki_card_provenance_drift(tmp_path: 
         "Zirconium thruster synthesis quoting Core.",
         sources=[WikiCardSource(rel_path="core.md", start_line=1, end_line=2, source_hash=src_hash)],
     )
-    cfg = YawConfig(
-        workspace_root=tmp_path,
-        corpus_root=corpus_dir,
-        wiki_root=wiki_dir,
-        db_path=tmp_path / ".yaw" / "yaw.db",
-        lock_path=tmp_path / ".yaw" / "yaw.db.lock",
-        state_dir=tmp_path / ".yaw" / "coco_lmdb",
-        log_path=tmp_path / ".yaw" / "yaw.log",
-        status_path=tmp_path / ".yaw" / "status.json",
-        chunk_size=1500,
-        chunk_overlap=0,
-        min_chunk_size=20,
-    )
-    session = start_pipeline(cfg, embed_fn=lambda ts: topic_embed(ts, dim=64), live=False)
-    try:
-        update_pipeline_once(session)
-    finally:
-        close_pipeline(session)
+    cfg = _make_cfg(tmp_path, corpus_root=corpus_dir, wiki_root=wiki_dir)
 
-    # Drift core.md on disk WITHOUT touching wiki/stale-qa-card.md itself!
-    (corpus_dir / "core.md").write_text("# Core\nDrifted after wiki synthesis.\n", encoding="utf-8")
-
-    assert cfg.db_path is not None
-    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
-        idx = build_retrieval_index(ro)
-        wiki_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "wiki:stale-qa-card.md")
-        core_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "core.md")
-        peer_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "peer.md")
-        search_fn, grep_fn, exp_fn, read_fn = (
-            t.func for t in make_qa_tools(idx, corpus_dir, lambda ts: topic_embed(ts, dim=64), ro, wiki_root=wiki_dir)
+    def _cite_stale_responder(_turn: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        if "tool" not in [m.get("role") for m in msgs]:
+            return 200, tool_reply("Read", [{"name": "read_chunk", "args": {"chunk_id": wiki_cid_box[0]}}])
+        return 200, tool_reply(
+            "Submit", [{"name": "submit", "args": {"answer": f"Stale [chunk_id={wiki_cid_box[0]}]"}}]
         )
-        for out in (
-            search_fn("Zirconium thruster", top_k=5),
-            grep_fn("Zirconium", top_k=5),
-            exp_fn(peer_cid, top_k=5),
-            read_fn(wiki_cid),
-        ):
-            assert "[STALE ON DISK] wiki:stale-qa-card.md" in out
-            assert "Zirconium thruster synthesis" not in out
-        direct_stale_out = read_fn(core_cid)
-        assert "[STALE ON DISK] core.md" in direct_stale_out
-        assert "Apollo nominal" not in direct_stale_out
 
-        def _cite_stale_responder(_turn: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-            msgs = payload.get("messages", [])
-            if "tool" not in [m.get("role") for m in msgs]:
-                return 200, tool_reply("Read", [{"name": "read_chunk", "args": {"chunk_id": wiki_cid}}])
-            return 200, tool_reply("Submit", [{"name": "submit", "args": {"answer": f"Stale [chunk_id={wiki_cid}]"}}])
+    wiki_cid_box = [0]
+    srv, state = start_wire_replay_server(chat_responder=_cite_stale_responder)
+    try:
+        qa_cfg = replace(cfg, base_url=state["base_url"], qa_model="openai/mock-qa")
 
-        srv, state = start_wire_replay_server(chat_responder=_cite_stale_responder)
-        try:
-            qa_cfg = YawConfig(
-                workspace_root=tmp_path,
-                corpus_root=corpus_dir,
-                wiki_root=wiki_dir,
-                db_path=cfg.db_path,
-                base_url=state["base_url"],
-                qa_model="openai/mock-qa",
-            )
-            tools = make_qa_tools(idx, corpus_dir, lambda ts: topic_embed(ts, dim=64), ro, wiki_root=wiki_dir)
-            agent = build_qa_agent(tools, max_iters=3)
-            with dspy.context(lm=create_lm(qa_cfg)):
+        async def _run() -> None:
+            async with _open_qa_runtime(qa_cfg, lm=create_lm(qa_cfg)) as rt:
+                idx = get_retrieval_index(rt)
+                wiki_cid = next(
+                    int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "wiki:stale-qa-card.md"
+                )
+                core_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "core.md")
+                peer_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "peer.md")
+                wiki_cid_box[0] = wiki_cid
+
+                # Drift core.md on disk WITHOUT touching wiki/stale-qa-card.md itself!
+                (corpus_dir / "core.md").write_text("# Core\nDrifted after wiki synthesis.\n", encoding="utf-8")
+
+                search_fn, grep_fn, exp_fn, read_fn = (t.func for t in make_qa_tools(rt))
+
+                def _check_tools() -> None:
+                    for out in (
+                        search_fn("Zirconium thruster", top_k=5),
+                        grep_fn("Zirconium", top_k=5),
+                        exp_fn(peer_cid, top_k=5),
+                        read_fn(wiki_cid),
+                    ):
+                        assert "[STALE ON DISK] wiki:stale-qa-card.md" in out
+                        assert "Zirconium thruster synthesis" not in out
+                    direct_stale_out = read_fn(core_cid)
+                    assert "[STALE ON DISK] core.md" in direct_stale_out
+                    assert "Apollo nominal" not in direct_stale_out
+
+                await asyncio.to_thread(_check_tools)
+
                 with pytest.raises(YawRuntimeError) as exc_stale_cite:
-                    run_qa(
-                        "What happened?", index=idx, corpus_root=corpus_dir, agent=agent, conn=ro, wiki_root=wiki_dir
-                    )
+                    await aask_runtime(rt, "What happened?")
                 assert exc_stale_cite.value.code == "CONSISTENCY_ERROR"
-        finally:
-            srv.shutdown()
-            srv.server_close()
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()

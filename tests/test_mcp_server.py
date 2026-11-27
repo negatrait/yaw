@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -25,7 +26,6 @@ from tests.wire_replay import free_port, make_test_config, start_wire_replay_ser
 from yaw.core import ChunkPointer, HydratedPassage, YawConfig, YawRuntimeError
 from yaw.mcp_server import create_mcp_app, serve_http
 from yaw.pipeline import open_managed_db, reconcile_index_tables
-from yaw.qa import create_lm
 from yaw.runtime import (
     build_recall_payload,
     control_token_path,
@@ -33,6 +33,7 @@ from yaw.runtime import (
     runtime_lifespan,
     sync_embed_concurrency_limit,
 )
+from yaw.wiki import create_lm
 
 
 def _cfg(root: Path, **overrides: Any) -> YawConfig:
@@ -193,13 +194,13 @@ def test_mcp_server_containment_bind_validation_and_tool_inventory(tmp_path: Pat
 
 
 async def _send_route(hc: httpx.AsyncClient, path: str, headers: dict[str, str]) -> httpx.Response:
-    if path in ("/mcp", "/_internal/stop"):
+    if path in ("/mcp", "/_internal/stop", "/_internal/recall", "/_internal/qa"):
         return await hc.post(path, headers=headers)
     return await hc.get(path, headers=headers)
 
 
 async def _assert_guard_rejections(hc: httpx.AsyncClient) -> None:
-    routes = ("/healthz", "/readyz", "/status", "/_internal/stop", "/mcp")
+    routes = ("/healthz", "/readyz", "/status", "/_internal/stop", "/_internal/recall", "/_internal/qa", "/mcp")
     for bad_host in (
         "evil.example",
         "127.0.0.1.evil.example",
@@ -350,18 +351,34 @@ def test_predispatch_host_origin_guard_and_health_readiness_lifecycle(tmp_path: 
                 assert st0.status_code == 200 and st0.json()["lifecycle"] == "starting"
 
                 await _assert_guard_rejections(hc)
-                assert (await hc.post("/_internal/stop")).status_code == 403
-                assert (await hc.post("/_internal/stop", headers={"X-Yaw-Control-Token": "wrong"})).status_code == 403
+                for internal_path in ("/_internal/stop", "/_internal/recall", "/_internal/qa"):
+                    assert (await hc.post(internal_path)).status_code == 403
+                    assert (await hc.post(internal_path, headers={"X-Yaw-Control-Token": "wrong"})).status_code == 403
+                auth_hdr = {"X-Yaw-Control-Token": "secret-ctrl-tok"}
+                bad_json_rec = await hc.post("/_internal/recall", headers=auth_hdr, content=b"{bad")
+                assert bad_json_rec.status_code == 400 and bad_json_rec.json()["code"] == "INVALID_INPUT"
+                bad_list_qa = await hc.post("/_internal/qa", headers=auth_hdr, json=["not-an-object"])
+                assert bad_list_qa.status_code == 400 and bad_list_qa.json()["code"] == "INVALID_INPUT"
+                nr_rec = await hc.post("/_internal/recall", headers=auth_hdr, json={"query": "Apollo"})
+                assert nr_rec.status_code == 503 and nr_rec.json()["code"] == "NOT_READY"
+                nr_qa = await hc.post("/_internal/qa", headers=auth_hdr, json={"question": "Who?"})
+                assert nr_qa.status_code == 503 and nr_qa.json()["code"] == "NOT_READY"
 
                 release_probe.set()
                 rz1 = await hc.get("/readyz?wait=10")
                 assert rz1.status_code == 200 and rz1.json() == {"status": "ready"}
+                holder["rt"].lifecycle = "starting"
+                starting_rec = await hc.post("/_internal/recall", headers=auth_hdr, json={"query": "Apollo"})
+                assert starting_rec.status_code == 503 and starting_rec.json()["code"] == "NOT_READY"
+                holder["rt"].lifecycle = "ready"
                 holder["rt"].stop_event.set()
                 rz_stop_evt = await hc.get("/readyz")
                 assert rz_stop_evt.status_code == 503 and rz_stop_evt.json() == {"status": "stopping"}
                 holder["rt"].lifecycle = "stopping"
                 rz_stop = await hc.get("/readyz")
                 assert rz_stop.status_code == 503 and rz_stop.json() == {"status": "stopping"}
+                sd_qa = await hc.post("/_internal/qa", headers=auth_hdr, json={"question": "Who?"})
+                assert sd_qa.status_code == 503 and sd_qa.json()["code"] == "SHUTTING_DOWN"
             await _assert_raw_asgi_guard(app)
 
     try:
@@ -1365,3 +1382,172 @@ def test_serve_http_ipv6_notify_stdout_and_port_busy_validation(tmp_path: Path) 
             t_srv.join(timeout=5.0)
         os.dup2(saved_stdout_fd, 1)
         os.close(saved_stdout_fd)
+
+
+def test_internal_recall_and_qa_routes_auth_error_mapping_and_live_roundtrip(tmp_path: Path) -> None:
+    secret_key = "super-secret-internal-route-key"
+    gate_embed = threading.Event()
+    gate_embed.set()
+
+    def chat_responder(_turn: int, payload: dict[str, Any]) -> tuple[int, str | dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        blob = json.dumps(msgs)
+        has_tool_obs = any(m.get("role") == "tool" for m in msgs)
+        cids = [int(m) for m in re.findall(r"\[chunk_id=(\d+)\]", blob)]
+        if not has_tool_obs or not cids:
+            return 200, tool_reply("Search", [{"name": "search_passages", "args": {"query": "Apollo 11"}}])
+        return 200, tool_reply(
+            "Submit", [{"name": "submit", "args": {"answer": f"Neil Armstrong [chunk_id={cids[0]}]"}}]
+        )
+
+    stub_srv, state = start_wire_replay_server(chat_responder=chat_responder)
+    try:
+        # 1. Empty index + error mappings (403, 400 EMPTY_INDEX/INVALID_INPUT, 409 MODEL_ERROR/BUSY/CONSISTENCY_ERROR)
+        empty_cfg = _cfg(tmp_path / "empty_internal", base_url=state["base_url"], api_key=secret_key, qa_model="")
+        assert empty_cfg.corpus_root is not None
+        empty_cfg.corpus_root.mkdir(parents=True)
+
+        async def _check_error_mappings() -> None:
+            async with runtime_lifespan(
+                empty_cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None
+            ) as rt_empty:
+                _, app_empty = create_mcp_app(rt=rt_empty, control_token="tok-empty")
+                auth = {"X-Yaw-Control-Token": "tok-empty"}
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app_empty), base_url="http://127.0.0.1:13306"
+                ) as hc:
+                    assert (await hc.post("/_internal/recall", json={"query": "x"})).status_code == 403
+                    assert (
+                        await hc.post(
+                            "/_internal/qa",
+                            headers=[("X-Yaw-Control-Token", "tok-empty"), ("X-Yaw-Control-Token", "tok-empty")],
+                            json={"question": "x"},
+                        )
+                    ).status_code == 403
+
+                    r_empty_rec = await hc.post("/_internal/recall", headers=auth, json={"query": "Apollo"})
+                    assert r_empty_rec.status_code == 200 and r_empty_rec.json() == {"results": []}
+
+                    r_no_lm = await hc.post("/_internal/qa", headers=auth, json={"question": "Who?"})
+                    assert r_no_lm.status_code == 409 and r_no_lm.json()["code"] == "MODEL_ERROR"
+                    assert secret_key not in r_no_lm.text
+
+                    for bad_body in (
+                        {"query": 123},
+                        {"query": "   "},
+                        {"query": "ok", "top_k": 21},
+                        {"query": "ok", "top_k": True},
+                    ):
+                        r_bad = await hc.post("/_internal/recall", headers=auth, json=bad_body)
+                        assert r_bad.status_code == 400 and r_bad.json()["code"] == "INVALID_INPUT"
+                    for bad_qa in ({"question": 123}, {"question": "   "}):
+                        r_bad_q = await hc.post("/_internal/qa", headers=auth, json=bad_qa)
+                        assert r_bad_q.status_code == 400 and r_bad_q.json()["code"] == "INVALID_INPUT"
+
+                    lm_cfg = _cfg(tmp_path / "empty_internal", base_url=state["base_url"], api_key=secret_key)
+                    rt_empty.lm = create_lm(lm_cfg)
+                    r_empty_qa = await hc.post("/_internal/qa", headers=auth, json={"question": "Who?"})
+                    assert r_empty_qa.status_code == 400 and r_empty_qa.json()["code"] == "EMPTY_INDEX"
+
+        asyncio.run(_check_error_mappings())
+
+        # 2. Live serve_http roundtrip + BUSY (409) + CONSISTENCY_ERROR (409) + 4+4 MCP untouched
+        live_port = free_port()
+        live_cfg = _cfg(
+            tmp_path / "live_internal",
+            http_port=live_port,
+            base_url=state["base_url"],
+            api_key=secret_key,
+            queue_maxsize=1,
+        )
+        assert live_cfg.corpus_root is not None
+        live_cfg.corpus_root.mkdir(parents=True)
+        apollo_md = live_cfg.corpus_root / "apollo.md"
+        apollo_md.write_text(
+            "# Apollo 11\nNeil Armstrong commanded Apollo 11 on the lunar surface.\n",
+            encoding="utf-8",
+        )
+
+        srv_errors: list[BaseException] = []
+        t_srv = threading.Thread(target=lambda: serve_http(live_cfg), daemon=True)
+        t_srv.start()
+        try:
+            _wait_http_ready(live_port, srv_errors)
+            tok = control_token_path(live_cfg).read_text(encoding="ascii").strip()
+            headers = {"X-Yaw-Control-Token": tok}
+
+            async def _check_live() -> None:
+                async with Client(f"http://127.0.0.1:{live_port}/mcp") as client:
+                    tools = {t.name for t in await client.list_tools()}
+                    assert tools == {"recall", "expand_neighbors", "read_chunk", "write_wiki"}
+                    resources = {str(r.uri) for r in await client.list_resources()}
+                    assert resources == {"yaw://status", "yaw://wiki"}
+
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{live_port}") as hc:
+                    r_rec = await hc.post("/_internal/recall", headers=headers, json={"query": "Apollo 11", "top_k": 2})
+                    assert r_rec.status_code == 200
+                    rec_data = r_rec.json()
+                    assert rec_data["results"] and rec_data["results"][0]["source"]["title"] == "Apollo 11"
+
+                    r_qa = await hc.post(
+                        "/_internal/qa", headers=headers, json={"question": "Who commanded Apollo 11?"}
+                    )
+                    assert r_qa.status_code == 200
+                    qa_data = r_qa.json()
+                    assert qa_data["question"] == "Who commanded Apollo 11?"
+                    assert "Neil Armstrong" in qa_data["answer"]
+                    assert qa_data["turns"] >= 1
+                    assert len(qa_data["citations"]) == 1
+                    assert qa_data["citations"][0]["source"]["rel_posix_path"] == "apollo.md"
+
+            asyncio.run(_check_live())
+            assert _stop_via_control_token(live_cfg).status_code == 200
+            t_srv.join(timeout=10.0)
+            assert not t_srv.is_alive() and srv_errors == []
+        finally:
+            if t_srv.is_alive() and control_token_path(live_cfg).is_file():
+                _stop_via_control_token(live_cfg)
+                t_srv.join(timeout=5.0)
+
+        # 3. BUSY (409) & CONSISTENCY_ERROR (409) via controlled runtime_lifespan
+        busy_cfg = _cfg(tmp_path / "busy_internal", base_url=state["base_url"], api_key=secret_key, queue_maxsize=1)
+        assert busy_cfg.corpus_root is not None
+        busy_cfg.corpus_root.mkdir(parents=True)
+        drift_md = busy_cfg.corpus_root / "apollo.md"
+        drift_md.write_text("# Apollo 11\nNeil Armstrong commanded Apollo 11.\n", encoding="utf-8")
+
+        def gated_embed(texts: list[str]) -> np.ndarray:
+            if any("busy_probe" in t for t in texts):
+                gate_embed.wait(timeout=5.0)
+            return topic_embed(texts)
+
+        async def _check_busy_and_consistency() -> None:
+            async with runtime_lifespan(
+                busy_cfg, live=False, wait_for_ready=True, embed_fn=gated_embed, lm=create_lm(busy_cfg)
+            ) as rt_busy:
+                _, app_busy = create_mcp_app(rt=rt_busy, control_token="tok-busy")
+                auth = {"X-Yaw-Control-Token": "tok-busy"}
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app_busy), base_url="http://127.0.0.1:13306"
+                ) as hc:
+                    gate_embed.clear()
+                    held_task = asyncio.create_task(
+                        hc.post("/_internal/recall", headers=auth, json={"query": "busy_probe"})
+                    )
+                    await asyncio.sleep(0.1)
+                    try:
+                        r_busy = await hc.post("/_internal/recall", headers=auth, json={"query": "second"})
+                        assert r_busy.status_code == 409 and r_busy.json()["code"] == "BUSY"
+                    finally:
+                        gate_embed.set()
+                        assert (await held_task).status_code == 200
+
+                    drift_md.write_text("# Apollo 11\nDrifted text on disk.\n", encoding="utf-8")
+                    r_cons = await hc.post("/_internal/qa", headers=auth, json={"question": "Who commanded Apollo 11?"})
+                    assert r_cons.status_code == 409 and r_cons.json()["code"] == "CONSISTENCY_ERROR"
+
+        asyncio.run(_check_busy_and_consistency())
+    finally:
+        gate_embed.set()
+        stub_srv.shutdown()
+        stub_srv.server_close()

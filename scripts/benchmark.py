@@ -11,6 +11,7 @@ Tier 1 (calibration slice with pooled candidate passages):
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -53,31 +54,19 @@ from yaw.datasets import (
     resolve_dataset_bundle,
     resolve_slice_corpus_scope,
     score_retrieval_recalls,
+    select_disjoint_dev_indices,
 )
-from yaw.datasets import (
-    load_dataset_files as _datasets_load_dataset_files,
-)
-from yaw.pipeline import (
-    DspyBatchEmbedder,
-    close_pipeline,
-    start_pipeline,
-    update_pipeline_once,
-)
-from yaw.qa import (
-    ask_question,
-    build_qa_agent,
-    create_lm,
-    make_qa_tools,
-)
+from yaw.datasets import load_dataset_files as _datasets_load_dataset_files
+from yaw.pipeline import DspyBatchEmbedder
+from yaw.qa import aask_runtime
 from yaw.retrieval import (
     RetrievalIndex,
-    build_retrieval_index,
     hydrate_ranked_passages,
     normalize_embedding_batch,
     open_readonly_db,
     recall_pool_k,
-    search_index,
 )
+from yaw.runtime import YawRuntime, arecall_payload, get_retrieval_index, runtime_lifespan, wait_for_scout_idle
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -104,10 +93,11 @@ __all__ = [
 
 QA_TOP_K = 5
 RETRIEVAL_TOP_K = 20
+_RECALL_KS = (1, 2, 5, 10, 20)
 
 
-def _base_config_fingerprint_dict(cfg: YawConfig) -> dict[str, Any]:
-    return {
+def _config_sha256(cfg: YawConfig, **extra: Any) -> str:
+    payload = {
         "corpus_root": str(cfg.corpus_root) if cfg.corpus_root is not None else None,
         "wiki_root": str(cfg.wiki_root) if cfg.wiki_root is not None else None,
         "included_patterns": list(cfg.included_patterns),
@@ -117,30 +107,24 @@ def _base_config_fingerprint_dict(cfg: YawConfig) -> dict[str, Any]:
         "min_chunk_size": int(cfg.min_chunk_size),
         "embedding_model": cfg.embedding_model,
         "embedding_task_mode": cfg.embedding_task_mode,
+        **extra,
     }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def benchmark_config_fingerprint(cfg: YawConfig) -> str:
     """Return a deterministic SHA-256 fingerprint over live index and runtime config fields."""
-    payload = {
-        **_base_config_fingerprint_dict(cfg),
-        "qa_model": cfg.qa_model,
-        "max_output_tokens": cfg.max_output_tokens,
-        "react_max_iters": int(cfg.react_max_iters),
-    }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return _config_sha256(
+        cfg,
+        qa_model=cfg.qa_model,
+        max_output_tokens=cfg.max_output_tokens,
+        react_max_iters=int(cfg.react_max_iters),
+    )
 
 
 def _index_cache_fingerprint(cfg: YawConfig) -> str:
     """Return a deterministic SHA-256 fingerprint over index-affecting config fields only."""
-    payload = {
-        **_base_config_fingerprint_dict(cfg),
-        "provider": cfg.provider,
-        "base_url": cfg.base_url,
-    }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return _config_sha256(cfg, provider=cfg.provider, base_url=cfg.base_url)
 
 
 def clean_qa_answer(raw_ans: str) -> str:
@@ -162,11 +146,7 @@ def load_dataset_files(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Load dataset and (when needed) corpus JSON files from local cache."""
     return _datasets_load_dataset_files(
-        dataset_name,
-        dataset_dir,
-        max_queries=max_queries,
-        include_corpus=include_corpus,
-        project_root=PROJECT_ROOT,
+        dataset_name, dataset_dir, max_queries=max_queries, include_corpus=include_corpus, project_root=PROJECT_ROOT
     )
 
 
@@ -178,11 +158,7 @@ def _split_doc_for_probe(doc: str) -> tuple[str, str]:
 
 
 def verify_embeddings(
-    embed_fn: EmbedFn,
-    queries: Sequence[str],
-    docs: Sequence[str],
-    *,
-    task_mode: str = "distinct-titled",
+    embed_fn: EmbedFn, queries: Sequence[str], docs: Sequence[str], *, task_mode: str = "distinct-titled"
 ) -> list[dict[str, Any]]:
     """Five repeats of batch, individual, and reversed inputs across all active formatted roles."""
     probe_queries = [str(q) for q in queries[:3]]
@@ -193,21 +169,21 @@ def verify_embeddings(
         if task_mode in ("distinct", "distinct-titled"):
             roles.append(("fact_query", [format_query_for_embedding(q, task_mode="fact") for q in probe_queries]))
     if probe_docs:
-        untitle_inputs = [
-            format_doc_for_embedding(
-                doc.split("\n", 1)[-1].replace("\n", " "),
-                title="",
-                task_mode="search",
-            )
-            for doc in probe_docs
+        untitle = [
+            format_doc_for_embedding(d.split("\n", 1)[-1].replace("\n", " "), title="", task_mode="search")
+            for d in probe_docs
         ]
-        roles.append(("document", untitle_inputs))
+        roles.append(("document", untitle))
         if task_mode in ("titled", "distinct-titled"):
-            titled_inputs = [
-                format_doc_for_embedding(body, title=title, task_mode=task_mode)
-                for title, body in (_split_doc_for_probe(d) for d in probe_docs)
-            ]
-            roles.append(("titled_document", titled_inputs))
+            roles.append(
+                (
+                    "titled_document",
+                    [
+                        format_doc_for_embedding(b, title=t, task_mode=task_mode)
+                        for t, b in (_split_doc_for_probe(d) for d in probe_docs)
+                    ],
+                )
+            )
 
     probes: list[dict[str, Any]] = []
     for role, formatted in roles:
@@ -217,15 +193,13 @@ def verify_embeddings(
                 [
                     normalize_embedding_batch(embed_fn(formatted), label="Embedder"),
                     np.concatenate(
-                        [normalize_embedding_batch(embed_fn([text]), label="Embedder") for text in formatted],
-                        axis=0,
+                        [normalize_embedding_batch(embed_fn([t]), label="Embedder") for t in formatted], axis=0
                     ),
                     normalize_embedding_batch(embed_fn(formatted[::-1]), label="Embedder")[::-1],
                 ]
             )
         samples = np.stack(observations)
-        cosine = np.einsum("rid,sid->irs", samples, samples)
-        minimum = float(cosine.min())
+        minimum = float(np.einsum("rid,sid->irs", samples, samples).min())
         probes.append(
             {
                 "role": role,
@@ -241,14 +215,13 @@ def verify_embeddings(
 
 
 def print_benchmark_summary(
-    dataset: str,
-    num_docs: int,
-    records: list[dict[str, Any]],
-    metrics: dict[str, Any],
+    dataset: str, num_docs: int, records: list[dict[str, Any]], metrics: dict[str, Any]
 ) -> None:
-    print(f"\n{'=' * 72}")
-    print(f"=== Benchmark Summary [NATIVE YAW ENGINE]: {dataset} ({len(records)} queries, {num_docs} passages) ===")
-    print(f"{'=' * 72}")
+    bar = "=" * 72
+    print(
+        f"\n{bar}\n=== Benchmark Summary [NATIVE YAW ENGINE]: {dataset} "
+        f"({len(records)} queries, {num_docs} passages) ===\n{bar}"
+    )
     print("Native YAW Retrieval:   ", metrics["hipporag"]["retrieval"])
     print("Standard DPR Retrieval: ", metrics["standard_dpr"]["retrieval"])
     if metrics["hipporag"]["qa"] is not None:
@@ -256,16 +229,13 @@ def print_benchmark_summary(
     print("Delta (YAW - DPR):      ", metrics["delta_vs_dpr"])
     print("Recognition Memory:     ", metrics["recognition_memory"])
     if "monkeypatched_hipporag_baseline" in metrics:
-        print(
-            "Target 1 (Monkeypatched Baseline):",
-            metrics["monkeypatched_hipporag_baseline"],
-        )
+        print("Target 1 (Monkeypatched Baseline):", metrics["monkeypatched_hipporag_baseline"])
     if "paper_baselines" in metrics and "hipporag2_llama3.3_70b_nvembed_v2" in metrics["paper_baselines"]:
         print(
             "Target 2 (Paper Reference arXiv:2502.14802):",
             metrics["paper_baselines"]["hipporag2_llama3.3_70b_nvembed_v2"],
         )
-    print(f"{'=' * 72}\n", flush=True)
+    print(f"{bar}\n", flush=True)
 
 
 def _decode_dpr_block(rows: Sequence[Any], dim: int, expected_bytes: int) -> NDArray[np.float32]:
@@ -347,7 +317,6 @@ def _score_dpr_batched(
     expected_bytes = index.dim * 2
     top_pos_all = np.empty((n_q, 0), dtype=np.int64)
     top_sc_all = np.full((n_q, 0), -np.inf, dtype=np.float32)
-
     cur = conn.execute("SELECT embedding_f16 FROM chunks ORDER BY chunk_id ASC")
     off = 0
     while rows := cur.fetchmany(batch_size):
@@ -358,16 +327,12 @@ def _score_dpr_batched(
         cand_sc = np.empty((n_q, k_blk), dtype=np.float32)
         for q0 in range(0, n_q, query_tile):
             q1 = min(n_q, q0 + query_tile)
-            scores_q = (block_f32 @ q_vecs[q0:q1].T).T
-            idx_blk, sc_blk = _block_top_k_tile(scores_q, k_blk)
-            cand_pos[q0:q1] = idx_blk + off
-            cand_sc[q0:q1] = sc_blk
+            idx_blk, sc_blk = _block_top_k_tile((block_f32 @ q_vecs[q0:q1].T).T, k_blk)
+            cand_pos[q0:q1], cand_sc[q0:q1] = idx_blk + off, sc_blk
         top_pos_all, top_sc_all = _merge_dpr_top_k(top_pos_all, top_sc_all, cand_pos, cand_sc, dpr_k)
         off += m
-
     if off != index.size:
         raise RuntimeError(f"Chunk embedding row count mismatch: {off} != {index.size}")
-
     out: list[list[tuple[int, float]]] = []
     for qi in range(n_q):
         order = np.lexsort((top_pos_all[qi], -top_sc_all[qi]))
@@ -375,7 +340,8 @@ def _score_dpr_batched(
     return out
 
 
-_RECALL_KS = (1, 2, 5, 10, 20)
+def _mean_recalls(lists: Mapping[str, list[float]]) -> dict[str, float]:
+    return {f"Recall{k}": round(float(np.mean(vals)), 4) if vals else 0.0 for k, vals in lists.items()}
 
 
 def _assemble_benchmark_metrics(
@@ -389,17 +355,12 @@ def _assemble_benchmark_metrics(
     active_queries: int,
 ) -> dict[str, Any]:
     fallback_count = len(records) - active_queries
-    if has_gold_docs:
-        hipporag_ret = {f"Recall{k}": round(float(np.mean(vals)), 4) if vals else 0.0 for k, vals in ret_lists.items()}
-        dpr_ret = {f"Recall{k}": round(float(np.mean(vals)), 4) if vals else 0.0 for k, vals in dpr_lists.items()}
-        delta_vs_dpr = {k: round(hipporag_ret[k] - dpr_ret[k], 4) for k in hipporag_ret}
-    else:
-        hipporag_ret, dpr_ret, delta_vs_dpr = {}, {}, {}
-
+    hipporag_ret = _mean_recalls(ret_lists) if has_gold_docs else {}
+    dpr_ret = _mean_recalls(dpr_lists) if has_gold_docs else {}
     metrics: dict[str, Any] = {
         "hipporag": {"retrieval": hipporag_ret, "qa": qa_metrics},
         "standard_dpr": {"retrieval": dpr_ret, "qa": None},
-        "delta_vs_dpr": delta_vs_dpr,
+        "delta_vs_dpr": {k: round(hipporag_ret[k] - dpr_ret[k], 4) for k in hipporag_ret} if has_gold_docs else {},
         "recognition_memory": {
             "queries_with_graph_seeds": active_queries,
             "dpr_fallback_count": fallback_count,
@@ -407,8 +368,7 @@ def _assemble_benchmark_metrics(
         },
     }
     ds_baselines = BASELINES.get(dataset, {})
-    mp = ds_baselines.get("monkeypatched_hipporag")
-    if isinstance(mp, dict):
+    if isinstance(mp := ds_baselines.get("monkeypatched_hipporag"), dict):
         metrics["monkeypatched_hipporag_baseline"] = mp
         metrics["delta_vs_monkeypatched_hipporag"] = {
             **{
@@ -424,28 +384,24 @@ def _assemble_benchmark_metrics(
                 for k in ("ExactMatch", "F1")
             },
         }
-    paper_baselines = {k: v for k, v in ds_baselines.items() if k != "monkeypatched_hipporag"}
-    if paper_baselines:
+    if paper_baselines := {k: v for k, v in ds_baselines.items() if k != "monkeypatched_hipporag"}:
         metrics["paper_baselines"] = paper_baselines
     return metrics
 
 
 def _query_graph_counts(conn: sqlite3.Connection, index: RetrievalIndex) -> dict[str, int]:
-    has_chunks = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'").fetchone()
-    if has_chunks:
-        num_indexed_docs = int(
-            conn.execute("SELECT COUNT(DISTINCT rel_path) FROM chunks WHERE rel_path NOT LIKE 'wiki:%'").fetchone()[0]
-        )
-        num_wiki_docs = int(
-            conn.execute("SELECT COUNT(DISTINCT rel_path) FROM chunks WHERE rel_path LIKE 'wiki:%'").fetchone()[0]
-        )
-    else:
-        num_indexed_docs = 0
-        num_wiki_docs = 0
+    n_docs, n_wiki = (
+        conn.execute(
+            "SELECT COUNT(DISTINCT CASE WHEN rel_path NOT LIKE 'wiki:%' THEN rel_path END), "
+            "COUNT(DISTINCT CASE WHEN rel_path LIKE 'wiki:%' THEN rel_path END) FROM chunks"
+        ).fetchone()
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'").fetchone()
+        else (0, 0)
+    )
     return {
         "num_passage_nodes": index.size,
-        "num_indexed_docs": num_indexed_docs,
-        "num_wiki_docs": num_wiki_docs,
+        "num_indexed_docs": int(n_docs),
+        "num_wiki_docs": int(n_wiki),
         "num_entity_nodes": index.num_pmi_terms,
         "num_edges": index.num_citation_edges,
     }
@@ -454,33 +410,23 @@ def _query_graph_counts(conn: sqlite3.Connection, index: RetrievalIndex) -> dict
 def _sum_tracked_usage(totals_by_lm: Any) -> tuple[int, int, int]:
     if not isinstance(totals_by_lm, Mapping):
         return 0, 0, 0
-    prompt_tokens = 0
-    completion_tokens = 0
-    total_tokens = 0
+    p_sum = c_sum = t_sum = 0
     for usage in totals_by_lm.values():
-        if not isinstance(usage, Mapping):
-            continue
-        p = int(usage.get("prompt_tokens") or 0)
-        c = int(usage.get("completion_tokens") or 0)
-        t = int(usage.get("total_tokens") or (p + c))
-        prompt_tokens += p
-        completion_tokens += c
-        total_tokens += t
-    return prompt_tokens, completion_tokens, total_tokens
+        if isinstance(usage, Mapping):
+            p = int(usage.get("prompt_tokens") or 0)
+            c = int(usage.get("completion_tokens") or 0)
+            p_sum, c_sum, t_sum = p_sum + p, c_sum + c, t_sum + int(usage.get("total_tokens") or (p + c))
+    return p_sum, c_sum, t_sum
 
 
 def _load_resumed_records(
-    resume_path: Path | None,
-    queries: Sequence[str],
-    *,
-    include_qa: bool,
+    resume_path: Path | None, queries: Sequence[str], *, include_qa: bool
 ) -> dict[int, dict[str, Any]]:
     if resume_path is None or not resume_path.is_file():
         return {}
     loaded: dict[int, dict[str, Any]] = {}
     for line_no, raw in enumerate(resume_path.read_text(encoding="utf-8").splitlines(), start=1):
-        stripped = raw.strip()
-        if not stripped:
+        if not (stripped := raw.strip()):
             continue
         rec = json.loads(stripped)
         if not isinstance(rec, dict):
@@ -497,67 +443,91 @@ def _load_resumed_records(
 
 
 def _score_single_query_recall(
-    gold: Sequence[str] | None,
-    ret_passages: Sequence[str],
-    dpr_passages: Sequence[str],
+    gold: Sequence[str] | None, ret_passages: Sequence[str], dpr_passages: Sequence[str]
 ) -> tuple[dict[str, float] | None, dict[str, float] | None]:
     if gold is None:
         return None, None
     g_norm = [[d.strip() for d in gold]]
-    r_norm = [[p.strip() for p in ret_passages]]
-    d_norm = [[p.strip() for p in dpr_passages]]
-    _, r_per = score_retrieval_recalls(g_norm, r_norm, k_list=_RECALL_KS)
-    _, d_per = score_retrieval_recalls(g_norm, d_norm, k_list=_RECALL_KS)
+    _, r_per = score_retrieval_recalls(g_norm, [[p.strip() for p in ret_passages]], k_list=_RECALL_KS)
+    _, d_per = score_retrieval_recalls(g_norm, [[p.strip() for p in dpr_passages]], k_list=_RECALL_KS)
     return (
         {f"@{k}": round(float(r_per[0][f"Recall@{k}"]), 4) for k in _RECALL_KS},
         {f"@{k}": round(float(d_per[0][f"Recall@{k}"]), 4) for k in _RECALL_KS},
     )
 
 
-def _run_single_query(
-    *,
-    q_idx: int,
-    query: str,
-    q_unit: NDArray[np.float32],
-    gold_doc: Sequence[str] | None,
-    gold_answer: Sequence[str],
+def _validate_passes(passes: int) -> int:
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        raise ValueError(f"passes must be an integer >= 1, got {passes!r}")
+    return passes
+
+
+def _resolve_resume_path(resume_dir: Path | None, dataset: str, pass_idx: int, passes: int) -> Path | None:
+    if resume_dir is None:
+        return None
+    suffix = f"{dataset}_records.jsonl" if passes == 1 else f"{dataset}_pass{pass_idx}_records.jsonl"
+    return Path(resume_dir) / suffix
+
+
+async def _embed_pending_queries(active_embed: EmbedFn, pending_texts: list[str]) -> NDArray[np.float32]:
+    if isinstance(active_embed, DspyBatchEmbedder):
+        return await active_embed.acall(pending_texts)
+    return normalize_embedding_batch(await asyncio.to_thread(active_embed, pending_texts), label="Embedder")
+
+
+def _prepare_pass_dpr_and_graph(
+    db_path: Path,
     index: RetrievalIndex,
     corpus_dir: Path,
     wiki_root: Path | None,
-    conn: sqlite3.Connection,
-    dpr_ranked: Sequence[tuple[int, float]],
-    pool_k: int,
+    pending_vecs: NDArray[np.float32] | None,
+) -> tuple[dict[str, int], list[list[str]]]:
+    with contextlib.closing(open_readonly_db(db_path)) as conn:
+        graph_info = _query_graph_counts(conn, index)
+        if pending_vecs is None or int(pending_vecs.shape[0]) == 0:
+            return graph_info, []
+        dpr_ranked_all = _score_dpr_batched(conn, index, pending_vecs, recall_pool_k(RETRIEVAL_TOP_K))
+        dpr_passages_all = [
+            [
+                hp.text
+                for hp in hydrate_ranked_passages(
+                    index,
+                    dpr_ranked,
+                    corpus_dir,
+                    conn=conn,
+                    top_k=RETRIEVAL_TOP_K,
+                    include_island=True,
+                    wiki_root=wiki_root,
+                )
+                if not hp.stale_on_disk and not hp.pointer.rel_posix_path.startswith("wiki:")
+            ]
+            for dpr_ranked in dpr_ranked_all
+        ]
+        return graph_info, dpr_passages_all
+
+
+async def _arun_single_query(
+    *,
+    rt: YawRuntime,
+    q_idx: int,
+    query: str,
+    gold_doc: Sequence[str] | None,
+    gold_answer: Sequence[str],
+    dpr_passages: Sequence[str],
     include_qa: bool,
-    agent: Any,
-    qa_lm: Any,
-    embed_fn: EmbedFn | None = None,
-    embedding_task_mode: str = "distinct-titled",
+    compiled_path: Path | None,
+    allow_scout: bool,
 ) -> dict[str, Any]:
     t_q0 = perf_counter()
-    ranked = search_index(
-        index,
-        q_unit,
-        query_text=query,
-        conn=conn,
-        top_k=RETRIEVAL_TOP_K,
-        pool_k=pool_k,
-        embed_fn=embed_fn,
-        corpus_root=corpus_dir,
-        wiki_root=wiki_root,
-        embedding_task_mode=embedding_task_mode,
-    ).ranked
-    hydrated = hydrate_ranked_passages(
-        index, ranked, corpus_dir, conn=conn, top_k=RETRIEVAL_TOP_K, include_island=True, wiki_root=wiki_root
-    )
+    rec_payload = await arecall_payload(rt, query, top_k=RETRIEVAL_TOP_K, allow_scout=allow_scout)
     retrieval_elapsed = perf_counter() - t_q0
-
-    ret_passages = [hp.text for hp in hydrated if not hp.stale_on_disk]
-    dpr_hydrated = hydrate_ranked_passages(
-        index, dpr_ranked, corpus_dir, conn=conn, top_k=RETRIEVAL_TOP_K, include_island=True, wiki_root=wiki_root
-    )
-    dpr_passages = [hp.text for hp in dpr_hydrated if not hp.stale_on_disk]
+    results = rec_payload.get("results") or ()
+    ret_passages = [
+        str(item["text"])
+        for item in results
+        if not item.get("stale") and not str(item.get("source", {}).get("rel_posix_path", "")).startswith("wiki:")
+    ]
     recall_map, dpr_recall_map = _score_single_query_recall(gold_doc, ret_passages, dpr_passages)
-
     record: dict[str, Any] = {
         "query_index": q_idx,
         "question": query,
@@ -565,38 +535,117 @@ def _run_single_query(
         "gold_answers": list(gold_answer),
         "gold_docs": list(gold_doc) if gold_doc is not None else None,
         "qa_evidence": ret_passages[:QA_TOP_K],
-        "dpr_evidence": dpr_passages[:QA_TOP_K],
+        "dpr_evidence": list(dpr_passages[:QA_TOP_K]),
         "recall": recall_map,
         "dpr_recall": dpr_recall_map,
-        "retrieved_chunk_ids": [int(hp.pointer.chunk_id) for hp in hydrated],
+        "retrieved_chunk_ids": [int(item["chunk_id"]) for item in results],
         "exact_match": None,
         "f1": None,
         "retrieval_seconds": round(retrieval_elapsed, 4),
         "qa_seconds": 0.0,
     }
-    if include_qa and agent is not None and qa_lm is not None:
+    if include_qa:
         t_qa0 = perf_counter()
-        with dspy.context(lm=qa_lm), dspy.track_usage() as usage_tracker:
-            qa_res = ask_question(
-                query, index=index, corpus_root=corpus_dir, agent=agent, conn=conn, wiki_root=wiki_root
-            )
+        with dspy.track_usage() as usage_tracker:
+            qa_res = await aask_runtime(rt, query, artifact_path=compiled_path, allow_scout=allow_scout)
         qa_elapsed = perf_counter() - t_qa0
         p_tok, c_tok, t_tok = _sum_tracked_usage(usage_tracker.get_total_tokens())
         answer = clean_qa_answer(strip_inline_citations(qa_res.answer))
         em_val, f1_val = compute_qa_em_f1(answer, list(gold_answer))
         record.update(
-            {
-                "answer": answer,
-                "exact_match": float(em_val),
-                "f1": float(f1_val),
-                "qa_seconds": round(qa_elapsed, 4),
-                "prompt_tokens": p_tok,
-                "completion_tokens": c_tok,
-                "total_tokens": t_tok,
-                "turns": int(qa_res.turns),
-            }
+            answer=answer,
+            exact_match=float(em_val),
+            f1=float(f1_val),
+            qa_seconds=round(qa_elapsed, 4),
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            total_tokens=t_tok,
+            turns=int(qa_res.turns),
         )
     return record
+
+
+async def _run_benchmark_pass(
+    *,
+    rt: YawRuntime,
+    dataset: str,
+    queries: Sequence[str],
+    gold_docs: list[list[str]] | None,
+    gold_answers: list[list[str]],
+    db_path: Path,
+    corpus_dir: Path,
+    wiki_root: Path | None,
+    task_mode: str,
+    active_embed: EmbedFn,
+    include_qa: bool,
+    compiled_path: Path | None,
+    allow_scout: bool,
+    resume_path: Path | None,
+) -> tuple[list[dict[str, Any]], dict[str, int], float]:
+    completed_by_idx = _load_resumed_records(resume_path, queries, include_qa=include_qa)
+    pending_indices = [q_idx for q_idx in range(len(queries)) if q_idx not in completed_by_idx]
+    eval_start = perf_counter()
+    index = get_retrieval_index(rt)
+    pending_vecs = (
+        await _embed_pending_queries(
+            active_embed, [format_query_for_embedding(queries[i], task_mode=task_mode) for i in pending_indices]
+        )
+        if pending_indices
+        else None
+    )
+    graph_info, dpr_passages_all = await asyncio.to_thread(
+        _prepare_pass_dpr_and_graph, db_path, index, corpus_dir, wiki_root, pending_vecs
+    )
+    if pending_indices:
+        total_queries = len(queries)
+        if resume_path is not None:
+            resume_path.parent.mkdir(parents=True, exist_ok=True)
+        with (
+            resume_path.open("a", encoding="utf-8", newline="\n")
+            if resume_path is not None
+            else contextlib.nullcontext() as resume_fh
+        ):
+            for vec_pos, q_idx in enumerate(pending_indices):
+                record = await _arun_single_query(
+                    rt=rt,
+                    q_idx=q_idx,
+                    query=queries[q_idx],
+                    gold_doc=gold_docs[q_idx] if gold_docs is not None else None,
+                    gold_answer=gold_answers[q_idx],
+                    dpr_passages=dpr_passages_all[vec_pos],
+                    include_qa=include_qa,
+                    compiled_path=compiled_path,
+                    allow_scout=allow_scout,
+                )
+                completed_by_idx[q_idx] = record
+                if resume_fh is not None:
+                    resume_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    resume_fh.flush()
+                if (q_idx + 1) % 5 == 0 or (q_idx + 1) == total_queries:
+                    print(
+                        f"[Native YAW] [{dataset}] Query {q_idx + 1}/{total_queries} completed "
+                        f"(retrieval={record['retrieval_seconds']:.2f}s, qa={record['qa_seconds']:.2f}s)",
+                        flush=True,
+                    )
+    return [completed_by_idx[i] for i in range(len(queries))], graph_info, round(perf_counter() - eval_start, 2)
+
+
+def _compute_pass_delta(first_pass: Mapping[str, Any], final_pass: Mapping[str, Any]) -> dict[str, float | int | None]:
+    r0, r1 = first_pass.get("retrieval", {}), final_pass.get("retrieval", {})
+    q0, q1 = first_pass.get("qa"), final_pass.get("qa")
+    qa_delta = (
+        {k: round(float(q1[k]) - float(q0[k]), 4) for k in ("ExactMatch", "F1")}
+        if isinstance(q0, Mapping) and isinstance(q1, Mapping)
+        else {"ExactMatch": None, "F1": None}
+    )
+    return {
+        **{
+            k: (round(float(r1[k]) - float(r0[k]), 4) if k in r1 and k in r0 else None)
+            for k in ("Recall@1", "Recall@2", "Recall@5")
+        },
+        **qa_delta,
+        "num_wiki_docs": int(final_pass["graph"]["num_wiki_docs"]) - int(first_pass["graph"]["num_wiki_docs"]),
+    }
 
 
 def _build_qa_metrics(records: Sequence[Mapping[str, Any]], include_qa: bool) -> dict[str, Any] | None:
@@ -616,14 +665,14 @@ def _build_qa_metrics(records: Sequence[Mapping[str, Any]], include_qa: bool) ->
 
 
 def _collect_records_recall(
-    records: Sequence[Mapping[str, Any]],
-    has_gold_docs: bool,
+    records: Sequence[Mapping[str, Any]], has_gold_docs: bool
 ) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
     if not has_gold_docs:
         return {f"@{k}": [] for k in _RECALL_KS}, {f"@{k}": [] for k in _RECALL_KS}
-    ret_lists = {f"@{k}": [float(r["recall"][f"@{k}"]) for r in records] for k in _RECALL_KS}
-    dpr_lists = {f"@{k}": [float(r["dpr_recall"][f"@{k}"]) for r in records] for k in _RECALL_KS}
-    return ret_lists, dpr_lists
+    return (
+        {f"@{k}": [float(r["recall"][f"@{k}"]) for r in records] for k in _RECALL_KS},
+        {f"@{k}": [float(r["dpr_recall"][f"@{k}"]) for r in records] for k in _RECALL_KS},
+    )
 
 
 def run_yaw_benchmark(
@@ -642,8 +691,11 @@ def run_yaw_benchmark(
     lm: Any = None,
     bundle: DatasetBundle | None = None,
     resume_dir: Path | None = None,
+    passes: int = 1,
+    enable_scout: bool | None = None,
 ) -> dict[str, Any]:
-    """Execute live benchmark directly over prepared v2 Markdown bundles, RetrievalIndex, and ReAct QA."""
+    """Execute live benchmark over canonical `runtime_lifespan`, `arecall_payload`, and `aask_runtime`."""
+    _validate_passes(passes)
     active_bundle = bundle if bundle is not None else resolve_dataset_bundle(dataset, workspace_root=PROJECT_ROOT)
     selected_ids = (
         list(dict.fromkeys(document_ids)) if document_ids else [d.document_id for d in active_bundle.documents]
@@ -653,125 +705,105 @@ def run_yaw_benchmark(
 
     index_dir.mkdir(parents=True, exist_ok=True)
     db_path = index_dir / "yaw.db"
+    eff_enable_scout = bool(enable_scout) if enable_scout is not None else (include_qa or passes > 1)
+    eff_wiki_root = (
+        Path(config.wiki_root).resolve()
+        if config.wiki_root is not None
+        else ((index_dir / "wiki").resolve() if (passes > 1 or enable_scout is True) else None)
+    )
+    if eff_wiki_root is not None:
+        eff_wiki_root.mkdir(parents=True, exist_ok=True)
+        report["wiki_root"] = str(eff_wiki_root)
 
-    index_start = perf_counter()
     active_embed = embed_fn or DspyBatchEmbedder(config)
     idx_cfg = replace(
         config,
         db_path=db_path,
         corpus_root=corpus_dir,
         included_patterns=slice_patterns,
-        wiki_root=config.wiki_root,
+        wiki_root=eff_wiki_root,
         state_dir=index_dir / "coco_lmdb",
         lock_path=index_dir / "yaw.db.lock",
     )
+    compiled_path = Path(compiled_program) if compiled_program is not None and bool(compiled_program) else None
+    scout_timeout = max(60.0, 15.0 * max(1, len(queries)))
+    pass_history: list[dict[str, Any]] = []
+    final_records: list[dict[str, Any]] = []
+    final_metrics: dict[str, Any] = {}
+    final_graph: dict[str, int] = {}
+    total_eval_seconds = 0.0
 
-    session = start_pipeline(idx_cfg, embed_fn=active_embed, live=False)
-    try:
-        update_pipeline_once(session)
-    finally:
-        close_pipeline(session)
-
-    report["indexing_seconds"] = round(perf_counter() - index_start, 2)
-
-    resume_path = Path(resume_dir) / f"{dataset}_records.jsonl" if resume_dir is not None else None
-    completed_by_idx = _load_resumed_records(resume_path, queries, include_qa=include_qa)
-    pending_indices = [q_idx for q_idx in range(len(queries)) if q_idx not in completed_by_idx]
-
-    with contextlib.closing(open_readonly_db(db_path)) as conn:
-        index = build_retrieval_index(
-            conn,
-            expected_embedding_model=config.embedding_model,
-            expected_task_mode=config.embedding_task_mode,
-        )
-        report["graph"] = _query_graph_counts(conn, index)
-
-        eval_start = perf_counter()
-        if pending_indices:
-            pending_texts = [
-                format_query_for_embedding(queries[i], task_mode=config.embedding_task_mode) for i in pending_indices
-            ]
-            pending_vecs = normalize_embedding_batch(active_embed(pending_texts), label="Embedder")
-            pool_k = recall_pool_k(RETRIEVAL_TOP_K)
-            dpr_ranked_all = _score_dpr_batched(conn, index, pending_vecs, pool_k)
-
-            agent = None
-            qa_lm = None
-            if include_qa:
-                qa_lm = lm or create_lm(config)
-                tools = make_qa_tools(
-                    index,
-                    corpus_dir,
-                    active_embed,
-                    conn,
+    async def _run_passes() -> None:
+        nonlocal final_records, final_metrics, final_graph, total_eval_seconds
+        t_boot0 = perf_counter()
+        async with runtime_lifespan(
+            idx_cfg,
+            live=True,
+            wait_for_ready=True,
+            ready_timeout=None,
+            embed_fn=active_embed,
+            lm=lm,
+            enable_scout=eff_enable_scout,
+        ) as rt:
+            report["indexing_seconds"] = round(perf_counter() - t_boot0, 2)
+            for pass_idx in range(1, passes + 1):
+                pass_records, graph_info, pass_eval_secs = await _run_benchmark_pass(
+                    rt=rt,
+                    dataset=dataset,
+                    queries=queries,
+                    gold_docs=gold_docs,
+                    gold_answers=gold_answers,
+                    db_path=db_path,
+                    corpus_dir=corpus_dir,
+                    wiki_root=eff_wiki_root,
                     task_mode=config.embedding_task_mode,
-                    wiki_root=config.wiki_root,
+                    active_embed=active_embed,
+                    include_qa=include_qa,
+                    compiled_path=compiled_path,
+                    allow_scout=eff_enable_scout,
+                    resume_path=_resolve_resume_path(resume_dir, dataset, pass_idx, passes),
                 )
-                compiled_path = (
-                    Path(compiled_program) if compiled_program is not None and bool(compiled_program) else None
+                ret_lists, dpr_lists = _collect_records_recall(pass_records, gold_docs is not None)
+                pass_metrics = _assemble_benchmark_metrics(
+                    dataset,
+                    pass_records,
+                    ret_lists,
+                    dpr_lists,
+                    _build_qa_metrics(pass_records, include_qa),
+                    has_gold_docs=gold_docs is not None,
+                    active_queries=sum(1 for r in pass_records if r["retrieved_chunk_ids"]),
                 )
-                agent = build_qa_agent(tools, max_iters=config.react_max_iters, artifact_path=compiled_path)
+                pass_history.append(
+                    {
+                        "pass": pass_idx,
+                        "retrieval": pass_metrics["hipporag"]["retrieval"],
+                        "qa": pass_metrics["hipporag"]["qa"],
+                        "standard_dpr": pass_metrics["standard_dpr"]["retrieval"],
+                        "graph": dict(graph_info),
+                        "evaluation_seconds": pass_eval_secs,
+                    }
+                )
+                final_records, final_metrics, final_graph = pass_records, pass_metrics, graph_info
+                total_eval_seconds = round(total_eval_seconds + pass_eval_secs, 2)
+                if pass_idx < passes:
+                    await wait_for_scout_idle(rt, timeout=scout_timeout)
 
-            total_queries = len(queries)
-            if resume_path is not None:
-                resume_path.parent.mkdir(parents=True, exist_ok=True)
-            with (
-                resume_path.open("a", encoding="utf-8", newline="\n")
-                if resume_path is not None
-                else contextlib.nullcontext()
-            ) as resume_fh:
-                for vec_pos, q_idx in enumerate(pending_indices):
-                    record = _run_single_query(
-                        q_idx=q_idx,
-                        query=queries[q_idx],
-                        q_unit=pending_vecs[vec_pos],
-                        gold_doc=gold_docs[q_idx] if gold_docs is not None else None,
-                        gold_answer=gold_answers[q_idx],
-                        index=index,
-                        corpus_dir=corpus_dir,
-                        wiki_root=config.wiki_root,
-                        conn=conn,
-                        dpr_ranked=dpr_ranked_all[vec_pos],
-                        pool_k=pool_k,
-                        include_qa=include_qa,
-                        agent=agent,
-                        qa_lm=qa_lm,
-                        embed_fn=active_embed,
-                        embedding_task_mode=config.embedding_task_mode,
-                    )
-                    completed_by_idx[q_idx] = record
-                    if resume_fh is not None:
-                        resume_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-                        resume_fh.flush()
-                    if (q_idx + 1) % 5 == 0 or (q_idx + 1) == total_queries:
-                        print(
-                            f"[Native YAW] [{dataset}] Query {q_idx + 1}/{total_queries} completed "
-                            f"(retrieval={record['retrieval_seconds']:.2f}s, qa={record['qa_seconds']:.2f}s)",
-                            flush=True,
-                        )
-
-    records = [completed_by_idx[q_idx] for q_idx in range(len(queries))]
-    ret_lists, dpr_lists = _collect_records_recall(records, gold_docs is not None)
-    qa_metrics = _build_qa_metrics(records, include_qa)
-    report["evaluation_seconds"] = round(perf_counter() - eval_start, 2)
-    active_queries = sum(1 for r in records if r["retrieved_chunk_ids"])
-    metrics = _assemble_benchmark_metrics(
-        dataset,
-        records,
-        ret_lists,
-        dpr_lists,
-        qa_metrics,
-        has_gold_docs=gold_docs is not None,
-        active_queries=active_queries,
-    )
-
+    asyncio.run(_run_passes())
     integrity_errors = check_benchmark_integrity(
-        records, report["graph"], expected_doc_count=num_docs, include_qa=include_qa
+        final_records, final_graph, expected_doc_count=num_docs, include_qa=include_qa
     )
-    report["integrity"] = {"passed": len(integrity_errors) == 0, "errors": integrity_errors}
-    report["evaluation_metrics"] = metrics
-    report["records"] = records
-    print_benchmark_summary(dataset, num_docs, records, metrics)
+    report.update(
+        graph=final_graph,
+        evaluation_seconds=total_eval_seconds,
+        integrity={"passed": not integrity_errors, "errors": integrity_errors},
+        evaluation_metrics=final_metrics,
+        records=final_records,
+    )
+    if passes > 1:
+        report["pass_history"] = pass_history
+        report["pass_delta"] = _compute_pass_delta(pass_history[0], pass_history[-1])
+        print("Pass Delta (Final - P1):", report["pass_delta"], flush=True)
+    print_benchmark_summary(dataset, num_docs, final_records, final_metrics)
     return report
 
 
@@ -791,38 +823,39 @@ def main(
     wiki_root: Path | str | None = None,
     react_max_iters: int | None = None,
     resume_dir: Path | str | None = None,
+    passes: int = 1,
+    enable_scout: bool | None = None,
+    disjoint: bool = False,
 ) -> dict[str, Any]:
-    config = load_config(config_path, workspace_override=PROJECT_ROOT if config_path is None else None)
+    _validate_passes(passes)
+    base_cfg = load_config(config_path, workspace_override=PROJECT_ROOT if config_path is None else None)
     config = replace(
-        config,
+        base_cfg,
         wiki_root=wiki_root,
-        embedding_model=embedding_model if embedding_model is not None else config.embedding_model,
-        qa_model=qa_model if qa_model is not None else config.qa_model,
-        embedding_task_mode=embedding_task_mode if embedding_task_mode is not None else config.embedding_task_mode,
-        react_max_iters=react_max_iters if react_max_iters is not None else config.react_max_iters,
+        embedding_model=embedding_model if embedding_model is not None else base_cfg.embedding_model,
+        qa_model=qa_model if qa_model is not None else base_cfg.qa_model,
+        embedding_task_mode=embedding_task_mode if embedding_task_mode is not None else base_cfg.embedding_task_mode,
+        react_max_iters=react_max_iters if react_max_iters is not None else base_cfg.react_max_iters,
     )
     include_qa = mode not in ("embeddings", "retrieval")
-
     bundle = resolve_dataset_bundle(dataset, workspace_root=PROJECT_ROOT)
+    exclude_indices = [i for p in select_disjoint_dev_indices(bundle, 5, 1) for i in p] if disjoint else None
     docs, queries, gold_docs, gold_answers, embedding_probe_docs = build_bundle_benchmark_slice(
         bundle,
         max_queries=max_queries,
         query_offset=query_offset,
         full_corpus=full_corpus,
         index_queries=index_queries,
+        exclude_indices=exclude_indices,
     )
     num_docs = len(docs)
-
     started = perf_counter()
     root = PROJECT_ROOT / "outputs" / "benchmarks"
     root.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix=f"run-{dataset}-", dir=root))
-
     slice_hash = hashlib.sha256("\n".join(docs).encode("utf-8")).hexdigest()[:10]
-    cfg_fingerprint = benchmark_config_fingerprint(config)
-    id_hash = _index_cache_fingerprint(config)[:10]
-    index_dir = run_dir / "index" if fresh_index else root / "indexes" / f"{dataset}_d{num_docs}_{slice_hash}_{id_hash}"
-
+    idx_tag = f"{dataset}_d{num_docs}_{slice_hash}_{_index_cache_fingerprint(config)[:10]}"
+    index_dir = run_dir / "index" if fresh_index else root / "indexes" / idx_tag
     configure_logging(log_file=run_dir / "run.log", max_lines=500)
     report: dict[str, Any] = {
         "status": "running",
@@ -833,13 +866,16 @@ def main(
         "index_queries": index_queries,
         "num_docs": num_docs,
         "full_corpus": full_corpus,
+        "disjoint": disjoint,
+        "passes": passes,
+        "enable_scout": enable_scout,
         "wiki_root": str(config.wiki_root) if config.wiki_root is not None else None,
         "embedding_model": config.embedding_model,
         "embedding_task_mode": config.embedding_task_mode,
         "qa_model": config.qa_model if include_qa else None,
         "max_output_tokens": config.max_output_tokens,
         "react_max_iters": config.react_max_iters,
-        "config_fingerprint": cfg_fingerprint,
+        "config_fingerprint": benchmark_config_fingerprint(config),
         "base_url": config.base_url,
         "index_dir": str(index_dir),
         "run_dir": str(run_dir),
@@ -851,35 +887,37 @@ def main(
     )
     try:
         active_embed = DspyBatchEmbedder(config)
-        if mode in ("embeddings", "all"):
-            report["embedding_probes"] = verify_embeddings(
-                active_embed,
-                queries,
-                embedding_probe_docs,
-                task_mode=config.embedding_task_mode,
+        try:
+            if mode in ("embeddings", "all"):
+                report["embedding_probes"] = verify_embeddings(
+                    active_embed, queries, embedding_probe_docs, task_mode=config.embedding_task_mode
+                )
+                if mode == "embeddings":
+                    report["status"] = "passed"
+                    return report
+            result = run_yaw_benchmark(
+                dataset=dataset,
+                document_ids=docs,
+                queries=queries,
+                gold_docs=gold_docs,
+                gold_answers=gold_answers,
+                config=config,
+                include_qa=include_qa,
+                compiled_program=compiled_program,
+                index_dir=index_dir,
+                report=report,
+                embed_fn=active_embed,
+                bundle=bundle,
+                resume_dir=Path(resume_dir) if resume_dir is not None else None,
+                passes=passes,
+                enable_scout=enable_scout,
             )
-            if mode == "embeddings":
-                report["status"] = "passed"
-                return report
-        result = run_yaw_benchmark(
-            dataset=dataset,
-            document_ids=docs,
-            queries=queries,
-            gold_docs=gold_docs,
-            gold_answers=gold_answers,
-            config=config,
-            include_qa=include_qa,
-            compiled_program=compiled_program,
-            index_dir=index_dir,
-            report=report,
-            embed_fn=active_embed,
-            bundle=bundle,
-            resume_dir=Path(resume_dir) if resume_dir is not None else None,
-        )
-        report["status"] = "passed" if result["integrity"]["passed"] else "failed"
-        if not result["integrity"]["passed"]:
-            raise RuntimeError(f"Benchmark integrity failed: {result['integrity']['errors']}")
-        return result
+            report["status"] = "passed" if result["integrity"]["passed"] else "failed"
+            if not result["integrity"]["passed"]:
+                raise RuntimeError(f"Benchmark integrity failed: {result['integrity']['errors']}")
+            return result
+        finally:
+            asyncio.run(active_embed.aclose())
     except BaseException as error:
         report["status"] = "failed"
         report["error"] = redact_secrets(f"{type(error).__name__}: {error}", config.api_key)
@@ -887,101 +925,36 @@ def main(
     finally:
         report["elapsed_seconds"] = round(perf_counter() - started, 2)
         write_text_atomic(
-            run_dir / "report.json",
-            json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n",
-            newline="\n",
+            run_dir / "report.json", json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n", newline="\n"
         )
         print(f"\n{report['status'].upper()}: {run_dir / 'report.json'}", flush=True)
 
 
-if __name__ == "__main__":
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", choices=DATASETS, default="sample")
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help="Inference and ingestion settings (default: yaw.toml).",
-    )
-    parser.add_argument(
-        "--max-queries",
-        type=int,
-        default=None,
-        help="Number of queries to evaluate (pools candidate passages up to --index-queries unless --full-corpus).",
-    )
-    parser.add_argument(
-        "--index-queries",
-        type=int,
-        default=None,
-        help=(
-            "Number of queries from which to pool candidate passages for indexing (defaults to int(max_queries * 1.4))."
-        ),
-    )
-    parser.add_argument(
-        "--full-corpus",
-        action="store_true",
-        help="Index the full dataset corpus even when --max-queries is set.",
-    )
-    parser.add_argument(
-        "--mode",
-        choices=("eval", "retrieval", "all", "embeddings"),
-        default="eval",
-        help="Run full benchmark ('eval'), retrieval-only ('retrieval'), include probes ('all'), or probes only.",
-    )
-    parser.add_argument("--qa-model", type=str, default=None)
-    parser.add_argument("--embedding-model", type=str, default=None)
-    parser.add_argument("--embedding-task-mode", choices=sorted(EMBEDDING_TASK_MODES), default=None)
-    parser.add_argument(
-        "--fresh-index",
-        action="store_true",
-        help="Force indexing in a fresh disposable directory instead of reusing outputs/benchmarks/indexes.",
-    )
-    parser.add_argument(
-        "--query-offset",
-        type=int,
-        default=0,
-        help="Starting index offset into dataset queries for evaluation.",
-    )
-    parser.add_argument(
-        "--compiled-program",
-        type=str,
-        default=None,
-        help="Path to load compiled DSPy QA ReAct state.",
-    )
-    parser.add_argument(
-        "--wiki-root",
-        type=Path,
-        default=None,
-        help="Optional librarian wiki Markdown directory to include alongside the corpus (default: None).",
-    )
-    parser.add_argument(
-        "--react-max-iters",
-        type=int,
-        default=None,
-        help="Override config react_max_iters for ReAct QA.",
-    )
-    parser.add_argument(
-        "--resume-dir",
-        type=Path,
-        default=None,
-        help="Directory for atomic per-query JSONL resume checkpoints (<resume_dir>/<dataset>_records.jsonl).",
-    )
+    add = parser.add_argument
+    add("--dataset", choices=DATASETS, default="sample")
+    add("--config", type=Path, default=None, help="Inference and ingestion settings (default: yaw.toml).")
+    add("--max-queries", type=int, default=None, help="Number of queries to evaluate.")
+    add("--index-queries", type=int, default=None, help="Queries from which to pool candidate passages.")
+    add("--full-corpus", action="store_true", help="Index the full dataset corpus even when --max-queries is set.")
+    add("--mode", choices=("eval", "retrieval", "all", "embeddings"), default="eval", help="Benchmark mode.")
+    add("--qa-model", type=str, default=None)
+    add("--embedding-model", type=str, default=None)
+    add("--embedding-task-mode", choices=sorted(EMBEDDING_TASK_MODES), default=None)
+    add("--fresh-index", action="store_true", help="Force indexing in a fresh directory.")
+    add("--query-offset", type=int, default=0, help="Starting index offset into dataset queries.")
+    add("--compiled-program", type=str, default=None, help="Path to load compiled DSPy QA ReAct state.")
+    add("--wiki-root", type=Path, default=None, help="Optional librarian wiki Markdown directory.")
+    add("--react-max-iters", type=int, default=None, help="Override config react_max_iters for ReAct QA.")
+    add("--resume-dir", type=Path, default=None, help="Directory for per-query JSONL resume checkpoints.")
+    add("--passes", type=int, default=1, help="Number of sequential benchmark passes.")
+    add("--enable-scout", action=argparse.BooleanOptionalAction, default=None, help="Override lazy wiki scout.")
+    add("--disjoint", action="store_true", help="Exclude SSOT singleton dev indices.")
+    return parser
 
-    args = parser.parse_args()
-    main(
-        dataset=args.dataset,
-        config_path=args.config,
-        max_queries=args.max_queries,
-        index_queries=args.index_queries,
-        full_corpus=args.full_corpus,
-        mode=args.mode,
-        query_offset=args.query_offset,
-        compiled_program=args.compiled_program,
-        qa_model=args.qa_model,
-        embedding_model=args.embedding_model,
-        embedding_task_mode=args.embedding_task_mode,
-        fresh_index=args.fresh_index,
-        wiki_root=args.wiki_root,
-        react_max_iters=args.react_max_iters,
-        resume_dir=args.resume_dir,
-    )
+
+if __name__ == "__main__":
+    ns = vars(_build_arg_parser().parse_args())
+    ns["config_path"] = ns.pop("config")
+    main(**ns)

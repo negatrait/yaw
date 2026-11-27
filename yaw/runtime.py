@@ -11,7 +11,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable, Generator, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,7 +27,6 @@ from yaw.core import (
     DaemonStatus,
     EmbedFn,
     HydratedPassage,
-    QAResult,
     YawConfig,
     YawRuntimeError,
     configure_logging,
@@ -40,13 +39,7 @@ from yaw.core import (
     require_strict_int,
     write_text_atomic,
 )
-from yaw.pipeline import (
-    DspyBatchEmbedder,
-    PipelineSession,
-    aupdate_pipeline_once,
-    open_pipeline_lifespan,
-)
-from yaw.qa import ask_question, build_qa_agent, create_lm, make_qa_tools
+from yaw.pipeline import DspyBatchEmbedder, PipelineSession, aupdate_pipeline_once, open_pipeline_lifespan
 from yaw.retrieval import (
     RetrievalIndex,
     SearchResult,
@@ -58,10 +51,10 @@ from yaw.retrieval import (
     finalize_search_rescore,
     hydrate_chunk_ids,
     hydrate_ranked_passages,
+    lexical_search,
     open_readonly_db,
     prepare_search_rescore,
     recall_pool_k,
-    search_index,
     snapshot_tx,
     verify_source_fingerprint,
 )
@@ -76,6 +69,8 @@ from yaw.retrieval import (
 )
 from yaw.wiki import (
     WikiCardSource,
+    build_scout_predictor,
+    create_lm,
     is_fresh_passage,
     is_wiki_card_stale_on_disk,
     list_wiki_cards,
@@ -86,6 +81,8 @@ from yaw.wiki import (
     verify_wiki_passages_freshness,
     write_wiki_card,
 )
+
+MAX_RECALL_TOP_K = 20
 
 type ScoutQueueItem = tuple[str, tuple[HydratedPassage, ...], tuple[tuple[int, float], ...], int]
 
@@ -98,17 +95,18 @@ class YawRuntime:
     pipeline: PipelineSession
     lm: dspy.LM | None
     embed_fn: EmbedFn
-    index_lock: threading.RLock
-    retrieval_index: RetrievalIndex
-    lifecycle: str
-    last_error: str | None
-    last_sync_at: float | None
     file_lock: filelock.FileLock
-    stop_event: threading.Event
+    index_lock: threading.RLock = field(default_factory=threading.RLock)
+    retrieval_index: RetrievalIndex = field(default_factory=empty_retrieval_index)
+    lifecycle: str = "starting"
+    last_error: str | None = None
+    last_sync_at: float | None = None
+    stop_event: threading.Event = field(default_factory=threading.Event)
     owns_file_lock: bool = True
     index_generation: int = 0
     ready_evt: asyncio.Event | None = None
     async_loop: asyncio.AbstractEventLoop | None = None
+    async_loop_thread_id: int | None = None
     async_query_sem: asyncio.Semaphore | None = None
     async_embed_sem: asyncio.Semaphore | None = None
     async_lm_sem: asyncio.Semaphore | None = None
@@ -118,8 +116,12 @@ class YawRuntime:
     active_op: str | None = None
     reconcile_waiters: set[asyncio.Event] = field(default_factory=set)
     scout_queue: asyncio.Queue[ScoutQueueItem] | None = None
+    scout_predictor: dspy.Predict | None = None
+    scout_task: asyncio.Task[None] | None = None
     scout_seen_queries: set[str] = field(default_factory=set)
     scout_seen_gen: int = 0
+    scout_written_rels: set[str] = field(default_factory=set)
+    active_qa_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
 
 def control_token_path(cfg: YawConfig) -> Path:
@@ -164,8 +166,7 @@ def acquire_daemon_control(cfg: YawConfig) -> Generator[tuple[filelock.FileLock,
 
 def sync_embed_concurrency_limit(embed_max_in_flight: int) -> int:
     """Clamp sync embed_fn thread offload concurrency to leave >= 4 default-executor workers free."""
-    cpu_count = os.process_cpu_count() or 1
-    default_pool_cap = min(32, cpu_count + 4)
+    default_pool_cap = min(32, (os.process_cpu_count() or 1) + 4)
     return max(1, min(int(embed_max_in_flight), default_pool_cap - 4))
 
 
@@ -191,7 +192,6 @@ def reload_retrieval_index(rt: YawRuntime, conn: sqlite3.Connection | None = Non
                     if rt.pipeline.live and rt.index_generation > 0:
                         return rt.retrieval_index
             raise
-
     with rt.index_lock:
         rt.retrieval_index = new_idx
         rt.index_generation += 1
@@ -202,10 +202,31 @@ def reload_retrieval_index(rt: YawRuntime, conn: sqlite3.Connection | None = Non
     return current_idx
 
 
+def _resolve_existing_path(raw: Path | str | None) -> Path | None:
+    return Path(raw) if raw is not None and Path(raw).is_file() else None
+
+
+def resolve_program_path(cfg: YawConfig) -> Path | None:
+    """Resolve the configured compiled QA program path when present on disk."""
+    return _resolve_existing_path(cfg.compiled_program_path)
+
+
+def resolve_scout_path(cfg: YawConfig) -> Path | None:
+    """Resolve the configured compiled scout predictor path when present on disk."""
+    return _resolve_existing_path(cfg.compiled_scout_path)
+
+
+def reload_scout_predictor(rt: YawRuntime, artifact_path: Path | None = None) -> dspy.Predict:
+    """Load or reload `rt.scout_predictor` from `artifact_path` (or `cfg.compiled_scout_path`)."""
+    target = artifact_path if artifact_path is not None else resolve_scout_path(rt.config)
+    predictor = build_scout_predictor(artifact_path=target)
+    with rt.state_lock:
+        rt.scout_predictor = predictor
+    return predictor
+
+
 def _resolve_active_lm(cfg: YawConfig, lm: dspy.LM | None) -> dspy.LM | None:
-    if lm is not None:
-        return lm
-    return create_lm(cfg) if cfg.qa_model.strip() else None
+    return lm if lm is not None else (create_lm(cfg) if cfg.qa_model.strip() else None)
 
 
 def _resolve_wiki_root(cfg: YawConfig) -> Path | None:
@@ -213,47 +234,9 @@ def _resolve_wiki_root(cfg: YawConfig) -> Path | None:
 
 
 def _notify_reconcile_waiters(rt: YawRuntime | None) -> None:
-    if rt is None:
-        return
-    for waiter in tuple(rt.reconcile_waiters):
-        waiter.set()
-
-
-def _build_runtime_instance(
-    cfg: YawConfig,
-    pipeline: PipelineSession,
-    lm: dspy.LM | None,
-    embed_fn: EmbedFn,
-    file_lock: filelock.FileLock,
-    *,
-    owns_file_lock: bool,
-    ready_evt: asyncio.Event | None = None,
-    async_loop: asyncio.AbstractEventLoop | None = None,
-    scout_queue: asyncio.Queue[ScoutQueueItem] | None = None,
-) -> YawRuntime:
-    uses_async = isinstance(embed_fn, DspyBatchEmbedder)
-    embed_cap = cfg.embed_max_in_flight if uses_async else sync_embed_concurrency_limit(cfg.embed_max_in_flight)
-    return YawRuntime(
-        config=cfg,
-        pipeline=pipeline,
-        lm=lm,
-        embed_fn=embed_fn,
-        index_lock=threading.RLock(),
-        retrieval_index=empty_retrieval_index(),
-        lifecycle="starting",
-        last_error=None,
-        last_sync_at=None,
-        file_lock=file_lock,
-        stop_event=threading.Event(),
-        owns_file_lock=owns_file_lock,
-        ready_evt=ready_evt,
-        async_loop=async_loop,
-        async_query_sem=asyncio.Semaphore(cfg.queue_maxsize) if async_loop is not None else None,
-        async_embed_sem=asyncio.Semaphore(embed_cap) if async_loop is not None else None,
-        async_lm_sem=asyncio.Semaphore(1) if async_loop is not None else None,
-        embed_uses_async=uses_async,
-        scout_queue=scout_queue,
-    )
+    if rt is not None:
+        for waiter in tuple(rt.reconcile_waiters):
+            waiter.set()
 
 
 def _record_runtime_error(rt: YawRuntime, exc: BaseException) -> None:
@@ -277,29 +260,26 @@ def _mark_ready(rt: YawRuntime) -> None:
 
 def _is_scout_active(rt: YawRuntime, *, expected_gen: int | None = None) -> bool:
     with rt.state_lock:
-        active = not rt.stop_event.is_set() and rt.lifecycle == "ready"
-    if not active:
-        return False
+        if rt.stop_event.is_set() or rt.lifecycle != "ready":
+            return False
     if expected_gen is not None:
         with rt.index_lock:
             return rt.index_generation == expected_gen
     return True
 
 
-def _prepare_scout_context(
-    rt: YawRuntime,
-    passages: tuple[HydratedPassage, ...],
-    next_candidates: tuple[tuple[int, float], ...],
-) -> tuple[tuple[HydratedPassage, ...], tuple[str, ...]]:
+def prepare_scout_context(
+    rt: YawRuntime, passages: Sequence[HydratedPassage], next_candidates: Sequence[tuple[int, float]]
+) -> tuple[tuple[HydratedPassage, ...], tuple[str, ...], dict[int, str]]:
+    """Hydrate fresh passages/next_candidates, existing wiki slugs, and grounded H1 source titles."""
     corpus_root = require_path(rt.config.corpus_root, "corpus_root")
-    wiki_root = _resolve_wiki_root(rt.config)
-    db_path = require_path(rt.config.db_path, "db_path")
+    wiki_root, db_path = _resolve_wiki_root(rt.config), require_path(rt.config.db_path, "db_path")
     fresh_top = [hp for hp in passages if is_fresh_passage(hp)]
     seen_cids = {hp.pointer.chunk_id for hp in fresh_top}
     extra_ranked = [(cid, sc) for cid, sc in next_candidates if cid not in seen_cids]
+    index = get_retrieval_index(rt)
     fresh_next: list[HydratedPassage] = []
     if extra_ranked:
-        index = get_retrieval_index(rt)
         with contextlib.closing(open_readonly_db(db_path)) as conn, snapshot_tx(conn, require_fts=False):
             raw_next = hydrate_ranked_passages(
                 index,
@@ -310,36 +290,43 @@ def _prepare_scout_context(
                 include_island=True,
                 wiki_root=wiki_root,
             )
-        verified_next = verify_wiki_passages_freshness(raw_next, corpus_root, wiki_root)
-        fresh_next = [hp for hp in verified_next if is_fresh_passage(hp)]
-    existing_slugs: tuple[str, ...] = ()
-    if wiki_root is not None:
-        existing_slugs = tuple(str(e["slug"]) for e in list_wiki_cards(wiki_root))
-    return (*fresh_top, *fresh_next), existing_slugs
+        fresh_next = [
+            hp for hp in verify_wiki_passages_freshness(raw_next, corpus_root, wiki_root) if is_fresh_passage(hp)
+        ]
+    combined = (*fresh_top, *fresh_next)
+    source_titles = {
+        hp.pointer.chunk_id: title
+        for hp in combined
+        if (pos := index.pos_of(hp.pointer.chunk_id)) is not None
+        and (title := index.doc_titles.get(index.rel_path_at(pos), ""))
+    }
+    existing_slugs = tuple(str(e["slug"]) for e in list_wiki_cards(wiki_root)) if wiki_root is not None else ()
+    return combined, existing_slugs, source_titles
 
 
-async def _process_scout_item(
-    rt: YawRuntime,
-    item: ScoutQueueItem,
-    active_lm: dspy.LM,
-) -> None:
+async def _process_scout_item(rt: YawRuntime, item: ScoutQueueItem, active_lm: dspy.LM) -> None:
     query, passages, next_candidates, gen = item
-    if not _is_scout_active(rt, expected_gen=gen):
-        return
-    wiki_root = _resolve_wiki_root(rt.config)
-    if wiki_root is None:
+    if not _is_scout_active(rt, expected_gen=gen) or (wiki_root := _resolve_wiki_root(rt.config)) is None:
         return
     corpus_root = require_path(rt.config.corpus_root, "corpus_root")
     _, _, lm_sem = _ensure_async_primitives(rt)
     try:
-        fresh_passages, existing_slugs = await asyncio.to_thread(_prepare_scout_context, rt, passages, next_candidates)
-        if not fresh_passages or not _is_scout_active(rt, expected_gen=gen):
+        fresh, slugs, titles = await asyncio.to_thread(prepare_scout_context, rt, passages, next_candidates)
+        if not fresh or not _is_scout_active(rt, expected_gen=gen):
             return
+        with rt.state_lock:
+            predictor = rt.scout_predictor
         async with lm_sem:
             if not _is_scout_active(rt, expected_gen=gen):
                 return
             card = await asyncio.to_thread(
-                synthesize_scout_card, query, fresh_passages, active_lm, existing_slugs=existing_slugs
+                synthesize_scout_card,
+                query,
+                fresh,
+                active_lm,
+                existing_slugs=slugs,
+                source_titles=titles,
+                predictor=predictor,
             )
         if card is None or not _is_scout_active(rt, expected_gen=gen):
             return
@@ -350,15 +337,12 @@ async def _process_scout_item(
         ):
             get_logger("yaw.runtime").info("Skipping scout overwrite of fresh existing wiki card %s.", target_rel)
             return
-        await write_wiki_and_sync(
-            rt,
-            slug=slug,
-            title=title,
-            body=body,
-            source_chunk_ids=cited_ids,
-            kind=kind,
-            wait_for_sync=False,
+        res = await write_wiki_and_sync(
+            rt, slug=slug, title=title, body=body, source_chunk_ids=cited_ids, kind=kind, wait_for_sync=False
         )
+        if res["changed"] or not res["synced"]:
+            with rt.state_lock:
+                rt.scout_written_rels.add(str(res["rel_path"]))
     except (YawRuntimeError, OSError, TimeoutError, ValueError, DSPyError, LM15Error) as exc:
         get_logger("yaw.runtime").warning(
             "Non-fatal wiki scout synthesis/write error: %s",
@@ -381,8 +365,7 @@ async def _run_scout_worker(
                 queue.task_done()
     except Exception as exc:
         get_logger("yaw.runtime").error(
-            "Fatal wiki scout worker error: %s",
-            redact_secrets(f"{type(exc).__name__}: {exc}", rt.config.api_key),
+            "Fatal wiki scout worker error: %s", redact_secrets(f"{type(exc).__name__}: {exc}", rt.config.api_key)
         )
         if on_error is not None:
             on_error(exc)
@@ -398,6 +381,19 @@ async def _stop_scout_task(scout_task: asyncio.Task[None] | None) -> None:
         scout_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await scout_task
+
+
+async def _drain_qa_tasks(rt: YawRuntime, *, timeout: float = 5.0) -> None:
+    current = asyncio.current_task()
+    with rt.state_lock:
+        tasks = [t for t in rt.active_qa_tasks if not t.done() and t is not current]
+    if not tasks:
+        return
+    _, pending = await asyncio.wait(tasks, timeout=timeout)
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _cleanup_lifespan_rt(
@@ -425,12 +421,23 @@ async def _cleanup_lifespan_rt(
                 active_lock.release()
 
 
+def _validate_optional_timeout(timeout: float | None, label: str) -> float | None:
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout < 0:
+        raise YawRuntimeError(
+            "INVALID_INPUT", f"{label} must be None or a non-negative finite number, got {timeout!r}."
+        )
+    return float(timeout)
+
+
 @contextlib.asynccontextmanager
 async def runtime_lifespan(
     cfg: YawConfig,
     *,
     live: bool = True,
     wait_for_ready: bool = False,
+    ready_timeout: float | None = 30.0,
     embed_fn: EmbedFn | None = None,
     lm: dspy.LM | None = None,
     file_lock: filelock.FileLock | None = None,
@@ -438,6 +445,7 @@ async def runtime_lifespan(
     enable_scout: bool | None = None,
 ) -> AsyncGenerator[YawRuntime]:
     """Run unified CocoIndex + YawRuntime lifecycle directly on the caller's asyncio event loop."""
+    _validate_optional_timeout(ready_timeout, "ready_timeout")
     owns_file_lock = file_lock is None
     active_lock = file_lock if file_lock is not None else _acquire_file_lock(cfg)
     evt = ready_evt if ready_evt is not None else asyncio.Event()
@@ -447,12 +455,9 @@ async def runtime_lifespan(
 
     def _on_error(exc: Exception) -> None:
         active_rt = rt_box.get("rt")
-        if active_rt is None or active_rt.stop_event.is_set():
-            evt.set()
-            _notify_reconcile_waiters(active_rt)
-            return
-        _record_runtime_error(active_rt, exc)
-        get_status(active_rt)
+        if active_rt is not None and not active_rt.stop_event.is_set():
+            _record_runtime_error(active_rt, exc)
+            get_status(active_rt)
         evt.set()
         _notify_reconcile_waiters(active_rt)
 
@@ -474,36 +479,40 @@ async def runtime_lifespan(
         active_lm = _resolve_active_lm(cfg, lm)
         scout_enabled = live and cfg.wiki_root is not None and active_lm is not None and enable_scout is not False
         scout_queue: asyncio.Queue[ScoutQueueItem] | None = asyncio.Queue(maxsize=16) if scout_enabled else None
+        scout_predictor = build_scout_predictor(artifact_path=resolve_scout_path(cfg)) if scout_enabled else None
         async with open_pipeline_lifespan(
-            cfg,
-            embed_fn=active_embed,
-            live=live,
-            on_reconciled=_on_reconciled,
-            on_error=_on_error,
+            cfg, embed_fn=active_embed, live=live, on_reconciled=_on_reconciled, on_error=_on_error
         ) as pipeline:
-            rt = _build_runtime_instance(
-                cfg,
-                pipeline,
-                active_lm,
-                active_embed,
-                active_lock,
+            uses_async = isinstance(active_embed, DspyBatchEmbedder)
+            embed_cap = cfg.embed_max_in_flight if uses_async else sync_embed_concurrency_limit(cfg.embed_max_in_flight)
+            rt = YawRuntime(
+                config=cfg,
+                pipeline=pipeline,
+                lm=active_lm,
+                embed_fn=active_embed,
+                file_lock=active_lock,
                 owns_file_lock=owns_file_lock,
                 ready_evt=evt,
                 async_loop=loop,
+                async_loop_thread_id=threading.get_ident(),
+                async_query_sem=asyncio.Semaphore(cfg.queue_maxsize),
+                async_embed_sem=asyncio.Semaphore(embed_cap),
+                async_lm_sem=asyncio.Semaphore(1),
+                embed_uses_async=uses_async,
                 scout_queue=scout_queue,
+                scout_predictor=scout_predictor,
             )
             rt_box["rt"] = rt
             if not live and rt.lifecycle == "starting":
                 await asyncio.to_thread(reload_retrieval_index, rt)
                 _mark_ready(rt)
-                await asyncio.to_thread(get_status, rt)
+            await asyncio.to_thread(get_status, rt)
+            if not live:
                 evt.set()
                 _notify_reconcile_waiters(rt)
-            else:
-                await asyncio.to_thread(get_status, rt)
-                if wait_for_ready and not await wait_ready_async(rt, timeout=30.0):
-                    raise YawRuntimeError("NOT_READY", "Timed out waiting for initial indexing readiness.")
-            scout_task = (
+            elif wait_for_ready and not await wait_ready_async(rt, timeout=ready_timeout):
+                raise YawRuntimeError("NOT_READY", "Timed out waiting for initial indexing readiness.")
+            rt.scout_task = (
                 asyncio.create_task(_run_scout_worker(rt, scout_queue, active_lm, on_error=_on_error))
                 if scout_queue is not None and active_lm is not None
                 else None
@@ -517,17 +526,20 @@ async def runtime_lifespan(
                         rt.lifecycle = "stopping"
                 evt.set()
                 _notify_reconcile_waiters(rt)
-                await _stop_scout_task(scout_task)
+                try:
+                    await _stop_scout_task(rt.scout_task)
+                finally:
+                    await _drain_qa_tasks(rt)
     finally:
         await _cleanup_lifespan_rt(rt_box, active_embed, evt, active_lock, owns_file_lock=owns_file_lock)
 
 
-async def wait_ready_async(rt: YawRuntime, timeout: float = 30.0) -> bool:
+async def wait_ready_async(rt: YawRuntime, timeout: float | None = 30.0) -> bool:
     """Await initial indexing readiness on the running asyncio loop."""
-    evt = rt.ready_evt or rt.pipeline.ready_event
-    if evt is not None:
+    _validate_optional_timeout(timeout, "timeout")
+    if (evt := rt.ready_evt or rt.pipeline.ready_event) is not None:
         try:
-            await asyncio.wait_for(evt.wait(), timeout=timeout)
+            await (evt.wait() if timeout is None else asyncio.wait_for(evt.wait(), timeout=timeout))
         except TimeoutError:
             return False
     lc, _ = _sync_pipeline_error(rt)
@@ -536,11 +548,118 @@ async def wait_ready_async(rt: YawRuntime, timeout: float = 30.0) -> bool:
     return lc == "ready" and not rt.stop_event.is_set()
 
 
+def _raise_if_scout_failed(rt: YawRuntime, scout_task: asyncio.Task[None], *, require_nonempty: bool = False) -> None:
+    if scout_task.cancelled():
+        return
+    if (exc := scout_task.exception()) is not None:
+        raise exc
+    if not rt.stop_event.is_set() and (
+        not require_nonempty or (rt.scout_queue is not None and not rt.scout_queue.empty())
+    ):
+        raise YawRuntimeError("NOT_READY", "Wiki scout worker exited unexpectedly.")
+
+
+async def _await_scout_queue_join(rt: YawRuntime, deadline: float, timeout: float) -> None:
+    if (queue := rt.scout_queue) is None:
+        return
+    scout_task = rt.scout_task
+    if scout_task is not None and scout_task.done():
+        _raise_if_scout_failed(rt, scout_task, require_nonempty=True)
+        return
+    join_task = asyncio.create_task(queue.join())
+    tasks: set[asyncio.Task[Any]] = {join_task} | ({scout_task} if scout_task is not None else set())
+    done, _ = await asyncio.wait(
+        tasks, timeout=max(0.0, deadline - time.monotonic()), return_when=asyncio.FIRST_COMPLETED
+    )
+    if not done:
+        join_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await join_task
+        raise YawRuntimeError("NOT_READY", f"Timed out waiting for wiki scout queue after {timeout:.1f}s.")
+    if scout_task is not None and (scout_task in done or scout_task.done()):
+        if not join_task.done():
+            join_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await join_task
+        _raise_if_scout_failed(rt, scout_task)
+
+
+def _check_sync_failure(
+    rt: YawRuntime, pending: set[str], timeout: float, deadline: float, raise_on_failure: bool
+) -> bool:
+    err: BaseException | None = rt.pipeline.error
+    if err is None and (rt.stop_event.is_set() or rt.lifecycle in ("error", "stopping", "stopped")):
+        err = YawRuntimeError("SHUTTING_DOWN", "Runtime stopped while waiting for wiki scout sync.")
+    elif err is None and deadline - time.monotonic() <= 0.0:
+        err = YawRuntimeError(
+            "NOT_READY", f"Timed out waiting for wiki scout cards to sync after {timeout:.1f}s: {sorted(pending)}"
+        )
+    if err is not None:
+        if raise_on_failure:
+            raise err
+        return True
+    return False
+
+
+async def _await_wiki_paths_synced(
+    rt: YawRuntime,
+    expected_rels: Collection[str],
+    timeout: float,
+    wait_evt: asyncio.Event | None = None,
+    *,
+    raise_on_failure: bool = False,
+) -> bool:
+    pending = set(expected_rels)
+    if not pending or (wiki_root := _resolve_wiki_root(rt.config)) is None:
+        return True
+    db_path, corpus_root = (
+        require_path(rt.config.db_path, "db_path"),
+        require_path(rt.config.corpus_root, "corpus_root"),
+    )
+    deadline, evt = time.monotonic() + timeout, wait_evt or asyncio.Event()
+    if wait_evt is None:
+        rt.reconcile_waiters.add(evt)
+    try:
+        while pending:
+            evt.clear()
+            idx = get_retrieval_index(rt)
+            synced_now = await asyncio.to_thread(
+                lambda rels=tuple(pending), snap=idx, w=wiki_root: {
+                    rel for rel in rels if _is_wiki_card_synced(db_path, snap, rel, corpus_root, w)
+                }
+            )
+            pending -= synced_now
+            with rt.state_lock:
+                rt.scout_written_rels -= synced_now
+            if not pending:
+                return True
+            if _check_sync_failure(rt, pending, timeout, deadline, raise_on_failure):
+                return False
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(evt.wait(), timeout=max(0.0, deadline - time.monotonic()))
+        return True
+    finally:
+        if wait_evt is None:
+            rt.reconcile_waiters.discard(evt)
+
+
+async def wait_for_scout_idle(rt: YawRuntime, timeout: float = 60.0) -> bool:
+    """Drain queued scout synthesis items, fail fast on worker error, and await live RetrievalIndex sync."""
+    validated_tmo = _validate_optional_timeout(timeout, "timeout")
+    assert validated_tmo is not None
+    deadline = time.monotonic() + validated_tmo
+    await _await_scout_queue_join(rt, deadline, validated_tmo)
+    with rt.state_lock:
+        pending_rels = tuple(rt.scout_written_rels)
+    if pending_rels:
+        await _await_wiki_paths_synced(rt, pending_rels, max(0.0, deadline - time.monotonic()), raise_on_failure=True)
+    return True
+
+
 def _validate_text_input(raw: str, label: str) -> str:
     if not isinstance(raw, str):
         raise YawRuntimeError("INVALID_INPUT", f"_validate_text_input(): {label} must be a string.")
-    cleaned = raw.strip()
-    if not cleaned:
+    if not (cleaned := raw.strip()):
         raise YawRuntimeError("INVALID_INPUT", f"_validate_text_input(): {label} must not be empty.")
     return cleaned
 
@@ -552,7 +671,7 @@ def _sync_pipeline_error(rt: YawRuntime) -> tuple[str, str | None]:
     )
     with rt.state_lock:
         if err_msg is not None:
-            if rt.last_error is None or not bool(rt.last_error) or rt.lifecycle not in ("error", "stopping", "stopped"):
+            if rt.last_error is None or not rt.last_error or rt.lifecycle not in ("error", "stopping", "stopped"):
                 rt.last_error = err_msg
             if rt.lifecycle not in ("stopping", "stopped"):
                 rt.lifecycle = "error"
@@ -578,10 +697,36 @@ def _ensure_async_primitives(rt: YawRuntime) -> tuple[asyncio.Semaphore, asyncio
             else sync_embed_concurrency_limit(rt.config.embed_max_in_flight)
         )
         rt.async_loop = loop
+        rt.async_loop_thread_id = threading.get_ident()
         rt.async_query_sem = asyncio.Semaphore(rt.config.queue_maxsize)
         rt.async_embed_sem = asyncio.Semaphore(embed_cap)
         rt.async_lm_sem = asyncio.Semaphore(1)
     return rt.async_query_sem, rt.async_embed_sem, rt.async_lm_sem
+
+
+def call_on_loop[T](rt: YawRuntime, coro: Coroutine[Any, Any, T]) -> T:
+    """Execute a coroutine on `rt.async_loop` from a worker thread, rejecting missing/closed or same-thread calls."""
+    loop = rt.async_loop
+    if loop is None or loop.is_closed() or not loop.is_running():
+        coro.close()
+        raise YawRuntimeError("NOT_READY", "Runtime asyncio loop is not running.")
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop or (rt.async_loop_thread_id is not None and threading.get_ident() == rt.async_loop_thread_id):
+        coro.close()
+        raise YawRuntimeError(
+            "CONSISTENCY_ERROR", "call_on_loop() cannot be called from inside rt.async_loop's thread."
+        )
+    return asyncio.run_coroutine_threadsafe(coro, loop).result()
+
+
+def _release_query_slot(rt: YawRuntime) -> None:
+    with rt.state_lock:
+        rt.active_queries = max(0, rt.active_queries - 1)
+        if rt.active_queries == 0:
+            rt.active_op = None
 
 
 @contextlib.asynccontextmanager
@@ -595,25 +740,46 @@ async def _admit_query_async(rt: YawRuntime, op_name: str) -> AsyncGenerator[Non
     try:
         await q_sem.acquire()
     except BaseException:
-        with rt.state_lock:
-            rt.active_queries = max(0, rt.active_queries - 1)
-            if rt.active_queries == 0:
-                rt.active_op = None
+        _release_query_slot(rt)
         raise
     try:
         yield
     finally:
         q_sem.release()
+        _release_query_slot(rt)
+
+
+@contextlib.asynccontextmanager
+async def _admit_runtime_read(
+    rt: YawRuntime, op_name: str, *, _admitted: bool = False
+) -> AsyncGenerator[tuple[RetrievalIndex, Path, Path, Path | None]]:
+    _ensure_ready(rt)
+    db_path = require_path(rt.config.db_path, "db_path")
+    corpus_root = require_path(rt.config.corpus_root, "corpus_root")
+    wiki_root = _resolve_wiki_root(rt.config)
+    admit_cm = contextlib.nullcontext() if _admitted else _admit_query_async(rt, op_name)
+    async with admit_cm:
+        yield get_retrieval_index(rt), db_path, corpus_root, wiki_root
+
+
+@contextlib.asynccontextmanager
+async def admit_qa_run(rt: YawRuntime) -> AsyncGenerator[None]:
+    """Admit a QA episode under upfront query+LM semaphores and track the active asyncio Task."""
+    _ensure_ready(rt)
+    if rt.lm is None:
+        raise YawRuntimeError("MODEL_ERROR", "QA requires a configured qa_model or explicit LM instance.")
+    _, _, lm_sem = _ensure_async_primitives(rt)
+    task = asyncio.current_task()
+    with rt.state_lock:
+        if task is not None:
+            rt.active_qa_tasks.add(task)
+    try:
+        async with _admit_query_async(rt, "qa"), lm_sem:
+            yield
+    finally:
         with rt.state_lock:
-            rt.active_queries = max(0, rt.active_queries - 1)
-            if rt.active_queries == 0:
-                rt.active_op = None
-
-
-def _validate_recall_args(query: str, top_k: int) -> str:
-    q = _validate_text_input(query, "Query")
-    require_strict_int(top_k, "recall(): top_k", min_value=1, max_value=20)
-    return q
+            if task is not None:
+                rt.active_qa_tasks.discard(task)
 
 
 def read_db_chunk_count(db_path: Path) -> int:
@@ -625,23 +791,6 @@ def read_db_chunk_count(db_path: Path) -> int:
             return 0
         row = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
         return int(row[0]) if row else 0
-
-
-@contextlib.contextmanager
-def _open_indexed_search(cfg: YawConfig) -> Generator[tuple[sqlite3.Connection, RetrievalIndex, Path]]:
-    db_path = require_path(cfg.db_path, "db_path")
-    if not db_path.is_file():
-        raise YawRuntimeError("EMPTY_INDEX", f"Database not found: {db_path}")
-    corpus_root = require_path(cfg.corpus_root, "corpus_root")
-    with contextlib.closing(open_readonly_db(db_path)) as conn:
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'").fetchone() is None:
-            raise YawRuntimeError("EMPTY_INDEX", f"Index table 'chunks' not initialized in {db_path}")
-        index = build_retrieval_index(
-            conn,
-            expected_embedding_model=cfg.embedding_model,
-            expected_task_mode=cfg.embedding_task_mode,
-        )
-        yield conn, index, corpus_root
 
 
 async def _aembed_texts(rt: YawRuntime, embed_sem: asyncio.Semaphore, texts: list[str]) -> NDArray[np.float32]:
@@ -659,12 +808,12 @@ def _hydrate_result_passages(
     top_k: int,
     wiki_root: Path | None,
 ) -> tuple[tuple[HydratedPassage, ...], dict[int, str]]:
-    raw_passages = hydrate_ranked_passages(
+    raw = hydrate_ranked_passages(
         index, res.ranked, corpus_root, conn=conn, top_k=top_k, include_island=True, wiki_root=wiki_root
     )
-    passages = verify_wiki_passages_freshness(raw_passages, corpus_root, wiki_root)
-    next_titles = fetch_chunk_titles(conn, index, [cid for cid, _ in res.next_candidates])
-    return passages, next_titles
+    return verify_wiki_passages_freshness(raw, corpus_root, wiki_root), fetch_chunk_titles(
+        conn, index, [c for c, _ in res.next_candidates]
+    )
 
 
 def _prepare_recall_search(
@@ -674,7 +823,6 @@ def _prepare_recall_search(
     q_vec: NDArray[np.float32],
     query: str,
     top_k: int,
-    *,
     wiki_root: Path | None = None,
     embedding_task_mode: str = "distinct-titled",
 ) -> tuple[SearchResult | SentenceRescorePlan, tuple[HydratedPassage, ...] | None, dict[int, str]]:
@@ -692,8 +840,7 @@ def _prepare_recall_search(
         )
         if isinstance(prepared, SentenceRescorePlan):
             return prepared, None, {}
-        passages, next_titles = _hydrate_result_passages(conn, index, prepared, corpus_root, top_k, wiki_root)
-        return prepared, passages, next_titles
+        return prepared, *_hydrate_result_passages(conn, index, prepared, corpus_root, top_k, wiki_root)
 
 
 def _finalize_and_hydrate_recall(
@@ -703,70 +850,47 @@ def _finalize_and_hydrate_recall(
     sent_vecs: NDArray[np.float32],
     corpus_root: Path,
     top_k: int,
-    *,
     wiki_root: Path | None = None,
 ) -> tuple[SearchResult, tuple[HydratedPassage, ...], dict[int, str]]:
     res = finalize_search_rescore(index, plan, sent_vecs)
     with contextlib.closing(open_readonly_db(db_path)) as conn, snapshot_tx(conn, require_fts=False):
-        passages, next_titles = _hydrate_result_passages(conn, index, res, corpus_root, top_k, wiki_root)
-    return res, passages, next_titles
+        return res, *_hydrate_result_passages(conn, index, res, corpus_root, top_k, wiki_root)
 
 
 async def _arecall_core(
-    rt: YawRuntime,
-    query: str,
-    *,
-    top_k: int = 5,
+    rt: YawRuntime, query: str, *, top_k: int = 5, _admitted: bool = False
 ) -> tuple[RetrievalIndex, SearchResult | None, tuple[HydratedPassage, ...], dict[int, str], int]:
-    q = _validate_recall_args(query, top_k)
-    _ensure_ready(rt)
-    db_path = require_path(rt.config.db_path, "db_path")
-    corpus_root = require_path(rt.config.corpus_root, "corpus_root")
-    wiki_root = _resolve_wiki_root(rt.config)
+    q = _validate_text_input(query, "Query")
+    require_strict_int(top_k, "recall(): top_k", min_value=1, max_value=MAX_RECALL_TOP_K)
     task_mode = rt.config.embedding_task_mode
-    async with _admit_query_async(rt, "recall"):
+    async with _admit_runtime_read(rt, "recall", _admitted=_admitted) as (_, db_path, corpus_root, wiki_root):
         with rt.index_lock:
-            index = rt.retrieval_index
-            gen = rt.index_generation
+            index, gen = rt.retrieval_index, rt.index_generation
         if index.size == 0:
             return index, None, (), {}, gen
         _, embed_sem, _ = _ensure_async_primitives(rt)
-        formatted = format_query_for_embedding(q, task_mode)
-        raw_emb = await _aembed_texts(rt, embed_sem, [formatted])
+        raw_emb = await _aembed_texts(rt, embed_sem, [format_query_for_embedding(q, task_mode)])
         q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
         prepared, passages, next_titles = await asyncio.to_thread(
-            _prepare_recall_search,
-            db_path,
-            index,
-            corpus_root,
-            q_vec,
-            q,
-            top_k,
-            wiki_root=wiki_root,
-            embedding_task_mode=task_mode,
+            _prepare_recall_search, db_path, index, corpus_root, q_vec, q, top_k, wiki_root, task_mode
         )
         if isinstance(prepared, SentenceRescorePlan):
             sent_vecs = await _aembed_texts(rt, embed_sem, list(prepared.formatted_sentences))
-            res, hydrated, final_next_titles = await asyncio.to_thread(
-                _finalize_and_hydrate_recall,
-                db_path,
-                index,
-                prepared,
-                sent_vecs,
-                corpus_root,
-                top_k,
-                wiki_root=wiki_root,
+            res, hydrated, final_titles = await asyncio.to_thread(
+                _finalize_and_hydrate_recall, db_path, index, prepared, sent_vecs, corpus_root, top_k, wiki_root
             )
-            return index, res, hydrated, final_next_titles, gen
+            return index, res, hydrated, final_titles, gen
         assert passages is not None
         return index, prepared, passages, next_titles, gen
 
 
-async def arecall_payload(rt: YawRuntime, query: str, *, top_k: int = 5) -> dict[str, Any]:
+async def arecall_payload(
+    rt: YawRuntime, query: str, *, top_k: int = 5, allow_scout: bool = True, _admitted: bool = False
+) -> dict[str, Any]:
     """Execute asynchronous zero-LLM recall, queue deduplicated scouting, and build the canonical slip."""
-    index, res, passages, next_titles, gen = await _arecall_core(rt, query, top_k=top_k)
+    index, res, passages, next_titles, gen = await _arecall_core(rt, query, top_k=top_k, _admitted=_admitted)
     card_queued = False
-    if rt.scout_queue is not None and should_queue_scout(res, passages):
+    if allow_scout and rt.scout_queue is not None and should_queue_scout(res, passages):
         norm_q = query.strip().casefold()
         with rt.index_lock:
             current_gen = rt.index_generation
@@ -776,128 +900,110 @@ async def arecall_payload(rt: YawRuntime, query: str, *, top_k: int = 5) -> dict
                     rt.scout_seen_queries.clear()
                     rt.scout_seen_gen = gen
                 if norm_q not in rt.scout_seen_queries:
-                    try:
-                        next_cands = res.next_candidates if res is not None else ()
-                        rt.scout_queue.put_nowait((query.strip(), passages, next_cands, gen))
+                    with contextlib.suppress(asyncio.QueueFull):
+                        rt.scout_queue.put_nowait(
+                            (query.strip(), passages, res.next_candidates if res is not None else (), gen)
+                        )
                         rt.scout_seen_queries.add(norm_q)
                         card_queued = True
-                    except asyncio.QueueFull:
-                        pass
     return build_recall_payload(
         passages, index=index, search_result=res, next_titles=next_titles, card_queued=card_queued
     )
 
 
-def _expand_and_hydrate(
+def _run_sparse_hydration(
     db_path: Path,
     index: RetrievalIndex,
     corpus_root: Path,
     wiki_root: Path | None,
-    chunk_id: int,
     top_k: int,
+    rank_fn: Callable[[sqlite3.Connection], list[tuple[int, float]]],
 ) -> tuple[HydratedPassage, ...]:
-    if index.size <= 1:
-        return ()
     with contextlib.closing(open_readonly_db(db_path)) as conn, snapshot_tx(conn, require_fts=True):
-        ranked = expand_citation_neighbors(
-            index,
-            chunk_id,
-            corpus_root=corpus_root,
-            wiki_root=wiki_root,
-            conn=conn,
-            top_k=recall_pool_k(top_k),
-        )
         raw = hydrate_ranked_passages(
-            index, ranked, corpus_root, conn=conn, top_k=top_k, include_island=True, wiki_root=wiki_root
+            index, rank_fn(conn), corpus_root, conn=conn, top_k=top_k, include_island=True, wiki_root=wiki_root
         )
     return verify_wiki_passages_freshness(raw, corpus_root, wiki_root)
 
 
-async def aexpand_neighbors_payload(rt: YawRuntime, chunk_id: int, *, top_k: int = 6) -> dict[str, Any]:
-    """Expand citation, lexical, semantic, and AST-island neighbors for `chunk_id` asynchronously."""
-    cid = require_strict_int(chunk_id, "chunk_id", min_value=1)
-    k = require_strict_int(top_k, "expand_neighbors(): top_k", min_value=1, max_value=20)
-    _ensure_ready(rt)
-    db_path = require_path(rt.config.db_path, "db_path")
-    corpus_root = require_path(rt.config.corpus_root, "corpus_root")
-    wiki_root = _resolve_wiki_root(rt.config)
-    async with _admit_query_async(rt, "expand_neighbors"):
-        index = get_retrieval_index(rt)
-        if index.pos_of(cid) is None:
-            raise YawRuntimeError("INVALID_INPUT", f"Unknown chunk_id={cid}.")
-        passages = await asyncio.to_thread(_expand_and_hydrate, db_path, index, corpus_root, wiki_root, cid, k)
+async def alexical_grep_payload(rt: YawRuntime, query: str, top_k: int = 10, _admitted: bool = False) -> dict[str, Any]:
+    """Run zero-embedder FTS5 lexical grep asynchronously and return the canonical sparse slip payload."""
+    q = _validate_text_input(query, "Query")
+    k = require_strict_int(top_k, "lexical_grep(): top_k", min_value=1, max_value=MAX_RECALL_TOP_K)
+    async with _admit_runtime_read(rt, "lexical_grep", _admitted=_admitted) as (index, db_path, corpus_root, wiki_root):
+        if index.size == 0:
+            return build_recall_payload(())
+        passages = await asyncio.to_thread(
+            _run_sparse_hydration,
+            db_path,
+            index,
+            corpus_root,
+            wiki_root,
+            k,
+            lambda c: lexical_search(index, q, c, top_k=recall_pool_k(k)),
+        )
         return build_recall_payload(passages)
 
 
-def _hydrate_single_chunk(
-    db_path: Path,
-    index: RetrievalIndex,
-    chunk_id: int,
-    corpus_root: Path,
-    wiki_root: Path | None,
-) -> HydratedPassage:
-    hp = hydrate_chunk_ids(index, [(chunk_id, 1.0)], corpus_root, conn=db_path, wiki_root=wiki_root)[0]
-    return verify_wiki_passages_freshness((hp,), corpus_root, wiki_root)[0]
-
-
-async def aread_chunk_payload(rt: YawRuntime, chunk_id: int) -> dict[str, Any]:
-    """Hydrate the exact verified disk span for `chunk_id` and return the canonical sparse slip payload."""
+async def aexpand_neighbors_payload(
+    rt: YawRuntime, chunk_id: int, *, top_k: int = 6, _admitted: bool = False
+) -> dict[str, Any]:
+    """Expand citation, lexical, semantic, and AST-island neighbors for `chunk_id` asynchronously."""
     cid = require_strict_int(chunk_id, "chunk_id", min_value=1)
-    _ensure_ready(rt)
-    db_path = require_path(rt.config.db_path, "db_path")
-    corpus_root = require_path(rt.config.corpus_root, "corpus_root")
-    wiki_root = _resolve_wiki_root(rt.config)
-    async with _admit_query_async(rt, "read_chunk"):
-        index = get_retrieval_index(rt)
+    k = require_strict_int(top_k, "expand_neighbors(): top_k", min_value=1, max_value=MAX_RECALL_TOP_K)
+    async with _admit_runtime_read(rt, "expand_neighbors", _admitted=_admitted) as ctx:
+        index, db_path, corpus_root, wiki_root = ctx
         if index.pos_of(cid) is None:
             raise YawRuntimeError("INVALID_INPUT", f"Unknown chunk_id={cid}.")
-        hp = await asyncio.to_thread(_hydrate_single_chunk, db_path, index, cid, corpus_root, wiki_root)
-        return build_recall_payload((hp,))
+        if index.size <= 1:
+            return build_recall_payload(())
+        passages = await asyncio.to_thread(
+            _run_sparse_hydration,
+            db_path,
+            index,
+            corpus_root,
+            wiki_root,
+            k,
+            lambda c: expand_citation_neighbors(
+                index, cid, corpus_root=corpus_root, wiki_root=wiki_root, conn=c, top_k=recall_pool_k(k)
+            ),
+        )
+        return build_recall_payload(passages)
+
+
+async def aread_chunk_payload(rt: YawRuntime, chunk_id: int, *, _admitted: bool = False) -> dict[str, Any]:
+    """Hydrate the exact verified disk span for `chunk_id` and return the canonical sparse slip payload."""
+    cid = require_strict_int(chunk_id, "chunk_id", min_value=1)
+    async with _admit_runtime_read(rt, "read_chunk", _admitted=_admitted) as (index, db_path, corpus_root, wiki_root):
+        if index.pos_of(cid) is None:
+            raise YawRuntimeError("INVALID_INPUT", f"Unknown chunk_id={cid}.")
+        raw = await asyncio.to_thread(
+            hydrate_chunk_ids, index, [(cid, 1.0)], corpus_root, conn=db_path, wiki_root=wiki_root
+        )
+        return build_recall_payload(verify_wiki_passages_freshness(raw, corpus_root, wiki_root))
 
 
 def _resolve_wiki_sources(
-    db_path: Path,
-    index: RetrievalIndex,
-    source_chunk_ids: Sequence[int],
-    corpus_root: Path,
-    wiki_root: Path,
+    db_path: Path, index: RetrievalIndex, source_chunk_ids: Sequence[int], corpus_root: Path, wiki_root: Path
 ) -> tuple[WikiCardSource, ...]:
-    uniq_positions: list[int] = []
-    seen_cids: set[int] = set()
-    for cid in source_chunk_ids:
-        if cid in seen_cids:
-            continue
-        seen_cids.add(cid)
-        if (pos := index.pos_of(cid)) is None:
-            raise YawRuntimeError("INVALID_INPUT", f"Unknown source chunk_id={cid}.")
-        uniq_positions.append(pos)
-    if not uniq_positions:
+    if not source_chunk_ids:
         return ()
-    passages = verify_wiki_passages_freshness(
-        hydrate_chunk_ids(
-            index,
-            [(int(index.chunk_ids[p]), 1.0) for p in uniq_positions],
-            corpus_root,
-            conn=db_path,
-            strict=True,
-            wiki_root=wiki_root,
-        ),
-        corpus_root,
-        wiki_root,
-    )
+    ranked: list[tuple[int, float]] = []
+    for cid in dict.fromkeys(source_chunk_ids):
+        if index.pos_of(cid) is None:
+            raise YawRuntimeError("INVALID_INPUT", f"Unknown source chunk_id={cid}.")
+        ranked.append((cid, 1.0))
+    raw = hydrate_chunk_ids(index, ranked, corpus_root, conn=db_path, strict=True, wiki_root=wiki_root)
     sources: list[WikiCardSource] = []
-    for hp in passages:
+    for hp in verify_wiki_passages_freshness(raw, corpus_root, wiki_root):
         if hp.stale_on_disk:
             raise YawRuntimeError(
-                "CONSISTENCY_ERROR",
-                f"Source chunk_id={hp.pointer.chunk_id} failed disk fingerprint verification.",
+                "CONSISTENCY_ERROR", f"Source chunk_id={hp.pointer.chunk_id} failed disk fingerprint verification."
             )
+        p = hp.pointer
         sources.append(
             WikiCardSource(
-                rel_path=hp.pointer.rel_posix_path,
-                start_line=hp.pointer.start_line,
-                end_line=hp.pointer.end_line,
-                source_hash=hp.pointer.source_hash,
+                rel_path=p.rel_posix_path, start_line=p.start_line, end_line=p.end_line, source_hash=p.source_hash
             )
         )
     return tuple(sources)
@@ -916,26 +1022,24 @@ def _validate_write_wiki_args(
         clean_slug = validate_wiki_slug(slug)
     except ValueError as exc:
         raise YawRuntimeError("INVALID_INPUT", str(exc)) from exc
-    clean_title = normalize_ast_heading(_validate_text_input(title, "Wiki title"))
-    if not clean_title:
+    if not (clean_title := normalize_ast_heading(_validate_text_input(title, "Wiki title"))):
         raise YawRuntimeError("INVALID_INPUT", "write_wiki_and_sync(): Wiki title must not be empty.")
-    clean_body = _validate_text_input(body, "Wiki body")
-    clean_kind = _validate_text_input(kind, "Wiki kind")
+    clean_body, clean_kind = _validate_text_input(body, "Wiki body"), _validate_text_input(kind, "Wiki kind")
     if not isinstance(wait_for_sync, bool):
         raise YawRuntimeError("INVALID_INPUT", "write_wiki_and_sync(): wait_for_sync must be a bool.")
-    if isinstance(sync_timeout, bool) or not isinstance(sync_timeout, (int, float)) or not math.isfinite(sync_timeout):
-        raise YawRuntimeError("INVALID_INPUT", "write_wiki_and_sync(): sync_timeout must be finite.")
-    if sync_timeout < 0.0:
-        raise YawRuntimeError("INVALID_INPUT", "write_wiki_and_sync(): sync_timeout must be >= 0.")
+    if _validate_optional_timeout(sync_timeout, "sync_timeout") is None:
+        raise YawRuntimeError("INVALID_INPUT", "write_wiki_and_sync(): sync_timeout must be finite and >= 0.")
     if isinstance(source_chunk_ids, (str, bytes)) or not isinstance(source_chunk_ids, Sequence):
         raise YawRuntimeError(
-            "INVALID_INPUT",
-            "write_wiki_and_sync(): source_chunk_ids must be a sequence of positive integers.",
+            "INVALID_INPUT", "write_wiki_and_sync(): source_chunk_ids must be a sequence of positive integers."
         )
-    validated_source_ids = tuple(
-        require_strict_int(raw_cid, "source_chunk_ids element", min_value=1) for raw_cid in source_chunk_ids
+    return (
+        clean_slug,
+        clean_title,
+        clean_body,
+        clean_kind,
+        tuple(require_strict_int(c, "source_chunk_ids element", min_value=1) for c in source_chunk_ids),
     )
-    return clean_slug, clean_title, clean_body, clean_kind, validated_source_ids
 
 
 def _is_wiki_card_synced(
@@ -943,8 +1047,7 @@ def _is_wiki_card_synced(
 ) -> bool:
     if expected_rel not in index.distinct_paths:
         return False
-    rel_di = index.distinct_paths.index(expected_rel)
-    positions = np.flatnonzero(index.path_idx == rel_di).tolist()
+    positions = np.flatnonzero(index.path_idx == index.distinct_paths.index(expected_rel)).tolist()
     if not positions:
         return False
     expected_cids = [int(index.chunk_ids[p]) for p in positions]
@@ -957,45 +1060,10 @@ def _is_wiki_card_synced(
         return False
     return all(
         verify_source_fingerprint(
-            corpus_root,
-            expected_rel,
-            int(r[1]),
-            int(r[2]),
-            str(r[3] or ""),
-            wiki_root=wiki_root,
+            corpus_root, expected_rel, int(r[1]), int(r[2]), str(r[3] or ""), wiki_root=wiki_root
         )[0]
         for r in rows
     )
-
-
-async def _await_wiki_card_sync(
-    rt: YawRuntime,
-    *,
-    db_path: Path,
-    corpus_root: Path,
-    wiki_root: Path,
-    expected_rel: str,
-    sync_timeout: float,
-    wait_evt: asyncio.Event,
-) -> bool:
-    deadline = time.monotonic() + sync_timeout
-    while True:
-        wait_evt.clear()
-        if await asyncio.to_thread(
-            _is_wiki_card_synced, db_path, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
-        ):
-            return True
-        if rt.stop_event.is_set() or rt.pipeline.error is not None or rt.lifecycle in ("error", "stopping", "stopped"):
-            return False
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            return False
-        try:
-            await asyncio.wait_for(wait_evt.wait(), timeout=remaining)
-        except TimeoutError:
-            return await asyncio.to_thread(
-                _is_wiki_card_synced, db_path, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
-            )
 
 
 async def write_wiki_and_sync(
@@ -1010,56 +1078,35 @@ async def write_wiki_and_sync(
     sync_timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Validate sources, persist a wiki card under `wiki_root`, and reactively sync `RetrievalIndex`."""
-    clean_slug, clean_title, clean_body, clean_kind, validated_source_ids = _validate_write_wiki_args(
+    clean_slug, clean_title, clean_body, clean_kind, validated_ids = _validate_write_wiki_args(
         slug, title, body, source_chunk_ids, kind, wait_for_sync, sync_timeout
     )
-
     _ensure_ready(rt)
     if (wiki_root := _resolve_wiki_root(rt.config)) is None:
         raise YawRuntimeError("INVALID_INPUT", "write_wiki_and_sync(): YawConfig.wiki_root must be configured.")
     db_path = require_path(rt.config.db_path, "db_path")
     corpus_root = require_path(rt.config.corpus_root, "corpus_root")
     sources = await asyncio.to_thread(
-        _resolve_wiki_sources, db_path, get_retrieval_index(rt), validated_source_ids, corpus_root, wiki_root
+        _resolve_wiki_sources, db_path, get_retrieval_index(rt), validated_ids, corpus_root, wiki_root
     )
-
     expected_rel = make_wiki_rel_path(f"{clean_slug}.md")
     wait_evt = asyncio.Event()
     rt.reconcile_waiters.add(wait_evt)
     try:
         card_path, changed = await asyncio.to_thread(
-            write_wiki_card,
-            wiki_root,
-            clean_slug,
-            clean_title,
-            clean_body,
-            sources=sources,
-            kind=clean_kind,
+            write_wiki_card, wiki_root, clean_slug, clean_title, clean_body, sources=sources, kind=clean_kind
         )
-        if not rt.pipeline.live:
-            if changed:
-                await aupdate_pipeline_once(rt.pipeline)
-                await asyncio.to_thread(reload_retrieval_index, rt)
-            synced = await asyncio.to_thread(
-                _is_wiki_card_synced, db_path, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
-            )
-        elif not wait_for_sync:
-            synced = await asyncio.to_thread(
-                _is_wiki_card_synced, db_path, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
-            )
+        if not rt.pipeline.live and changed:
+            await aupdate_pipeline_once(rt.pipeline)
+            await asyncio.to_thread(reload_retrieval_index, rt)
+        if rt.pipeline.live and wait_for_sync:
+            synced = await _await_wiki_paths_synced(rt, (expected_rel,), float(sync_timeout), wait_evt)
         else:
-            synced = await _await_wiki_card_sync(
-                rt,
-                db_path=db_path,
-                corpus_root=corpus_root,
-                wiki_root=wiki_root,
-                expected_rel=expected_rel,
-                sync_timeout=float(sync_timeout),
-                wait_evt=wait_evt,
+            synced = await asyncio.to_thread(
+                _is_wiki_card_synced, db_path, get_retrieval_index(rt), expected_rel, corpus_root, wiki_root
             )
     finally:
         rt.reconcile_waiters.discard(wait_evt)
-
     return {
         "slug": clean_slug,
         "rel_path": expected_rel,
@@ -1073,9 +1120,7 @@ async def write_wiki_and_sync(
 def list_wiki_entries(rt: YawRuntime) -> list[dict[str, Any]]:
     """Return parsed metadata entries for all active wiki cards under `wiki_root`."""
     _ensure_ready(rt)
-    if (wiki_root := _resolve_wiki_root(rt.config)) is None:
-        return []
-    return list_wiki_cards(wiki_root)
+    return list_wiki_cards(wiki_root) if (wiki_root := _resolve_wiki_root(rt.config)) is not None else []
 
 
 def read_wiki_entry(rt: YawRuntime, slug: str) -> str:
@@ -1090,70 +1135,14 @@ def read_wiki_entry(rt: YawRuntime, slug: str) -> str:
     return read_wiki_card(wiki_root, clean_slug)
 
 
-def recall_once_payload(cfg: YawConfig, query: str, *, top_k: int = 5) -> dict[str, Any]:
-    """Execute standalone read-only zero-LLM recall and return the canonical sparse slip payload."""
-    q = _validate_recall_args(query, top_k)
-    with _open_indexed_search(cfg) as (conn, index, corpus_root):
-        if index.size == 0:
-            return build_recall_payload(())
-        embed_fn = DspyBatchEmbedder(cfg)
-        wiki_root = _resolve_wiki_root(cfg)
-        formatted = format_query_for_embedding(q, cfg.embedding_task_mode)
-        raw_emb = np.asarray(embed_fn([formatted]), dtype=np.float32)
-        q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
-        with snapshot_tx(conn, require_fts=True):
-            res = search_index(
-                index,
-                q_vec,
-                query_text=q,
-                conn=conn,
-                top_k=top_k,
-                pool_k=recall_pool_k(top_k),
-                embed_fn=embed_fn,
-                corpus_root=corpus_root,
-                wiki_root=wiki_root,
-                embedding_task_mode=cfg.embedding_task_mode,
-            )
-            passages, next_titles = _hydrate_result_passages(conn, index, res, corpus_root, top_k, wiki_root)
-        return build_recall_payload(passages, index=index, search_result=res, next_titles=next_titles)
-
-
-def resolve_program_path(cfg: YawConfig) -> Path | None:
-    """Resolve the configured compiled program path when present on disk."""
-    if cfg.compiled_program_path is not None and Path(cfg.compiled_program_path).is_file():
-        return Path(cfg.compiled_program_path)
-    return None
-
-
-def ask_once(cfg: YawConfig, question: str) -> QAResult:
-    """Execute standalone read-only ReAct QA without acquiring the daemon lock."""
-    q = _validate_text_input(question, "Question")
-    with _open_indexed_search(cfg) as (conn, index, corpus_root):
-        if (lm := _resolve_active_lm(cfg, None)) is None:
-            raise YawRuntimeError("MODEL_ERROR", "QA requires a configured qa_model or explicit LM instance.")
-        if index.size == 0:
-            raise YawRuntimeError("EMPTY_INDEX", "Cannot answer question on an empty corpus index.")
-        wiki_root = _resolve_wiki_root(cfg)
-        tools = make_qa_tools(
-            index, corpus_root, DspyBatchEmbedder(cfg), conn, task_mode=cfg.embedding_task_mode, wiki_root=wiki_root
-        )
-        agent = build_qa_agent(tools, max_iters=cfg.react_max_iters, artifact_path=resolve_program_path(cfg))
-        with dspy.context(lm=lm):
-            return ask_question(q, corpus_root=corpus_root, index=index, agent=agent, conn=conn, wiki_root=wiki_root)
-
-
 def snapshot_status(rt: YawRuntime) -> DaemonStatus:
     """Return lock-free redacted DaemonStatus snapshot without disk I/O."""
     num_chunks = rt.retrieval_index.size
     lc, raw_err = _sync_pipeline_error(rt)
     with rt.state_lock:
-        queue_depth = rt.active_queries
-        active_op = rt.active_op
-        last_sync_at = rt.last_sync_at
+        queue_depth, active_op, last_sync_at = rt.active_queries, rt.active_op, rt.last_sync_at
     redacted_err = redact_secrets(raw_err, rt.config.api_key) if raw_err is not None and bool(raw_err) else None
-    sync_state = (
-        "error" if redacted_err is not None and bool(redacted_err) else ("syncing" if lc == "starting" else "idle")
-    )
+    sync_state = "error" if redacted_err is not None else ("syncing" if lc == "starting" else "idle")
     return DaemonStatus(
         lifecycle=lc,
         provider_ready=lc in ("starting", "ready") and not rt.stop_event.is_set(),

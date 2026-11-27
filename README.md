@@ -9,7 +9,7 @@ Most agent "memory" stores duplicate prose in an append-only vector log or extra
 
 - **Disk is Ground Truth:** `.yaw/yaw.db` stores only pointer coordinates (`rel_path`, 1-indexed lines, AST islands), CocoIndex `fingerprint_str` hashes, `<f2>` vectors, `FTS5` lexical tokens, 1-bit rotated SoA RaBitQ codes, and sparse citation/PMI graphs — **zero authoritative copies of your files**. Every retrieved snippet is hashed and verified against physical disk on read.
 - **Zero-LLM Hybrid Multi-Hop Recall (`M_EPIC4_KEFF`):** Combines 1-bit SoA RaBitQ + spherical-null Beta surprisal, multilingual `FTS5` + `fts5vocab`, `L4f` Hop-0 sharpening, tangent-steered cyclic citation + 64-way PMI diffusion, Shannon `Keff` sentence rescoring, rank-1 Cholesky 1-bit DPP, and AST-island hydration — with no hand-tuned scalar magic weights.
-- **Standalone or Tier-0 Librarian:** Run local embeddings only (`qa_model = ""`) for pure zero-SLM retrieval + MCP tools, or attach a local/remote OpenAI-compatible chat model for multi-hop `yaw qa`.
+- **Standalone Tier-0 or Lazy SKOS Librarian:** Run local embeddings only (`qa_model = ""`) for pure zero-SLM retrieval + MCP tools, or attach a local/remote OpenAI-compatible chat model for multi-hop `yaw qa` and non-blocking SKOS-bridging `wiki_root` card synthesis.
 - **Single-File Portable Stack:** No Qdrant/Milvus/Neo4j sidecars, no Docker Compose; bounded-RAM `16,384`-row streaming index build (`tracemalloc`-verified on `N = 1,500` under a `512 MiB` BLOB guard) with a synthetic `N = 2,083,651, D = 768` SoA scoring probe (`250.8 ms` p50) — full end-to-end multi-million-chunk indexing is tracked in [roadmap.md](docs/roadmap.md).
 
 ---
@@ -42,7 +42,7 @@ qa_model = ""          # leave "" for pure zero-SLM Tier-0 retrieval + MCP
 uv run --locked yaw daemon start
 ```
 
-3. **Query & verify directly from CLI:**
+3. **Query the running daemon & verify from CLI** (`yaw recall` and `yaw qa` require an active daemon and fail fast with `[NOT_READY]` when stopped):
 
 ```powershell
 uv run --locked yaw recall "how does snapshot isolation handle mid-reindex replacement" --top-k 5
@@ -73,7 +73,7 @@ YAW exposes a Streamable HTTP FastMCP endpoint (`http://127.0.0.1:13306/mcp`, gu
 
 | Surface | Name / URI | Purpose |
 | --- | --- | --- |
-| **Tool** | `recall(query, top_k=5)` | Zero-LLM hybrid multi-hop search returning disk-verified slips + evidence links |
+| **Tool** | `recall(query, top_k=5)` | Zero-LLM hybrid multi-hop search returning disk-verified slips, evidence links, and `card_queued` status |
 | **Tool** | `expand_neighbors(chunk_id, top_k=6)` | Expand citation, PMI, lexical, semantic, and same-AST-island neighbors |
 | **Tool** | `read_chunk(chunk_id)` | Read exact verified `[start_line, end_line]` slice for `chunk_id` |
 | **Tool** | `write_wiki(slug, title, body, source_chunk_ids=None, kind="note", wait_for_sync=True)` | Write a `source_hash`-verified Markdown Librarian card into `wiki_root` |
@@ -99,8 +99,8 @@ See [benchmarks.md](docs/benchmarks.md) for full methodology, explicit limits, a
 - [FOUNDATIONAL.md](FOUNDATIONAL.md) — Core invariants, epistemic hierarchy, fail-fast policy, layer DAG (`L0`–`L7`)
 - [docs/architecture.md](docs/architecture.md) — Package layout, 5-table SQLite schema, CocoIndex ingestion, `< 2 GiB` streaming builds
 - [docs/retrieval-math.md](docs/retrieval-math.md) — `M_EPIC4_KEFF` mathematical specification and sparse slip contracts
-- [docs/mcp-and-wiki.md](docs/mcp-and-wiki.md) — Streamable HTTP MCP schema, Librarian wiki cards, `yaw lint`
-- [docs/benchmarks.md](docs/benchmarks.md) — Reproducible evaluation harness and scale telemetry
+- [docs/mcp-and-wiki.md](docs/mcp-and-wiki.md) — Streamable HTTP MCP schema, SKOS-bridging Librarian wiki, `yaw lint`
+- [docs/benchmarks.md](docs/benchmarks.md) — Live-engine evaluation harness, 4-stage `dspy.GEPA` compilation, and scale telemetry
 - [docs/roadmap.md](docs/roadmap.md) — Zero-Theater Dogfood, external session projector, autonomous Librarian triage, SIMD FastScan
 - [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
 

@@ -17,12 +17,13 @@ from collections.abc import Sequence
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from types import FrameType
-from typing import Any
+from typing import Any, NoReturn, cast, get_args
 
 import filelock
 
 from yaw.core import (
     DaemonStatus,
+    ErrorCode,
     YawConfig,
     YawRuntimeError,
     get_config_value,
@@ -30,20 +31,15 @@ from yaw.core import (
     load_config,
     redact_secrets,
     require_path,
+    require_strict_int,
     set_config_value,
     strip_host_brackets,
 )
 from yaw.mcp_server import serve_http
-from yaw.runtime import (
-    ask_once,
-    build_recall_payload,
-    control_token_path,
-    dump_recall_json,
-    format_recall_text,
-    read_db_chunk_count,
-    recall_once_payload,
-)
+from yaw.runtime import MAX_RECALL_TOP_K, control_token_path, dump_recall_json, format_recall_text, read_db_chunk_count
 from yaw.wiki import lint_wiki
+
+_ERROR_CODES: frozenset[str] = frozenset(get_args(ErrorCode))
 
 _kernel32: Any = None
 _console_handlers: list[Any] = []
@@ -85,13 +81,15 @@ def _http_json(
     *,
     timeout: float,
     headers: dict[str, str] | None = None,
+    body: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    req_headers = {"Host": _http_host_header(cfg), "Connection": "close"}
-    if headers is not None:
-        req_headers.update(headers)
+    req_headers = {"Host": _http_host_header(cfg), "Connection": "close", **(headers or {})}
+    raw_body = json.dumps(body).encode("utf-8") if body is not None else None
+    if raw_body is not None:
+        req_headers["Content-Type"] = "application/json"
     conn = http.client.HTTPConnection(_http_host_for_connect(cfg), cfg.http_port, timeout=timeout)
     try:
-        conn.request(method, path, headers=req_headers)
+        conn.request(method, path, body=raw_body, headers=req_headers)
         resp = conn.getresponse()
         raw = resp.read().decode("utf-8")
         data = json.loads(raw) if raw.strip() else {}
@@ -110,8 +108,7 @@ def _open_kqueue_wait_handle(pid: int) -> tuple[str, Any] | None:
     kq = kqueue_fn()
     try:
         flags = int(getattr(select, "KQ_ADD", 0)) | int(getattr(select, "KQ_ONESHOT", 0))
-        ev = kevent_fn(int(pid), filter=kq_filter, flags=flags, fflags=kq_note_exit)
-        kq.control([ev], 0, 0)
+        kq.control([kevent_fn(int(pid), filter=kq_filter, flags=flags, fflags=kq_note_exit)], 0, 0)
         return ("kqueue", kq)
     except ProcessLookupError:
         kq.close()
@@ -127,35 +124,28 @@ def _open_process_wait_handle(pid: int | None) -> tuple[str, Any] | None:
     if os.name == "nt" and _kernel32 is not None:
         handle = _kernel32.OpenProcess(0x00100000, 0, int(pid))
         if not handle:
-            if ctypes.get_last_error() == 87:
-                return ("exited", 0)
-            return None
+            return ("exited", 0) if ctypes.get_last_error() == 87 else None
         return ("win32", int(handle))
-    pidfd_open = getattr(os, "pidfd_open", None)
-    if pidfd_open is not None:
+    if (pidfd_open := getattr(os, "pidfd_open", None)) is not None:
         try:
             return ("pidfd", int(pidfd_open(int(pid), 0)))
         except ProcessLookupError:
             return ("exited", 0)
         except OSError:
             pass
-    if (kq_handle := _open_kqueue_wait_handle(int(pid))) is not None:
-        return kq_handle
-    return ("pid", int(pid))
+    return _open_kqueue_wait_handle(int(pid)) or ("pid", int(pid))
 
 
 def _close_process_wait_handle(handle_info: tuple[str, Any] | None) -> None:
     if handle_info is None:
         return
     kind, val = handle_info
-    if kind == "win32" and _kernel32 is not None:
-        with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError):
+        if kind == "win32" and _kernel32 is not None:
             _kernel32.CloseHandle(val)
-    elif kind == "pidfd":
-        with contextlib.suppress(OSError):
+        elif kind == "pidfd":
             os.close(val)
-    elif kind == "kqueue":
-        with contextlib.suppress(OSError):
+        elif kind == "kqueue":
             val.close()
 
 
@@ -181,15 +171,12 @@ def _probe_pid_exited(pid: int) -> bool:
 
 
 def _wait_process_handle(handle_info: tuple[str, Any] | None, *, timeout: float) -> bool:
-    if handle_info is None:
+    if handle_info is None or handle_info[0] == "exited":
         return True
     kind, val = handle_info
-    if kind == "exited":
-        return True
     if kind == "win32" and _kernel32 is not None:
         try:
-            res = int(_kernel32.WaitForSingleObject(val, int(max(0.0, timeout) * 1000)))
-            return res == 0
+            return int(_kernel32.WaitForSingleObject(val, int(max(0.0, timeout) * 1000))) == 0
         finally:
             with contextlib.suppress(OSError):
                 _kernel32.CloseHandle(val)
@@ -231,11 +218,9 @@ def _read_status_file(status_path: Path) -> dict[str, Any]:
 
 
 def _extract_status_fields(data: dict[str, Any], api_key: str) -> tuple[str | None, float | None, int | None]:
-    raw_err = data.get("last_error")
+    raw_err, raw_sync, raw_pid = data.get("last_error"), data.get("last_sync_at"), data.get("pid")
     err = redact_secrets(str(raw_err), api_key) if raw_err else None
-    raw_sync = data.get("last_sync_at")
     last_sync_at = float(raw_sync) if isinstance(raw_sync, (int, float)) and not isinstance(raw_sync, bool) else None
-    raw_pid = data.get("pid")
     pid = int(raw_pid) if is_strict_int(raw_pid, min_value=1) else None
     return err, last_sync_at, pid
 
@@ -256,27 +241,14 @@ def _redact_status_payload(data: dict[str, Any], api_key: str) -> dict[str, Any]
 
 
 def _normalize_stopped_status(cfg: YawConfig) -> dict[str, Any]:
-    status_path = require_path(cfg.status_path, "status_path")
-    db_path = require_path(cfg.db_path, "db_path")
-    status_data = _read_status_file(status_path)
-    num_chunks = read_db_chunk_count(db_path)
+    status_data = _read_status_file(require_path(cfg.status_path, "status_path"))
+    num_chunks = read_db_chunk_count(require_path(cfg.db_path, "db_path"))
     err, last_sync_at, _ = _extract_status_fields(status_data, cfg.api_key)
-    return DaemonStatus(
-        lifecycle="stopped",
-        provider_ready=False,
-        sync_state="idle",
-        queue_depth=0,
-        active_op=None,
-        last_error=err,
-        last_sync_at=last_sync_at,
-        pid=None,
-        num_chunks=num_chunks,
-    ).to_dict()
+    return DaemonStatus(lifecycle="stopped", last_error=err, last_sync_at=last_sync_at, num_chunks=num_chunks).to_dict()
 
 
 def _daemon_status(cfg: YawConfig) -> dict[str, Any]:
-    lock_path = require_path(cfg.lock_path, "lock_path")
-    if not _is_lock_held(lock_path):
+    if not _is_lock_held(require_path(cfg.lock_path, "lock_path")):
         return _normalize_stopped_status(cfg)
     try:
         code, data = _http_json(cfg, "GET", "/status", timeout=2.0)
@@ -285,20 +257,16 @@ def _daemon_status(cfg: YawConfig) -> dict[str, Any]:
     except OSError, http.client.HTTPException, json.JSONDecodeError:
         pass
     if control_token_path(cfg).is_file():
-        db_path = require_path(cfg.db_path, "db_path")
         return DaemonStatus(
             lifecycle="starting",
-            provider_ready=False,
             sync_state="syncing",
-            pid=None,
-            num_chunks=read_db_chunk_count(db_path),
+            num_chunks=read_db_chunk_count(require_path(cfg.db_path, "db_path")),
         ).to_dict()
     return _normalize_stopped_status(cfg)
 
 
 def _daemon_run(cfg: YawConfig) -> dict[str, Any]:
-    notify_stdout = os.environ.get("YAW_DAEMON_NOTIFY_STDOUT") == "1"
-    serve_http(cfg, notify_stdout=notify_stdout)
+    serve_http(cfg, notify_stdout=os.environ.get("YAW_DAEMON_NOTIFY_STDOUT") == "1")
     return {"lifecycle": "stopped"}
 
 
@@ -334,10 +302,7 @@ def _await_listening_sentinel(proc: subprocess.Popen[str], stderr_log: Path) -> 
     saw_listening = False
     try:
         if proc.stdout is not None:
-            for raw_line in proc.stdout:
-                if raw_line.strip() == "YAW_LISTENING":
-                    saw_listening = True
-                    break
+            saw_listening = any(raw_line.strip() == "YAW_LISTENING" for raw_line in proc.stdout)
     finally:
         if proc.stdout is not None:
             proc.stdout.close()
@@ -349,7 +314,7 @@ def _await_listening_sentinel(proc: subprocess.Popen[str], stderr_log: Path) -> 
         proc.kill()
         rc = proc.wait(timeout=2.0)
     err_tail = stderr_log.read_text(encoding="utf-8", errors="replace").strip() if stderr_log.is_file() else ""
-    code = "BUSY" if "[BUSY]" in err_tail else "NOT_READY"
+    code: ErrorCode = "BUSY" if "[BUSY]" in err_tail else "NOT_READY"
     raise YawRuntimeError(code, f"Daemon exited before listening (code={rc}): {err_tail or 'no stderr'}")
 
 
@@ -366,11 +331,7 @@ def _send_stop_and_wait(
     waited = False
     try:
         stop_code, _ = _http_json(
-            cfg,
-            "POST",
-            "/_internal/stop",
-            timeout=http_timeout,
-            headers={"X-Yaw-Control-Token": token},
+            cfg, "POST", "/_internal/stop", timeout=http_timeout, headers={"X-Yaw-Control-Token": token}
         )
         if stop_code != 200:
             return stop_code, False
@@ -390,10 +351,8 @@ def _rollback_started_daemon(cfg: YawConfig, proc: subprocess.Popen[str]) -> Non
     pid: int | None = None
     with contextlib.suppress(OSError, http.client.HTTPException, json.JSONDecodeError):
         code, st = _http_json(cfg, "GET", "/status", timeout=2.0)
-        if code == 200:
-            raw_pid = st.get("pid")
-            if is_strict_int(raw_pid, min_value=1):
-                pid = int(raw_pid)
+        if code == 200 and is_strict_int(raw_pid := st.get("pid"), min_value=1):
+            pid = int(raw_pid)
     stopped = False
     if pid is not None:
         tok_path = control_token_path(cfg)
@@ -444,8 +403,7 @@ def _await_daemon_ready(cfg: YawConfig, stderr_log: Path) -> dict[str, Any]:
 
 
 def _daemon_start(cfg: YawConfig, config_path: Path | None) -> dict[str, Any]:
-    lock_path = require_path(cfg.lock_path, "lock_path")
-    if _is_lock_held(lock_path):
+    if _is_lock_held(require_path(cfg.lock_path, "lock_path")):
         raise YawRuntimeError("BUSY", "Daemon is already running.")
     proc, stderr_log = _spawn_daemon_process(cfg, config_path)
     _await_listening_sentinel(proc, stderr_log)
@@ -454,32 +412,55 @@ def _daemon_start(cfg: YawConfig, config_path: Path | None) -> dict[str, Any]:
     except BaseException as exc:
         _rollback_started_daemon(cfg, proc)
         if isinstance(exc, (OSError, http.client.HTTPException, json.JSONDecodeError)):
-            raise YawRuntimeError(
-                "NOT_READY",
-                _read_startup_probe_failure(stderr_log, exc, cfg.api_key),
-            ) from exc
+            raise YawRuntimeError("NOT_READY", _read_startup_probe_failure(stderr_log, exc, cfg.api_key)) from exc
         raise
 
 
-def _daemon_stop(cfg: YawConfig) -> dict[str, Any]:
+def _require_daemon_token(cfg: YawConfig) -> tuple[Path, str]:
     lock_path = require_path(cfg.lock_path, "lock_path")
     if not _is_lock_held(lock_path):
         raise YawRuntimeError("NOT_READY", "Daemon is not running.")
     tok_path = control_token_path(cfg)
     if not tok_path.is_file():
         raise YawRuntimeError("NOT_READY", "Daemon control token not found.")
-    token = tok_path.read_text(encoding="ascii").strip()
-    if not token:
+    if not (token := tok_path.read_text(encoding="ascii").strip()):
         raise YawRuntimeError("CONSISTENCY_ERROR", "Daemon control token is empty.")
+    return lock_path, token
 
+
+def _raise_daemon_http_error(path: str, status: int, data: dict[str, Any]) -> NoReturn:
+    if status == 403 and "code" not in data:
+        raise YawRuntimeError("CONSISTENCY_ERROR", "Daemon rejected control token.")
+    raw_code = data.get("code")
+    code = (
+        cast(ErrorCode, raw_code)
+        if isinstance(raw_code, str) and raw_code in _ERROR_CODES
+        else cast(ErrorCode, "NOT_READY" if status == 503 else ("BUSY" if status == 409 else "INVALID_INPUT"))
+    )
+    raw_err = str(data.get("error") or f"Daemon {path} returned HTTP {status}.")
+    raise YawRuntimeError(code, raw_err.removeprefix(f"[{code}] "))
+
+
+def _daemon_post_json(cfg: YawConfig, path: str, body: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+    _, token = _require_daemon_token(cfg)
+    try:
+        status, data = _http_json(cfg, "POST", path, timeout=timeout, headers={"X-Yaw-Control-Token": token}, body=body)
+    except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+        raise YawRuntimeError("NOT_READY", f"Failed to query daemon at {path}: {exc}") from exc
+    if status == 200:
+        return data
+    _raise_daemon_http_error(path, status, data)
+
+
+def _daemon_stop(cfg: YawConfig) -> dict[str, Any]:
+    lock_path, token = _require_daemon_token(cfg)
     try:
         st_code, st_body = _http_json(cfg, "GET", "/status", timeout=5.0)
     except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
         raise YawRuntimeError("NOT_READY", f"Failed to query daemon status before stop: {exc}") from exc
     if st_code != 200:
         raise YawRuntimeError("NOT_READY", f"Daemon /status returned HTTP {st_code}.")
-    raw_pid = st_body.get("pid")
-    pid = int(raw_pid) if is_strict_int(raw_pid, min_value=1) else None
+    pid = int(raw_pid) if is_strict_int(raw_pid := st_body.get("pid"), min_value=1) else None
     try:
         stop_code, exited = _send_stop_and_wait(cfg, pid, lock_path, token, http_timeout=5.0, wait_timeout=10.0)
     except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
@@ -490,40 +471,41 @@ def _daemon_stop(cfg: YawConfig) -> dict[str, Any]:
         raise YawRuntimeError("BUSY", f"Daemon /_internal/stop returned HTTP {stop_code}.")
     if not exited:
         raise YawRuntimeError("BUSY", "Timed out waiting for daemon process exit.")
-
     _wait_lock_release(lock_path, timeout=2.0)
     return {"lifecycle": "stopped"}
 
 
+def _require_non_empty_str(val: str, name: str) -> str:
+    if not isinstance(val, str) or not (clean := val.strip()):
+        raise YawRuntimeError("INVALID_INPUT", f"{name} must be a non-empty string.")
+    return clean
+
+
 def _cmd_recall(cfg: YawConfig, query: str, top_k: int) -> dict[str, Any]:
-    return recall_once_payload(cfg, query, top_k=top_k)
+    clean_q = _require_non_empty_str(query, "query")
+    require_strict_int(top_k, "recall(): top_k", min_value=1, max_value=MAX_RECALL_TOP_K)
+    return _daemon_post_json(cfg, "/_internal/recall", {"query": clean_q, "top_k": top_k}, timeout=60.0)
 
 
 def _cmd_qa(cfg: YawConfig, question: str) -> dict[str, Any]:
-    res = ask_once(cfg, question)
-    return {
-        "question": res.question,
-        "answer": res.answer,
-        "turns": int(res.turns),
-        "citations": build_recall_payload(res.passages)["results"],
-    }
+    return _daemon_post_json(
+        cfg, "/_internal/qa", {"question": _require_non_empty_str(question, "question")}, timeout=300.0
+    )
 
 
 def _format_lint_text(report: dict[str, Any]) -> str:
     status = "ok" if report.get("ok") else "failed"
     cards_checked = int(report.get("cards_checked", 0))
-    stale_cards = report.get("stale_cards") or ()
     issues = report.get("issues") or ()
     if not issues:
         return f"{status}: checked {cards_checked} wiki card(s), 0 issues."
-    lines = [
-        f"{status}: checked {cards_checked} wiki card(s), {len(stale_cards)} stale, {len(issues)} issue(s)",
-        *(
-            f"[{str(issue['severity']).upper()}] {issue['code']} {issue['card_rel_path']}: {issue['detail']}"
-            for issue in issues
-        ),
-    ]
-    return "\n".join(lines)
+    stale_cards = report.get("stale_cards") or ()
+    return "\n".join(
+        [
+            f"{status}: checked {cards_checked} wiki card(s), {len(stale_cards)} stale, {len(issues)} issue(s)",
+            *(f"[{str(i['severity']).upper()}] {i['code']} {i['card_rel_path']}: {i['detail']}" for i in issues),
+        ]
+    )
 
 
 def _redact_config_value(key: str | None, val: Any) -> Any:
@@ -558,43 +540,46 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
 
     parser = argparse.ArgumentParser(
-        prog="yaw",
-        parents=[common],
-        description="YAW local-first Librarian retrieval and QA CLI",
+        prog="yaw", parents=[common], description="YAW local-first Librarian retrieval and QA CLI"
     )
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {pkg_version('yaw')}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_daemon = sub.add_parser("daemon", parents=[common], help="Manage the YAW HTTP daemon")
-    sub_daemon = p_daemon.add_subparsers(dest="daemon_cmd", required=True)
+    sub_daemon = sub.add_parser("daemon", parents=[common], help="Manage the YAW HTTP daemon").add_subparsers(
+        dest="daemon_cmd", required=True
+    )
     for name in ("run", "start", "stop", "status"):
         sub_daemon.add_parser(name, parents=[common], help=f"{name.capitalize()} daemon")
 
-    p_recall = sub.add_parser("recall", parents=[common], help="Run read-only zero-LLM passage recall")
+    p_recall = sub.add_parser("recall", parents=[common], help="Run daemon-backed zero-LLM passage recall")
     p_recall.add_argument("query", help="Search query")
-    p_recall.add_argument("--top-k", type=int, default=5, help="Maximum passages to return (1-20)")
+    p_recall.add_argument("--top-k", type=int, default=5, help=f"Maximum passages to return (1-{MAX_RECALL_TOP_K})")
 
-    p_qa = sub.add_parser("qa", parents=[common], help="Run ReAct multi-hop question answering")
+    p_qa = sub.add_parser("qa", parents=[common], help="Run daemon-backed ReAct multi-hop question answering")
     p_qa.add_argument("question", help="Question to answer")
-
     sub.add_parser("lint", parents=[common], help="Verify wiki cards against physical disk fingerprints")
 
-    p_opt = sub.add_parser("optimize", parents=[common], help="Optimize QA prompts with GEPA")
-    sub_opt = p_opt.add_subparsers(dest="optimize_cmd", required=True)
-    p_dspy = sub_opt.add_parser("dspy", parents=[common], help="Compile bare ReAct QA instructions with GEPA")
+    p_dspy = (
+        sub.add_parser("optimize", parents=[common], help="Optimize QA prompts with GEPA")
+        .add_subparsers(dest="optimize_cmd", required=True)
+        .add_parser("dspy", parents=[common], help="Compile bare ReAct QA instructions with GEPA")
+    )
     p_dspy.add_argument("--dataset", nargs="+", default=None, dest="datasets")
     p_dspy.add_argument("--max-queries", type=int, default=None)
     p_dspy.add_argument("--query-offset", type=int, default=None)
     p_dspy.add_argument("--auto", choices=("light", "medium", "heavy"), default=None)
     p_dspy.add_argument("--max-metric-calls", type=int, default=None)
     p_dspy.add_argument("--threads", type=int, default=None)
+    p_dspy.add_argument("--stage", choices=("all", "scout", "qa"), default="all")
     p_dspy.add_argument("--fresh", action="store_true", default=False)
 
-    p_cfg = sub.add_parser("config", parents=[common], help="Inspect or update yaw.toml settings")
-    sub_cfg = p_cfg.add_subparsers(dest="config_cmd", required=True)
+    sub_cfg = sub.add_parser("config", parents=[common], help="Inspect or update yaw.toml settings").add_subparsers(
+        dest="config_cmd", required=True
+    )
     sub_cfg.add_parser("show", parents=[common], help="Show resolved configuration")
-    p_get = sub_cfg.add_parser("get", parents=[common], help="Read a configuration key")
-    p_get.add_argument("key", nargs="?", default=None)
+    sub_cfg.add_parser("get", parents=[common], help="Read a configuration key").add_argument(
+        "key", nargs="?", default=None
+    )
     p_set = sub_cfg.add_parser("set", parents=[common], help="Set a configuration key")
     p_set.add_argument("key")
     p_set.add_argument("value")
@@ -613,8 +598,7 @@ def _dispatch_daemon(args: argparse.Namespace, cfg: YawConfig, config_path: Path
 
 def _dispatch_command(args: argparse.Namespace, config_path: Path | None, err_ctx: dict[str, str]) -> tuple[Any, str]:
     if args.command == "config":
-        payload, text = _cmd_config(args, config_path)
-        return payload, text
+        return _cmd_config(args, config_path)
     cfg = load_config(config_path)
     err_ctx["api_key"] = cfg.api_key
     if args.command == "daemon":
@@ -626,8 +610,7 @@ def _dispatch_command(args: argparse.Namespace, config_path: Path | None, err_ct
     if args.command == "qa":
         payload = _cmd_qa(cfg, args.question)
         cites = format_recall_text({"results": payload["citations"]}) if payload["citations"] else ""
-        text = f"{payload['answer']}\n\n{cites}" if cites else payload["answer"]
-        return payload, text
+        return payload, f"{payload['answer']}\n\n{cites}" if cites else payload["answer"]
     if args.command == "lint":
         payload = lint_wiki(cfg).to_dict()
         return payload, _format_lint_text(payload)
@@ -643,6 +626,7 @@ def _dispatch_command(args: argparse.Namespace, config_path: Path | None, err_ct
         max_metric_calls=args.max_metric_calls,
         threads=args.threads,
         fresh=args.fresh,
+        stage=args.stage,
     )
     return payload, json.dumps(payload, indent=2)
 
@@ -661,10 +645,8 @@ def _resolve_error_api_key(args: argparse.Namespace, config_path: Path | None, e
     if err_ctx["api_key"]:
         return err_ctx["api_key"]
     if args.command == "config":
-        try:
+        with contextlib.suppress(YawRuntimeError, ValueError, FileNotFoundError, OSError):
             return load_config(config_path).api_key
-        except YawRuntimeError, ValueError, FileNotFoundError, OSError:
-            return ""
     return ""
 
 
@@ -688,8 +670,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _emit(payload, json_out=json_out, text=text)
         return 1 if args.command == "lint" and not bool(payload.get("ok", False)) else 0
     except (YawRuntimeError, ValueError, KeyError, FileNotFoundError, OSError, http.client.HTTPException) as exc:
-        api_key = _resolve_error_api_key(args, config_path, err_ctx)
-        msg = redact_secrets(str(exc), api_key)
+        msg = redact_secrets(str(exc), _resolve_error_api_key(args, config_path, err_ctx))
         if pending_secret:
             msg = redact_secrets(msg, pending_secret)
             if (escaped := repr(pending_secret)[1:-1]) != pending_secret:

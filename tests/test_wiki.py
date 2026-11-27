@@ -1,4 +1,4 @@
-"""Unmocked real-substrate tests for L3 yaw/wiki cards, dual-root CocoIndex indexing, linting, and scouting."""
+"""Unmocked real-substrate tests for L2 yaw/wiki cards, dual-root CocoIndex indexing, linting, and scouting."""
 
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ from yaw.core import (
     format_query_for_embedding,
 )
 from yaw.pipeline import build_wiki_path_matcher, close_pipeline, start_pipeline, update_pipeline_once
-from yaw.qa import create_lm
 from yaw.retrieval import (
     SearchResult,
     build_retrieval_index,
@@ -39,6 +38,8 @@ from yaw.retrieval import (
 )
 from yaw.wiki import (
     WikiCardSource,
+    build_scout_predictor,
+    create_lm,
     is_fresh_passage,
     is_ignored_wiki_rel,
     lint_wiki,
@@ -391,31 +392,41 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
         [
             {
                 "slug": "cobalt-rover-note",
-                "title": "Cobalt Rover Note",
-                "kind": "note",
-                "body": "Cobalt powers the rover.",
+                "pref_label": "Cobalt Rover Note",
+                "alt_labels": "solid-state rover cell, lunar cobalt power",
+                "related_titles": "Alpha",
+                "kind": "concept",
+                "body": "Cobalt powers the rover [chunk_id=101].",
             },
             {
                 "slug": "ignored-slug",
-                "title": "Ignored",
-                "kind": "note",
+                "pref_label": "Ignored",
+                "alt_labels": "none",
+                "related_titles": "none",
+                "kind": "concept",
                 "body": "ABSTAIN",
             },
             {
                 "slug": "bad-title-slug",
-                "title": "###",
-                "kind": "note",
-                "body": "Valid body.",
+                "pref_label": "###",
+                "alt_labels": "none",
+                "related_titles": "none",
+                "kind": "concept",
+                "body": "Valid body [chunk_id=101].",
             },
             {
                 "slug": "../escape",
-                "title": "Escaped Slug",
-                "kind": "note",
-                "body": "Valid body.",
+                "pref_label": "Escaped Slug",
+                "alt_labels": "none",
+                "related_titles": "none",
+                "kind": "concept",
+                "body": "Valid body [chunk_id=101].",
             },
             {
                 "slug": "blank-kind-slug",
-                "title": "Blank Kind",
+                "pref_label": "Blank Kind",
+                "alt_labels": "rover alias",
+                "related_titles": "Hallucinated Doc Title",
                 "kind": "   ",
                 "body": "Grounded summary.",
             },
@@ -430,13 +441,17 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
         if "<slug>" in sys_prompt:
             return (
                 f"<slug>{fields['slug']}</slug>\n"
-                f"<title>{fields['title']}</title>\n"
+                f"<pref_label>{fields['pref_label']}</pref_label>\n"
+                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
+                f"<related_titles>{fields['related_titles']}</related_titles>\n"
                 f"<kind>{fields['kind']}</kind>\n"
                 f"<body>{fields['body']}</body>\n"
             )
         return (
             f"[[ ## slug ## ]]\n{fields['slug']}\n"
-            f"[[ ## title ## ]]\n{fields['title']}\n"
+            f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
+            f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
+            f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
             f"[[ ## kind ## ]]\n{fields['kind']}\n"
             f"[[ ## body ## ]]\n{fields['body']}\n"
             "[[ ## completed ## ]]\n"
@@ -448,18 +463,58 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
     with _wire_server(chat_responder=_chat_responder) as (_srv, state):
         cfg = make_test_config(tmp_path, base_url=state["base_url"], qa_model="openai/mock-scout")
         lm: dspy.LM = create_lm(cfg)
-        card_out = synthesize_scout_card("What powers the rover?", [hp], lm, existing_slugs=("old-note",))
-        assert card_out == ("cobalt-rover-note", "Cobalt Rover Note", "Cobalt powers the rover.", "note", (101,))
-        assert synthesize_scout_card("Unknown topic?", [hp], lm) is None
-        assert synthesize_scout_card("Blank title?", [hp], lm) is None
-        assert synthesize_scout_card("Escaping slug?", [hp], lm) is None
-        assert synthesize_scout_card("Blank kind?", [hp], lm) == (
-            "blank-kind-slug",
-            "Blank Kind",
-            "Grounded summary.",
-            "note",
+        card_out = synthesize_scout_card(
+            "What powers the rover?",
+            [hp],
+            lm,
+            existing_slugs=("old-note",),
+            source_titles={101: "Alpha"},
+        )
+        assert card_out is not None
+        slug_out, title_out, body_out, kind_out, cids_out = card_out
+        assert (slug_out, title_out, kind_out, cids_out) == (
+            "cobalt-rover-note",
+            "Cobalt Rover Note",
+            "concept",
             (101,),
         )
+        assert "Cobalt powers the rover [chunk_id=101]." in body_out
+        assert "**Aliases (`skos:altLabel`):** solid-state rover cell, lunar cobalt power" in body_out
+        assert "**Related (`skos:related`):** Alpha" in body_out
+        assert synthesize_scout_card("Unknown topic?", [hp], lm, source_titles={101: "Alpha"}) is None
+        assert synthesize_scout_card("Blank title?", [hp], lm, source_titles={101: "Alpha"}) is None
+        assert synthesize_scout_card("Escaping slug?", [hp], lm, source_titles={101: "Alpha"}) is None
+        auto_attached = synthesize_scout_card("Blank kind?", [hp], lm, source_titles={101: "Alpha"})
+        assert auto_attached is not None
+        assert auto_attached[0] == "blank-kind-slug"
+        assert auto_attached[1] == "Blank Kind"
+        assert auto_attached[3] == "concept"
+        assert auto_attached[4] == (101,)
+        assert "Grounded summary. [chunk_id=101]" in auto_attached[2]
+        assert "**Aliases (`skos:altLabel`):** rover alias" in auto_attached[2]
+        assert "**Related (`skos:related`):** Alpha" in auto_attached[2]
+        assert "Hallucinated Doc Title" not in auto_attached[2]
+
+    # build_scout_predictor validates schema and clears embedded LM via .set_lm(None)
+    fresh_pred = build_scout_predictor(artifact_path=tmp_path / "missing_scout.json")
+    assert isinstance(fresh_pred, dspy.Predict)
+    fresh_pred.set_lm(dspy.LM("openai/obsolete-scout", api_base="http://127.0.0.1:1/v1"))
+    saved_scout = tmp_path / "compiled_scout.json"
+    fresh_pred.save(str(saved_scout))
+    loaded_pred = build_scout_predictor(artifact_path=saved_scout)
+    assert loaded_pred.lm is None
+
+    bad_json = tmp_path / "bad_scout.json"
+    bad_json.write_text("{not json", encoding="utf-8")
+    with pytest.raises(YawRuntimeError) as exc_bad_json:
+        build_scout_predictor(artifact_path=bad_json)
+    assert exc_bad_json.value.code == "INVALID_INPUT"
+
+    bad_schema = tmp_path / "bad_scout_schema.json"
+    bad_schema.write_text(json.dumps({"react": {}}), encoding="utf-8")
+    with pytest.raises(YawRuntimeError) as exc_bad_schema:
+        build_scout_predictor(artifact_path=bad_schema)
+    assert exc_bad_schema.value.code == "INVALID_INPUT"
 
 
 def test_scout_rejects_all_stale_and_filters_mixed_passages(tmp_path: Path) -> None:
@@ -478,22 +533,28 @@ def test_scout_rejects_all_stale_and_filters_mixed_passages(tmp_path: Path) -> N
     def _mixed_responder(_turn: int, req_payload: dict[str, Any]) -> tuple[int, str]:
         fields = {
             "slug": "fresh-only-card",
-            "title": "Fresh Only Card",
-            "kind": "note",
-            "body": "Fresh rover synthesis.",
+            "pref_label": "Fresh Only Card",
+            "alt_labels": "fresh rover, solid state",
+            "related_titles": "Fresh",
+            "kind": "concept",
+            "body": "Fresh rover synthesis [chunk_id=103].",
         }
         if isinstance(req_payload.get("response_format"), dict):
             return 200, json.dumps(fields)
         if "<slug>" in "\n".join(str(m.get("content", "")) for m in req_payload.get("messages", [])):
             return 200, (
                 f"<slug>{fields['slug']}</slug>\n"
-                f"<title>{fields['title']}</title>\n"
+                f"<pref_label>{fields['pref_label']}</pref_label>\n"
+                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
+                f"<related_titles>{fields['related_titles']}</related_titles>\n"
                 f"<kind>{fields['kind']}</kind>\n"
                 f"<body>{fields['body']}</body>\n"
             )
         return 200, (
             f"[[ ## slug ## ]]\n{fields['slug']}\n"
-            f"[[ ## title ## ]]\n{fields['title']}\n"
+            f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
+            f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
+            f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
             f"[[ ## kind ## ]]\n{fields['kind']}\n"
             f"[[ ## body ## ]]\n{fields['body']}\n"
             "[[ ## completed ## ]]"
@@ -504,8 +565,15 @@ def test_scout_rejects_all_stale_and_filters_mixed_passages(tmp_path: Path) -> N
         lm: dspy.LM = create_lm(cfg)
         assert synthesize_scout_card("Rover?", [stale_hp, empty_hp], lm) is None
         assert state["chat_requests"] == []
-        res = synthesize_scout_card("Rover?", [stale_hp, empty_hp, fresh_hp], lm)
-        assert res == ("fresh-only-card", "Fresh Only Card", "Fresh rover synthesis.", "note", (103,))
+        res = synthesize_scout_card("Rover?", [stale_hp, empty_hp, fresh_hp], lm, source_titles={103: "Fresh"})
+        assert res is not None
+        assert res[0] == "fresh-only-card"
+        assert res[1] == "Fresh Only Card"
+        assert res[3] == "concept"
+        assert res[4] == (103,)
+        assert "Fresh rover synthesis [chunk_id=103]." in res[2]
+        assert "**Aliases (`skos:altLabel`):** fresh rover, solid state" in res[2]
+        assert "**Related (`skos:related`):** Fresh" in res[2]
         assert len(state["chat_requests"]) == 1
         sent_text = json.dumps(state["chat_requests"][0])
         assert "FRESH_ROVER_EVIDENCE" in sent_text
@@ -648,8 +716,46 @@ def test_wiki_module_dir_and_unknown_attr() -> None:
     exported = dir(yaw_wiki)
     assert "lint_wiki" in exported
     assert "synthesize_scout_card" in exported
+    assert "evaluate_scout_prediction" in exported
+    assert "parse_csv_items" in exported
     with pytest.raises(AttributeError):
         _ = yaw_wiki.nonexistent_wiki_symbol
+
+
+def test_parse_csv_items_and_evaluate_scout_prediction_ssot() -> None:
+    assert yaw_wiki.parse_csv_items("none") == ()
+    assert yaw_wiki.parse_csv_items(" - `alpha` ;\n* 'Beta'\nalpha\nN/A") == ("alpha", "Beta")
+    assert yaw_wiki.parse_csv_items(123) == ()
+
+    hp = HydratedPassage(
+        pointer=ChunkPointer(101, "alpha.md", "h1", 1, 2, title="Alpha"),
+        text="Alpha evidence.",
+        score=1.0,
+    )
+    abstain_pred = dspy.Prediction(body="abstain")
+    assert yaw_wiki.evaluate_scout_prediction(abstain_pred, [hp]) == (None, "abstain")
+
+    # Fallback to `title`, auto_attach_related=False keeps strict grounded related_titles only
+    title_pred = dspy.Prediction(
+        slug="alpha-note",
+        title="Alpha Note",
+        alt_labels="alpha alias, Alpha Note",
+        related_titles="Hallucinated",
+        kind="note",
+        body="Summary [chunk_id=101].",
+    )
+    strict_res, strict_reason = yaw_wiki.evaluate_scout_prediction(
+        title_pred, [hp], source_titles={101: "Alpha"}, auto_attach_related=False
+    )
+    assert strict_reason == "ok" and strict_res is not None
+    assert strict_res[1] == "Alpha Note"
+    assert "**Related (`skos:related`):** none" in strict_res[2]
+    assert "**Aliases (`skos:altLabel`):** alpha alias" in strict_res[2]
+
+    over_res, over_reason = yaw_wiki.evaluate_scout_prediction(
+        title_pred, [hp], source_titles={101: "Alpha"}, max_body_bytes=20
+    )
+    assert over_res is None and "UTF-8 bytes" in over_reason
 
 
 @pytest.mark.parametrize(
@@ -862,14 +968,18 @@ def test_lazy_read_time_wiki_freshness_and_scout_citation_grounding(tmp_path: Pa
         [
             {
                 "slug": "subset-card",
-                "title": "Subset Card",
-                "kind": "note",
+                "pref_label": "Subset Card",
+                "alt_labels": "thruster alias",
+                "related_titles": "Extra, Source",
+                "kind": "synthesis",
                 "body": "Uses [chunk_id=3] strictly.",
             },
             {
                 "slug": "bad-cite-card",
-                "title": "Bad Cite",
-                "kind": "note",
+                "pref_label": "Bad Cite",
+                "alt_labels": "none",
+                "related_titles": "Source",
+                "kind": "concept",
                 "body": "Hallucinated [chunk_id=999999].",
             },
         ]
@@ -883,13 +993,17 @@ def test_lazy_read_time_wiki_freshness_and_scout_citation_grounding(tmp_path: Pa
         if "<slug>" in sys_prompt:
             return 200, (
                 f"<slug>{fields['slug']}</slug>\n"
-                f"<title>{fields['title']}</title>\n"
+                f"<pref_label>{fields['pref_label']}</pref_label>\n"
+                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
+                f"<related_titles>{fields['related_titles']}</related_titles>\n"
                 f"<kind>{fields['kind']}</kind>\n"
                 f"<body>{fields['body']}</body>\n"
             )
         return 200, (
             f"[[ ## slug ## ]]\n{fields['slug']}\n"
-            f"[[ ## title ## ]]\n{fields['title']}\n"
+            f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
+            f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
+            f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
             f"[[ ## kind ## ]]\n{fields['kind']}\n"
             f"[[ ## body ## ]]\n{fields['body']}\n"
             "[[ ## completed ## ]]"
@@ -908,7 +1022,15 @@ def test_lazy_read_time_wiki_freshness_and_scout_citation_grounding(tmp_path: Pa
             [verified[2], fresh_10],
             lm,
             existing_slugs=("fresh-card", "stale-card"),
+            source_titles={3: "Source", 10: "Extra"},
         )
-        assert card == ("subset-card", "Subset Card", "Uses [chunk_id=3] strictly.", "note", (3,))
+        assert card is not None
+        assert card[0] == "subset-card"
+        assert card[1] == "Subset Card"
+        assert card[3] == "synthesis"
+        assert card[4] == (3,)
+        # 'Extra' is NOT cited in [chunk_id=3], so only 'Source' survives related_titles validation!
+        assert "**Related (`skos:related`):** Source" in card[2]
+        assert "Extra" not in card[2]
         assert "stale-card" in json.dumps(state["chat_requests"][0])
-        assert synthesize_scout_card("Bad?", [verified[2], fresh_10], lm) is None
+        assert synthesize_scout_card("Bad?", [verified[2], fresh_10], lm, source_titles={3: "Source"}) is None

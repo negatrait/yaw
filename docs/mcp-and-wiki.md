@@ -10,11 +10,11 @@
 
 `yaw daemon` runs `FastMCP("yaw", instructions=...)` on loopback (`http_host = "127.0.0.1"`, `http_port = 13306`, `http_path = "/mcp"`). `_LoopbackGuardMiddleware` validates `Host` and `Origin` headers prior to dispatch (rejecting non-loopback or duplicate headers with HTTP `403`).
 
-### Operational Routes
+### Operational & Internal Control Routes
 - `/healthz`: Process liveness probe (`200`).
 - `/readyz?wait=<sec>`: Blocks up to `<sec>` until initial indexing completes or fails (`200` ready / `503` booting/error).
 - `/status`: JSON `DaemonStatus` (non-blocking, secrets redacted).
-- `/_internal/stop`: Authenticated by `X-Yaw-Control-Token` matching `.yaw/control.token` (`0o600`).
+- `POST /_internal/stop`, `POST /_internal/recall`, `POST /_internal/qa`: Loopback internal control/CLI routes authenticated by `X-Yaw-Control-Token` matching `.yaw/control.token` (`0o600`) via `hmac.compare_digest` (HTTP `403` on missing/mismatch; `YawRuntimeError` codes mapped to HTTP `400`/`409`/`503` JSON `{code, error}`). `/_internal/recall` delegates `{"query", "top_k"}` (`1..MAX_RECALL_TOP_K`, `20`) to `arecall_payload`; `/_internal/qa` delegates `{"question"}` to `aask_runtime` (`{question, answer, turns, citations}`).
 
 ### `4 + 4` Librarian MCP Surface
 
@@ -29,14 +29,18 @@
 | Resource | `yaw://wiki/{slug*}` | Raw Markdown card with YAML provenance frontmatter. |
 | Resource | `yaw://chunk/{chunk_id}` | Verified exact JSON chunk slip for `chunk_id`. |
 
-`qa` and `lint` are CLI-only (`yaw qa`, `yaw lint`). Setting `qa_model = ""` runs the daemon in strict Tier-0 zero-SLM mode (`0` chat completion calls; background wiki scouting disabled).
+`qa` and `lint` remain CLI-only (`yaw qa`, `yaw lint`; `qa` is intentionally absent from the public `4 + 4` MCP surface). Setting `qa_model = ""` runs the daemon in strict Tier-0 zero-SLM mode (`0` chat completion calls; background wiki scouting disabled, and `/_internal/qa` raises `[MODEL_ERROR]`).
 
-## 2. Provenance-Verified Markdown Wiki (`yaw/wiki/`)
+## 2. Provenance-Verified SKOS-Bridging Markdown Wiki (`yaw/wiki/`)
 
-- **Card Format (`yaw/wiki/cards.py`):** Plain UTF-8 Markdown files under `wiki_root` with YAML frontmatter (`kind`, `stale`, `sources: [{rel_path, start_line, end_line, source_hash}]`) and `# <Title>` H1 heading parsed natively by CocoIndex `CodeSource` + `render_match`.
+- **Card Format (`yaw/wiki/cards.py`):** Plain UTF-8 Markdown files under `wiki_root` with YAML frontmatter (`kind`, `stale`, `updated_at`, `sources: [{rel_path, start_line, end_line, source_hash}]`) and `# <Title>` H1 heading parsed natively by CocoIndex `CodeSource` + `render_match`.
 - **Collision-Safe Indexing:** Indexed alongside `corpus_root` under `wiki:<rel_path>` so wiki filenames can never collide with repository files. `_is_wiki_card_synced` queries `chunks` by `rel_path` cleanly during live updates.
-- **Read-Time Drift & `yaw lint` (`yaw/wiki/lint.py`):** Both `yaw lint` and every read surface (`arecall_payload`, `recall_once_payload`, `aexpand_neighbors_payload`, `aread_chunk_payload`, and `yaw/qa.py` `make_qa_tools` / `ask_question`) share `find_stale_card_sources` / `verify_wiki_passages_freshness` to check `wiki:` card `sources` against physical disk via `verify_source_fingerprint`. Read surfaces flag drifted `wiki:` cards `stale_on_disk=True` (`text=""`, `[STALE ON DISK]`) even in Tier-0 (`qa_model = ""`), `ask_question` rejects citations to drifted `wiki:` cards (`CONSISTENCY_ERROR`), and `yaw lint` exits `1` on drift (`INVALID_CARD` on malformed YAML) while **never mutating cards or SQLite**.
-- **Lazy Background Scout (`yaw/wiki/scout.py` + `yaw/runtime.py`):** When `live=True`, `wiki_root` is active, and `qa_model != ""`, `arecall_payload` deduplicates queries per `index_generation` and queues background scouting on low `log_bf`, incomplete `coverage < 0.5` with hydrated `next_candidates`, or stale `wiki:` hits accompanied by fresh evidence. The worker passes `existing_slugs`, validates inline `[chunk_id=<int>]` citations strictly against fresh context (rejecting hallucinated IDs), binds cited sources, and refuses to overwrite fresh existing cards on slug collision (refreshing only stale cards).
+- **Read-Time Drift & `yaw lint` (`yaw/wiki/lint.py`):** Both `yaw lint` and every read surface (`arecall_payload`, `alexical_grep_payload`, `aexpand_neighbors_payload`, `aread_chunk_payload`, `write_wiki_and_sync`, and `YawRuntime`-delegated `yaw/qa.py` `make_qa_tools` / `ask_question` / `aask_runtime`) share `find_stale_card_sources` / `verify_wiki_passages_freshness` to check `wiki:` card `sources` against physical disk via `verify_source_fingerprint`. Read surfaces flag drifted `wiki:` cards `stale_on_disk=True` (`text=""`, `[STALE ON DISK]`) even in Tier-0 (`qa_model = ""`), `ask_question` rejects citations to drifted `wiki:` cards (`CONSISTENCY_ERROR`), and `yaw lint` exits `1` on drift (`INVALID_CARD` on malformed YAML) while **never mutating cards or SQLite**.
+- **Lazy SKOS-Bridging Background Scout (`yaw/wiki/scout.py` + `yaw/runtime.py`):**
+  - When `live=True`, `wiki_root` is active, `qa_model != ""`, and `enable_scout` is not `False`, `arecall_payload` (unless `allow_scout=False`) deduplicates queries per `index_generation` and enqueues non-blocking background scouting (`rt.scout_queue`) on weak `log_bf <= 0.0`, incomplete `coverage < 0.5` with `next_candidates`, or stale `wiki:` hits accompanied by fresh evidence.
+  - `build_scout_predictor` constructs bare `dspy.Predict(ScoutCardSignature)`, optionally loading a validated `.yaw/compiled_scout.json` (`compiled_scout_path`) and decoupling its LM (`set_lm(None)`). `ScoutCardSignature` outputs `slug`, `pref_label` (`# <pref_label>`), `alt_labels` (`**Aliases (\`skos:altLabel\`):** ...`), `related_titles` (`**Related (\`skos:related\`):** ...`), `kind` (`concept | synthesis | contradiction`), and `[chunk_id=<int>]`-grounded `body` (or `ABSTAIN`) — zero new SQLite tables or retired ontology dependencies (`rdflib`, `OWL 2 RL`).
+  - `prepare_scout_context` hydrates fresh passages + `next_candidates`, collects `existing_slugs`, and grounds `source_titles` strictly from `index.doc_titles`. `evaluate_scout_prediction` rejects hallucinated `[chunk_id=<int>]` spans and restricts `related_titles` strictly to verified H1 titles in `source_titles` (defaulting to cited doc H1s when non-empty) so `build_citation_graph` creates real `wiki: -> corpus` edges on reconciliation; fresh existing cards are never overwritten on slug collision (`is_wiki_card_stale_on_disk`).
+  - `wait_for_scout_idle(rt, timeout=...)` drains `rt.scout_queue`, fails fast on worker errors, and awaits `rt.reconcile_waiters` until `_is_wiki_card_synced` confirms every scout-written `rel_path` is live in `RetrievalIndex`; `reload_scout_predictor(rt, ...)` hot-swaps `.yaw/compiled_scout.json` on `rt`.
 
 ## 3. External Session-Log Projection Boundary
 

@@ -12,7 +12,7 @@ import os
 import re
 import socket
 import sys
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Annotated, Any
 
@@ -26,9 +26,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from yaw.core import DaemonStatus, YawConfig, YawRuntimeError, is_strict_int, redact_secrets, strip_host_brackets
+from yaw.qa import aask_runtime
 from yaw.runtime import (
+    MAX_RECALL_TOP_K,
     YawRuntime,
     acquire_daemon_control,
+    build_recall_payload,
     dump_recall_json,
     format_recall_text,
     list_wiki_entries,
@@ -37,17 +40,21 @@ from yaw.runtime import (
     snapshot_status,
     write_wiki_and_sync,
 )
-from yaw.runtime import (
-    aexpand_neighbors_payload as runtime_aexpand_neighbors_payload,
-)
-from yaw.runtime import (
-    aread_chunk_payload as runtime_aread_chunk_payload,
-)
-from yaw.runtime import (
-    arecall_payload as runtime_arecall_payload,
-)
+from yaw.runtime import aexpand_neighbors_payload as runtime_aexpand_neighbors_payload
+from yaw.runtime import aread_chunk_payload as runtime_aread_chunk_payload
+from yaw.runtime import arecall_payload as runtime_arecall_payload
 
 _CHUNK_ID_RE = re.compile(r"[1-9]\d*")
+_RUNTIME_ERROR_STATUS: dict[str, int] = {
+    "INVALID_INPUT": 400,
+    "EMPTY_INDEX": 400,
+    "NOT_READY": 503,
+    "SHUTTING_DOWN": 503,
+    "INDEX_NOT_READY": 503,
+    "BUSY": 409,
+    "CONSISTENCY_ERROR": 409,
+    "MODEL_ERROR": 409,
+}
 _MCP_INSTRUCTIONS = (
     "YAW Lazy Librarian MCP server (zero-LLM hybrid retrieval + disk-verified Markdown wiki). "
     "recall(query, top_k=5) returns disk-verified slips with log_bf certainty, coverage, next candidates, "
@@ -60,12 +67,7 @@ _MCP_INSTRUCTIONS = (
 
 
 def _starting_status_dict() -> dict[str, Any]:
-    return DaemonStatus(
-        lifecycle="starting",
-        provider_ready=False,
-        sync_state="syncing",
-        pid=os.getpid(),
-    ).to_dict()
+    return DaemonStatus(lifecycle="starting", provider_ready=False, sync_state="syncing", pid=os.getpid()).to_dict()
 
 
 def _validate_loopback_bind(host: str) -> None:
@@ -121,9 +123,7 @@ def _is_valid_loopback_origin(raw: str) -> bool:
     low = raw.lower()
     if low.startswith("http://"):
         return _is_valid_loopback_authority(raw[7:])
-    if low.startswith("https://"):
-        return _is_valid_loopback_authority(raw[8:])
-    return False
+    return _is_valid_loopback_authority(raw[8:]) if low.startswith("https://") else False
 
 
 class _LoopbackGuardMiddleware:
@@ -145,18 +145,9 @@ class _LoopbackGuardMiddleware:
             host_ok = len(hosts) == 1 and _is_valid_loopback_authority(hosts[0])
             origin_ok = not origins or (len(origins) == 1 and _is_valid_loopback_origin(origins[0]))
             if not (host_ok and origin_ok):
-                resp = JSONResponse({"error": "Forbidden"}, status_code=403)
-                await resp(scope, receive, send)
+                await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
                 return
         await self.app(scope, receive, send)
-
-
-def _to_tool_error(exc: YawRuntimeError, api_key: str) -> ToolError:
-    return ToolError(redact_secrets(str(exc), api_key))
-
-
-def _to_resource_error(exc: YawRuntimeError, api_key: str) -> ResourceError:
-    return ResourceError(redact_secrets(str(exc), api_key))
 
 
 def _resolve_active_rt(ctx: Context | None, holder: dict[str, YawRuntime | None]) -> YawRuntime | None:
@@ -164,18 +155,18 @@ def _resolve_active_rt(ctx: Context | None, holder: dict[str, YawRuntime | None]
     return ctx_rt if isinstance(ctx_rt, YawRuntime) else holder["rt"]
 
 
-def _resolve_tool_rt(ctx: Context | None, holder: dict[str, YawRuntime | None]) -> YawRuntime:
-    active = _resolve_active_rt(ctx, holder)
-    if active is None:
-        raise ToolError("[NOT_READY] Daemon runtime is still starting.")
-    return active
-
-
-def _resolve_resource_rt(ctx: Context | None, holder: dict[str, YawRuntime | None]) -> YawRuntime:
-    active = _resolve_active_rt(ctx, holder)
-    if active is None:
-        raise ResourceError("[NOT_READY] Daemon runtime is still starting.")
-    return active
+async def _run_rt_op[T, E: Exception](
+    ctx: Context | None,
+    holder: dict[str, YawRuntime | None],
+    exc_cls: type[E],
+    op: Callable[[YawRuntime], Awaitable[T]],
+) -> T:
+    if (active := _resolve_active_rt(ctx, holder)) is None:
+        raise exc_cls("[NOT_READY] Daemon runtime is still starting.")
+    try:
+        return await op(active)
+    except YawRuntimeError as exc:
+        raise exc_cls(redact_secrets(str(exc), active.config.api_key)) from exc
 
 
 def _render_tool_result(payload: dict[str, Any]) -> ToolResult:
@@ -190,9 +181,7 @@ def _parse_wait_param(request: Request) -> float | None:
         val = float(request.query_params["wait"])
     except ValueError:
         return None
-    if not math.isfinite(val) or val < 0.0:
-        return None
-    return val
+    return val if math.isfinite(val) and val >= 0.0 else None
 
 
 def _build_mcp_lifespan(
@@ -235,6 +224,75 @@ def _build_mcp_lifespan(
     return _managed_lifespan
 
 
+def _verify_control_token(request: Request, control_token: str | None) -> JSONResponse | None:
+    hdrs = request.headers.getlist("x-yaw-control-token")
+    if control_token is None or len(hdrs) != 1 or not hmac.compare_digest(hdrs[0], control_token):
+        return JSONResponse({"error": "Forbidden"}, status_code=403)
+    return None
+
+
+def _map_runtime_error(exc: YawRuntimeError, api_key: str) -> JSONResponse:
+    status = _RUNTIME_ERROR_STATUS.get(exc.code, 500)
+    return JSONResponse({"code": exc.code, "error": redact_secrets(str(exc), api_key)}, status_code=status)
+
+
+async def _parse_json_object(request: Request) -> dict[str, Any] | JSONResponse:
+    try:
+        payload = json.loads(await request.body())
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return JSONResponse(
+            {"code": "INVALID_INPUT", "error": f"[INVALID_INPUT] Invalid JSON body: {exc}"}, status_code=400
+        )
+    if not isinstance(payload, dict):
+        return JSONResponse(
+            {"code": "INVALID_INPUT", "error": "[INVALID_INPUT] Request body must be a JSON object."}, status_code=400
+        )
+    return payload
+
+
+async def _dispatch_internal_json(
+    request: Request,
+    holder: dict[str, YawRuntime | None],
+    control_token: str | None,
+    handler: Callable[[YawRuntime, dict[str, Any]], Awaitable[dict[str, Any]]],
+) -> JSONResponse:
+    if (denied := _verify_control_token(request, control_token)) is not None:
+        return denied
+    body = await _parse_json_object(request)
+    if isinstance(body, JSONResponse):
+        return body
+    if (active := holder["rt"]) is None:
+        return JSONResponse(
+            {"code": "NOT_READY", "error": "[NOT_READY] Daemon runtime is still starting."}, status_code=503
+        )
+    try:
+        return JSONResponse(await handler(active, body), status_code=200)
+    except YawRuntimeError as exc:
+        return _map_runtime_error(exc, active.config.api_key)
+
+
+async def _handle_internal_recall(active: YawRuntime, body: dict[str, Any]) -> dict[str, Any]:
+    raw_query, raw_top_k = body.get("query"), body.get("top_k", 5)
+    if not isinstance(raw_query, str):
+        raise YawRuntimeError("INVALID_INPUT", "query must be a string.")
+    if not is_strict_int(raw_top_k, min_value=1, max_value=MAX_RECALL_TOP_K):
+        raise YawRuntimeError("INVALID_INPUT", f"top_k must be an integer in 1..{MAX_RECALL_TOP_K}.")
+    return await runtime_arecall_payload(active, raw_query, top_k=raw_top_k)
+
+
+async def _handle_internal_qa(active: YawRuntime, body: dict[str, Any]) -> dict[str, Any]:
+    raw_question = body.get("question")
+    if not isinstance(raw_question, str):
+        raise YawRuntimeError("INVALID_INPUT", "question must be a string.")
+    res = await aask_runtime(active, raw_question)
+    return {
+        "question": res.question,
+        "answer": res.answer,
+        "turns": int(res.turns),
+        "citations": build_recall_payload(res.passages)["results"],
+    }
+
+
 def _register_http_routes(
     mcp: FastMCP,
     holder: dict[str, YawRuntime | None],
@@ -248,12 +306,10 @@ def _register_http_routes(
 
     @mcp.custom_route("/readyz", methods=["GET"])
     async def readyz(request: Request) -> JSONResponse:
-        wait_val = _parse_wait_param(request)
-        if wait_val is None:
+        if (wait_val := _parse_wait_param(request)) is None:
             return JSONResponse({"error": "Invalid wait query parameter."}, status_code=400)
         active = holder["rt"]
-        unsettled = active is None or snapshot_status(active).lifecycle == "starting"
-        if unsettled and wait_val > 0.0:
+        if (active is None or snapshot_status(active).lifecycle == "starting") and wait_val > 0.0:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(ready_evt.wait(), timeout=wait_val)
             active = holder["rt"]
@@ -267,72 +323,68 @@ def _register_http_routes(
     @mcp.custom_route("/status", methods=["GET"])
     async def status_route(_request: Request) -> JSONResponse:
         active = holder["rt"]
-        if active is None:
-            return JSONResponse(_starting_status_dict(), status_code=200)
-        return JSONResponse(snapshot_status(active).to_dict(), status_code=200)
+        return JSONResponse(
+            _starting_status_dict() if active is None else snapshot_status(active).to_dict(), status_code=200
+        )
 
     @mcp.custom_route("/_internal/stop", methods=["POST"])
     async def internal_stop(request: Request) -> JSONResponse:
-        hdrs = request.headers.getlist("x-yaw-control-token")
-        if control_token is None or len(hdrs) != 1 or not hmac.compare_digest(hdrs[0], control_token):
-            return JSONResponse({"error": "Forbidden"}, status_code=403)
+        if (denied := _verify_control_token(request, control_token)) is not None:
+            return denied
         if stop_cb is not None:
             stop_cb()
         ready_evt.set()
         return JSONResponse({"status": "stopping"}, status_code=200, headers={"Connection": "close"})
 
+    @mcp.custom_route("/_internal/recall", methods=["POST"])
+    async def internal_recall(request: Request) -> JSONResponse:
+        return await _dispatch_internal_json(request, holder, control_token, _handle_internal_recall)
+
+    @mcp.custom_route("/_internal/qa", methods=["POST"])
+    async def internal_qa(request: Request) -> JSONResponse:
+        return await _dispatch_internal_json(request, holder, control_token, _handle_internal_qa)
+
+
+def _tool_annotations(read_only: bool) -> dict[str, bool]:
+    return {"readOnlyHint": read_only, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+
 
 def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> None:
-    @mcp.tool(
-        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-    )
+    @mcp.tool(annotations=_tool_annotations(True))
     async def recall(
         query: Annotated[str, Field(min_length=1)],
-        top_k: Annotated[int, Field(ge=1, le=20)] = 5,
+        top_k: Annotated[int, Field(ge=1, le=MAX_RECALL_TOP_K)] = 5,
         ctx: Context | None = None,
     ) -> ToolResult:
         """Retrieve ranked disk-hydrated corpus and wiki passages using zero-LLM RetrievalIndex."""
-        active = _resolve_tool_rt(ctx, holder)
-        try:
-            payload = await runtime_arecall_payload(active, query, top_k=top_k)
-        except YawRuntimeError as exc:
-            raise _to_tool_error(exc, active.config.api_key) from exc
-        return _render_tool_result(payload)
+        return _render_tool_result(
+            await _run_rt_op(ctx, holder, ToolError, lambda rt: runtime_arecall_payload(rt, query, top_k=top_k))
+        )
 
-    @mcp.tool(
-        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-    )
+    @mcp.tool(annotations=_tool_annotations(True))
     async def expand_neighbors(
         chunk_id: Annotated[int, Field(ge=1)],
-        top_k: Annotated[int, Field(ge=1, le=20)] = 6,
+        top_k: Annotated[int, Field(ge=1, le=MAX_RECALL_TOP_K)] = 6,
         ctx: Context | None = None,
     ) -> ToolResult:
         """Expand citation, lexical, semantic, and AST-island neighbors around a verified chunk_id."""
-        active = _resolve_tool_rt(ctx, holder)
-        try:
-            payload = await runtime_aexpand_neighbors_payload(active, chunk_id, top_k=top_k)
-        except YawRuntimeError as exc:
-            raise _to_tool_error(exc, active.config.api_key) from exc
-        return _render_tool_result(payload)
+        return _render_tool_result(
+            await _run_rt_op(
+                ctx, holder, ToolError, lambda rt: runtime_aexpand_neighbors_payload(rt, chunk_id, top_k=top_k)
+            )
+        )
 
-    @mcp.tool(
-        annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-    )
+    @mcp.tool(annotations=_tool_annotations(True))
     async def read_chunk(
         chunk_id: Annotated[int, Field(ge=1)],
         ctx: Context | None = None,
     ) -> ToolResult:
         """Read the exact verified disk span for a single chunk_id."""
-        active = _resolve_tool_rt(ctx, holder)
-        try:
-            payload = await runtime_aread_chunk_payload(active, chunk_id)
-        except YawRuntimeError as exc:
-            raise _to_tool_error(exc, active.config.api_key) from exc
-        return _render_tool_result(payload)
+        return _render_tool_result(
+            await _run_rt_op(ctx, holder, ToolError, lambda rt: runtime_aread_chunk_payload(rt, chunk_id))
+        )
 
-    @mcp.tool(
-        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
-    )
+    @mcp.tool(annotations=_tool_annotations(False))
     async def write_wiki(
         slug: Annotated[str, Field(min_length=1)],
         title: Annotated[str, Field(min_length=1)],
@@ -343,19 +395,20 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Write a grounded Markdown wiki card under wiki_root and reactively index it."""
-        active = _resolve_tool_rt(ctx, holder)
-        try:
-            return await write_wiki_and_sync(
-                active,
+        return await _run_rt_op(
+            ctx,
+            holder,
+            ToolError,
+            lambda rt: write_wiki_and_sync(
+                rt,
                 slug=slug,
                 title=title,
                 body=body,
                 source_chunk_ids=tuple(source_chunk_ids or ()),
                 kind=kind,
                 wait_for_sync=wait_for_sync,
-            )
-        except YawRuntimeError as exc:
-            raise _to_tool_error(exc, active.config.api_key) from exc
+            ),
+        )
 
 
 def _register_mcp_resources(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> None:
@@ -363,27 +416,19 @@ def _register_mcp_resources(mcp: FastMCP, holder: dict[str, YawRuntime | None]) 
     async def status_resource(ctx: Context | None = None) -> str:
         """Return a non-blocking redacted snapshot of daemon lifecycle and chunk counts."""
         active = _resolve_active_rt(ctx, holder)
-        st = _starting_status_dict() if active is None else snapshot_status(active).to_dict()
-        return json.dumps(st)
+        return json.dumps(_starting_status_dict() if active is None else snapshot_status(active).to_dict())
 
     @mcp.resource("yaw://wiki", mime_type="application/json")
     async def wiki_index_resource(ctx: Context | None = None) -> str:
         """List metadata for all active Markdown wiki cards under wiki_root."""
-        active = _resolve_resource_rt(ctx, holder)
-        try:
-            entries = await asyncio.to_thread(list_wiki_entries, active)
-        except YawRuntimeError as exc:
-            raise _to_resource_error(exc, active.config.api_key) from exc
-        return json.dumps(entries)
+        return json.dumps(
+            await _run_rt_op(ctx, holder, ResourceError, lambda rt: asyncio.to_thread(list_wiki_entries, rt))
+        )
 
     @mcp.resource("yaw://wiki/{slug*}", mime_type="text/markdown")
     async def wiki_entry_resource(slug: str, ctx: Context | None = None) -> str:
         """Read a single validated Markdown wiki card confined strictly inside wiki_root."""
-        active = _resolve_resource_rt(ctx, holder)
-        try:
-            return await asyncio.to_thread(read_wiki_entry, active, slug)
-        except YawRuntimeError as exc:
-            raise _to_resource_error(exc, active.config.api_key) from exc
+        return await _run_rt_op(ctx, holder, ResourceError, lambda rt: asyncio.to_thread(read_wiki_entry, rt, slug))
 
     @mcp.resource("yaw://chunk/{chunk_id}", mime_type="application/json")
     async def chunk_resource(chunk_id: str, ctx: Context | None = None) -> str:
@@ -391,23 +436,17 @@ def _register_mcp_resources(mcp: FastMCP, holder: dict[str, YawRuntime | None]) 
         raw_cid = chunk_id.strip()
         if not _CHUNK_ID_RE.fullmatch(raw_cid):
             raise ResourceError(f"[INVALID_INPUT] Invalid chunk_id={chunk_id!r}.")
-        active = _resolve_resource_rt(ctx, holder)
-        try:
-            payload = await runtime_aread_chunk_payload(active, int(raw_cid))
-        except YawRuntimeError as exc:
-            raise _to_resource_error(exc, active.config.api_key) from exc
-        return dump_recall_json(payload)
+        return dump_recall_json(
+            await _run_rt_op(ctx, holder, ResourceError, lambda rt: runtime_aread_chunk_payload(rt, int(raw_cid)))
+        )
 
 
 def _resolve_mount_path(rt: YawRuntime | None, cfg: YawConfig | None, http_path: str | None) -> str:
-    if http_path is not None:
-        mount_path = http_path
-    elif rt is not None:
-        mount_path = rt.config.http_path
-    elif cfg is not None:
-        mount_path = cfg.http_path
-    else:
-        mount_path = "/mcp"
+    mount_path = (
+        http_path
+        if http_path is not None
+        else (rt.config.http_path if rt is not None else (cfg.http_path if cfg is not None else "/mcp"))
+    )
     if not isinstance(mount_path, str) or not mount_path.startswith("/"):
         raise YawRuntimeError("INVALID_INPUT", f"http_path must start with '/', got {mount_path!r}.")
     return mount_path
@@ -433,11 +472,7 @@ def create_mcp_app(
         _validate_loopback_bind(cfg.http_host)
 
     holder: dict[str, YawRuntime | None] = {"rt": rt}
-    evt = (
-        ready_evt
-        if ready_evt is not None
-        else (rt.ready_evt if rt is not None and rt.ready_evt is not None else asyncio.Event())
-    )
+    evt = ready_evt or (rt.ready_evt if rt is not None and rt.ready_evt is not None else asyncio.Event())
     lifespan = _build_mcp_lifespan(rt, cfg, runtime_lifespan_factory, holder, evt)
     mcp = FastMCP("yaw", instructions=_MCP_INSTRUCTIONS, strict_input_validation=True, lifespan=lifespan)
     _register_http_routes(mcp, holder, evt, control_token, stop_cb)
@@ -448,8 +483,7 @@ def create_mcp_app(
 
 
 def _bind_loopback_socket(host: str, port: int) -> socket.socket:
-    family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
     try:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -504,12 +538,7 @@ def serve_http(cfg: YawConfig, *, notify_stdout: bool = False) -> None:
             )
             server = uvicorn.Server(
                 uvicorn.Config(
-                    app,
-                    host=host,
-                    port=cfg.http_port,
-                    timeout_graceful_shutdown=2,
-                    log_level="warning",
-                    lifespan="on",
+                    app, host=host, port=cfg.http_port, timeout_graceful_shutdown=2, log_level="warning", lifespan="on"
                 )
             )
             server_box.append(server)

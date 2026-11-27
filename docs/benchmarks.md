@@ -6,20 +6,27 @@
 | Rules | [FOUNDATIONAL.md](../FOUNDATIONAL.md), [AGENTS.md](../AGENTS.md) |
 | Peers | [architecture.md](architecture.md), [retrieval-math.md](retrieval-math.md), [roadmap.md](roadmap.md) |
 
-## 1. Tier-1 QA & GEPA Optimization (`yaw/qa.py`, `yaw/optimize.py`)
+## 1. Tier-1 QA & 4-Stage GEPA Optimization (`yaw/qa.py`, `yaw/optimize.py`)
 
-- **Bare `dspy.ReAct` QA (`yaw/qa.py`):** Zero `dspy.Module` / `dspy.BaseLM` / `dspy.Adapter` subclasses. Declares OpenAI-compatible function calling via `dspy.lm15.register_provider`, enforces `tool_choice="required"`, samples at `temperature=1.0`, exposes 4 read-only disk-hydration tools (`search_passages`, `lexical_grep`, `expand_neighbors`, `read_chunk`), and validates every inline `[chunk_id=<int>]` citation against non-`submit` `pred.history.messages` observations (`0` SQLite writes during QA).
-- **Reflective Prompt Optimization (`yaw/optimize.py`):** Compiles bare `dspy.ReAct` instructions via `dspy.GEPA` into `.yaw/compiled_program.json` under `FileLock` with slice guards reserving parity/Tier-2 `[0, 10)` and `HELD_OUT_DATASETS`.
+- **Thin `YawRuntime`-Delegated `dspy.ReAct` QA (`yaw/qa.py`):** Zero `dspy.Module` / `dspy.BaseLM` / `dspy.Adapter` subclasses. Declares OpenAI-compatible function calling via `create_lm` (`yaw/wiki/scout.py`, `dspy.lm15.register_provider`), enforces `tool_choice="required"`, samples at `temperature=1.0`, and builds 4 closure-bound tools (`search_passages`, `lexical_grep`, `expand_neighbors`, `read_chunk`) that delegate via `call_on_loop(rt, ...)` through `L3 yaw/runtime.py`. `aask_runtime` admits runs upfront under `admit_qa_run` (`async_query_sem` + `async_lm_sem`) against a generation-pinned `RetrievalIndex` snapshot and validates every inline `[chunk_id=<int>]` citation and `wiki:` card freshness (`0` SQLite writes during QA).
+- **4-Stage Sequential GEPA (`yaw/optimize.py`, `yaw optimize dspy [--stage {all|scout|qa}] [--fresh]`):** Runs inside one isolated canonical `runtime_lifespan(run_cfg, live=True, ready_timeout=None, file_lock=lock)` session (`optimize_yaw.db`, `optimize_scout.json`, `optimize_program.json`, default `opt_dir / "wiki"`):
+  1. **Stage 1 (`_collect_split_scout_examples`):** Tier-0 `arecall_payload(..., top_k=5, allow_scout=False)` across `trainset` and `valset`, collecting weak/incomplete-recall and refusal examples via `prepare_scout_context` (`trainset` and `valset` strictly separated).
+  2. **Stage 2 (`_run_gepa_compile`):** Compiles bare `dspy.Predict(ScoutCardSignature)` via `dspy.GEPA` (`scout_gepa_metric`: `ABSTAIN` gating, `evaluate_scout_prediction`, and `0.35 * graph_edge_hit + 0.25 * vocab_bridge + 0.25 * source_recall + 0.15 * conciseness`), saving `.yaw/compiled_scout.json` (`optimize_scout.json`).
+  3. **Stage 3 (`_warm_trainset_wiki`):** Calls `reload_scout_predictor`, runs live `arecall_payload(..., top_k=5, allow_scout=True)` on `trainset` only (`valset` never writes cards, keeping Stage 4 order-invariant), awaits `wait_for_scout_idle`, and logs Pass-1 vs Pass-2 `trainset` `Recall@5`.
+  4. **Stage 4 (`_run_gepa_compile`):** Compiles bare `dspy.ReAct(QASignature)` (`make_qa_tools(rt, allow_scout=False)`) via `dspy.GEPA` over the warmed `RetrievalIndex`, saving `.yaw/compiled_program.json` (`optimize_program.json`) and `dspy_gepa_audit.json`.
+- **Singleton `[0, 5+1)` Disjoint GEPA Split (`yaw/datasets.py`):** `select_disjoint_dev_indices(bundle, train_count=5, val_count=1)` + `parse_dataset_slice_spec` (`<dataset>@disjoint:<train>:<val>`) select `enterprise_rag_bench_dev` (`135 + 27`), `narrativeqa` Stories `0`/`1` (`5 + 1`, scoping only selected story docs when `full_corpus=False`), and lowest-index singleton components (`0` shared gold docs with `train`, `val`, or remaining `994 / 1,000` queries) on `musique`, `nq`, `popqa`, `hotpotqa`, and `2wikimultihopqa`. The default joined split yields **`165 train + 33 val = 198`** (`<= 35` GEPA val threshold) while leaving **`99.4%` (`994 / 1,000`)** of every full `1,000`-query benchmark 100% gold-doc-disjoint (with `HELD_OUT_DATASETS` guarded unless explicit `@disjoint`).
 
 ## 2. Reproducible Benchmark Commands (`scripts/`)
 
 ```powershell
 uv run --locked python -m scripts.download_datasets [--dataset all]
-uv run --locked python -m scripts.benchmark --dataset sample --mode retrieval
+uv run --locked python -m scripts.benchmark --dataset sample --mode retrieval [--passes 2] [--disjoint]
 uv run --locked python -m scripts.watchdog --once [--artifact-dir PATH]
 ```
 
-- `scripts/benchmark.py` streams float16 DPR baseline comparison in bounded `65,536`-row blocks (`_score_dpr_batched`, exact `(score DESC, pos ASC)` tie-breaking, `< 300 MiB` peak vs. stacking full `(N, D)` dense matrices in RAM) and evaluates `ExactMatch` / `F1` / `Recall@{1,2,5,10,20}`.
+- `scripts/benchmark.py` boots isolated `runtime_lifespan(idx_cfg, live=True, ready_timeout=None)` for `mode in ("retrieval", "eval", "all")` (`mode="retrieval"` sets `enable_scout=False` unless `--passes > 1` or `--enable-scout` is passed; `mode="embeddings"` runs embedder probes directly without `runtime_lifespan`).
+- `--passes N` drains queued scout cards via `wait_for_scout_idle(rt)` between passes and emits `pass_history` plus `pass_delta` (Pass-1 -> Final lift across `Recall@{1,2,5}`, `ExactMatch`, `F1`, and `num_wiki_docs`); `--disjoint` excludes the exact `select_disjoint_dev_indices(bundle, 5, 1)` dev indices from full-corpus benchmarks.
+- `scripts/benchmark.py` also streams float16 DPR baseline comparison in bounded `65,536`-row blocks (`_score_dpr_batched`, exact `(score DESC, pos ASC)` tie-breaking, `< 300 MiB` peak vs. stacking full `(N, D)` dense matrices in RAM) and evaluates `ExactMatch` / `F1` / `Recall@{1,2,5,10,20}`.
 - `scripts/evaluation.py` provides pure parity, Pareto, and integrity checks (`evaluate_benchmark_gate`, `evaluate_pareto_promotion_gate`, `check_benchmark_integrity`) over caller-supplied `gate_spec` dicts (such as `yaw/baselines.json` via `yaw.datasets.BASELINES`).
 
 ## 3. Verified Measurements

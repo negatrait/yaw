@@ -17,6 +17,8 @@ log_path = ".yaw/yaw.log"
 status_path = ".yaw/status.json"
 # Optional compiled DSPy QA program JSON path loaded by qa/daemon.
 compiled_program_path = ".yaw/compiled_program.json"
+# Optional compiled DSPy SKOS scout predictor JSON path loaded by daemon.
+compiled_scout_path = ".yaw/compiled_scout.json"
 
 [ingestion]
 # Glob patterns of source files included in live corpus indexing.

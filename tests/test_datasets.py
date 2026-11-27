@@ -12,6 +12,7 @@ from cocoindex.resources.file import PatternFilePathMatcher
 
 from yaw.datasets import (
     DATASET_REGISTRY,
+    DEFAULT_GEPA_DATASETS,
     HELD_OUT_DATASETS,
     allow_upstream_github_fallback,
     build_benchmark_slice,
@@ -29,6 +30,7 @@ from yaw.datasets import (
     load_dataset_files,
     normalize_answer,
     normalize_category_key,
+    parse_dataset_slice_spec,
     partition_enterprise_rag_bench,
     prepare_dataset_bundle,
     prepare_sharded_dataset_bundle,
@@ -38,6 +40,7 @@ from yaw.datasets import (
     resolve_slice_corpus_scope,
     score_qa_em_f1,
     score_retrieval_recalls,
+    select_disjoint_dev_indices,
     validate_dataset_bundle,
 )
 
@@ -1029,3 +1032,285 @@ def test_doc_matching_segments_and_metrics_edges() -> None:
     assert score_retrieval_recalls([], [], k_list=(1,)) == ({"Recall@1": 0.0}, [])
     with pytest.raises(ValueError, match="same length"):
         score_qa_em_f1([["a"]], ["a", "b"])
+
+
+def test_select_disjoint_dev_indices_across_bundle_types(tmp_path: Path) -> None:
+    assert DEFAULT_GEPA_DATASETS == (
+        "enterprise_rag_bench_dev",
+        "musique",
+        "nq",
+        "popqa",
+        "hotpotqa",
+        "2wikimultihopqa",
+        "narrativeqa",
+    )
+
+    # 1. Hub-heavy multi-hop bundle (musique/popqa pattern): q0 & q1 share hub doc, q2..q5 are singletons
+    mq_docs = [
+        {"title": "Hub", "text": "Shared hub passage."},
+        {"title": "S2", "text": "Singleton two body."},
+        {"title": "S3", "text": "Singleton three body."},
+        {"title": "S4", "text": "Singleton four body."},
+        {"title": "S5", "text": "Singleton five body."},
+        {"title": "Distractor", "text": "Unused distractor."},
+    ]
+    mq_qs = [
+        {
+            "question": "Q0 hub?",
+            "answer": "A0",
+            "paragraphs": [{"title": "Hub", "text": "Shared hub passage.", "is_supporting": True}],
+        },
+        {
+            "question": "Q1 hub?",
+            "answer": "A1",
+            "paragraphs": [{"title": "Hub", "text": "Shared hub passage.", "is_supporting": True}],
+        },
+        {
+            "question": "Q2?",
+            "answer": "A2",
+            "paragraphs": [{"title": "S2", "text": "Singleton two body.", "is_supporting": True}],
+        },
+        {
+            "question": "Q3?",
+            "answer": "A3",
+            "paragraphs": [{"title": "S3", "text": "Singleton three body.", "is_supporting": True}],
+        },
+        {
+            "question": "Q4?",
+            "answer": "A4",
+            "paragraphs": [{"title": "S4", "text": "Singleton four body.", "is_supporting": True}],
+        },
+        {
+            "question": "Q5?",
+            "answer": "A5",
+            "paragraphs": [{"title": "S5", "text": "Singleton five body.", "is_supporting": True}],
+        },
+    ]
+    mq_bundle = prepare_sharded_dataset_bundle("musique", mq_docs, mq_qs, tmp_path / "mq", id_key=None)
+    train_idx, val_idx = select_disjoint_dev_indices(mq_bundle, train_count=2, val_count=1)
+    assert train_idx == [2, 3]
+    assert val_idx == [4]
+
+    golds = get_gold_docs(mq_qs, "musique")
+    assert golds is not None
+    train_gold = {d for i in train_idx for d in golds[i]}
+    val_gold = {d for i in val_idx for d in golds[i]}
+    rem_gold = {d for i in range(len(mq_qs)) if i not in set(train_idx + val_idx) for d in golds[i]}
+    assert train_gold.isdisjoint(val_gold)
+    assert train_gold.isdisjoint(rem_gold)
+    assert val_gold.isdisjoint(rem_gold)
+
+    with pytest.raises(ValueError, match="singleton"):
+        select_disjoint_dev_indices(mq_bundle, train_count=4, val_count=1)
+
+    # expected_doc_ids-based non-ERB bundle (hydrates only referenced gold docs)
+    nq_docs = [
+        {"idx": "n0", "title": "N0", "text": "Body n0."},
+        {"idx": "n1", "title": "N1", "text": "Body n1."},
+        {"idx": "n2", "title": "N2", "text": "Body n2."},
+    ]
+    nq_qs = [
+        {"question": "Q0?", "answer": "A0", "expected_doc_ids": ["n0"]},
+        {"question": "Q1?", "answer": "A1", "expected_doc_ids": ["n0", "n1"]},
+        {"question": "Q2?", "answer": "A2", "expected_doc_ids": ["n2"]},
+    ]
+    nq_bundle = prepare_sharded_dataset_bundle("nq", nq_docs, nq_qs, tmp_path / "nq")
+    assert select_disjoint_dev_indices(nq_bundle, train_count=1, val_count=0) == ([2], [])
+
+    # 2. NarrativeQA multi-story bundle
+    nqa_docs = [
+        {"idx": "storyA_0", "title": "A0", "text": "Story A part 0."},
+        {"idx": "storyA_1", "title": "A1", "text": "Story A part 1."},
+        {"idx": "storyB_0", "title": "B0", "text": "Story B part 0."},
+        {"idx": "storyC_0", "title": "C0", "text": "Story C part 0."},
+    ]
+    nqa_qs = [
+        {"question": "A q0?", "answer": "a0", "document": {"id": "storyA"}},
+        {"question": "A q1?", "answer": "a1", "document": {"id": "storyA"}},
+        {"question": "A q2?", "answer": "a2", "document": {"id": "storyA"}},
+        {"question": "B q0?", "answer": "b0", "document": {"id": "storyB"}},
+        {"question": "C q0?", "answer": "c0", "document": {"id": "storyC"}},
+    ]
+    nqa_bundle = prepare_sharded_dataset_bundle("narrativeqa", nqa_docs, nqa_qs, tmp_path / "nqa")
+    assert select_disjoint_dev_indices(nqa_bundle, train_count=2, val_count=1) == ([0, 1], [3])
+
+    with pytest.raises(ValueError, match="insufficient questions"):
+        select_disjoint_dev_indices(nqa_bundle, train_count=2, val_count=2)
+
+    nqa_one = prepare_sharded_dataset_bundle("narrativeqa", nqa_docs[:2], nqa_qs[:2], tmp_path / "nqa1")
+    with pytest.raises(ValueError, match="at least 2 distinct stories"):
+        select_disjoint_dev_indices(nqa_one, train_count=1, val_count=1)
+
+    # 3. EnterpriseRAG-Bench dev split bundle
+    erb_docs = [{"idx": "e0", "title": "E0", "text": "E0 body."}, {"idx": "e1", "title": "E1", "text": "E1 body."}]
+    erb_qs = [
+        {"id": "q0", "question": "Q0?", "answer": "A0", "expected_doc_ids": ["e0"], "split": "train"},
+        {"id": "q1", "question": "Q1?", "answer": "A1", "expected_doc_ids": ["e1"], "split": "val"},
+        {"id": "q2", "question": "Q2?", "answer": "A2", "expected_doc_ids": ["e0"], "split": "train"},
+    ]
+    erb_bundle = prepare_sharded_dataset_bundle("enterprise_rag_bench_dev", erb_docs, erb_qs, tmp_path / "erb")
+    assert select_disjoint_dev_indices(erb_bundle) == ([0, 2], [1])
+
+    erb_bad = prepare_sharded_dataset_bundle(
+        "enterprise_rag_bench_dev", erb_docs, [{**erb_qs[0]}], tmp_path / "erb_bad"
+    )
+    with pytest.raises(ValueError, match="'train' and 'val'"):
+        select_disjoint_dev_indices(erb_bad)
+
+    # 4. qa_only without custom logic + strict int validation
+    lv_bundle = prepare_sharded_dataset_bundle(
+        "lveval", [{"idx": "0", "title": "", "text": "Long ctx."}], [{"question": "Q?", "answer": "A"}], tmp_path / "lv"
+    )
+    with pytest.raises(ValueError, match="qa_only"):
+        select_disjoint_dev_indices(lv_bundle)
+    for bad in (-1, True):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            select_disjoint_dev_indices(mq_bundle, train_count=cast(int, bad), val_count=1)
+        with pytest.raises(ValueError, match="non-negative integer"):
+            select_disjoint_dev_indices(mq_bundle, train_count=1, val_count=cast(int, bad))
+
+
+def test_parse_dataset_slice_spec_variants_windows_paths_and_errors(tmp_path: Path) -> None:
+    existing_dir = tmp_path / "bundle_dir"
+    existing_dir.mkdir()
+    assert parse_dataset_slice_spec(str(existing_dir)) == (str(existing_dir), None, None, None)
+
+    assert parse_dataset_slice_spec("musique") == ("musique", None, None, None)
+    assert parse_dataset_slice_spec("  nq  ") == ("nq", None, None, None)
+    assert parse_dataset_slice_spec("musique:10:5") == ("musique", "slice", 10, 5)
+    assert parse_dataset_slice_spec("musique@disjoint:5:1") == ("musique", "disjoint", 5, 1)
+    assert parse_dataset_slice_spec("musique:disjoint:5:1") == ("musique", "disjoint", 5, 1)
+    assert parse_dataset_slice_spec("musique@disjoint:0:0") == ("musique", "disjoint", 0, 0)
+
+    # Windows drive paths (non-existent on disk) must not split on drive colon
+    assert parse_dataset_slice_spec(r"C:\path\to\bundle") == (r"C:\path\to\bundle", None, None, None)
+    assert parse_dataset_slice_spec("D:/datasets/hotpotqa") == ("D:/datasets/hotpotqa", None, None, None)
+    assert parse_dataset_slice_spec(r"C:\path\to\bundle:2:4") == (r"C:\path\to\bundle", "slice", 2, 4)
+    assert parse_dataset_slice_spec(r"C:\path\to\bundle@disjoint:5:1") == (r"C:\path\to\bundle", "disjoint", 5, 1)
+    assert parse_dataset_slice_spec(r"C:\path\to\bundle:disjoint:5:1") == (r"C:\path\to\bundle", "disjoint", 5, 1)
+
+    for bad_spec in (
+        "",
+        "   ",
+        "musique:",
+        "musique:10",
+        "musique:10:0",
+        "musique:-1:5",
+        "musique:abc:5",
+        "musique:10:5:1",
+        ":10:5",
+        "musique@",
+        "musique@disjoint",
+        "musique@disjoint:5",
+        "musique@disjoint:5:abc",
+        "musique@slice:0:5",
+        "musique:disjoint:5",
+        "@disjoint:5:1",
+        "C::0:5",
+    ):
+        with pytest.raises(ValueError):
+            parse_dataset_slice_spec(bad_spec)
+
+
+def test_bundle_slice_selected_exclude_and_narrativeqa_doc_scoping(tmp_path: Path) -> None:
+    # Multi-doc dataset (hotpotqa) with selected_indices and exclude_indices
+    hp_docs = [
+        {"idx": "d0", "title": "Doc 0", "text": "Fact zero."},
+        {"idx": "d1", "title": "Doc 1", "text": "Fact one."},
+        {"idx": "d2", "title": "Doc 2", "text": "Fact two."},
+        {"idx": "d3", "title": "Doc 3", "text": "Distractor three."},
+    ]
+    hp_qs = [
+        {
+            "question": "Q0?",
+            "answer": "A0",
+            "supporting_facts": [["Doc 0", 0]],
+            "context": [["Doc 0", ["Fact zero."]]],
+        },
+        {
+            "question": "Q1?",
+            "answer": "A1",
+            "supporting_facts": [["Doc 1", 0]],
+            "context": [["Doc 1", ["Fact one."]]],
+        },
+        {
+            "question": "Q2?",
+            "answer": "A2",
+            "supporting_facts": [["Doc 2", 0]],
+            "context": [["Doc 2", ["Fact two."]]],
+        },
+    ]
+    hp_bundle = prepare_sharded_dataset_bundle("hotpotqa", hp_docs, hp_qs, tmp_path / "hp", sharded=False)
+
+    # Validation errors
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        build_bundle_benchmark_slice(hp_bundle, selected_indices=[0], exclude_indices=[1])
+    with pytest.raises(ValueError, match="cannot be combined"):
+        build_bundle_benchmark_slice(hp_bundle, selected_indices=[0], max_queries=1)
+    with pytest.raises(ValueError, match="cannot be combined"):
+        build_bundle_benchmark_slice(hp_bundle, selected_indices=[0], query_offset=1)
+    for bad_sel in ([3], [-1], [True], [0, 0]):
+        with pytest.raises(ValueError):
+            build_bundle_benchmark_slice(hp_bundle, selected_indices=cast(list[int], bad_sel))
+    for bad_excl in ([3], [-1], [False]):
+        with pytest.raises(ValueError):
+            build_bundle_benchmark_slice(hp_bundle, exclude_indices=cast(list[int], bad_excl))
+
+    # selected_indices scopes documents to active samples only when full_corpus=False
+    sel_ids, sel_q, sel_gd, sel_ga, _ = build_bundle_benchmark_slice(hp_bundle, selected_indices=[2, 0])
+    assert sel_q == ["Q2?", "Q0?"]
+    assert sel_gd == [["Doc 2\nFact two."], ["Doc 0\nFact zero."]]
+    assert sel_ga == [["A2"], ["A0"]]
+    assert set(sel_ids) == {"d0", "d2"}
+
+    # exclude_indices with full_corpus=False excludes dev doc d0; full_corpus=True keeps all corpus docs
+    ex_ids, ex_q, ex_gd, _, _ = build_bundle_benchmark_slice(hp_bundle, exclude_indices=[0], full_corpus=False)
+    assert ex_q == ["Q1?", "Q2?"]
+    assert ex_gd == [["Doc 1\nFact one."], ["Doc 2\nFact two."]]
+    assert set(ex_ids) == {"d1", "d2"}
+
+    ex_full_ids, ex_full_q, _, _, _ = build_bundle_benchmark_slice(hp_bundle, exclude_indices=[0], full_corpus=True)
+    assert ex_full_q == ["Q1?", "Q2?"]
+    assert set(ex_full_ids) == {"d0", "d1", "d2", "d3"}
+
+    assert build_bundle_benchmark_slice(hp_bundle, selected_indices=[]) == ([], [], [], [], [])
+    full_empty_ids, full_empty_q, _, _, _ = build_bundle_benchmark_slice(
+        hp_bundle, exclude_indices=[0, 1, 2], full_corpus=True
+    )
+    assert full_empty_q == []
+    assert set(full_empty_ids) == {"d0", "d1", "d2", "d3"}
+
+    # NarrativeQA doc-prefix scoping: full_corpus=False scopes by <story_id>_, full_corpus=True keeps all
+    nqa_docs = [
+        {"idx": "storyA_0", "title": "A0", "text": "Alpha 0."},
+        {"idx": "storyA_1", "title": "A1", "text": "Alpha 1."},
+        {"idx": "storyB_0", "title": "B0", "text": "Beta 0."},
+        {"idx": "storyC_0", "title": "C0", "text": "Gamma 0."},
+    ]
+    nqa_qs = [
+        {"question": "QA?", "answer": "AnsA", "document": {"id": "storyA"}},
+        {"question": "QB?", "answer": "AnsB", "document": {"id": "storyB"}},
+        {"question": "QC?", "answer": "AnsC", "document": {"id": "storyC"}},
+    ]
+    nqa_bundle = prepare_sharded_dataset_bundle("narrativeqa", nqa_docs, nqa_qs, tmp_path / "nqa_scope")
+
+    s_ids, s_q, s_gd, _, _ = build_bundle_benchmark_slice(nqa_bundle, selected_indices=[0, 2], full_corpus=False)
+    assert s_q == ["QA?", "QC?"]
+    assert s_gd is None
+    assert s_ids == ["storyA_0", "storyA_1", "storyC_0"]
+
+    m_ids, m_q, _, _, _ = build_bundle_benchmark_slice(nqa_bundle, max_queries=1, full_corpus=False)
+    assert m_q == ["QA?"]
+    assert m_ids == ["storyA_0", "storyA_1"]
+
+    e_ids, e_q, _, _, _ = build_bundle_benchmark_slice(nqa_bundle, exclude_indices=[0], full_corpus=False)
+    assert e_q == ["QB?", "QC?"]
+    assert e_ids == ["storyB_0", "storyC_0"]
+
+    full_sel_ids, full_sel_q, _, _, _ = build_bundle_benchmark_slice(nqa_bundle, selected_indices=[0], full_corpus=True)
+    assert full_sel_q == ["QA?"]
+    assert full_sel_ids == ["storyA_0", "storyA_1", "storyB_0", "storyC_0"]
+
+    all_ids, all_q, _, _, _ = build_bundle_benchmark_slice(nqa_bundle, full_corpus=False)
+    assert all_q == ["QA?", "QB?", "QC?"]
+    assert all_ids == ["storyA_0", "storyA_1", "storyB_0", "storyC_0"]

@@ -1,53 +1,45 @@
-"""Bare DSPy ReAct multi-hop question answering over read-only disk-hydration corpus tools."""
+"""Thin L4 DSPy ReAct question answering delegating all corpus/wiki retrieval through L3 YawRuntime."""
 
 from __future__ import annotations
 
-import contextlib
+import asyncio
 import json
 import re
-import sqlite3
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import dspy
-import numpy as np
-from dspy.lm15 import (
-    AccessPolicy,
-    EndpointSupport,
-    ModelSupport,
-    OpenAIChatCompat,
-    ProviderDefinition,
-    register_provider,
-)
 from dspy.utils.exceptions import AdapterParseError, ContextWindowExceededError
 
 from .core import (
-    EmbedFn,
     QAResult,
-    YawConfig,
     YawRuntimeError,
     extract_inline_chunk_ids,
-    format_query_for_embedding,
     is_strict_int,
+    require_path,
 )
 from .retrieval import (
     RetrievalIndex,
-    build_recall_payload,
-    expand_citation_neighbors,
     format_recall_text,
     hydrate_chunk_ids,
-    hydrate_ranked_passages,
-    lexical_search,
-    open_readonly_db,
-    recall_pool_k,
-    search_index,
-    snapshot_tx,
+)
+from .runtime import (
+    MAX_RECALL_TOP_K,
+    YawRuntime,
+    admit_qa_run,
+    aexpand_neighbors_payload,
+    alexical_grep_payload,
+    aread_chunk_payload,
+    arecall_payload,
+    call_on_loop,
+    get_retrieval_index,
+    resolve_program_path,
 )
 from .wiki import verify_wiki_passages_freshness
 
-_MAX_TOP_K = 25
-_PASSAGE_HEAD_RE = re.compile(r"^\[chunk_id=(\d+)\]\s+\([^)\n]+\)\s+score=([-+]?\d+(?:\.\d+)?):$", re.MULTILINE)
+_MAX_TOP_K = MAX_RECALL_TOP_K
+PASSAGE_HEAD_RE = re.compile(r"^\[chunk_id=(\d+)\]\s+\([^)\n]+\)\s+score=([-+]?\d+(?:\.\d+)?):$", re.MULTILINE)
 _QUERY_DESC = {"query": "Non-empty search query.", "top_k": f"Max passages to return (1..{_MAX_TOP_K})."}
 _CHUNK_DESC = "Chunk ID from a prior [chunk_id=<int>] header."
 
@@ -62,37 +54,6 @@ class QASignature(dspy.Signature):
 
     question: str = dspy.InputField(desc="Question to answer strictly from the indexed corpus.")
     answer: str = dspy.OutputField(desc="Minimal bare answer span with [chunk_id=<int>] (no prose), or refusal.")
-
-
-def create_lm(cfg: YawConfig, *, temperature: float = 1.0) -> dspy.LM:
-    """Declare the required native tool protocol for the configured compatible endpoint."""
-    model = cfg.qa_model if "/" in cfg.qa_model else f"{cfg.provider}/{cfg.qa_model}"
-    if model.startswith("openai/"):
-        register_provider(
-            ProviderDefinition.chat(
-                AccessPolicy(
-                    provider="yaw-openai",
-                    base_url=cfg.base_url,
-                    supports=EndpointSupport(complete=True),
-                    auth_modes=("bearer",),
-                ),
-                compat=OpenAIChatCompat(max_tokens_field="max_tokens"),
-            ),
-            supports=ModelSupport(function_calling=True),
-            replace=True,
-        )
-        model = "yaw-openai/" + model.removeprefix("openai/")
-    return dspy.LM(
-        model,
-        model_type="chat",
-        engine="lm15",
-        temperature=temperature,
-        max_tokens=cfg.max_output_tokens,
-        cache=False,
-        num_retries=3,
-        api_base=cfg.base_url,
-        api_key=cfg.api_key or "yaw",
-    )
 
 
 def _field(obj: Any, key: str, default: Any = None) -> Any:
@@ -111,98 +72,49 @@ def _require_top_k(top_k: int) -> int:
     return top_k
 
 
-def _require_chunk_pos(index: RetrievalIndex, chunk_id: int) -> int:
-    if not is_strict_int(chunk_id):
-        raise ValueError("chunk_id must be an integer.")
-    if (pos := index.pos_of(chunk_id)) is None:
-        raise ValueError(f"Unknown chunk_id={chunk_id}.")
-    return pos
+def _require_chunk_id(chunk_id: int) -> int:
+    if not is_strict_int(chunk_id, min_value=1):
+        raise ValueError("chunk_id must be a positive integer.")
+    return chunk_id
+
+
+def _invoke_rt_tool(rt: YawRuntime, coro: Coroutine[Any, Any, dict[str, Any]]) -> str:
+    try:
+        payload = call_on_loop(rt, coro)
+    except YawRuntimeError as exc:
+        if exc.code == "INVALID_INPUT":
+            raise ValueError(exc.detail) from None
+        raise
+    return format_recall_text(payload)
 
 
 def make_qa_tools(
-    index: RetrievalIndex,
-    corpus_root: Path,
-    embed_fn: EmbedFn,
-    conn: sqlite3.Connection | Path,
+    rt: YawRuntime,
     *,
-    task_mode: str = "distinct-titled",
-    wiki_root: Path | None = None,
+    allow_scout: bool = True,
+    _admitted: bool = False,
 ) -> list[dspy.Tool]:
-    """Build closure-bound retrieval tools with explicit DSPy schemas for dspy.ReAct."""
-
-    @contextlib.contextmanager
-    def _tool_conn() -> Generator[sqlite3.Connection]:
-        if isinstance(conn, Path):
-            with contextlib.closing(open_readonly_db(conn)) as local_conn:
-                yield local_conn
-        else:
-            yield conn
+    """Build closure-bound DSPy tools delegating all retrieval/hydration/scouting through YawRuntime."""
 
     def search_passages(query: str, top_k: int = 8) -> str:
         """Search corpus passages using hybrid 1-bit RaBitQ, lexical, and citation diffusion ranking."""
         q, k = _require_query(query), _require_top_k(top_k)
-        if index.size == 0:
-            return format_recall_text(build_recall_payload(()))
-        raw_emb = np.asarray(embed_fn([format_query_for_embedding(q, task_mode)]), dtype=np.float32)
-        q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
-        with _tool_conn() as db_conn, snapshot_tx(db_conn, require_fts=True):
-            res = search_index(
-                index,
-                q_vec,
-                query_text=q,
-                conn=db_conn,
-                top_k=k,
-                pool_k=recall_pool_k(k),
-                embed_fn=embed_fn,
-                corpus_root=corpus_root,
-                wiki_root=wiki_root,
-                embedding_task_mode=task_mode,
-            )
-            raw_passages = hydrate_ranked_passages(
-                index, res.ranked, corpus_root, conn=db_conn, top_k=k, include_island=True, wiki_root=wiki_root
-            )
-            passages = verify_wiki_passages_freshness(raw_passages, corpus_root, wiki_root)
-        return format_recall_text(build_recall_payload(passages))
+        return _invoke_rt_tool(rt, arecall_payload(rt, q, top_k=k, allow_scout=allow_scout, _admitted=_admitted))
 
     def lexical_grep(query: str, top_k: int = 10) -> str:
         """Run zero-embedder FTS5 keyword grep over indexed passages."""
         q, k = _require_query(query), _require_top_k(top_k)
-        if index.size == 0:
-            return format_recall_text(build_recall_payload(()))
-        # Over-fetch recall_pool_k(k) to prevent sub-chunk starvation during MaxP span dedup.
-        with _tool_conn() as db_conn, snapshot_tx(db_conn, require_fts=True):
-            ranked = lexical_search(index, q, db_conn, top_k=recall_pool_k(k))
-            raw_passages = hydrate_ranked_passages(
-                index, ranked, corpus_root, conn=db_conn, top_k=k, include_island=True, wiki_root=wiki_root
-            )
-            passages = verify_wiki_passages_freshness(raw_passages, corpus_root, wiki_root)
-        return format_recall_text(build_recall_payload(passages))
+        return _invoke_rt_tool(rt, alexical_grep_payload(rt, q, top_k=k, _admitted=_admitted))
 
     def expand_neighbors(chunk_id: int, top_k: int = 6) -> str:
         """Expand isotropic, lexical, citation-diffusion, and same-AST-island neighbor passages for chunk_id."""
-        _require_chunk_pos(index, chunk_id)
-        k = _require_top_k(top_k)
-        if index.size <= 1:
-            return format_recall_text(build_recall_payload(()))
-        with _tool_conn() as db_conn, snapshot_tx(db_conn, require_fts=True):
-            ranked = expand_citation_neighbors(
-                index, chunk_id, corpus_root=corpus_root, wiki_root=wiki_root, conn=db_conn, top_k=recall_pool_k(k)
-            )
-            raw_passages = hydrate_ranked_passages(
-                index, ranked, corpus_root, conn=db_conn, top_k=k, include_island=True, wiki_root=wiki_root
-            )
-            passages = verify_wiki_passages_freshness(raw_passages, corpus_root, wiki_root)
-        return format_recall_text(build_recall_payload(passages))
+        cid, k = _require_chunk_id(chunk_id), _require_top_k(top_k)
+        return _invoke_rt_tool(rt, aexpand_neighbors_payload(rt, cid, top_k=k, _admitted=_admitted))
 
     def read_chunk(chunk_id: int) -> str:
         """Read the exact hydrated passage for a single chunk_id."""
-        _require_chunk_pos(index, chunk_id)
-        with _tool_conn() as db_conn:
-            raw_passages = hydrate_chunk_ids(
-                index, [(chunk_id, 1.0)], corpus_root, conn=db_conn, strict=False, wiki_root=wiki_root
-            )
-        passages = verify_wiki_passages_freshness(raw_passages, corpus_root, wiki_root)
-        return format_recall_text(build_recall_payload(passages))
+        cid = _require_chunk_id(chunk_id)
+        return _invoke_rt_tool(rt, aread_chunk_payload(rt, cid, _admitted=_admitted))
 
     return [
         dspy.Tool(search_passages, arg_desc=_QUERY_DESC),
@@ -234,7 +146,7 @@ def iter_tool_observations(history_msgs: Sequence[Any]) -> Iterator[str]:
 def _seen_chunks_from_observations(observations: Iterable[str]) -> dict[int, tuple[float, int]]:
     seen: dict[int, tuple[float, int]] = {}
     for value in observations:
-        for m in _PASSAGE_HEAD_RE.finditer(value):
+        for m in PASSAGE_HEAD_RE.finditer(value):
             cid, score = int(m.group(1)), float(m.group(2))
             prev = seen.get(cid, (score, len(seen)))
             seen[cid] = (max(score, prev[0]), prev[1])
@@ -271,6 +183,7 @@ def _validate_compiled_program_schema(artifact_path: Path) -> None:
 def build_qa_agent(
     tools: Sequence[dspy.Tool | Callable[..., Any]], *, max_iters: int = 6, artifact_path: Path | None = None
 ) -> dspy.ReAct:
+    """Construct bare `dspy.ReAct(QASignature)` with optional validated artifact and `tool_choice='required'`."""
     if not is_strict_int(max_iters, min_value=1):
         raise YawRuntimeError("INVALID_INPUT", "max_iters must be >= 1.")
     agent = dspy.ReAct(QASignature, tools=list(tools), max_iters=max_iters)
@@ -300,17 +213,17 @@ def _select_grounded_citations(
 def ask_question(
     question: str,
     *,
-    index: RetrievalIndex,
-    corpus_root: Path,
+    rt: YawRuntime,
     agent: dspy.Module,
-    conn: sqlite3.Connection | Path | None = None,
     max_citations: int = 5,
-    wiki_root: Path | None = None,
+    index_snapshot: RetrievalIndex | None = None,
 ) -> QAResult:
+    """Execute one ReAct QA episode against a pinned `RetrievalIndex` snapshot and disk-verify citations."""
     if not isinstance(question, str) or not (q := question.strip()):
         raise YawRuntimeError("INVALID_INPUT", "question must be a non-empty string.")
     if not is_strict_int(max_citations, min_value=1):
         raise YawRuntimeError("INVALID_INPUT", "max_citations must be >= 1.")
+    index = index_snapshot if index_snapshot is not None else get_retrieval_index(rt)
     if index.size == 0:
         raise YawRuntimeError("EMPTY_INDEX", "Index contains 0 chunks.")
 
@@ -327,31 +240,29 @@ def ask_question(
     if not isinstance(raw_ans := _field(pred, "answer"), str) or not (answer := raw_ans.strip()):
         raise YawRuntimeError("MODEL_ERROR", "QA agent produced an empty answer.")
 
-    # Verify inline [chunk_id] citations against tool-seen IDs and disk fingerprint hashes.
     history_msgs = _field(_field(pred, "history"), "messages") or ()
     _, _, seen_scores = collect_tool_history(pred)
     chosen_ids = _select_grounded_citations(answer, seen_scores, index, max_citations)
-    if chosen_ids and conn is None:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "ask_question requires an active SQLite connection for citations.")
-    raw_citations = (
-        hydrate_chunk_ids(
+    citations = ()
+    if chosen_ids:
+        db_path = require_path(rt.config.db_path, "db_path")
+        corpus_root = require_path(rt.config.corpus_root, "corpus_root")
+        wiki_root = Path(rt.config.wiki_root).resolve() if rt.config.wiki_root is not None else None
+        raw_citations = hydrate_chunk_ids(
             index,
             [(cid, seen_scores[cid][0]) for cid in chosen_ids],
             corpus_root,
-            conn=conn,
+            conn=db_path,
             strict=True,
             wiki_root=wiki_root,
         )
-        if conn is not None
-        else ()
-    )
-    citations = verify_wiki_passages_freshness(raw_citations, corpus_root, wiki_root)
-    for hp in citations:
-        if hp.stale_on_disk:
-            raise YawRuntimeError(
-                "CONSISTENCY_ERROR",
-                f"Cited wiki passage chunk_id={hp.pointer.chunk_id} failed disk provenance verification.",
-            )
+        citations = verify_wiki_passages_freshness(raw_citations, corpus_root, wiki_root)
+        for hp in citations:
+            if hp.stale_on_disk:
+                raise YawRuntimeError(
+                    "CONSISTENCY_ERROR",
+                    f"Cited wiki passage chunk_id={hp.pointer.chunk_id} failed disk provenance verification.",
+                )
 
     return QAResult(
         question=q,
@@ -360,3 +271,29 @@ def ask_question(
         passages=citations,
         turns=len(history_msgs),
     )
+
+
+async def aask_runtime(
+    rt: YawRuntime,
+    question: str,
+    *,
+    artifact_path: Path | None = None,
+    allow_scout: bool = True,
+) -> QAResult:
+    """Run ReAct QA over a live YawRuntime under upfront semaphore admission and task tracking."""
+    if not isinstance(question, str) or not (q := question.strip()):
+        raise YawRuntimeError("INVALID_INPUT", "question must be a non-empty string.")
+    async with admit_qa_run(rt):
+        index_snapshot = get_retrieval_index(rt)
+        if index_snapshot.size == 0:
+            raise YawRuntimeError("EMPTY_INDEX", "Cannot answer question on an empty corpus index.")
+        resolved_artifact = artifact_path if artifact_path is not None else resolve_program_path(rt.config)
+        tools = make_qa_tools(rt, allow_scout=allow_scout, _admitted=True)
+        agent = build_qa_agent(tools, max_iters=rt.config.react_max_iters, artifact_path=resolved_artifact)
+        active_lm = rt.lm
+
+        def _run_sync() -> QAResult:
+            with dspy.context(lm=active_lm):
+                return ask_question(q, rt=rt, agent=agent, index_snapshot=index_snapshot)
+
+        return await asyncio.to_thread(_run_sync)
