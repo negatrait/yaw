@@ -16,23 +16,20 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import yaw.core as yc
 import yaw.datasets as yds
+import yaw.qa as yqa
+import yaw.retrieval as yret
+import yaw.runtime as yrt
+import yaw.wiki as ywiki
 
 if TYPE_CHECKING:
     import dspy
     from dspy.teleprompt.gepa.gepa_utils import DSPyTrace, ScoreWithFeedback
 
-    import yaw.runtime as yrt
-
-
-@functools.cache
-def _swf_cls() -> type[ScoreWithFeedback]:
-    from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
-
-    return ScoreWithFeedback
-
 
 def _score_feedback(score: float, feedback: str) -> ScoreWithFeedback:
-    return _swf_cls()(score=float(score), feedback=feedback)
+    from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
+
+    return ScoreWithFeedback(score=float(score), feedback=feedback)
 
 
 _VALID_STAGES: frozenset[str] = frozenset({"all", "scout", "qa"})
@@ -73,8 +70,6 @@ def qa_gepa_metric(
     pred_trace: DSPyTrace | None = None,
 ) -> ScoreWithFeedback:
     """5-argument GEPA metric returning ScoreWithFeedback with diagnostic grounding critique."""
-    import yaw.qa as yqa
-
     _ = (trace, pred_name, pred_trace)
     raw_ans = str(getattr(pred, "answer", "") or "").strip()
     gold_docs, gold_answers = _extract_gold_strings(gold)
@@ -82,8 +77,10 @@ def qa_gepa_metric(
     obs_blocks, tool_calls, seen_chunks = yqa.collect_tool_history(pred)
     abstained = yqa.ABSTAIN_REPLY.lower() in raw_ans.lower()
     cites = yc.extract_inline_chunk_ids(raw_ans)
-    grounded = (sum(c in seen_chunks for c in cites) / len(cites)) if cites else 0.0
-    cite_score = (1.0 if not cites else 0.5) if abstained else grounded
+    if abstained:
+        cite_score = 1.0 if not cites else 0.5
+    else:
+        cite_score = (sum(c in seen_chunks for c in cites) / len(cites)) if cites else 0.0
     ev_recall: float | None = None
     if gold_docs is not None and bool(gold_docs):
         k_ev = max(len(obs_blocks), 1)
@@ -110,8 +107,6 @@ def _int_seq(raw: object) -> list[int] | None:
 def _build_scout_eval_inputs(
     gold: dspy.Example, gold_docs: Sequence[str] | None
 ) -> tuple[list[yc.HydratedPassage], list[int], dict[int, str] | None]:
-    import yaw.qa as yqa
-
     p_text = str(getattr(gold, "passages", "") or "")
     matches = list(yqa.PASSAGE_HEAD_RE.finditer(p_text))
     blocks: list[tuple[int, str]] = []
@@ -165,7 +160,9 @@ def _scout_graph_edge_and_targets(
     targets = list(seen.values())
     has_rel = bool(related_part and related_part != "none")
     if not targets:
-        return ((1.0 if has_rel else 0.0) if bool(source_titles) else 1.0), targets
+        if not bool(source_titles):
+            return 1.0, targets
+        return (1.0 if has_rel else 0.0), targets
     paths = [f"g_{i}.md" for i in range(len(targets))]
     tbl = build_title_index(np.arange(len(targets), dtype=np.uint32), paths, dict(zip(paths, targets, strict=True)))
     matched = set(match_title_keys(f"{cited_body}\n{related_part if has_rel else ''}".casefold(), tbl))
@@ -197,8 +194,6 @@ def scout_gepa_metric(
     pred_trace: DSPyTrace | None = None,
 ) -> ScoreWithFeedback:
     """5-argument GEPA metric scoring grounded SKOS wiki card synthesis strictly in `[0.0, 1.0]`."""
-    import yaw.wiki as ywiki
-
     _ = (trace, pred_name, pred_trace)
     clean_body = raw_body.strip() if isinstance(raw_body := getattr(pred, "body", ""), str) else ""
     if getattr(gold, "should_abstain", False):
@@ -232,8 +227,13 @@ def scout_gepa_metric(
     vocab_bridge = _compute_vocab_bridge(
         str(getattr(gold, "query", "") or ""), clean_pref, alt_labels, gold_docs, gold_answers
     )
-    cset, gset = set(inline_ids), set(gold_cids)
-    src_rec = 0.0 if not inline_ids else (1.0 if not gold_cids else (2.0 * len(cset & gset)) / (len(cset) + len(gset)))
+    if not inline_ids:
+        src_rec = 0.0
+    elif not gold_cids:
+        src_rec = 1.0
+    else:
+        cset, gset = set(inline_ids), set(gold_cids)
+        src_rec = (2.0 * len(cset & gset)) / (len(cset) + len(gset))
     existing = {s.casefold() for s in ywiki.parse_csv_items(getattr(gold, "existing_slugs", ""))}
     slug_ok = 1.0 if clean_slug.casefold() not in existing else 0.0
     ratio = len(f"# {clean_pref}\n\n{rendered_body}\n".encode()) / max(1, max_bytes)
@@ -277,14 +277,18 @@ def _format_reflective_overview(cleaned_rows: Sequence[Mapping[str, Any]]) -> st
         entry: dict[str, Any] = {"index": idx, "fields": list(row.keys())}
         if isinstance(inputs := row.get("Inputs"), Mapping):
             entry["input_keys"] = list(inputs.keys())
-            if (qkey := "question" if "question" in inputs else ("query" if "query" in inputs else None)) is not None:
-                entry[qkey] = inputs[qkey]
+            for qkey in ("question", "query"):
+                if qkey in inputs:
+                    entry[qkey] = inputs[qkey]
+                    break
         if isinstance(outputs := row.get("Generated Outputs"), Mapping):
             entry["output_keys"] = list(outputs.keys())
-        if (score_val := row.get("score", row.get("Score"))) is not None or "score" in row or "Score" in row:
-            entry["score"] = score_val
-        if (fb_key := "Feedback" if "Feedback" in row else ("feedback" if "feedback" in row else None)) is not None:
-            entry["feedback"] = row[fb_key]
+        if "score" in row or "Score" in row:
+            entry["score"] = row.get("score", row.get("Score"))
+        for fb_key in ("Feedback", "feedback"):
+            if fb_key in row:
+                entry["feedback"] = row[fb_key]
+                break
         overview.append(entry)
     return json.dumps(overview, ensure_ascii=False, default=str)
 
@@ -446,11 +450,13 @@ def _resolve_dataset_refs(
                 bundle, canonical = None, yds.resolve_dataset_name(target)
         except (ValueError, FileNotFoundError) as exc:
             raise yc.YawRuntimeError("INVALID_INPUT", str(exc)) from exc
-        eff_mode, eff_first, eff_second = (
-            ("disjoint", *((135, 27) if canonical == "enterprise_rag_bench_dev" else (5, 1)))
-            if promote
-            else ((mode, first, second) if mode in ("disjoint", "slice") else (None, query_offset, max_queries))
-        )
+        if promote:
+            eff_mode = "disjoint"
+            eff_first, eff_second = (135, 27) if canonical == "enterprise_rag_bench_dev" else (5, 1)
+        elif mode in ("disjoint", "slice"):
+            eff_mode, eff_first, eff_second = mode, first, second
+        else:
+            eff_mode, eff_first, eff_second = None, query_offset, max_queries
         _guard_slice_spec(canonical, eff_mode, eff_first, eff_second)
         if bundle is None:
             ds_dir = ws / "outputs" / "datasets" / canonical
@@ -526,10 +532,6 @@ def _collect_split_scout_examples(
 ) -> tuple[list[dspy.Example], float | None]:
     import dspy
 
-    import yaw.retrieval as yret
-    import yaw.runtime as yrt
-    import yaw.wiki as ywiki
-
     collected: list[dspy.Example] = []
     r5_scores: list[float] = []
     for ex in examples:
@@ -588,8 +590,6 @@ def _collect_split_scout_examples(
 
 
 def _warm_trainset_wiki(rt: yrt.YawRuntime, trainset: Sequence[dspy.Example], scout_prog_path: Path) -> float | None:
-    import yaw.runtime as yrt
-
     if scout_prog_path.is_file():
         yrt.reload_scout_predictor(rt, scout_prog_path)
     for ex in trainset:
@@ -654,8 +654,6 @@ def _execute_4_stage_pipeline(
     paths: tuple[Path, Path, Path, Path],
 ) -> dict[str, Any]:
     prog_path, scout_prog_path, telem_dir, eff_wiki_root = paths
-    import yaw.qa as yqa
-    import yaw.wiki as ywiki
 
     scout_train, scout_val, pass1_r5, pass2_r5 = [], [], None, None
     best_scout, scout_n, scout_scores = None, 0, []
@@ -733,9 +731,6 @@ def optimize_dspy(
     eff_max_q = cfg.optimize_max_queries if max_queries is None else si(max_queries, "max_queries", min_value=1)
     eff_offset = cfg.optimize_query_offset if query_offset is None else si(query_offset, "query_offset", min_value=0)
     from filelock import FileLock, Timeout
-
-    import yaw.runtime as yrt
-    import yaw.wiki as ywiki
 
     opt_cfg = cfg.for_optimization(db_override=db_override, wiki_root=wiki_root)
     lock_path = yc.require_path(opt_cfg.lock_path, "lock_path")

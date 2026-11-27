@@ -26,10 +26,12 @@ from numpy.typing import NDArray
 
 import yaw.retrieval as retrieval_mod
 import yaw.retrieval.db as retrieval_db
+import yaw.retrieval.diffusion as retrieval_diffusion
 import yaw.retrieval.graph as retrieval_graph
 import yaw.retrieval.hydration as retrieval_hydration
 import yaw.retrieval.lexical as retrieval_lexical
 import yaw.retrieval.rabitq as retrieval_rabitq
+import yaw.retrieval.rescore as retrieval_rescore
 import yaw.retrieval.search as retrieval_search
 from tests.wire_replay import make_test_config, topic_embed
 from yaw.core import ChunkPointer, HydratedPassage, YawConfig, YawRuntimeError, split_lf_lines
@@ -961,7 +963,7 @@ def test_search_result_links_multi_chunk_cites_and_rarest_global_pmi(
             doc_titles=cg.doc_titles,
         )
         idx_pmi = replace(idx, citation_graph=cg_pmi)
-        links_pmi = retrieval_search._extract_candidate_links(idx_pmi, top_pos, next_pos)
+        links_pmi = retrieval_rescore.extract_candidate_links(idx_pmi, top_pos, next_pos)
         pmi_only = [lnk for lnk in links_pmi if lnk[0] == "pmi"]
         assert pmi_only == [("pmi", int(idx.chunk_ids[p0]), int(idx.chunk_ids[p2]), "rare phrase")]
 
@@ -1621,7 +1623,7 @@ def test_fetch_point_vectors_batched_and_consistency_errors(tmp_path: Path) -> N
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
         idx = build_retrieval_index(ro_conn)
         cache: dict[int, NDArray[np.float32]] = {}
-        retrieval_search.fetch_point_vectors(ro_conn, idx, [0, 2, 0, 4, 5], cache)
+        retrieval_diffusion.fetch_point_vectors(ro_conn, idx, [0, 2, 0, 4, 5], cache)
         assert set(cache) == {0, 2, 4, 5}
         for vec in cache.values():
             assert vec.shape == (idx.dim,)
@@ -1634,7 +1636,7 @@ def test_fetch_point_vectors_batched_and_consistency_errors(tmp_path: Path) -> N
         rw_conn.commit()
     with contextlib.closing(open_readonly_db(bad_len_db)) as ro_bad:
         with pytest.raises(YawRuntimeError) as exc_len:
-            retrieval_search.fetch_point_vectors(ro_bad, idx, [0], {})
+            retrieval_diffusion.fetch_point_vectors(ro_bad, idx, [0], {})
         assert exc_len.value.code == "CONSISTENCY_ERROR"
 
     missing_db = tmp_path / "missing_row.db"
@@ -1644,7 +1646,7 @@ def test_fetch_point_vectors_batched_and_consistency_errors(tmp_path: Path) -> N
         rw_conn.commit()
     with contextlib.closing(open_readonly_db(missing_db)) as ro_miss:
         with pytest.raises(YawRuntimeError) as exc_miss:
-            retrieval_search.fetch_point_vectors(ro_miss, idx, [0, 1], {})
+            retrieval_diffusion.fetch_point_vectors(ro_miss, idx, [0, 1], {})
         assert exc_miss.value.code == "CONSISTENCY_ERROR"
 
     nan_db = tmp_path / "nan_row.db"
@@ -1655,7 +1657,7 @@ def test_fetch_point_vectors_batched_and_consistency_errors(tmp_path: Path) -> N
         rw_conn.commit()
     with contextlib.closing(open_readonly_db(nan_db)) as ro_nan:
         with pytest.raises(YawRuntimeError) as exc_nan:
-            retrieval_search.fetch_point_vectors(ro_nan, idx, [0], {})
+            retrieval_diffusion.fetch_point_vectors(ro_nan, idx, [0], {})
         assert exc_nan.value.code == "CONSISTENCY_ERROR"
 
 
@@ -1728,11 +1730,11 @@ def test_l4f_eligible_strict_and_l4c_depth_tempering(tmp_path: Path) -> None:
     ops = retrieval_graph.build_diffusion_operators(
         cg, np.array([0, 1, 2], dtype=np.uint32), codes=codes, dim=64, d_eff=8.0
     )
-    ops = retrieval_search.apply_tangent_steer_ops(ops, np.array([0.8, 0.4, 0.2], dtype=np.float32), 8.0, 3, 1.5)
+    ops = retrieval_diffusion.apply_tangent_steer_ops(ops, np.array([0.8, 0.4, 0.2], dtype=np.float32), 8.0, 3, 1.5)
     a0 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
     l_vec = np.array([1.0, 0.64, 0.04], dtype=np.float32)
     el_f = np.ones(3, dtype=np.float32)
-    diff = retrieval_search.diffuse_citation(ops, a0, l_vec, el_f, n_eff=32)
+    diff = retrieval_diffusion.diffuse_citation(ops, a0, l_vec, el_f, n_eff=32)
     assert diff.shape == (3,)
     assert math.isclose(float(diff.sum()), 1.0, rel_tol=1e-5)
     assert float(diff[2]) > 0.03
@@ -2859,7 +2861,7 @@ def test_search_validation_diffusion_rescore_and_neighbor_edges(tmp_path: Path) 
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
         idx = build_retrieval_index(ro)
         q2d = _EMBED_64(["orbital booster"])
-        q1d = retrieval_search.prepare_query_vector(idx, q2d)
+        q1d = retrieval_diffusion.prepare_query_vector(idx, q2d)
         assert q1d.shape == (idx.dim,)
 
         for bad_q in (
@@ -2869,7 +2871,7 @@ def test_search_validation_diffusion_rescore_and_neighbor_edges(tmp_path: Path) 
             np.full(idx.dim, np.inf, dtype=np.float32),
         ):
             with pytest.raises(YawRuntimeError) as exc_q:
-                retrieval_search.prepare_query_vector(idx, bad_q)
+                retrieval_diffusion.prepare_query_vector(idx, bad_q)
             assert exc_q.value.code == "INVALID_INPUT"
 
         for bad_top in (cast(Any, True), 0):
@@ -2930,7 +2932,7 @@ def test_search_validation_diffusion_rescore_and_neighbor_edges(tmp_path: Path) 
 
         # Operator edges: early diffusion convergence, LUT rebuild, DPP k<=1, keff, short carry
         assert idx.diffusion_ops is not None
-        steered_no_lut = retrieval_search.apply_tangent_steer_ops(
+        steered_no_lut = retrieval_diffusion.apply_tangent_steer_ops(
             replace(idx.diffusion_ops, edge_beta_lut=None),
             np.zeros(idx.size, dtype=np.float32),
             idx.d_eff,
@@ -2961,8 +2963,8 @@ def test_search_validation_diffusion_rescore_and_neighbor_edges(tmp_path: Path) 
         sym_ops = retrieval_graph.build_diffusion_operators(
             sym_cg, np.array([0, 1], dtype=np.uint32), codes=sym_codes, dim=64, d_eff=8.0
         )
-        sym_ops = retrieval_search.apply_tangent_steer_ops(sym_ops, np.zeros(2, dtype=np.float32), 8.0, 2, 1.0)
-        conv = retrieval_search.diffuse_citation(
+        sym_ops = retrieval_diffusion.apply_tangent_steer_ops(sym_ops, np.zeros(2, dtype=np.float32), 8.0, 2, 1.0)
+        conv = retrieval_diffusion.diffuse_citation(
             sym_ops,
             np.array([0.5, 0.5], dtype=np.float32),
             np.array([1.0, 1.0], dtype=np.float32),
@@ -2971,15 +2973,15 @@ def test_search_validation_diffusion_rescore_and_neighbor_edges(tmp_path: Path) 
         )
         assert np.allclose(conv, np.array([0.5, 0.5], dtype=np.float32), atol=1e-5)
 
-        assert retrieval_search.rerank_dpp_1bit(idx, np.ones(idx.size, dtype=np.float32), [0, 1], top_k=1, n_eff=4) == [
-            0
-        ]
-        assert retrieval_search.rerank_dpp_1bit(idx, np.ones(idx.size, dtype=np.float32), [], top_k=2, n_eff=4) == []
+        assert retrieval_diffusion.rerank_dpp_1bit(
+            idx, np.ones(idx.size, dtype=np.float32), [0, 1], top_k=1, n_eff=4
+        ) == [0]
+        assert retrieval_diffusion.rerank_dpp_1bit(idx, np.ones(idx.size, dtype=np.float32), [], top_k=2, n_eff=4) == []
         assert split_chunk_sentences("This first sentence is long enough to keep. Tail.") == [
             "This first sentence is long enough to keep. Tail."
         ]
-        assert retrieval_search._shannon_keff(np.ones(2, dtype=np.float32), [0]) == 1
-        assert retrieval_search._shannon_keff(np.zeros(3, dtype=np.float32), [0, 1, 2]) == 1
+        assert retrieval_rescore.shannon_keff(np.ones(2, dtype=np.float32), [0]) == 1
+        assert retrieval_rescore.shannon_keff(np.zeros(3, dtype=np.float32), [0, 1, 2]) == 1
         zero_a0 = np.zeros(idx.size, dtype=np.float32)
         assert np.array_equal(
             retrieval_search._sharpen_hop0_frontier(
@@ -3004,7 +3006,7 @@ def test_search_validation_diffusion_rescore_and_neighbor_edges(tmp_path: Path) 
             cpmi_indices=np.array([0, 0], dtype=np.int32),
             pmi_terms=('" "',),
         )
-        assert retrieval_search._find_rarest_pmi_link(blank_pmi_cg, [0, 1], {0: 1, 1: 2}, {0: 0, 1: 1}) is None
+        assert retrieval_rescore.find_rarest_pmi_link(blank_pmi_cg, [0, 1], {0: 1, 1: 2}, {0: 0, 1: 1}) is None
 
         # 1D sentence embedding reshape, zero s1<=s0 slice, and m_a0<=1e-12 in finalize_search_rescore
         plan_1s = retrieval_mod.SentenceRescorePlan(
@@ -3042,7 +3044,7 @@ def test_search_validation_diffusion_rescore_and_neighbor_edges(tmp_path: Path) 
         mem.execute("CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY, embedding_f16 BLOB)")
         mem.execute("INSERT INTO chunks VALUES (?, NULL)", (int(idx.chunk_ids[0]),))
         with pytest.raises(YawRuntimeError) as exc_null_blob:
-            retrieval_search.fetch_point_vectors(mem, idx, [0], {})
+            retrieval_diffusion.fetch_point_vectors(mem, idx, [0], {})
         assert exc_null_blob.value.code == "CONSISTENCY_ERROR"
 
 

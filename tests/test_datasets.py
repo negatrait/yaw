@@ -452,25 +452,26 @@ def test_extract_gold_answers_json_and_malformed_fail_fast() -> None:
 
 
 def test_imports_and_no_oop_metric_wrappers() -> None:
-    src_path = Path(__file__).resolve().parent.parent / "yaw" / "datasets.py"
-    text = src_path.read_text(encoding="utf-8")
-
-    tree = ast.parse(text)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith("dspy"), f"Forbidden import: {alias.name}"
-                assert not alias.name.startswith("yaw.daemon"), f"Forbidden import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            assert not mod.startswith("dspy"), f"Forbidden import from: {mod}"
-            assert not mod.startswith("yaw.daemon"), f"Forbidden import from: {mod}"
-        elif isinstance(node, ast.ClassDef):
-            assert node.name not in (
-                "RetrievalRecall",
-                "QAExactMatch",
-                "QAF1Score",
-            ), f"Forbidden OOP wrapper class: {node.name}"
+    ds_dir = Path(__file__).resolve().parent.parent / "yaw" / "datasets"
+    py_files = sorted(ds_dir.glob("*.py"))
+    assert py_files
+    for src_path in py_files:
+        tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("dspy"), f"Forbidden import: {alias.name}"
+                    assert not alias.name.startswith("yaw.daemon"), f"Forbidden import: {alias.name}"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert not mod.startswith("dspy"), f"Forbidden import from: {mod}"
+                assert not mod.startswith("yaw.daemon"), f"Forbidden import from: {mod}"
+            elif isinstance(node, ast.ClassDef):
+                assert node.name not in (
+                    "RetrievalRecall",
+                    "QAExactMatch",
+                    "QAF1Score",
+                ), f"Forbidden OOP wrapper class: {node.name}"
 
 
 def test_erb_catalog_specs_and_category_normalization() -> None:

@@ -102,9 +102,9 @@ def is_fresh_passage(passage: HydratedPassage) -> bool:
 
 def should_queue_scout(search_result: SearchResult | None, passages: Sequence[HydratedPassage]) -> bool:
     """Return True when recall needs synthesis (weak log_bf, incomplete coverage, or stale wiki card)."""
-    if search_result is None or not [1 for hp in passages if is_fresh_passage(hp)]:
+    if search_result is None or not any(is_fresh_passage(hp) for hp in passages):
         return False
-    if [1 for hp in passages if hp.stale_on_disk and hp.pointer.provenance == "wiki"]:
+    if any(hp.stale_on_disk and hp.pointer.provenance == "wiki" for hp in passages):
         return True
     return (not math.isfinite(search_result.log_bf) or search_result.log_bf <= 0.0) or (
         search_result.coverage < 0.5 and bool(search_result.next_candidates)
@@ -161,7 +161,9 @@ def evaluate_scout_prediction(
         return None, "Body must be non-empty grounded Markdown or 'ABSTAIN'."
     if clean_body.casefold() == "abstain":
         return None, "abstain"
-    raw_pref = p if isinstance(p := getattr(pred, "pref_label", ""), str) and p.strip() else getattr(pred, "title", "")
+    raw_pref = getattr(pred, "pref_label", "")
+    if not isinstance(raw_pref, str) or not raw_pref.strip():
+        raw_pref = getattr(pred, "title", "")
     if not isinstance(raw_pref, str) or not (clean_pref := normalize_ast_heading(raw_pref)):
         return None, "pref_label must be a non-empty concise H1 title."
     if not isinstance(raw_slug := getattr(pred, "slug", ""), str):
@@ -184,8 +186,12 @@ def evaluate_scout_prediction(
     pref_cf = clean_pref.casefold()
     alt = [lbl for lbl in parse_csv_items(getattr(pred, "alt_labels", "")) if lbl.casefold() != pref_cf]
     rel = _verified_related(getattr(pred, "related_titles", ""), cited_ids, source_titles, auto_attach_related)
-    rk = getattr(pred, "kind", "")
-    clean_kind = str(k) if isinstance(rk, str) and (k := rk.strip().lower()) in _VALID_SCOUT_KINDS else "concept"
+    rk: object = getattr(pred, "kind", "")
+    clean_kind = "concept"
+    if isinstance(rk, str):
+        norm_kind = rk.strip().lower()
+        if norm_kind in _VALID_SCOUT_KINDS:
+            clean_kind = norm_kind
     alt_s, rel_s = ", ".join(alt) or "none", ", ".join(rel) or "none"
     rendered = f"{cited_body}\n\n**Aliases (`skos:altLabel`):** {alt_s}\n**Related (`skos:related`):** {rel_s}"
     if max_body_bytes is not None and (b := len(f"# {clean_pref}\n\n{rendered}\n".encode())) > max_body_bytes:
@@ -203,7 +209,11 @@ def synthesize_scout_card(
     predictor: dspy.Predict | None = None,
 ) -> tuple[str, str, str, str, tuple[int, ...]] | None:
     """Synthesize `(slug, pref_label, body, kind, cited_chunk_ids)` via `dspy.Predict`, or return `None`."""
-    if not (clean_query := query.strip()) or not (fresh := [hp for hp in passages if is_fresh_passage(hp)]):
+    clean_query = query.strip()
+    if not clean_query:
+        return None
+    fresh = [hp for hp in passages if is_fresh_passage(hp)]
+    if not fresh:
         return None
     p_txt, s_hint = format_recall_text(build_recall_payload(fresh)), ", ".join(existing_slugs) or "none"
     with dspy.context(lm=lm):

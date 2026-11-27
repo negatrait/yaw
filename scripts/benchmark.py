@@ -100,11 +100,6 @@ def benchmark_config_fingerprint(cfg: YawConfig) -> str:
     )
 
 
-def _index_cache_fingerprint(cfg: YawConfig) -> str:
-    """Return a deterministic SHA-256 fingerprint over index-affecting config fields only."""
-    return _config_sha256(cfg, provider=cfg.provider, base_url=cfg.base_url)
-
-
 def clean_qa_answer(raw_ans: str) -> str:
     """Normalize extracted QA answer by stripping conversational prefixes and enclosing quotes."""
     ans = str(raw_ans or "").strip()
@@ -356,14 +351,11 @@ def _assemble_benchmark_metrics(
             **{k: hipporag_ret.get(k) for k in ("Recall@1", "Recall@2", "Recall@5")},
             **({k: qa_metrics.get(k) for k in ("ExactMatch", "F1")} if qa_metrics is not None else {}),
         }
-        metrics["delta_vs_monkeypatched_hipporag"] = {
-            k: (
-                round(float(sv) - float(mv), 4)
-                if (sv := src_vals.get(k)) is not None and (mv := mp.get(k)) is not None
-                else None
-            )
-            for k in ("Recall@1", "Recall@2", "Recall@5", "ExactMatch", "F1")
-        }
+        deltas: dict[str, float | None] = {}
+        for k in ("Recall@1", "Recall@2", "Recall@5", "ExactMatch", "F1"):
+            sv, mv = src_vals.get(k), mp.get(k)
+            deltas[k] = round(float(sv) - float(mv), 4) if sv is not None and mv is not None else None
+        metrics["delta_vs_monkeypatched_hipporag"] = deltas
     if paper_baselines := {k: v for k, v in ds_baselines.items() if k != "monkeypatched_hipporag"}:
         metrics["paper_baselines"] = paper_baselines
     return metrics
@@ -850,7 +842,8 @@ def main(
     root.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix=f"run-{dataset}-", dir=root))
     slice_hash = hashlib.sha256("\n".join(docs).encode("utf-8")).hexdigest()[:10]
-    idx_tag = f"{dataset}_d{num_docs}_{slice_hash}_{_index_cache_fingerprint(config)[:10]}"
+    cfg_hash = _config_sha256(config, provider=config.provider, base_url=config.base_url)[:10]
+    idx_tag = f"{dataset}_d{num_docs}_{slice_hash}_{cfg_hash}"
     index_dir = run_dir / "index" if fresh_index else root / "indexes" / idx_tag
     yc.configure_logging(log_file=run_dir / "run.log", max_lines=500)
     report: dict[str, Any] = {

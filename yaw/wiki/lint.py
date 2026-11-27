@@ -153,5 +153,5 @@ def lint_wiki(cfg: YawConfig) -> LintReport:
     stale_cards = [
         p.relative_to(wiki_root).as_posix() for p in card_paths if _lint_single_card(p, wiki_root, corpus_root, issues)
     ]
-    ok = not [1 for issue in issues if issue.severity == "error"]
+    ok = not any(issue.severity == "error" for issue in issues)
     return LintReport(str(wiki_root), len(card_paths), tuple(stale_cards), tuple(issues), ok)

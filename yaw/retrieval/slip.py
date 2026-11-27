@@ -162,7 +162,8 @@ def format_recall_text(payload: Mapping[str, Any]) -> str:
         ]
         lines.append(f"next: {', '.join(next_parts)}")
 
-    if (raw_links := payload.get("links")) and (links_line := _format_links_line(raw_links)) is not None:
+    raw_links = payload.get("links")
+    if raw_links and (links_line := _format_links_line(raw_links)) is not None:
         lines.append(links_line)
 
     if payload.get("card_queued"):

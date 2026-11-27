@@ -100,7 +100,7 @@ def test_third_party_info_is_filtered_but_warnings_and_yaw_logs_remain():
 
 
 def test_all_leaf_facades_advertise_and_resolve_their_public_exports():
-    for name in ("yaw.core",):
+    for name in ("yaw.core", "yaw.datasets", "yaw.pipeline", "yaw.retrieval", "yaw.runtime", "yaw.wiki"):
         module = importlib.import_module(name)
         names = dir(module)
         assert names

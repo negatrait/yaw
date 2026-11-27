@@ -271,7 +271,12 @@ def generate_report_markdown(snapshot: dict[str, Any]) -> str:
 
     d_best = _fmt(audit.get("best_val_score", dspy_st.get("best_val_score")), ".4f")
     d_cands = audit.get("num_candidates", len(audit.get("val_aggregate_scores") or ()))
-    llm_st = "up" if llm.get("server_up") else ("down" if "server_up" in llm else "n/a")
+    if llm.get("server_up"):
+        llm_st = "up"
+    elif "server_up" in llm:
+        llm_st = "down"
+    else:
+        llm_st = "n/a"
     tps = f"{_fmt(llm.get('llm_tps'), '.1f')} tok/s" if llm.get("llm_tps") is not None else "n/a"
     ram = f"{_fmt(res.get('pipeline_ram_gb'), '.2f')} GB"
     vram = f"{_fmt(res.get('pipeline_vram_gb'), '.2f')}/{_fmt(res.get('total_vram_gb'), '.2f')} GB"

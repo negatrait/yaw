@@ -8,6 +8,10 @@ from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import yaw.retrieval as yret
+import yaw.runtime as yrt
+import yaw.wiki as yw
+
 from .core import (
     QAResult,
     YawRuntimeError,
@@ -54,9 +58,9 @@ def _field(obj: Any, key: str, default: Any = None) -> Any:
 
 
 def _require_query(query: str) -> str:
-    if not isinstance(query, str) or not (q := query.strip()):
+    if not isinstance(query, str) or not query.strip():
         raise ValueError("query must be a non-empty string.")
-    return q
+    return query.strip()
 
 
 def _require_positive_int(val: int, label: str, max_value: int | None = None) -> int:
@@ -68,9 +72,6 @@ def _require_positive_int(val: int, label: str, max_value: int | None = None) ->
 
 
 def _invoke_rt_tool(rt: YawRuntime, coro: Coroutine[Any, Any, dict[str, Any]]) -> str:
-    import yaw.retrieval as yret
-    import yaw.runtime as yrt
-
     try:
         payload = yrt.call_on_loop(rt, coro)
     except YawRuntimeError as exc:
@@ -88,8 +89,6 @@ def make_qa_tools(
 ) -> list[dspy.Tool]:
     """Build closure-bound DSPy tools delegating all retrieval/hydration/scouting through YawRuntime."""
     import dspy
-
-    import yaw.runtime as yrt
 
     def search_passages(query: str, top_k: int = 8) -> str:
         """Search corpus passages using hybrid 1-bit RaBitQ, lexical, and citation diffusion ranking."""
@@ -133,7 +132,8 @@ def iter_tool_observations(history_msgs: Sequence[Any]) -> Iterator[str]:
         for i, res in enumerate(results):
             pos_name = _field(calls[i], "name", "") if i < len(calls) else ""
             name = _field(res, "name") or by_id.get(_field(res, "tool_call_id")) or pos_name
-            if name == "submit" or _field(res, "is_error") or not isinstance(val := _field(res, "value"), str):
+            val = _field(res, "value")
+            if name == "submit" or _field(res, "is_error") or not isinstance(val, str):
                 continue
             yield val
 
@@ -163,14 +163,11 @@ def build_qa_agent(
     """Construct bare `dspy.ReAct(QASignature)` with optional validated artifact and `tool_choice='required'`."""
     import dspy
 
-    from .wiki import load_validated_dspy_artifact
-
     if not is_strict_int(max_iters, min_value=1):
         raise YawRuntimeError("INVALID_INPUT", "max_iters must be >= 1.")
-    agent = dspy.ReAct(
-        globals().get("QASignature") or __getattr__("QASignature"), tools=list(tools), max_iters=max_iters
-    )
-    load_validated_dspy_artifact(
+    qa_sig = globals().get("QASignature") or __getattr__("QASignature")
+    agent = dspy.ReAct(qa_sig, tools=list(tools), max_iters=max_iters)
+    yw.load_validated_dspy_artifact(
         agent,
         artifact_path,
         label="compiled QA program",
@@ -195,12 +192,9 @@ def ask_question(
     """Execute one ReAct QA episode against a pinned `RetrievalIndex` snapshot and disk-verify citations."""
     from dspy.utils.exceptions import AdapterParseError, ContextWindowExceededError
 
-    import yaw.retrieval as yret
-    import yaw.runtime as yrt
-    import yaw.wiki as yw
-
-    if not isinstance(question, str) or not (q := question.strip()):
+    if not isinstance(question, str) or not question.strip():
         raise YawRuntimeError("INVALID_INPUT", "question must be a non-empty string.")
+    q = question.strip()
     if not is_strict_int(max_citations, min_value=1):
         raise YawRuntimeError("INVALID_INPUT", "max_citations must be >= 1.")
     index = index_snapshot if index_snapshot is not None else yrt.get_retrieval_index(rt)
@@ -217,8 +211,10 @@ def ask_question(
             "MODEL_ERROR",
             f"QA agent terminated without submit (termination_reason={termination_reason!r}).",
         )
-    if not isinstance(raw_ans := _field(pred, "answer"), str) or not (answer := raw_ans.strip()):
+    raw_ans = _field(pred, "answer")
+    if not isinstance(raw_ans, str) or not raw_ans.strip():
         raise YawRuntimeError("MODEL_ERROR", "QA agent produced an empty answer.")
+    answer = raw_ans.strip()
 
     history_msgs = _field(_field(pred, "history"), "messages") or ()
     _, _, seen_scores = collect_tool_history(pred)
@@ -226,14 +222,11 @@ def ask_question(
     for cid in inline_ids:
         if cid not in seen_scores or index.pos_of(cid) is None:
             raise YawRuntimeError("MODEL_ERROR", f"Answer cites ungrounded chunk_id={cid}.")
-    chosen_ids = (
-        inline_ids
-        or [
-            cid
-            for cid, _ in sorted(seen_scores.items(), key=lambda x: (-x[1][0], x[1][1]))
-            if index.pos_of(cid) is not None
-        ]
-    )[:max_citations]
+    if inline_ids:
+        chosen_ids = inline_ids[:max_citations]
+    else:
+        ranked_cids = sorted(seen_scores.items(), key=lambda x: (-x[1][0], x[1][1]))
+        chosen_ids = [cid for cid, _ in ranked_cids if index.pos_of(cid) is not None][:max_citations]
     citations = ()
     if chosen_ids:
         db_path = require_path(rt.config.db_path, "db_path")
@@ -274,10 +267,9 @@ async def aask_runtime(
     """Run ReAct QA over a live YawRuntime under upfront semaphore admission and task tracking."""
     import dspy
 
-    import yaw.runtime as yrt
-
-    if not isinstance(question, str) or not (q := question.strip()):
+    if not isinstance(question, str) or not question.strip():
         raise YawRuntimeError("INVALID_INPUT", "question must be a non-empty string.")
+    q = question.strip()
     async with yrt.admit_qa_run(rt):
         index_snapshot = yrt.get_retrieval_index(rt)
         if index_snapshot.size == 0:

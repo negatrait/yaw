@@ -374,6 +374,21 @@ def match_title_keys(
     return matched
 
 
+def _collect_chunk_targets(
+    raw_chunk: str,
+    doc_pos: int,
+    tbfw_clean: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]],
+    tk_to_docs: Mapping[tuple[str, ...], tuple[int, ...]],
+) -> set[int]:
+    targets: set[int] = set()
+    for sent_cf in SENT_SPLIT_RE.split(norm_entity_text(raw_chunk).casefold()):
+        for cand in match_title_keys(sent_cf, tbfw_clean):
+            if (docs := tk_to_docs.get(cand)) is not None:
+                targets.update(docs)
+    targets.discard(doc_pos)
+    return targets
+
+
 def _build_citation_csr_streaming(
     conn: sqlite3.Connection,
     cols: ChunkColumns,
@@ -402,13 +417,7 @@ def _build_citation_csr_streaming(
             conn, cols, dc_indptr, dc_indices, c_root, wiki_root=w_root
         ):
             for u, raw_chunk in chunk_texts:
-                targets: set[int] = set()
-                for sent_cf in SENT_SPLIT_RE.split(norm_entity_text(raw_chunk).casefold()):
-                    for cand in match_title_keys(sent_cf, tbfw_clean):
-                        if (docs := tk_to_docs.get(cand)) is not None:
-                            targets.update(docs)
-                targets.discard(doc_pos)
-                for di in targets:
+                for di in _collect_chunk_targets(raw_chunk, doc_pos, tbfw_clean, tk_to_docs):
                     fwd_u.append(u)
                     fwd_d.append(di)
 
@@ -425,6 +434,125 @@ def _build_citation_csr_streaming(
     return fi, fx, ri, rx
 
 
+def _spill_radix_bucket(
+    k: int,
+    buckets: list[bytearray],
+    writers: list[BinaryIO | None],
+    bucket_paths: Sequence[Path],
+    stack: contextlib.ExitStack,
+) -> int:
+    buf = buckets[k]
+    if not buf:
+        return 0
+    if (w := writers[k]) is None:
+        w = stack.enter_context(bucket_paths[k].open("wb", buffering=_RADIX_BUF_BYTES))
+        writers[k] = w
+    w.write(buf)
+    spilled = len(buf)
+    buf.clear()
+    return spilled
+
+
+def _flush_radix_buckets(
+    spill_fn: Callable[[int], None],
+    *,
+    writers: Sequence[BinaryIO | None] | None = None,
+    buckets: Sequence[bytearray] | None = None,
+) -> None:
+    for k in range(_RADIX_BUCKETS):
+        if writers is None or (writers[k] is not None and buckets is not None and buckets[k]):
+            spill_fn(k)
+
+
+def _stream_pass1_chunks(
+    conn: sqlite3.Connection,
+    cols: ChunkColumns,
+    dc_indptr: NDArray[np.int32],
+    dc_indices: NDArray[np.int32],
+    c_root: Path,
+    w_root: Path | None,
+    md_targets: Collection[int],
+    bucket_paths: Sequence[Path],
+    buckets: list[bytearray],
+    writers: list[BinaryIO | None],
+    doc_titles_list: list[str],
+) -> tuple[list[str], list[int], list[int], list[int]]:
+    token_to_id: dict[str, int] = {}
+    id_to_token: list[str] = []
+    tot_cnt: list[int] = []
+    cap_cnt: list[int] = []
+    w_df: list[int] = []
+    buf_bytes = 0
+    with contextlib.ExitStack() as stack:
+
+        def _spill_bucket(k: int) -> None:
+            nonlocal buf_bytes
+            buf_bytes -= _spill_radix_bucket(k, buckets, writers, bucket_paths, stack)
+
+        for doc_pos, _rel, doc_title, chunk_texts in hydrate_doc_chunks_iter(
+            conn, cols, dc_indptr, dc_indices, c_root, extract_titles_for=md_targets, wiki_root=w_root
+        ):
+            if doc_title:
+                doc_titles_list[doc_pos] = DASH_RE.sub("-", doc_title)
+            for u, raw_chunk in chunk_texts:
+                buf_bytes += _process_pass1_chunk(
+                    u, raw_chunk, token_to_id, id_to_token, tot_cnt, cap_cnt, w_df, buckets, _spill_bucket
+                )
+                if buf_bytes >= _SPILL_MEM_LIMIT:
+                    _flush_radix_buckets(_spill_bucket)
+        _flush_radix_buckets(_spill_bucket, writers=writers, buckets=buckets)
+    token_to_id.clear()
+    return id_to_token, tot_cnt, cap_cnt, w_df
+
+
+def _run_pmi_pass1(
+    conn: sqlite3.Connection,
+    cols: ChunkColumns,
+    dc_indptr: NDArray[np.int32],
+    dc_indices: NDArray[np.int32],
+    c_root: Path,
+    w_root: Path | None,
+    md_targets: Collection[int],
+    n: int,
+    db: int,
+) -> tuple[frozenset[str], tuple[str, ...], list[tuple[int, str, NDArray[np.int32]]]]:
+    nd = len(cols.distinct_paths)
+    doc_titles_list = [""] * nd
+    surviving: list[tuple[int, str, NDArray[np.int32]]] = []
+    with tempfile.TemporaryDirectory(prefix="yaw_pmi_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        buckets = [bytearray() for _ in range(_RADIX_BUCKETS)]
+        writers: list[BinaryIO | None] = [None] * _RADIX_BUCKETS
+        bucket_paths = [tmp_path / f"b_{k:02d}.bin" for k in range(_RADIX_BUCKETS)]
+        id_to_token, tot_cnt, cap_cnt, w_df = _stream_pass1_chunks(
+            conn,
+            cols,
+            dc_indptr,
+            dc_indices,
+            c_root,
+            w_root,
+            md_targets,
+            bucket_paths,
+            buckets,
+            writers,
+            doc_titles_list,
+        )
+        prop_nouns = frozenset(id_to_token[wid] for wid in range(len(id_to_token)) if 2 * cap_cnt[wid] > tot_cnt[wid])
+        del tot_cnt, cap_cnt
+        w_df_arr = np.asarray(w_df, dtype=np.int64)
+        n64 = np.int64(n)
+        for k in range(_RADIX_BUCKETS):
+            if writers[k] is not None:
+                _aggregate_pmi_bucket(bucket_paths[k], id_to_token, w_df_arr, cols.path_idx, n64, db, surviving)
+            elif buckets[k]:
+                recs = np.frombuffer(buckets[k], dtype=_REC_DTYPE).copy()
+                buckets[k].clear()
+                _aggregate_pmi_recs(recs, id_to_token, w_df_arr, cols.path_idx, n64, db, surviving)
+        buckets.clear()
+        del id_to_token, w_df, w_df_arr
+    return prop_nouns, tuple(doc_titles_list), surviving
+
+
 def build_citation_graph(
     conn: sqlite3.Connection,
     cols: ChunkColumns,
@@ -439,75 +567,14 @@ def build_citation_graph(
     nd = len(cols.distinct_paths)
     dc_indptr, dc_indices = build_dc_csr(cols.path_idx, nd)
     db = max(4, math.ceil(math.sqrt(max(1, n))))
-
-    token_to_id: dict[str, int] = {}
-    id_to_token: list[str] = []
-    tot_cnt: list[int] = []
-    cap_cnt: list[int] = []
-    w_df: list[int] = []
-    doc_titles_list = [""] * nd
     md_targets = {i for i, dp in enumerate(cols.distinct_paths) if is_markdown_path(dp)}
-    surviving: list[tuple[int, str, NDArray[np.int32]]] = []
 
     with snapshot_tx(conn, require_fts=False):
-        with tempfile.TemporaryDirectory(prefix="yaw_pmi_") as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            buckets = [bytearray() for _ in range(_RADIX_BUCKETS)]
-            writers: list[BinaryIO | None] = [None] * _RADIX_BUCKETS
-            bucket_paths = [tmp_path / f"b_{k:02d}.bin" for k in range(_RADIX_BUCKETS)]
-            buf_bytes = 0
-
-            with contextlib.ExitStack() as stack:
-
-                def _spill_bucket(k: int) -> None:
-                    nonlocal buf_bytes
-                    buf = buckets[k]
-                    if not buf:
-                        return
-                    if (w := writers[k]) is None:
-                        w = stack.enter_context(bucket_paths[k].open("wb", buffering=_RADIX_BUF_BYTES))
-                        writers[k] = w
-                    w.write(buf)
-                    buf_bytes -= len(buf)
-                    buf.clear()
-
-                for doc_pos, _rel, doc_title, chunk_texts in hydrate_doc_chunks_iter(
-                    conn, cols, dc_indptr, dc_indices, c_root, extract_titles_for=md_targets, wiki_root=w_root
-                ):
-                    if doc_title:
-                        doc_titles_list[doc_pos] = DASH_RE.sub("-", doc_title)
-                    for u, raw_chunk in chunk_texts:
-                        buf_bytes += _process_pass1_chunk(
-                            u, raw_chunk, token_to_id, id_to_token, tot_cnt, cap_cnt, w_df, buckets, _spill_bucket
-                        )
-                        if buf_bytes >= _SPILL_MEM_LIMIT:
-                            for k in range(_RADIX_BUCKETS):
-                                _spill_bucket(k)
-
-                for k in range(_RADIX_BUCKETS):
-                    if writers[k] is not None and buckets[k]:
-                        _spill_bucket(k)
-
-            prop_nouns = frozenset(
-                id_to_token[wid] for wid in range(len(id_to_token)) if 2 * cap_cnt[wid] > tot_cnt[wid]
-            )
-            del tot_cnt, cap_cnt
-            token_to_id.clear()
-            w_df_arr = np.asarray(w_df, dtype=np.int64)
-            n64 = np.int64(n)
-            for k in range(_RADIX_BUCKETS):
-                if writers[k] is not None:
-                    _aggregate_pmi_bucket(bucket_paths[k], id_to_token, w_df_arr, cols.path_idx, n64, db, surviving)
-                elif buckets[k]:
-                    recs = np.frombuffer(buckets[k], dtype=_REC_DTYPE).copy()
-                    buckets[k].clear()
-                    _aggregate_pmi_recs(recs, id_to_token, w_df_arr, cols.path_idx, n64, db, surviving)
-            buckets.clear()
-            del id_to_token, w_df, w_df_arr
-
+        prop_nouns, doc_titles_tup, surviving = _run_pmi_pass1(
+            conn, cols, dc_indptr, dc_indices, c_root, w_root, md_targets, n, db
+        )
         pmi_indptr, pmi_indices, cpmi_indptr, cpmi_indices, pmi_terms = _finalize_pmi_csr(surviving, n)
         del surviving
-        doc_titles_tup = tuple(doc_titles_list)
         doc_titles_norm = {dp: dt for dp, dt in zip(cols.distinct_paths, doc_titles_tup, strict=True) if dt}
         fi, fx, ri, rx = _build_citation_csr_streaming(
             conn, cols, dc_indptr, dc_indices, c_root, w_root, doc_titles_norm, prop_nouns, db

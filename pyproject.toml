@@ -53,7 +53,7 @@ package = true
 preview-features = ["content-addressed-cache"]
 
 [tool.setuptools]
-packages = ["yaw", "yaw.core", "yaw.pipeline", "yaw.retrieval", "yaw.wiki"]
+packages = ["yaw", "yaw.core", "yaw.datasets", "yaw.pipeline", "yaw.retrieval", "yaw.runtime", "yaw.wiki"]
 
 [tool.setuptools.package-data]
 yaw = ["py.typed", "baselines.json"]

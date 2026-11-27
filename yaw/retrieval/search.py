@@ -1,286 +1,44 @@
-"""Tangent-steered cyclic citation diffusion, conditional Noisy-OR, and 1-bit DPP search."""
+"""Evidence fusion, Hop-0 frontier sharpening, search orchestration, and neighbor expansion."""
 
 from __future__ import annotations
 
 import math
 import sqlite3
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Collection, Sequence
 from pathlib import Path
-from typing import Any, Literal
 
 import numpy as np
-import scipy.sparse as sp
 from numpy.typing import NDArray
 
-from yaw.core import EmbedFn, YawRuntimeError, format_doc_for_embedding, require_strict_int
+from yaw.core import EmbedFn, YawRuntimeError, require_strict_int
 
-from .db import decode_f16_batch, iter_sql_in_batches, norm_entity_text, snapshot_tx, validate_chunk_embedding_bytes
+from .db import norm_entity_text, snapshot_tx
+from .diffusion import (
+    apply_tangent_steer_ops,
+    compute_all_query_cosines,
+    diffuse_citation,
+    fetch_point_vectors,
+    prepare_query_vector,
+    rerank_dpp_1bit,
+)
 from .graph import build_diffusion_operators
 from .hydration import dedup_ranked_positions, fetch_chunk_pointers, hydrate_passage
 from .lexical import eligible_mask, extract_multilingual_anchors, extract_title_references, lexical_search
 from .rabitq import (
-    build_beta_nats_lut,
     compute_shannon_d_eff,
     eval_pos_beta_nats_lut,
-    eval_signed_beta_nats_lut,
-    grouped_softmax,
-    normalize_embedding_batch,
     parametric_null_nats_vec,
-    rabitq_dot_lut,
-    rotate_vectors,
     sigmoid,
     transform_vectors,
-    unpack_1bit_signed,
 )
-from .slip import sanitize_slip_label
-from .types import (
-    SENT_SPLIT_RE,
-    TANGENT_COS_CLIP,
-    TANGENT_RHO_CLIP,
-    CitationGraph,
-    DiffusionOperators,
-    RetrievalIndex,
-    SearchResult,
-    SentenceRescorePlan,
+from .rescore import (
+    apply_keff_rescore_mass,
+    extract_candidate_links,
+    hydrate_keff_sentences,
+    resolve_roots,
+    shannon_keff,
 )
-
-
-def fetch_point_vectors(
-    conn: sqlite3.Connection,
-    idx: RetrievalIndex,
-    positions: Sequence[int],
-    cache: dict[int, NDArray[np.float32]],
-) -> None:
-    """Load and normalize exact float16 chunk embeddings for `positions` into `cache`."""
-    missing = list(dict.fromkeys(int(p) for p in positions if int(p) not in cache))
-    if not missing:
-        return
-    missing_cids = [int(idx.chunk_ids[p]) for p in missing]
-    fetched: dict[int, bytes] = {}
-    for batch, ph in iter_sql_in_batches(missing_cids):
-        for cid_val, blob in conn.execute(
-            f"SELECT chunk_id, embedding_f16 FROM chunks WHERE chunk_id IN ({ph})",
-            batch,
-        ).fetchall():
-            cid_int = int(cid_val)
-            _, ebytes = validate_chunk_embedding_bytes(blob, cid_int, idx.dim)
-            fetched[cid_int] = ebytes
-    buf = bytearray()
-    for cid_int in missing_cids:
-        if (ebytes := fetched.get(cid_int)) is None:
-            raise YawRuntimeError(
-                "CONSISTENCY_ERROR", f"Missing chunk_id={cid_int} in chunks table during point lookup."
-            )
-        buf.extend(ebytes)
-    mat = decode_f16_batch(buf, len(missing_cids), idx.dim)
-    unit = transform_vectors(mat, idx.mean_vec)
-    for k, p in enumerate(missing):
-        cache[p] = unit[k]
-
-
-def prepare_query_vector(
-    idx: RetrievalIndex,
-    q_raw: NDArray[np.float32],
-    *,
-    exclude_vecs: NDArray[np.float32] | None = None,
-) -> NDArray[np.float32]:
-    """Validate, center, L2-normalize, and optionally orthogonally deflate query embeddings."""
-    q = np.asarray(q_raw, dtype=np.float32).ravel()
-    if q.shape[0] != idx.dim:
-        raise YawRuntimeError("INVALID_INPUT", f"Query embedding dim {q.shape[0]} != index dim {idx.dim}")
-    q_norm = float(np.linalg.norm(q))
-    if q_norm <= 1e-12 or not np.all(np.isfinite(q)):
-        raise YawRuntimeError("INVALID_INPUT", "Query embedding must be finite and non-zero.")
-    q_unit = (q / q_norm).astype(np.float32, copy=False)
-    q_vec = transform_vectors(q_unit[None, :], idx.mean_vec)[0]
-    if float(np.linalg.norm(q_vec)) <= 1e-12:
-        q_vec = q_unit
-
-    if exclude_vecs is not None and exclude_vecs.shape[0] > 0:
-        q_basis, r_mat = np.linalg.qr(exclude_vecs.T.astype(np.float64), mode="reduced")
-        keep = np.abs(np.diag(r_mat)) > 1e-8
-        if np.any(keep):
-            q_orth = q_basis[:, keep]
-            q64 = q_vec.astype(np.float64)
-            q_defl = q64 - q_orth @ (q_orth.T @ q64)
-            d_norm = float(np.linalg.norm(q_defl))
-            if d_norm > 1e-8:
-                q_vec = (q_defl / d_norm).astype(np.float32)
-    return q_vec
-
-
-def compute_all_query_cosines(idx: RetrievalIndex, q_hat: NDArray[np.float32]) -> NDArray[np.float32]:
-    """Compute unbiased 1-bit SoA RaBitQ cosines against all indexed chunks."""
-    assert idx.rotator is not None
-    q_rot = rotate_vectors(idx.rotator, q_hat)
-    return (rabitq_dot_lut(idx.codes, q_rot, idx.dim) / np.maximum(idx.ip_norm, 1e-6)).astype(np.float32)
-
-
-def apply_tangent_steer_ops(
-    ops: DiffusionOperators,
-    all_q_cos: NDArray[np.float32],
-    d_eff: float,
-    n_size: int,
-    t_path: float,
-) -> DiffusionOperators:
-    """Rewire forward and reverse CSR transition weights using query-tangent partial correlations."""
-    if ops.d_own is None or ops.edge_f_rows is None or ops.edge_f_rows.size == 0:
-        return ops
-    assert (
-        ops.edge_f_cols is not None
-        and ops.edge_c_ud is not None
-        and ops.edge_inv_s_ud is not None
-        and ops.edge_fwd_indptr is not None
-        and ops.edge_t_order is not None
-        and ops.edge_t_indptr is not None
-        and ops.edge_t_indices is not None
-    )
-    f_rows = ops.edge_f_rows
-    f_cols = ops.edge_f_cols
-    c_ud = ops.edge_c_ud.astype(np.float64, copy=False)
-    inv_s_ud = ops.edge_inv_s_ud.astype(np.float64, copy=False)
-    c_qd = np.clip((ops.d_own.T @ all_q_cos).astype(np.float64), -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
-    c_qu = np.clip(all_q_cos.astype(np.float64), -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
-    inv_sq_u = 1.0 / np.sqrt(np.maximum(1e-6, 1.0 - c_qu * c_qu))
-    inv_sq_d = 1.0 / np.sqrt(np.maximum(1e-6, 1.0 - c_qd * c_qd))
-    cq_u = c_qu[f_rows]
-    cq_d = c_qd[f_cols]
-    rho_fwd = np.clip((cq_d - cq_u * c_ud) * (inv_sq_u[f_rows] * inv_s_ud), -TANGENT_RHO_CLIP, TANGENT_RHO_CLIP)
-    rho_rev = np.clip((cq_u - cq_d * c_ud) * (inv_sq_d[f_cols] * inv_s_ud), -TANGENT_RHO_CLIP, TANGENT_RHO_CLIP)
-    d_tan = max(2.0, d_eff - 1.0)
-    if (
-        ops.edge_beta_lut is not None
-        and ops.edge_beta_lut_diff is not None
-        and abs(ops.edge_beta_d_tan - d_tan) <= 1e-9
-    ):
-        beta_lut, beta_lut_diff, beta_scale = ops.edge_beta_lut, ops.edge_beta_lut_diff, ops.edge_beta_scale
-    else:
-        beta_lut, beta_lut_diff, beta_scale = build_beta_nats_lut(d_tan)
-    inv_t_path = 1.0 / t_path
-    logits_fwd = eval_signed_beta_nats_lut(rho_fwd, beta_lut, beta_lut_diff, beta_scale, inv_t_path)
-    logits_rev = eval_signed_beta_nats_lut(rho_rev, beta_lut, beta_lut_diff, beta_scale, inv_t_path)
-    w_fwd = grouped_softmax(f_rows, logits_fwd, n_size)
-    w_rev = grouped_softmax(f_cols, logits_rev, ops.edge_nd)
-    m_fwd_t_q = sp.csr_array(
-        (w_fwd[ops.edge_t_order], ops.edge_t_indices, ops.edge_t_indptr),
-        shape=(ops.edge_nd, n_size),
-        copy=False,
-    )
-    r_rev_q = sp.csr_array(
-        (w_rev, f_cols, ops.edge_fwd_indptr),
-        shape=(n_size, ops.edge_nd),
-        copy=False,
-    )
-    return replace(ops, m_fwd_t=m_fwd_t_q, r_rev=r_rev_q)
-
-
-def apply_citation_step(
-    ops: DiffusionOperators,
-    x: NDArray[np.float32],
-    el_f: NDArray[np.float32],
-    size: int,
-) -> NDArray[np.float32]:
-    """Execute one uniform-channel citation + non-self-loop PMI transition step."""
-    xm = (x * el_f) * ops.inv_m
-    y: NDArray[np.float32] | None = None
-    if ops.d_own is not None:
-        assert ops.m_fwd_t is not None and ops.r_rev is not None and ops.d_id_t is not None
-        y = (ops.d_own @ (ops.m_fwd_t @ xm)) + (ops.r_rev @ (ops.d_id_t @ xm))
-    if ops.p2c is not None and ops.c2p_t is not None and ops.self_pmi is not None and ops.pmi_scale is not None:
-        xp = xm * ops.pmi_scale
-        pmi_y = (ops.p2c @ (ops.c2p_t @ xp)) - ops.self_pmi * xp
-        np.maximum(pmi_y, np.float32(0.0), out=pmi_y)
-        y = pmi_y if y is None else (y + pmi_y)
-    if y is None:
-        return np.zeros(size, dtype=np.float32)
-    return (y * el_f).astype(np.float32, copy=False)
-
-
-def diffuse_citation(
-    ops: DiffusionOperators,
-    a_init: NDArray[np.float32],
-    l_vec: NDArray[np.float32],
-    el_f: NDArray[np.float32],
-    n_eff: int,
-) -> NDArray[np.float32]:
-    """Converged depth-tempered geometric-restart diffusion (rho_stop = 0.5, l_vec**(1/(h+1)))."""
-    assert ops.d_own is None or (ops.m_fwd_t is not None and ops.r_rev is not None and ops.d_id_t is not None)
-    w = 0.5
-    acc = w * a_init.astype(np.float64)
-    if ops.d_own is None and ops.p2c is None:
-        st = float(acc.sum())
-        return (acc / st).astype(np.float32, copy=False) if st > 1e-15 else acc.astype(np.float32)
-    w_stop = 1.0 / float(max(2, n_eff))
-    l_pos = np.maximum(l_vec.astype(np.float64), 0.0)
-    l_buf = np.empty_like(l_pos)
-    a_cur = a_init
-    size = int(a_init.size)
-    hop = 0
-    while True:
-        w *= 0.5
-        hop += 1
-        if w < w_stop:
-            break
-        step_vec = apply_citation_step(ops, a_cur, el_f, size)
-        np.power(l_pos, 1.0 / float(hop + 1), out=l_buf)
-        raw = step_vec * l_buf.astype(np.float32)
-        s = float(raw.sum())
-        if s <= 1e-12:
-            break
-        a_next = (raw / s).astype(np.float32, copy=False)
-        acc += w * a_next
-        if float(np.abs(a_next - a_cur).max()) <= 1e-9:
-            acc += w * a_next
-            break
-        a_cur = a_next
-    st = float(acc.sum())
-    return (acc / st).astype(np.float32, copy=False) if st > 1e-15 else acc.astype(np.float32)
-
-
-def rerank_dpp_1bit(
-    idx: RetrievalIndex,
-    post: NDArray[np.float32],
-    pool: Sequence[int],
-    *,
-    top_k: int,
-    n_eff: int,
-) -> list[int]:
-    """Rank-1 Cholesky greedy L-ensemble 1-bit DPP over distinct-doc pool (d_1 = argmax post)."""
-    m = len(pool)
-    k_sel = min(top_k, m)
-    if k_sel <= 1:
-        return list(pool[:k_sel])
-    pool_arr = np.asarray(pool, dtype=np.intp)
-    x_bar = unpack_1bit_signed(idx.codes, pool, idx.dim).astype(np.float64)
-    gram = x_bar @ x_bar.T
-    w = float(n_eff) * np.maximum(post[pool_arr].astype(np.float64), 0.0)
-    cids = idx.chunk_ids[pool_arr]
-    diags = np.ones(m, dtype=np.float64)
-    chol = np.zeros((m, k_sel), dtype=np.float64)
-    n_cols = 0
-    avail = np.ones(m, dtype=bool)
-    selected: list[int] = []
-    for step in range(k_sel):
-        if step == 0:
-            best = 0
-        else:
-            gains = np.where(avail, np.log1p(w * np.clip(diags, 0.0, 1.0)), -np.inf)
-            cands = np.flatnonzero(gains == gains.max())
-            best = int(cands[0]) if cands.size == 1 else int(cands[np.argmin(cids[cands])])
-        avail[best] = False
-        selected.append(int(pool[best]))
-        if step + 1 >= k_sel:
-            break
-        if diags[best] > 1e-14:
-            d_val = math.sqrt(float(diags[best]))
-            if d_val > 1e-7:
-                proj = chol[:, :n_cols] @ chol[best, :n_cols] if n_cols > 0 else 0.0
-                col = (gram[:, best] - proj) / d_val
-                chol[:, n_cols] = col
-                n_cols += 1
-                diags = np.maximum(0.0, diags - col * col)
-    return selected
+from .types import DiffusionOperators, RetrievalIndex, SearchResult, SentenceRescorePlan
 
 
 def _validate_search_inputs(
@@ -594,111 +352,6 @@ def _select_ranked_positions(
     return tuple(ranked_list), len(selected_pos)
 
 
-def _merge_short_sentences(pieces: Sequence[str]) -> list[str]:
-    merged: list[str] = []
-    carry = ""
-    for piece in pieces:
-        cur = f"{carry} {piece}".strip() if carry else piece
-        if len(cur) < 20:
-            if merged:
-                merged[-1] = f"{merged[-1]} {cur}"
-                carry = ""
-            else:
-                carry = cur
-        else:
-            merged.append(cur)
-            carry = ""
-    if carry:
-        if merged:
-            merged[-1] = f"{merged[-1]} {carry}"
-        else:
-            merged.append(carry)
-    return merged
-
-
-def split_chunk_sentences(raw_text: str) -> list[str]:
-    """Split a chunk slice into title-trimmed sentences merged up to 32 segments."""
-    txt = raw_text.strip()
-    if not txt:
-        return [" "]
-    body = txt
-    if "\n" in txt:
-        head, rest = txt.split("\n", 1)
-        if head.startswith("# ") and rest.strip():
-            body = rest.strip()
-    pieces = [s.strip() for s in SENT_SPLIT_RE.split(body) if s.strip()]
-    merged = _merge_short_sentences(pieces)
-    return [*merged[:31], " ".join(merged[31:])] if len(merged) > 32 else merged
-
-
-def _shannon_keff(post: NDArray[np.float32], cand: Sequence[int]) -> int:
-    if len(cand) <= 1:
-        return len(cand)
-    p_pool = post[list(cand)].astype(np.float64)
-    s = float(p_pool.sum())
-    if s <= 1e-12:
-        return 1
-    p_norm = p_pool / s
-    h_p = -float(np.sum(np.where(p_norm > 1e-15, p_norm * np.log(np.maximum(p_norm, 1e-15)), 0.0)))
-    return min(len(cand), max(1, int(math.ceil(math.exp(h_p)))))
-
-
-def _resolve_roots(corpus_root: Path | str, wiki_root: Path | str | None) -> tuple[Path, Path | None]:
-    c_root = corpus_root if isinstance(corpus_root, Path) and corpus_root.is_absolute() else Path(corpus_root).resolve()
-    w_root = (
-        None
-        if wiki_root is None
-        else (wiki_root if isinstance(wiki_root, Path) and wiki_root.is_absolute() else Path(wiki_root).resolve())
-    )
-    return c_root, w_root
-
-
-def _hydrate_keff_sentences(
-    idx: RetrievalIndex,
-    sub: Sequence[int],
-    ptr_by_pos: dict[int, Any],
-    corpus_root: Path | str,
-    wiki_root: Path | str | None,
-    embedding_task_mode: str,
-) -> tuple[tuple[int, ...], tuple[str, ...]]:
-    c_root, w_root = _resolve_roots(corpus_root, wiki_root)
-    file_cache: dict[str, tuple[Path, str, list[str]] | None] = {}
-    formatted: list[str] = []
-    offsets: list[int] = [0]
-    for p in sub:
-        ptr = ptr_by_pos[p]
-        hp = hydrate_passage(
-            ptr,
-            c_root,
-            score=1.0,
-            prepend_title=False,
-            file_cache=file_cache,
-            path_cache=idx.resolved_path_cache,
-            wiki_root=w_root,
-        )
-        if not hp.stale_on_disk and hp.text.strip():
-            doc_title = idx.doc_titles.get(ptr.rel_posix_path, ptr.title)
-            sents = split_chunk_sentences(hp.text)
-            formatted.extend(format_doc_for_embedding(s, title=doc_title, task_mode=embedding_task_mode) for s in sents)
-        offsets.append(len(formatted))
-    return tuple(offsets), tuple(formatted)
-
-
-def _validate_sentence_embeddings(
-    raw_embeddings: NDArray[np.float32] | Sequence[Sequence[float]],
-    expected_rows: int,
-    dim: int,
-    mean_vec: NDArray[np.float32],
-) -> NDArray[np.float32]:
-    raw_unit = normalize_embedding_batch(
-        raw_embeddings,
-        expected_rows=expected_rows,
-        expected_dim=dim,
-        label="Sentence embeddings",
-    )
-    return transform_vectors(raw_unit, mean_vec)
-
-
 def _build_search_result(
     idx: RetrievalIndex,
     post: NDArray[np.float32],
@@ -722,7 +375,7 @@ def _build_search_result(
         min(1.0, max(0.0, float(post[top_k_pos].sum() / max(float(post[eligible].sum()), 1e-12)))) if top_k_pos else 0.0
     )
     next_candidates = tuple((cid, sc) for _, cid, sc in next_entries)
-    links = _extract_candidate_links(idx, top_k_pos, next_pos)
+    links = extract_candidate_links(idx, top_k_pos, next_pos)
     return SearchResult(
         ranked=ranked_out,
         log_bf=log_bf,
@@ -734,80 +387,6 @@ def _build_search_result(
         next_candidates=next_candidates,
         links=links,
     )
-
-
-def _collect_cite_links(
-    cg: CitationGraph,
-    cand_pos: Sequence[int],
-    pos_to_cid: Mapping[int, int],
-    pos_to_doc: Mapping[int, int],
-) -> list[tuple[Literal["cite", "pmi"], int, int, str]]:
-    doc_best_pos: dict[int, int] = {}
-    for p in cand_pos:
-        doc_best_pos.setdefault(pos_to_doc[p], p)
-    seen_cites: set[tuple[int, int]] = set()
-    cite_links: list[tuple[Literal["cite", "pmi"], int, int, str]] = []
-    for u in cand_pos:
-        src_doc = pos_to_doc[u]
-        src_cid = pos_to_cid[u]
-        for di in cg.fx[int(cg.fi[u]) : int(cg.fi[u + 1])].tolist():
-            v = doc_best_pos.get(di)
-            if di == src_doc or v is None or v == u:
-                continue
-            dst_cid = pos_to_cid[v]
-            if (src_cid, dst_cid) not in seen_cites:
-                seen_cites.add((src_cid, dst_cid))
-                cite_links.append(("cite", src_cid, dst_cid, ""))
-    return cite_links
-
-
-def _find_rarest_pmi_link(
-    cg: CitationGraph,
-    cand_pos: Sequence[int],
-    pos_to_cid: Mapping[int, int],
-    pos_to_doc: Mapping[int, int],
-) -> tuple[Literal["cite", "pmi"], int, int, str] | None:
-    if not cg.pmi_terms or cg.cpmi_indices.size == 0:
-        return None
-    terms_by_rank = [
-        set(cg.cpmi_indices[int(cg.cpmi_indptr[u]) : int(cg.cpmi_indptr[u + 1])].tolist()) for u in cand_pos
-    ]
-    best_key: tuple[int, str, int, int] | None = None
-    best_link: tuple[Literal["cite", "pmi"], int, int, str] | None = None
-    for rank_u, u in enumerate(cand_pos):
-        terms_u = terms_by_rank[rank_u]
-        if not terms_u:
-            continue
-        doc_u = pos_to_doc[u]
-        for rank_v in range(rank_u + 1, len(cand_pos)):
-            v = cand_pos[rank_v]
-            if pos_to_doc[v] == doc_u:
-                continue
-            for eid in terms_u & terms_by_rank[rank_v]:
-                clean_term = sanitize_slip_label(cg.pmi_terms[eid])
-                if not clean_term:
-                    continue
-                cand_key = (int(cg.pmi_indptr[eid + 1] - cg.pmi_indptr[eid]), clean_term, rank_u, rank_v)
-                if best_key is None or cand_key < best_key:
-                    best_key = cand_key
-                    best_link = ("pmi", pos_to_cid[u], pos_to_cid[v], clean_term)
-    return best_link
-
-
-def _extract_candidate_links(
-    idx: RetrievalIndex,
-    top_k_pos: Sequence[int],
-    next_pos: Sequence[int],
-) -> tuple[tuple[Literal["cite", "pmi"], int, int, str], ...]:
-    cand_pos = [*top_k_pos, *next_pos]
-    if len(cand_pos) < 2 or idx.citation_graph is None:
-        return ()
-    pos_to_cid = {p: int(idx.chunk_ids[p]) for p in cand_pos}
-    pos_to_doc = {p: int(idx.path_idx[p]) for p in cand_pos}
-    links = _collect_cite_links(idx.citation_graph, cand_pos, pos_to_cid, pos_to_doc)
-    if (pmi_link := _find_rarest_pmi_link(idx.citation_graph, cand_pos, pos_to_cid, pos_to_doc)) is not None:
-        links.append(pmi_link)
-    return tuple(links)
 
 
 def prepare_search_rescore(
@@ -854,7 +433,7 @@ def prepare_search_rescore(
         log_bf = float(ev_max + math.log(ex_sum) - math.log(float(n_eff)))
         order, m_pool = _distinct_pool(idx, post, all_q_cos, eligible, dpp_k, n_eff)
         cand = order[: min(max(top_k, m_pool), len(order))] if corpus_root is not None and len(order) > 1 else []
-        k_eff = _shannon_keff(post, cand) if cand else 0
+        k_eff = shannon_keff(post, cand) if cand else 0
         sub = cand[:k_eff] if k_eff > 1 else []
         if sub:
             fetch_point_vectors(conn, idx, sub, vec_cache)
@@ -862,7 +441,7 @@ def prepare_search_rescore(
         else:
             ptr_by_pos = {}
     if sub and corpus_root is not None:
-        sent_offsets, formatted_sentences = _hydrate_keff_sentences(
+        sent_offsets, formatted_sentences = hydrate_keff_sentences(
             idx, sub, ptr_by_pos, corpus_root, wiki_root, embedding_task_mode
         )
         if formatted_sentences:
@@ -899,37 +478,7 @@ def finalize_search_rescore(
     sentence_embeddings: NDArray[np.float32] | Sequence[Sequence[float]],
 ) -> SearchResult:
     """Apply Bonferroni sentence MaxSim mass-conserving Hop-0 update and 1-bit DPP over `plan`."""
-    unit_sents = _validate_sentence_embeddings(
-        sentence_embeddings, len(plan.formatted_sentences), idx.dim, idx.mean_vec
-    )
-    n_sub = len(plan.sub)
-    all_c = unit_sents @ plan.q_hat
-    c_arr = np.zeros(n_sub, dtype=np.float64)
-    log_lens = np.zeros(n_sub, dtype=np.float64)
-    has_sent = np.zeros(n_sub, dtype=bool)
-    for k in range(n_sub):
-        s0, s1 = plan.sent_offsets[k], plan.sent_offsets[k + 1]
-        if s1 > s0:
-            has_sent[k] = True
-            c_arr[k] = max(0.0, float(all_c[s0:s1].max()))
-            log_lens[k] = math.log(float(s1 - s0))
-    raw_n = parametric_null_nats_vec(c_arr, idx.d_eff)
-    i_sent = np.maximum(0.0, raw_n - log_lens)
-    delta_sent = np.where(has_sent, np.maximum(0.0, i_sent - plan.i_chunk), 0.0)
-
-    sub_arr = np.asarray(plan.sub, dtype=np.intp)
-    a0_sub = plan.a0[sub_arr].astype(np.float64)
-    m_a0 = float(a0_sub.sum())
-    if m_a0 > 1e-12:
-        logits_s = np.log(np.maximum(a0_sub, 1e-30)) + delta_sent / plan.t_path
-        ex_s = np.exp(logits_s - float(logits_s.max()))
-        a0_sent = (ex_s / max(float(ex_s.sum()), 1e-12)) * m_a0
-    else:
-        a0_sent = a0_sub
-    diff_part = np.maximum(0.0, plan.post[sub_arr].astype(np.float64) - 0.5 * a0_sub)
-    post_s = plan.post.copy()
-    post_s[sub_arr] = (diff_part + 0.5 * a0_sent).astype(np.float32)
-
+    post_s = apply_keff_rescore_mass(idx, plan, sentence_embeddings)
     cand_ord, _ = _order_candidates_distinct_first(idx, post_s, plan.all_q_cos, plan.cand)
     new_order = cand_ord + list(plan.order[len(plan.cand) :])
     return _build_search_result(
@@ -1026,7 +575,7 @@ def expand_citation_neighbors(
     assert conn is not None and idx.citation_graph is not None and idx.diffusion_ops is not None
     pos, eligible, elig_pos = validated
 
-    c_root, w_root = _resolve_roots(corpus_root, wiki_root)
+    c_root, w_root = resolve_roots(corpus_root, wiki_root)
     vec_cache: dict[int, NDArray[np.float32]] = {}
     with snapshot_tx(conn, require_fts=True):
         src_ptr = fetch_chunk_pointers(conn, idx, [pos])[pos]

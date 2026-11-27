@@ -4,7 +4,7 @@
 
 `yaw` is a local-first persistent memory and multi-hop retrieval Librarian built on one plain SQLite database (`.yaw/yaw.db` with 5 tables: `chunks`, `chunk_fts`, `chunk_vocab`, `rabitq_index`, `citation_graph`).
 
-- **Tier 0 — Primary Librarian Surface (`recall`, MCP):** Queries local corpora with **zero generative LLM dependency** (`yaw/retrieval/`, `yaw/runtime.py`), returning disk-verified spans, multi-hop citation/PMI evidence routes, and CocoIndex `fingerprint_str` staleness checks (`"sha256:..."` slip `content_hash`).
+- **Tier 0 — Primary Librarian Surface (`recall`, MCP):** Queries local corpora with **zero generative LLM dependency** (`yaw/retrieval/`, `yaw/runtime/`), returning disk-verified spans, multi-hop citation/PMI evidence routes, and CocoIndex `fingerprint_str` staleness checks (`"sha256:..."` slip `content_hash`).
 - **Tier 1 — Daemon QA, Lazy SKOS Scouting & Optimization Harness (`qa`, `optimize dspy`):** Optional local SLM reader (`dspy.ReAct` + `dspy.GEPA`, `temperature=1.0` unconditionally) over `YawRuntime`-delegated disk-hydration tools (`yaw/qa.py`, `yaw/optimize.py`), plus non-blocking SKOS-bridging `wiki_root` card synthesis (`yaw/wiki/`).
 - **Daemon-Only Live Query Model:** `yaw recall` and `yaw qa` are thin HTTP clients hitting the running `yaw daemon` over loopback `/_internal/recall` and `/_internal/qa`, failing fast with `[NOT_READY]` when the daemon is stopped (`0` offline SQLite query bypasses).
 
@@ -29,10 +29,10 @@ All production code obeys a strict monotonic layer DAG enforced by [test_archite
 yaw/
 ├── core/        # L0: stdlib-only config, types, atomic I/O, 500-line FIFO logger
 ├── retrieval/   # L1: Read-only WAL RaBitQ, FTS5, cyclic diffusion, Keff, DPP, disk hydration
-├── datasets.py  # L1: Content-addressed v2 dataset bundles, singleton disjoint slicing, & evaluation metrics
+├── datasets/    # L1: Content-addressed v2 dataset bundles, singleton disjoint slicing, & evaluation metrics
 ├── pipeline/    # L2: CocoIndex 1.2.0 AST chunking, LMDB memo, SQLite/FTS5/artifact reconciliation
 ├── wiki/        # L2: Provenance-verified SKOS-bridging Markdown cards, create_lm, compiled_scout.json loader, & yaw lint
-├── runtime.py   # L3: Single-engine runtime_lifespan orchestration, semaphore admission, lock-free reload, & lazy scouting
+├── runtime/     # L3: Single-engine runtime_lifespan orchestration, semaphore admission, lock-free reload, & lazy scouting
 ├── qa.py        # L4: Thin bare dspy.ReAct over 4 tools delegating through YawRuntime + wiki drift enforcement
 ├── mcp_server.py# L5: Loopback FastMCP Streamable HTTP adapter (4+4 public MCP, /_internal/* control, Host/Origin 403)
 ├── optimize.py  # L5: 4-stage sequential dspy.GEPA compilation over runtime_lifespan
@@ -41,7 +41,7 @@ yaw/
 ```
 
 - Modules never import another module's `_private` symbols or access foreign `_` attributes.
-- Intermediate `yaw/__init__.py` remains empty (`0` statements); leaf packages (`core`, `pipeline`, `retrieval`, `wiki`) export declarative `_PUBLIC_API` lazy facades.
+- Intermediate `yaw/__init__.py` remains empty (`0` statements); leaf packages (`core`, `datasets`, `pipeline`, `retrieval`, `runtime`, `wiki`) export declarative `_PUBLIC_API` lazy facades.
 
 ## 5. System Invariants & Failure Policy
 

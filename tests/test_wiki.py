@@ -677,7 +677,7 @@ def test_multiline_setext_h1_parse_and_write_no_orphan_underline(tmp_path: Path)
 def test_wiki_card_synced_returns_false_during_chunk_id_reload_race(tmp_path: Path) -> None:
     import contextlib
 
-    import yaw.runtime as rt_mod
+    import yaw.runtime.scout as rt_scout
 
     corpus_dir = tmp_path / "corpus"
     wiki_dir = tmp_path / "wiki"
@@ -696,7 +696,7 @@ def test_wiki_card_synced_returns_false_during_chunk_id_reload_race(tmp_path: Pa
 
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
         stale_index = build_retrieval_index(ro)
-    assert rt_mod._is_wiki_card_synced(cfg.db_path, stale_index, "wiki:sync-note.md", corpus_dir, wiki_dir) is True
+    assert rt_scout.is_wiki_card_synced(cfg.db_path, stale_index, "wiki:sync-note.md", corpus_dir, wiki_dir) is True
 
     # Rewrite wiki card so SQLite chunks get new chunk_ids while stale_index still holds the old ones.
     write_wiki_card(wiki_dir, "sync-note", "Sync Note", "Updated wiki card body with new calibration details.")
@@ -706,10 +706,10 @@ def test_wiki_card_synced_returns_false_during_chunk_id_reload_race(tmp_path: Pa
     finally:
         close_pipeline(session2)
 
-    assert rt_mod._is_wiki_card_synced(cfg.db_path, stale_index, "wiki:sync-note.md", corpus_dir, wiki_dir) is False
+    assert rt_scout.is_wiki_card_synced(cfg.db_path, stale_index, "wiki:sync-note.md", corpus_dir, wiki_dir) is False
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro2:
         fresh_index = build_retrieval_index(ro2)
-    assert rt_mod._is_wiki_card_synced(cfg.db_path, fresh_index, "wiki:sync-note.md", corpus_dir, wiki_dir) is True
+    assert rt_scout.is_wiki_card_synced(cfg.db_path, fresh_index, "wiki:sync-note.md", corpus_dir, wiki_dir) is True
 
 
 def test_wiki_module_dir_and_unknown_attr() -> None:

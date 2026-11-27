@@ -16,6 +16,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any
 
+import yaw.runtime as yrt
 from yaw.core import DaemonStatus, YawConfig, YawRuntimeError, is_strict_int, redact_secrets, strip_host_brackets
 
 if TYPE_CHECKING:
@@ -99,6 +100,17 @@ def _json_resp(data: Any, *, status_code: int = 200, headers: dict[str, str] | N
     return JSONResponse(data, status_code=status_code, headers=headers)
 
 
+def _is_valid_loopback_origin(origin_val: str | None) -> bool:
+    if origin_val is None:
+        return True
+    lower = origin_val.lower()
+    if lower.startswith("http://"):
+        return _is_valid_loopback_authority(origin_val[7:])
+    if lower.startswith("https://"):
+        return _is_valid_loopback_authority(origin_val[8:])
+    return False
+
+
 class _LoopbackGuardMiddleware:
     """Pre-dispatch ASGI middleware enforcing single loopback Host and optional loopback Origin."""
 
@@ -121,11 +133,7 @@ class _LoopbackGuardMiddleware:
                         origin_val = ""
                         break
                     origin_val = raw_val.decode("latin1")
-            origin_ok = origin_val is None or (
-                (origin_val[:7].lower() == "http://" and _is_valid_loopback_authority(origin_val[7:]))
-                or (origin_val[:8].lower() == "https://" and _is_valid_loopback_authority(origin_val[8:]))
-            )
-            if not host_val or not _is_valid_loopback_authority(host_val) or not origin_ok:
+            if not host_val or not _is_valid_loopback_authority(host_val) or not _is_valid_loopback_origin(origin_val):
                 await send(
                     {
                         "type": "http.response.start",
@@ -139,10 +147,14 @@ class _LoopbackGuardMiddleware:
 
 
 def _resolve_active_rt(ctx: Context | None, holder: dict[str, YawRuntime | None]) -> YawRuntime | None:
-    from yaw.runtime import YawRuntime
-
     ctx_rt = ctx.lifespan_context.get("rt") if ctx is not None else None
-    return ctx_rt if isinstance(ctx_rt, YawRuntime) else holder["rt"]
+    return ctx_rt if isinstance(ctx_rt, yrt.YawRuntime) else holder["rt"]
+
+
+def _read_status_or_starting(active: YawRuntime | None) -> DaemonStatus:
+    if active is None:
+        return DaemonStatus(lifecycle="starting", provider_ready=False, sync_state="syncing", pid=os.getpid())
+    return yrt.snapshot_status(active)
 
 
 async def _run_rt_op[T, E: Exception](
@@ -164,10 +176,8 @@ async def _run_rt_op[T, E: Exception](
 def _render_tool_result(payload: dict[str, Any]) -> ToolResult:
     from fastmcp.tools import ToolResult
 
-    from yaw.runtime import dump_recall_json, format_recall_text
-
-    dump_recall_json(payload)
-    return ToolResult(content=format_recall_text(payload), structured_content=payload)
+    yrt.dump_recall_json(payload)
+    return ToolResult(content=yrt.format_recall_text(payload), structured_content=payload)
 
 
 def _parse_wait_param(request: Request) -> float | None:
@@ -219,19 +229,16 @@ async def _dispatch_internal_json(
 
 
 async def _handle_internal_recall(active: YawRuntime, body: dict[str, Any]) -> dict[str, Any]:
-    from yaw.runtime import arecall_payload
-
     raw_query, raw_top_k = body.get("query"), body.get("top_k", 5)
     if not isinstance(raw_query, str):
         raise YawRuntimeError("INVALID_INPUT", "query must be a string.")
     if not is_strict_int(raw_top_k, min_value=1, max_value=_MAX_RECALL_TOP_K):
         raise YawRuntimeError("INVALID_INPUT", f"top_k must be an integer in 1..{_MAX_RECALL_TOP_K}.")
-    return await arecall_payload(active, raw_query, top_k=raw_top_k)
+    return await yrt.arecall_payload(active, raw_query, top_k=raw_top_k)
 
 
 async def _handle_internal_qa(active: YawRuntime, body: dict[str, Any]) -> dict[str, Any]:
     from yaw.qa import aask_runtime
-    from yaw.runtime import build_recall_payload
 
     raw_question = body.get("question")
     if not isinstance(raw_question, str):
@@ -241,7 +248,7 @@ async def _handle_internal_qa(active: YawRuntime, body: dict[str, Any]) -> dict[
         "question": res.question,
         "answer": res.answer,
         "turns": int(res.turns),
-        "citations": build_recall_payload(res.passages)["results"],
+        "citations": yrt.build_recall_payload(res.passages)["results"],
     }
 
 
@@ -252,8 +259,6 @@ def _register_http_routes(
     control_token: str | None,
     stop_cb: Callable[[], None] | None,
 ) -> None:
-    from yaw.runtime import snapshot_status
-
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(_request: Request) -> JSONResponse:
         return _json_resp({"status": "ok"})
@@ -263,25 +268,19 @@ def _register_http_routes(
         if (wait_val := _parse_wait_param(request)) is None:
             return _json_resp({"error": "Invalid wait query parameter."}, status_code=400)
         active = holder["rt"]
-        if wait_val > 0.0 and (active is None or snapshot_status(active).lifecycle == "starting"):
+        if wait_val > 0.0 and (active is None or yrt.snapshot_status(active).lifecycle == "starting"):
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(ready_evt.wait(), timeout=wait_val)
             active = holder["rt"]
         if active is None:
             return _json_resp({"status": "starting"}, status_code=503)
-        st = snapshot_status(active)
+        st = yrt.snapshot_status(active)
         status_str = "stopping" if st.lifecycle == "ready" and not st.provider_ready else st.lifecycle
         return _json_resp({"status": status_str}, status_code=200 if status_str == "ready" else 503)
 
     @mcp.custom_route("/status", methods=["GET"])
     async def status_route(_request: Request) -> JSONResponse:
-        active = holder["rt"]
-        st = (
-            DaemonStatus(lifecycle="starting", provider_ready=False, sync_state="syncing", pid=os.getpid())
-            if active is None
-            else snapshot_status(active)
-        )
-        return _json_resp(st.to_dict())
+        return _json_resp(_read_status_or_starting(holder["rt"]).to_dict())
 
     @mcp.custom_route("/_internal/stop", methods=["POST"])
     async def internal_stop(request: Request) -> JSONResponse:
@@ -308,8 +307,6 @@ _RW_ANN = {**_RO_ANN, "readOnlyHint": False}
 def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> None:
     from fastmcp.exceptions import ToolError
     from pydantic import Field
-
-    import yaw.runtime as yrt
 
     @mcp.tool(annotations=_RO_ANN)
     async def recall(
@@ -367,18 +364,10 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
 def _register_mcp_resources(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> None:
     from fastmcp.exceptions import ResourceError
 
-    import yaw.runtime as yrt
-
     @mcp.resource("yaw://status", mime_type="application/json")
     async def status_resource(ctx: Context | None = None) -> str:
         """Return a non-blocking redacted snapshot of daemon lifecycle and chunk counts."""
-        active = _resolve_active_rt(ctx, holder)
-        st = (
-            DaemonStatus(lifecycle="starting", provider_ready=False, sync_state="syncing", pid=os.getpid())
-            if active is None
-            else yrt.snapshot_status(active)
-        )
-        return json.dumps(st.to_dict())
+        return json.dumps(_read_status_or_starting(_resolve_active_rt(ctx, holder)).to_dict())
 
     @mcp.resource("yaw://wiki", mime_type="application/json")
     async def wiki_index_resource(ctx: Context | None = None) -> str:
@@ -417,7 +406,12 @@ def create_mcp_app(
     if (rt is not None) + (cfg is not None) + (runtime_lifespan_factory is not None) != 1:
         raise YawRuntimeError("INVALID_INPUT", "Provide exactly one of rt, cfg, or runtime_lifespan_factory.")
     src_cfg = rt.config if rt is not None else cfg
-    mount_path = http_path if http_path is not None else (src_cfg.http_path if src_cfg is not None else "/mcp")
+    if http_path is not None:
+        mount_path = http_path
+    elif src_cfg is not None:
+        mount_path = src_cfg.http_path
+    else:
+        mount_path = "/mcp"
     if not isinstance(mount_path, str) or not mount_path.startswith("/"):
         raise YawRuntimeError("INVALID_INPUT", f"http_path must start with '/', got {mount_path!r}.")
     if src_cfg is not None:
@@ -434,7 +428,12 @@ def create_mcp_app(
         {"Context": Context, "Field": Field, "ToolResult": ToolResult, "Request": Request, "JSONResponse": JSONResponse}
     )
     holder: dict[str, YawRuntime | None] = {"rt": rt}
-    evt = ready_evt or (rt.ready_evt if rt is not None and rt.ready_evt is not None else asyncio.Event())
+    if ready_evt is not None:
+        evt = ready_evt
+    elif rt is not None and rt.ready_evt is not None:
+        evt = rt.ready_evt
+    else:
+        evt = asyncio.Event()
 
     @asynccontextmanager
     async def _lifespan(_server: FastMCP) -> AsyncGenerator[dict[str, YawRuntime | None]]:
@@ -447,10 +446,8 @@ def create_mcp_app(
         if runtime_lifespan_factory is not None:
             cm = runtime_lifespan_factory(evt)
         else:
-            from yaw.runtime import runtime_lifespan
-
             assert cfg is not None
-            cm = runtime_lifespan(cfg, live=True, wait_for_ready=False, ready_evt=evt)
+            cm = yrt.runtime_lifespan(cfg, live=True, wait_for_ready=False, ready_evt=evt)
         try:
             async with cm as active_rt:
                 _validate_loopback_bind(active_rt.config.http_host)
@@ -481,10 +478,8 @@ def serve_http(cfg: YawConfig, *, notify_stdout: bool = False) -> None:
 
     import uvicorn
 
-    from yaw.runtime import acquire_daemon_control, runtime_lifespan
-
     host = strip_host_brackets(cfg.http_host)
-    with acquire_daemon_control(cfg) as (file_lock, control_token):
+    with yrt.acquire_daemon_control(cfg) as (file_lock, control_token):
         evt = asyncio.Event()
         sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -508,7 +503,7 @@ def serve_http(cfg: YawConfig, *, notify_stdout: bool = False) -> None:
                     server_box[0].should_exit = True
 
             _, app = create_mcp_app(
-                runtime_lifespan_factory=lambda ready_e: runtime_lifespan(
+                runtime_lifespan_factory=lambda ready_e: yrt.runtime_lifespan(
                     cfg, live=True, wait_for_ready=False, file_lock=file_lock, ready_evt=ready_e
                 ),
                 http_path=cfg.http_path,

@@ -24,12 +24,12 @@ if TYPE_CHECKING:
     from .index import build_retrieval_index
     from .lexical import lexical_search
     from .rabitq import compute_rabitq_streaming, normalize_embedding_batch
+    from .rescore import split_chunk_sentences
     from .search import (
         expand_citation_neighbors,
         finalize_search_rescore,
         prepare_search_rescore,
         search_index,
-        split_chunk_sentences,
     )
     from .slip import (
         NO_MATCHES_TEXT,
@@ -85,7 +85,7 @@ _PUBLIC_API: dict[str, str] = {
     "sanitize_slip_label": ".slip",
     "search_index": ".search",
     "snapshot_tx": ".db",
-    "split_chunk_sentences": ".search",
+    "split_chunk_sentences": ".rescore",
     "verify_source_fingerprint": ".hydration",
 }
 

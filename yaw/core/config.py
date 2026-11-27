@@ -152,10 +152,6 @@ def _require_path_arg(raw: Any, name: str) -> Path:
     return raw if isinstance(raw, Path) else Path(raw)
 
 
-def _validate_workspace_root(raw_ws: Any) -> Path:
-    return _require_path_arg(raw_ws, "workspace_root").resolve()
-
-
 def _resolve_optional_wiki_root(ws: Path, raw_wiki: Any, corpus_root: Path) -> Path | None:
     if raw_wiki is None:
         return None
@@ -245,7 +241,7 @@ class YawConfig:
     optimize_auto: Literal["light", "medium", "heavy"] = "light"
 
     def __post_init__(self) -> None:
-        ws = _validate_workspace_root(self.workspace_root)
+        ws = _require_path_arg(self.workspace_root, "workspace_root").resolve()
         object.__setattr__(self, "workspace_root", ws)
         yaw_dir = ws / ".yaw"
         yaw_exists = os.path.lexists(yaw_dir)
@@ -458,7 +454,11 @@ def load_config(path: Path | str | None = None, *, workspace_override: Path | st
 
 
 def _serialize_config_value(val: Any) -> Any:
-    return str(val) if isinstance(val, Path) else list(val) if isinstance(val, tuple) else val
+    if isinstance(val, Path):
+        return str(val)
+    if isinstance(val, tuple):
+        return list(val)
+    return val
 
 
 def _resolve_config_key(key: str, *, caller: str, allow_workspace_root: bool) -> tuple[str, str, str]:

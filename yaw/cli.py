@@ -340,7 +340,8 @@ def _rollback_started_daemon(cfg: YawConfig, proc: subprocess.Popen[str]) -> Non
     pid: int | None = None
     with contextlib.suppress(OSError, http.client.HTTPException, json.JSONDecodeError):
         code, st = _http_json(cfg, "GET", "/status", timeout=2.0)
-        if code == 200 and is_strict_int(raw_pid := st.get("pid"), min_value=1):
+        raw_pid = st.get("pid")
+        if code == 200 and is_strict_int(raw_pid, min_value=1):
             pid = int(raw_pid)
     if pid is not None:
         from yaw.runtime import control_token_path
@@ -426,11 +427,14 @@ def _daemon_post_json(cfg: YawConfig, path: str, body: dict[str, Any], *, timeou
     if status == 403 and "code" not in data:
         raise YawRuntimeError("CONSISTENCY_ERROR", "Daemon rejected control token.")
     raw_code = data.get("code")
-    code = (
-        cast(ErrorCode, raw_code)
-        if isinstance(raw_code, str) and raw_code in get_args(ErrorCode)
-        else cast(ErrorCode, "NOT_READY" if status == 503 else ("BUSY" if status == 409 else "INVALID_INPUT"))
-    )
+    if isinstance(raw_code, str) and raw_code in get_args(ErrorCode):
+        code = cast(ErrorCode, raw_code)
+    elif status == 503:
+        code = "NOT_READY"
+    elif status == 409:
+        code = "BUSY"
+    else:
+        code = "INVALID_INPUT"
     raw_err = str(data.get("error") or f"Daemon {path} returned HTTP {status}.")
     raise YawRuntimeError(code, raw_err.removeprefix(f"[{code}] "))
 
@@ -443,7 +447,8 @@ def _daemon_stop(cfg: YawConfig) -> dict[str, Any]:
         raise YawRuntimeError("NOT_READY", f"Failed to query daemon status before stop: {exc}") from exc
     if st_code != 200:
         raise YawRuntimeError("NOT_READY", f"Daemon /status returned HTTP {st_code}.")
-    pid = int(raw_pid) if is_strict_int(raw_pid := st_body.get("pid"), min_value=1) else None
+    raw_pid = st_body.get("pid")
+    pid = int(raw_pid) if is_strict_int(raw_pid, min_value=1) else None
     try:
         stop_code, exited = _send_stop_and_wait(cfg, pid, lock_path, token, http_timeout=5.0, wait_timeout=10.0)
     except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
@@ -579,8 +584,10 @@ def _dispatch_command(args: argparse.Namespace, config_path: Path | None, err_ct
             payload: dict[str, Any] = {"lifecycle": "stopped"}
         elif args.daemon_cmd == "start":
             payload = _daemon_start(cfg, config_path)
+        elif args.daemon_cmd == "stop":
+            payload = _daemon_stop(cfg)
         else:
-            payload = (_daemon_stop if args.daemon_cmd == "stop" else _daemon_status)(cfg)
+            payload = _daemon_status(cfg)
         return payload, json.dumps(payload, indent=2)
     if args.command in ("recall", "qa"):
         from yaw.runtime import MAX_RECALL_TOP_K, format_recall_text
@@ -628,13 +635,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_cfg = getattr(args, "config", None)
     config_path = Path(raw_cfg) if raw_cfg is not None else None
     json_out = bool(getattr(args, "json", False))
-    pending_secret = (
-        str(getattr(args, "value", ""))
-        if args.command == "config"
+    pending_secret = ""
+    if (
+        args.command == "config"
         and getattr(args, "config_cmd", None) == "set"
         and str(getattr(args, "key", "")).strip().split(".")[-1] == "api_key"
-        else ""
-    )
+    ):
+        pending_secret = str(getattr(args, "value", ""))
     err_ctx: dict[str, str] = {"api_key": ""}
 
     try:

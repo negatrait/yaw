@@ -31,6 +31,9 @@ from mcp.types import ToolAnnotations
 from numpy.typing import NDArray
 
 import yaw.runtime as yaw_runtime
+import yaw.runtime.queries as rt_queries
+import yaw.runtime.scout as rt_scout
+import yaw.runtime.state as rt_state
 from tests.wire_replay import DEFAULT_TOPICS, make_test_config, start_wire_replay_server, tool_reply, topic_embed
 from yaw.core import YawConfig, YawRuntimeError, redact_secrets, require_path
 from yaw.pipeline import DspyBatchEmbedder
@@ -85,10 +88,16 @@ def test_fastmcp_gate_and_runtime_module_isolation(tmp_path: Path) -> None:
     assert callable(app)
     assert ToolError is not None and ToolAnnotations is not None
 
-    rt_path = Path(__file__).resolve().parent.parent / "yaw" / "runtime.py"
-    src = rt_path.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(rt_path))
-    class_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
+    rt_dir = Path(__file__).resolve().parent.parent / "yaw" / "runtime"
+    rt_files = sorted(rt_dir.glob("*.py"))
+    assert rt_files
+    src = "\n".join(p.read_text(encoding="utf-8") for p in rt_files)
+    class_names = {
+        node.name
+        for p in rt_files
+        for node in ast.walk(ast.parse(p.read_text(encoding="utf-8"), filename=str(p)))
+        if isinstance(node, ast.ClassDef)
+    }
     assert class_names == {"YawRuntime"}
     for retired in (
         "win32_stop_event_name",
@@ -1190,7 +1199,7 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
 
                 # 2. Mixed fresh+stale passages: hold async_lm_sem to verify scout serializes on lm_sem,
                 #    then verify persisted card cites ONLY fresh_file.
-                _, _, lm_sem = yaw_runtime._ensure_async_primitives(rt)
+                _, _, lm_sem = rt_state.ensure_async_primitives(rt)
                 await lm_sem.acquire()
                 try:
                     mixed_payload = await arecall_payload(
@@ -1325,7 +1334,7 @@ def test_scout_error_handling_narrows_to_recoverable_and_propagates_bugs(
     def _raise_recoverable(*_args: Any, **_kwargs: Any) -> tuple[str, str, str, str] | None:
         raise next(recoverable)
 
-    monkeypatch.setattr(yaw_runtime, "synthesize_scout_card", _raise_recoverable)
+    monkeypatch.setattr(rt_scout, "synthesize_scout_card", _raise_recoverable)
     runtime_logger = logging.getLogger("yaw.runtime")
     runtime_logger.addHandler(caplog.handler)
     caplog.set_level(logging.WARNING, logger="yaw.runtime")
@@ -1351,7 +1360,7 @@ def test_scout_error_handling_narrows_to_recoverable_and_propagates_bugs(
         def _raise_type_error(*_args: Any, **_kwargs: Any) -> tuple[str, str, str, str] | None:
             raise TypeError("unexpected scout bug")
 
-        monkeypatch.setattr(yaw_runtime, "synthesize_scout_card", _raise_type_error)
+        monkeypatch.setattr(rt_scout, "synthesize_scout_card", _raise_type_error)
 
         async def _run_bug() -> None:
             async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=lm) as rt:
@@ -1667,9 +1676,9 @@ def test_aask_runtime_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, mon
                 # _process_scout_item edges: all-stale, inactive runtime, deactivated during lm_sem / after synthesis
                 assert rt.lm is not None
                 stale_passage = replace(hits[0], stale_on_disk=True)
-                await yaw_runtime._process_scout_item(rt, ("q", (stale_passage,), (), rt.index_generation), rt.lm)
+                await rt_scout.process_scout_item(rt, ("q", (stale_passage,), (), rt.index_generation), rt.lm)
 
-                # Trigger _await_wiki_card_sync stop_event exit + _process_scout_item inactive branches
+                # Trigger _await_wiki_card_sync stop_event exit + process_scout_item inactive branches
                 async def _stop_soon() -> None:
                     await asyncio.sleep(0.05)
                     rt.stop_event.set()
@@ -1688,15 +1697,15 @@ def test_aask_runtime_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, mon
                 await stopper
                 assert stop_res["synced"] is False
 
-                await yaw_runtime._process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
+                await rt_scout.process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
 
                 # Deactivated inside lm_sem & after synthesize_scout_card
                 rt.stop_event.clear()
                 rt.lifecycle = "ready"
-                _, _, lm_sem = yaw_runtime._ensure_async_primitives(rt)
+                _, _, lm_sem = rt_state.ensure_async_primitives(rt)
                 await lm_sem.acquire()
                 t_sem = asyncio.create_task(
-                    yaw_runtime._process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
+                    rt_scout.process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
                 )
                 await asyncio.sleep(0.02)
                 rt.lifecycle = "stopping"
@@ -1710,21 +1719,21 @@ def test_aask_runtime_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, mon
                     return ("x", "X", "Body", "note", (cid,))
 
                 with monkeypatch.context() as mp:
-                    mp.setattr(yaw_runtime, "synthesize_scout_card", _deactivating_scout)
-                    await yaw_runtime._process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
+                    mp.setattr(rt_scout, "synthesize_scout_card", _deactivating_scout)
+                    await rt_scout.process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
 
-                # _run_scout_worker with on_error=None records runtime error
+                # run_scout_worker with on_error=None records runtime error
                 rt.lifecycle = "ready"
                 q_err: asyncio.Queue[yaw_runtime.ScoutQueueItem] = asyncio.Queue()
                 await q_err.put(("q", hits, (), rt.index_generation))
                 with monkeypatch.context() as mp:
                     mp.setattr(
-                        yaw_runtime,
+                        rt_scout,
                         "synthesize_scout_card",
                         lambda *_a, **_kw: (_ for _ in ()).throw(TypeError("worker no cb")),
                     )
                     with pytest.raises(TypeError, match="worker no cb"):
-                        await yaw_runtime._run_scout_worker(rt, q_err, rt.lm, on_error=None)
+                        await rt_scout.run_scout_worker(rt, q_err, rt.lm, on_error=None)
                 assert rt.lifecycle == "error"
                 assert rt.last_error is not None and "worker no cb" in rt.last_error
 
@@ -1938,7 +1947,7 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
                 seen_gen_before = rt.scout_seen_gen
                 seen_queries_before = set(rt.scout_seen_queries)
                 assert rt.lm is not None
-                await yaw_runtime._process_scout_item(rt, ("obsolete gen", (), (), 0), rt.lm)
+                await rt_scout.process_scout_item(rt, ("obsolete gen", (), (), 0), rt.lm)
                 assert state["chat"] == chat_count_before_obsolete
 
                 assert cfg.db_path is not None
@@ -1961,7 +1970,7 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
                     return get_retrieval_index(rt), sr_lag, (hp_lag,), {}, 0
 
                 with pytest.MonkeyPatch.context() as mp:
-                    mp.setattr(yaw_runtime, "_arecall_core", _lagging_arecall_core)
+                    mp.setattr(rt_queries, "_arecall_core", _lagging_arecall_core)
                     lag_payload = await arecall_payload(rt, "lagging gen zero query", top_k=1)
                 assert "card_queued" not in lag_payload
                 assert rt.scout_seen_gen == seen_gen_before
@@ -2204,7 +2213,7 @@ def test_gate_g2_skos_vocabulary_gap_citation_edge_and_pass2_lift(
             def _boom(*_a: Any, **_kw: Any) -> Any:
                 raise TypeError("immediate scout worker crash")
 
-            monkeypatch.setattr(yaw_runtime, "synthesize_scout_card", _boom)
+            monkeypatch.setattr(rt_scout, "synthesize_scout_card", _boom)
             raised_in_wait = False
             with pytest.raises(TypeError, match="immediate scout worker crash"):
                 async with runtime_lifespan(
