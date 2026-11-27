@@ -47,31 +47,24 @@ _MAX_ISLAND_LINES = 9_999
 
 def _compute_line_positions(lines: Sequence[str]) -> list[tuple[TextPosition, TextPosition] | None]:
     positions: list[tuple[TextPosition, TextPosition] | None] = []
+    append = positions.append
     byte_off = 0
     char_off = 0
     for line_no, raw_ln in enumerate(lines, start=1):
-        stripped = raw_ln.lstrip()
-        line_bytes = len(raw_ln.encode("utf-8"))
         line_chars = len(raw_ln)
+        line_bytes = line_chars if raw_ln.isascii() else len(raw_ln.encode("utf-8"))
+        stripped = raw_ln.lstrip()
         if not stripped:
-            positions.append(None)
+            append(None)
         else:
-            lead_str = raw_ln[: len(raw_ln) - len(stripped)]
-            lead_bytes = len(lead_str.encode("utf-8"))
-            lead_chars = len(lead_str)
-            start_pos = TextPosition(
-                byte_offset=byte_off + lead_bytes,
-                char_offset=char_off + lead_chars,
-                line=line_no,
-                column=lead_chars + 1,
+            lead_chars = line_chars - len(stripped)
+            lead_bytes = lead_chars if raw_ln[:lead_chars].isascii() else len(raw_ln[:lead_chars].encode("utf-8"))
+            append(
+                (
+                    TextPosition(byte_off + lead_bytes, char_off + lead_chars, line_no, lead_chars + 1),
+                    TextPosition(byte_off + line_bytes, char_off + line_chars, line_no, line_chars + 1),
+                )
             )
-            end_pos = TextPosition(
-                byte_offset=byte_off + line_bytes,
-                char_offset=char_off + line_chars,
-                line=line_no,
-                column=line_chars + 1,
-            )
-            positions.append((start_pos, end_pos))
         byte_off += line_bytes + 1
         char_off += line_chars + 1
     return positions
@@ -102,8 +95,7 @@ def _resolve_chunk_anchor(
 
 
 def _query_frame_lines(source: CodeSource, span: tuple[TextPosition, TextPosition]) -> list[int]:
-    match = CodeMatch(kind="probe", chunks=[Chunk(text="", start=span[0], end=span[1])], captures={})
-    view = render_match(source, match)
+    view = render_match(source, CodeMatch(kind="probe", chunks=[Chunk("", span[0], span[1])], captures={}))
     return [
         int(seg.start.line)
         for seg in view.segments
@@ -143,7 +135,8 @@ def _probe_code_candidates(
     sl: int,
 ) -> list[int] | None:
     saw_step = False
-    prev_indent = len(lines[non_empty[0] - 1]) - len(lines[non_empty[0] - 1].lstrip())
+    first_raw = lines[non_empty[0] - 1]
+    prev_indent = len(first_raw) - len(first_raw.lstrip())
     for ln in non_empty[1:]:
         raw_ln = lines[ln - 1]
         indent = len(raw_ln) - len(raw_ln.lstrip())
@@ -175,6 +168,18 @@ def _probe_opening_frames(
 ) -> list[int]:
     if not non_empty:
         return []
+    if len(non_empty) >= 2 and (span1 := line_spans[non_empty[1] - 1]) is not None:
+        ln0, ln1 = non_empty[0], non_empty[1]
+        raw0, raw1 = lines[ln0 - 1], lines[ln1 - 1]
+        try_second = (
+            (markdown_heading_level(lines, ln0) is not None)
+            if is_markdown
+            else ((len(raw1) - len(raw1.lstrip())) > (len(raw0) - len(raw0.lstrip())))
+        )
+        if try_second:
+            fl1 = _query_frame_lines(source, span1)
+            if _has_inner_frame(lines, fl1, sl, is_markdown=is_markdown):
+                return fl1
     span0 = line_spans[non_empty[0] - 1]
     first_frames = _query_frame_lines(source, span0) if span0 is not None else []
     if _has_inner_frame(lines, first_frames, sl, is_markdown=is_markdown):
@@ -182,24 +187,6 @@ def _probe_opening_frames(
     if is_markdown:
         return _probe_markdown_candidates(lines, line_spans, source, non_empty, sl) or first_frames
     return _probe_code_candidates(lines, line_spans, source, non_empty, sl) or first_frames
-
-
-def _probe_tail_or_next_frames(
-    lines: Sequence[str],
-    line_spans: Sequence[tuple[TextPosition, TextPosition] | None],
-    source: CodeSource,
-    sl: int,
-    el: int,
-    *,
-    is_markdown: bool,
-) -> list[int] | None:
-    nxt_ln = next((ln for ln in range(el + 1, len(lines) + 1) if line_spans[ln - 1] is not None), None)
-    if nxt_ln is not None and (nxt_span := line_spans[nxt_ln - 1]) is not None:
-        nxt_frames = _query_frame_lines(source, nxt_span)
-        bounded = [f for f in nxt_frames if f <= el]
-        if _has_inner_frame(lines, bounded, sl, is_markdown=is_markdown):
-            return bounded
-    return None
 
 
 def _probe_chunk_anchor(
@@ -214,13 +201,13 @@ def _probe_chunk_anchor(
     non_empty = [ln for ln in range(sl, el + 1) if line_spans[ln - 1] is not None]
     picked = _probe_opening_frames(lines, line_spans, source, non_empty, sl, is_markdown=is_markdown)
     has_inner = _has_inner_frame(lines, picked, sl, is_markdown=is_markdown)
-    if (
-        not has_inner
-        and (extra_frames := _probe_tail_or_next_frames(lines, line_spans, source, sl, el, is_markdown=is_markdown))
-        is not None
-    ):
-        picked = extra_frames
-        has_inner = True
+    if not has_inner:
+        nxt_ln = next((ln for ln in range(el + 1, len(lines) + 1) if line_spans[ln - 1] is not None), None)
+        if nxt_ln is not None and (nxt_span := line_spans[nxt_ln - 1]) is not None:
+            bounded = [f for f in _query_frame_lines(source, nxt_span) if f <= el]
+            if _has_inner_frame(lines, bounded, sl, is_markdown=is_markdown):
+                picked = bounded
+                has_inner = True
     if (
         is_markdown
         and not has_inner
@@ -234,7 +221,7 @@ def _probe_chunk_anchor(
 
 def _emit_bounded_island(
     out: list[tuple[int, int, str]],
-    spans: Sequence[tuple[int, int]],
+    spans: Sequence[tuple[int, int, int, int, str]],
     start_idx: int,
     end_idx: int,
     group_start: int,
@@ -248,7 +235,7 @@ def _emit_bounded_island(
     k = start_idx
     win_start = group_start
     while k < end_idx:
-        sl, el = spans[k]
+        sl, el = spans[k][0], spans[k][1]
         if el - win_start + 1 > _MAX_ISLAND_LINES:
             win_start = sl
         win_limit = min(ceil_ln, max(el, win_start + _MAX_ISLAND_LINES - 1))
@@ -262,12 +249,12 @@ def _emit_bounded_island(
 
 
 def _assign_island_bounds(
-    spans: Sequence[tuple[int, int]],
+    spans: Sequence[tuple[int, int, int, int, str]],
     anchors: Sequence[tuple[int, str] | None],
     lines: Sequence[str],
 ) -> list[tuple[int, int, str]]:
     n = len(spans)
-    out: list[tuple[int, int, str]] = [(*spans[i], "") for i in range(n)]
+    out: list[tuple[int, int, str]] = [(s[0], s[1], "") for s in spans]
     idx = 0
     while idx < n:
         anchor = anchors[idx]
@@ -332,7 +319,7 @@ def chunk_file_content(
     else:
         anchors = [None] * len(kept)
 
-    islands = _assign_island_bounds([(sl, el) for sl, el, *_ in kept], anchors, lines)
+    islands = _assign_island_bounds(kept, anchors, lines)
     out: list[SourceChunk] = []
     for (sl, el, cs, ce, body), (is_s, is_e, title) in zip(kept, islands, strict=True):
         source_hash = fingerprint_str("\n".join(lines[sl - 1 : el])).hex()
@@ -366,8 +353,7 @@ async def _process_file(
     task_mode: str,
     rel_prefix: str = "",
 ) -> int:
-    raw_rel = file.file_path.as_posix()
-    rel_path = f"{rel_prefix}{raw_rel}" if rel_prefix else raw_rel
+    rel_path = rel_prefix + file.file_path.as_posix()
     raw_text = await file.read_text()
     pieces = chunk_file_content(
         rel_path,
@@ -383,7 +369,7 @@ async def _process_file(
         chunks_target.declare_row(
             row=ChunkRow(
                 chunk_id=piece.chunk_id,
-                embedding_f16=bytes(emb_f16),
+                embedding_f16=emb_f16,
                 rel_path=piece.rel_path,
                 source_hash=piece.source_hash,
                 start_line=piece.start_line,
@@ -445,28 +431,18 @@ async def indexing_main(
         included_patterns=list(included_patterns),
         excluded_patterns=list(excluded_patterns),
     )
-    files = localfs.walk_dir(CORPUS_ROOT, recursive=True, path_matcher=matcher, live=live)
-    mount_handle = await coco.mount_each(
-        coco.ComponentSubpath("corpus"),
-        _process_file,
-        files.items(),
-        chunks_target,
-        fts_target,
-        embedder,
-        chunk_size,
-        chunk_overlap,
-        min_chunk_size,
-        task_mode,
-        "",
-    )
-    wiki_mount = None
+    roots: list[tuple[coco.ComponentSubpath, coco.ContextKey[Path], PatternFilePathMatcher, str]] = [
+        (coco.ComponentSubpath("corpus"), CORPUS_ROOT, matcher, "")
+    ]
     if has_wiki:
-        wiki_matcher = build_wiki_path_matcher(excluded_patterns)
-        wiki_files = localfs.walk_dir(WIKI_ROOT, recursive=True, path_matcher=wiki_matcher, live=live)
-        wiki_mount = await coco.mount_each(
-            coco.ComponentSubpath("wiki"),
+        roots.append(
+            (coco.ComponentSubpath("wiki"), WIKI_ROOT, build_wiki_path_matcher(excluded_patterns), WIKI_REL_PREFIX)
+        )
+    mounts = [
+        await coco.mount_each(
+            subpath,
             _process_file,
-            wiki_files.items(),
+            localfs.walk_dir(root_key, recursive=True, path_matcher=path_matcher, live=live).items(),
             chunks_target,
             fts_target,
             embedder,
@@ -474,9 +450,10 @@ async def indexing_main(
             chunk_overlap,
             min_chunk_size,
             task_mode,
-            WIKI_REL_PREFIX,
+            prefix,
         )
+        for subpath, root_key, path_matcher, prefix in roots
+    ]
     if not live:
-        await mount_handle.ready()
-        if wiki_mount is not None:
-            await wiki_mount.ready()
+        for mh in mounts:
+            await mh.ready()

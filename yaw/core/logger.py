@@ -8,6 +8,9 @@ from pathlib import Path
 from typing import override
 
 _QUIET_PREFIXES = ("httpx", "httpx2", "httpcore", "openai", "urllib3", "litellm", "LiteLLM")
+_QUIET_EXACT = frozenset(_QUIET_PREFIXES)
+_QUIET_DOT_PREFIXES = tuple([f"{prefix}." for prefix in _QUIET_PREFIXES])
+_QUIET_LOGGERS = (*_QUIET_PREFIXES, "LiteLLM Router", "LiteLLM Proxy")
 
 
 class FIFOLineRotatingHandler(logging.Handler):
@@ -18,6 +21,7 @@ class FIFOLineRotatingHandler(logging.Handler):
     ) -> None:
         super().__init__()
         self.filename = Path(filename)
+        self._tmp_path = self.filename.with_suffix(self.filename.suffix + ".tmp")
         self.max_lines = max(1, max_lines)
         self.encoding = encoding
         self.flush_interval = max(1, flush_interval)
@@ -35,8 +39,7 @@ class FIFOLineRotatingHandler(logging.Handler):
     @override
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            msg = self.format(record)
-            for line in msg.splitlines():
+            for line in self.format(record).splitlines():
                 self._buffer.append(line)
             self._unflushed += 1
             if self._unflushed >= self.flush_interval or record.levelno >= logging.ERROR:
@@ -53,10 +56,9 @@ class FIFOLineRotatingHandler(logging.Handler):
         if (self._unflushed == 0 and exists) or (not self._buffer and not exists):
             return
         try:
-            tmp_path = self.filename.with_suffix(self.filename.suffix + ".tmp")
             content = "\n".join(self._buffer) + ("\n" if self._buffer else "")
-            tmp_path.write_text(content, encoding=self.encoding)
-            tmp_path.replace(self.filename)
+            self._tmp_path.write_text(content, encoding=self.encoding)
+            self._tmp_path.replace(self.filename)
             self._unflushed = 0
         except OSError:
             pass
@@ -73,9 +75,8 @@ class SuppressThirdPartyInfoFilter(logging.Filter):
 
     @override
     def filter(self, record: logging.LogRecord) -> bool:
-        return not (
-            record.levelno < logging.WARNING
-            and any(record.name == prefix or record.name.startswith(f"{prefix}.") for prefix in _QUIET_PREFIXES)
+        return record.levelno >= logging.WARNING or not (
+            record.name in _QUIET_EXACT or record.name.startswith(_QUIET_DOT_PREFIXES)
         )
 
 
@@ -101,7 +102,7 @@ def configure_logging(
     os.environ.setdefault("LITELLM_TELEMETRY", "False")
 
     if quiet_third_party:
-        for name in (*_QUIET_PREFIXES, "LiteLLM Router", "LiteLLM Proxy"):
+        for name in _QUIET_LOGGERS:
             logging.getLogger(name).setLevel(logging.WARNING)
 
     handlers: list[logging.Handler] = [logging.StreamHandler()]

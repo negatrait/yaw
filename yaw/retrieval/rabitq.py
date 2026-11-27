@@ -11,6 +11,7 @@ import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
 from scipy import special
+from scipy.linalg import get_blas_funcs
 
 from yaw.core import YawRuntimeError, is_strict_int
 
@@ -29,6 +30,7 @@ _RABITQ_SEED = 0x594157  # Fixed deterministic orthogonal rotator seed ("YAW").
 _TANGENT_Z_MAX = math.sqrt(-math.log1p(-TANGENT_RHO_CLIP * TANGENT_RHO_CLIP))
 _TANGENT_LUT_BINS = 16384
 _STREAM_BATCH_SIZE = 16_384
+_DSYRK: Any = get_blas_funcs("syrk", dtype=np.float64)
 
 _BYTE_BITS_TBL: NDArray[np.float32] = (
     np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1, bitorder="little").astype(np.float32) * 2.0 - 1.0
@@ -63,12 +65,19 @@ def rotate_vectors(rot: Rotator, arr: NDArray[np.float32]) -> NDArray[np.float32
     """Apply the 3-round orthogonal block-Hadamard + QR tail rotation."""
     is_1d = arr.ndim == 1
     y = arr[None, :].astype(np.float32, copy=True) if is_1d else arr.astype(np.float32, copy=True)
+    buf = np.empty_like(y)
     n_blocks = rot.dim // 64
     head_end = n_blocks * 64
     for s, p in zip(rot.signs, rot.perms, strict=True):
-        y = (y * s)[:, p]
+        y *= s
+        np.take(y, p, axis=1, out=buf)
+        y, buf = buf, y
         if n_blocks > 0:
-            y[:, :head_end] = (y[:, :head_end].reshape(-1, n_blocks, 64) @ rot.h64).reshape(-1, head_end)
+            if rot.tail_q is None:
+                np.matmul(y.reshape(-1, 64), rot.h64, out=buf.reshape(-1, 64))
+                y, buf = buf, y
+            else:
+                y[:, :head_end] = (y[:, :head_end].reshape(-1, 64) @ rot.h64).reshape(-1, head_end)
         if rot.tail_q is not None:
             y[:, head_end:] = y[:, head_end:] @ rot.tail_q
     return y[0] if is_1d else y
@@ -85,10 +94,11 @@ def normalize_embedding_batch(
     arr = np.asarray(raw, dtype=np.float32)
     if arr.ndim == 1 and (expected_rows is None or expected_rows == 1):
         arr = arr.reshape(1, -1)
-    if arr.ndim != 2 or arr.shape[1] < 1:
-        raise YawRuntimeError("MODEL_ERROR", f"{label} produced invalid embedding array shape {arr.shape}.")
-    if (expected_rows is not None and arr.shape[0] != expected_rows) or (
-        expected_dim is not None and arr.shape[1] != expected_dim
+    if (
+        arr.ndim != 2
+        or arr.shape[1] < 1
+        or (expected_rows is not None and arr.shape[0] != expected_rows)
+        or (expected_dim is not None and arr.shape[1] != expected_dim)
     ):
         raise YawRuntimeError("MODEL_ERROR", f"{label} produced invalid embedding array shape {arr.shape}.")
     if not np.all(np.isfinite(arr)):
@@ -101,17 +111,23 @@ def normalize_embedding_batch(
 
 def transform_vectors(raw_vecs: NDArray[np.float32], mean_vec: NDArray[np.float32]) -> NDArray[np.float32]:
     """Mean-center and L2-normalize vectors with zero-norm protection."""
-    centered = raw_vecs.astype(np.float32, copy=False) - mean_vec
-    norms = np.linalg.norm(centered, axis=-1, keepdims=True).astype(np.float32)
-    safe_norms = np.where(norms > 1e-12, norms, np.float32(1.0))
-    return np.where(norms > 1e-12, centered / safe_norms, np.float32(0.0)).astype(np.float32, copy=False)
+    out = raw_vecs.astype(np.float32, copy=False) - mean_vec.astype(np.float32, copy=False)
+    norms = np.linalg.norm(out, axis=-1, keepdims=True)
+    mask = norms > np.float32(1e-12)
+    if bool(mask.all()):
+        out /= norms
+    else:
+        safe = np.where(mask, norms, np.float32(1.0))
+        np.divide(out, safe, out=out)
+        out *= mask
+    return out
 
 
 def compute_shannon_d_eff_from_gram(gram: NDArray[np.float64], n: int, d: int) -> float:
     """Compute exact Shannon spectral entropy effective dimension from a centered-unit Gram matrix."""
     if n < 2:
         return float(max(2, d))
-    eigvals = np.linalg.eigvalsh(gram) / float(n)
+    eigvals = np.linalg.eigvalsh(gram, UPLO="U") / float(n)
     pos = eigvals[eigvals > 1e-12]
     total = float(pos.sum())
     if pos.size == 0 or total <= 1e-12:
@@ -126,8 +142,12 @@ def compute_shannon_d_eff(centered_unit: NDArray[np.float32]) -> float:
     n, d = centered_unit.shape
     if n < 2:
         return float(max(2, d))
-    x64 = centered_unit.astype(np.float64)
-    gram = (x64 @ x64.T) if n < d else (x64.T @ x64)
+    if n < d:
+        gram = _DSYRK(1.0, centered_unit.astype(np.float64), trans=0)
+    else:
+        gram = np.zeros((d, d), dtype=np.float64, order="F")
+        for s in range(0, n, 1024):
+            _DSYRK(1.0, centered_unit[s : s + 1024].astype(np.float64).T, trans=0, beta=1.0, c=gram, overwrite_c=True)
     return compute_shannon_d_eff_from_gram(gram, n, d)
 
 
@@ -138,14 +158,15 @@ def pack_rabitq_soa(unit_vecs: NDArray[np.float32], rot: Rotator) -> tuple[NDArr
     if n == 0:
         return np.zeros((w * 8, 0), dtype=np.uint8), np.zeros(0, dtype=np.float32)
     rotated = rotate_vectors(rot, unit_vecs)
-    bits = (rotated >= 0.0).astype(np.uint8)
-    padded = np.zeros((n, w * 64), dtype=np.uint8)
-    padded[:, :d] = bits
-    codes = np.ascontiguousarray(np.packbits(padded, axis=1, bitorder="little").T, dtype=np.uint8)
-    inv_sqrt_d = 1.0 / math.sqrt(d)
-    signed_vertex = np.where(bits, inv_sqrt_d, -inv_sqrt_d).astype(np.float32)
-    ip_norm = np.sum(rotated * signed_vertex, axis=1).astype(np.float32)
-    ip_norm = np.maximum(ip_norm, inv_sqrt_d * 0.5).astype(np.float32)
+    packed_t = np.packbits(rotated >= 0.0, axis=1, bitorder="little").T
+    if packed_t.shape[0] == w * 8:
+        codes = np.ascontiguousarray(packed_t, dtype=np.uint8)
+    else:
+        codes = np.zeros((w * 8, n), dtype=np.uint8)
+        codes[: packed_t.shape[0], :] = packed_t
+    inv_sqrt_d = np.float32(1.0 / math.sqrt(d))
+    np.abs(rotated, out=rotated)
+    ip_norm = np.maximum(rotated.sum(axis=1) * inv_sqrt_d, np.float32(inv_sqrt_d * 0.5))
     return codes, ip_norm
 
 
@@ -155,21 +176,18 @@ def rabitq_dot_lut(codes: NDArray[np.uint8], rotated_q: NDArray[np.float32], dim
     if n == 0:
         return np.zeros(0, dtype=np.float32)
     active_bytes = (dim + 7) // 8
-    inv_sqrt_d = np.float32(1.0 / math.sqrt(dim))
     q_scaled = np.zeros(active_bytes * 8, dtype=np.float32)
-    q_scaled[:dim] = rotated_q * inv_sqrt_d
+    q_scaled[:dim] = rotated_q * np.float32(1.0 / math.sqrt(dim))
     lut = (q_scaled.reshape(active_bytes, 8) @ _BYTE_BITS_TBL.T).astype(np.float32, copy=False)
-    acc = np.empty(n, dtype=np.float32)
-    block = 8192
-    scratch = np.empty(block, dtype=np.float32)
+    acc = np.zeros(n, dtype=np.float32)
+    codes_act = codes[:active_bytes]
     row_range = range(active_bytes)
-    for s in range(0, n, block):
-        e = min(n, s + block)
-        buf = scratch[: e - s]
-        buf.fill(0.0)
+    for s in range(0, n, 8192):
+        e = min(n, s + 8192)
+        buf = acc[s:e]
+        blk = codes_act[:, s:e]
         for b in row_range:
-            buf += lut[b, codes[b, s:e]]
-        acc[s:e] = buf
+            buf += lut[b, blk[b]]
     return acc
 
 
@@ -199,29 +217,17 @@ def pack_doc_1bit_codes(
     pidx_el = pidx[el_idx].astype(np.int32, copy=False)
     first_c = np.full(nd, -1, dtype=np.int32)
     first_c[pidx_el[::-1]] = el_idx[::-1]
-    is_first = first_c[pidx_el] == el_idx
-    w = np.where(is_first, 3, 2).astype(np.int32)
+    w = np.where(first_c[pidx_el] == el_idx, np.int32(3), np.int32(2))
     m_doc = sp.csr_array(
         (w, (pidx_el, np.arange(el_idx.size, dtype=np.int32))), shape=(nd, el_idx.size), dtype=np.int32
     )
     doc_codes = np.zeros((active_bytes, nd), dtype=np.uint8)
-    b_step = 8
-    for b0 in range(0, active_bytes, b_step):
-        b1 = min(active_bytes, b0 + b_step)
-        d0 = b0 * 8
-        d1 = min(dim, b1 * 8)
-        w_d = d1 - d0
+    for b0 in range(0, active_bytes, 8):
+        b1 = min(active_bytes, b0 + 8)
+        w_d = min(dim, b1 * 8) - b0 * 8
         sub = np.ascontiguousarray(codes[b0:b1, el_idx].T, dtype=np.uint8)
-        bits = np.unpackbits(sub, axis=1, bitorder="little")[:, :w_d]
-        signed = bits.astype(np.int32) * 2 - 1
-        sums = m_doc @ signed
-        doc_bits = (sums > 0).astype(np.uint8)
-        pad_w = (b1 - b0) * 8
-        if w_d < pad_w:
-            padded = np.zeros((nd, pad_w), dtype=np.uint8)
-            padded[:, :w_d] = doc_bits
-            doc_bits = padded
-        doc_codes[b0:b1, :] = np.packbits(doc_bits, axis=1, bitorder="little").T
+        signed = np.unpackbits(sub, axis=1, bitorder="little")[:, :w_d].astype(np.int32) * 2 - 1
+        doc_codes[b0:b1, :] = np.packbits((m_doc @ signed) > 0, axis=1, bitorder="little").T
     return doc_codes
 
 
@@ -271,8 +277,11 @@ def parametric_null_nats_vec(cos_vals: NDArray[np.float64], d_eff: float) -> NDA
     a = max(0.5, 0.5 * (d_eff - 1.0))
     one_m_c2 = np.maximum(1e-30, 1.0 - c * c)
     p_two = special.betainc(a, 0.5, one_m_c2)
-    asymp = a * np.log(one_m_c2) - math.log(a) - float(special.betaln(a, 0.5))
-    vals = np.where(p_two <= 1e-300, -asymp, -np.log(np.maximum(p_two, 1e-300)))
+    low = p_two <= 1e-300
+    vals = -np.log(np.maximum(p_two, 1e-300))
+    if np.any(low):
+        asymp = a * np.log(one_m_c2[low]) - math.log(a) - float(special.betaln(a, 0.5))
+        vals[low] = -asymp
     out[pos] = np.maximum(0.0, vals)
     return out
 
@@ -343,30 +352,19 @@ def compute_rabitq_streaming(
         raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     with snapshot_tx(conn, require_fts=False):
         if pass1 is None:
-            n, dim, vec_sha, src_sha, _cols, mean_vec_any = compute_db_fingerprints_and_mean(
+            n, dim, vec_sha, src_sha, _cols, mean_vec = compute_db_fingerprints_and_mean(
                 conn, batch_size=batch_size, collect_columns=False, compute_mean=True
             )
-            assert mean_vec_any is not None
-            mean_vec: NDArray[np.float32] = mean_vec_any
         else:
             n, dim, vec_sha, src_sha, mean_vec = pass1
         if n == 0:
-            return (
-                0,
-                0,
-                vec_sha,
-                src_sha,
-                empty_chunk_columns(),
-                mean_vec,
-                np.zeros((0, 0), dtype=np.uint8),
-                np.zeros(0, dtype=np.float32),
-                0.0,
-            )
+            empty_u8, empty_f32 = np.zeros((0, 0), dtype=np.uint8), np.zeros(0, dtype=np.float32)
+            return 0, 0, vec_sha, src_sha, empty_chunk_columns(), mean_vec, empty_u8, empty_f32, 0.0
 
         w = (dim + 63) // 64
         codes = np.empty((w * 8, n), dtype=np.uint8)
         ip_norm = np.empty(n, dtype=np.float32)
-        gram = np.zeros((dim, dim), dtype=np.float64)
+        gram = np.zeros((dim, dim), dtype=np.float64, order="F")
         rot = build_rotator(dim)
         col_bufs = new_column_buffers()
         cur = conn.execute(
@@ -377,19 +375,14 @@ def compute_rabitq_streaming(
         off = 0
         while rows := cur.fetchmany(batch_size):
             buf = bytearray()
-            for cid_val, raw_emb, rel_val, sl, el, cs, ce, is_, ie in rows:
-                cid = int(cid_val)
+            for cid, raw_emb, rel_val, sl, el, cs, ce, is_, ie in rows:
                 _, ebytes = validate_chunk_embedding_bytes(raw_emb, cid, dim)
                 buf.extend(ebytes)
-                append_column_row(col_bufs, cid, str(rel_val), int(sl), int(el), int(cs), int(ce), int(is_), int(ie))
+                append_column_row(col_bufs, cid, rel_val, sl, el, cs, ce, is_, ie)
             m = len(rows)
-            batch_f32 = decode_f16_batch(buf, m, dim)
-            unit_b = transform_vectors(batch_f32, mean_vec)
-            u64 = unit_b.astype(np.float64)
-            gram += u64.T @ u64
-            codes_b, ip_b = pack_rabitq_soa(unit_b, rot)
-            codes[:, off : off + m] = codes_b
-            ip_norm[off : off + m] = ip_b
+            unit_b = transform_vectors(decode_f16_batch(buf, m, dim), mean_vec)
+            _DSYRK(1.0, unit_b.astype(np.float64).T, trans=0, beta=1.0, c=gram, overwrite_c=True)
+            codes[:, off : off + m], ip_norm[off : off + m] = pack_rabitq_soa(unit_b, rot)
             off += m
         if off != n:
             raise YawRuntimeError(

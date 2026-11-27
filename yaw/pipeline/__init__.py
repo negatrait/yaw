@@ -83,14 +83,12 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
-    if name in _PUBLIC_API:
-        mod_name = _PUBLIC_API[name]
-        mod = importlib.import_module(mod_name, __name__)
-        val = getattr(mod, name)
+    if (mod_name := _PUBLIC_API.get(name)) is not None:
+        val = getattr(importlib.import_module(mod_name, __name__), name)
         globals()[name] = val
         return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(list(globals().keys()) + __all__)
+    return sorted({*globals(), *__all__})

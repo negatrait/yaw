@@ -6,12 +6,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
-import tempfile
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -64,6 +60,8 @@ stream_file(sys.argv[2], "d")
 
 
 def _stream_http_to_path(url: str, target: Path, tmp_target: Path, *, verbose: bool = False) -> None:
+    import urllib.request
+
     if verbose:
         print(f"  Downloading {target.name} from {url}...")
     t0 = time.perf_counter()
@@ -111,6 +109,8 @@ def download_dataset_file(
     dest_dir.mkdir(parents=True, exist_ok=True)
     tmp_target = dest_dir / f"{filename}.tmp"
 
+    import urllib.error
+
     last_error: Exception | None = None
     for url in urls:
         try:
@@ -126,13 +126,18 @@ def download_dataset_file(
     raise RuntimeError(f"Could not download {filename} from any source: {last_error}") from last_error
 
 
-def _raise_on_parquet_helper_failure(proc: subprocess.Popen[bytes]) -> None:
+def _close_parquet_proc(proc: subprocess.Popen[bytes]) -> tuple[int, bytes]:
     if proc.stdout is not None and not proc.stdout.closed:
         proc.stdout.close()
     stderr_bytes = proc.stderr.read() if proc.stderr is not None and not proc.stderr.closed else b""
     if proc.stderr is not None and not proc.stderr.closed:
         proc.stderr.close()
-    if (ret := proc.wait()) != 0:
+    return proc.wait(), stderr_bytes
+
+
+def _raise_on_parquet_helper_failure(proc: subprocess.Popen[bytes]) -> None:
+    ret, stderr_bytes = _close_parquet_proc(proc)
+    if ret != 0:
         raise RuntimeError(f"Parquet streaming helper failed ({ret}): {stderr_bytes.decode('utf-8', 'replace')}")
 
 
@@ -161,10 +166,7 @@ def _stream_erb_parquet(
         str(d_parquet),
     ]
     proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**os.environ, "PYTHONIOENCODING": "utf-8"}
     )
     assert proc.stdout is not None
     questions: list[dict[str, Any]] = []
@@ -200,48 +202,30 @@ def _prepare_erb_splits(
     max_distractors: int | None = None,
     hf_dataset_base_url: str | None = None,
 ) -> dict[str, int]:
+    import tempfile
+
     dev_spec = dataset_spec("enterprise_rag_bench_dev")
     hf_repo = str(dev_spec.get("hf_repo", "onyx-dot-app/EnterpriseRAG-Bench"))
     quotas = dev_spec.get("category_quotas")
     seed = int(dev_spec.get("seed", 42))
 
     with tempfile.TemporaryDirectory(prefix="yaw-erb-") as tmp_dir:
-        questions, doc_iter, proc = _stream_erb_parquet(
-            hf_repo,
-            Path(tmp_dir),
-            hf_dataset_base_url=hf_dataset_base_url,
-        )
+        questions, doc_iter, proc = _stream_erb_parquet(hf_repo, Path(tmp_dir), hf_dataset_base_url=hf_dataset_base_url)
         try:
             dev_docs, dev_questions, bench_docs, bench_questions = partition_enterprise_rag_bench(
-                doc_iter,
-                questions,
-                category_quotas=quotas,
-                seed=seed,
-                max_distractors=max_distractors,
+                doc_iter, questions, category_quotas=quotas, seed=seed, max_distractors=max_distractors
             )
         finally:
-            if proc.stdout is not None and not proc.stdout.closed:
-                proc.stdout.close()
-            stderr_bytes = proc.stderr.read() if proc.stderr is not None and not proc.stderr.closed else b""
-            if proc.stderr is not None and not proc.stderr.closed:
-                proc.stderr.close()
-            ret = proc.wait()
+            ret, stderr_bytes = _close_parquet_proc(proc)
         if ret != 0:
             raise RuntimeError(f"Parquet streaming helper failed ({ret}): {stderr_bytes.decode('utf-8', 'replace')}")
 
     counts: dict[str, int] = {}
     for split_name in erb_splits:
-        if split_name == "enterprise_rag_bench_dev":
-            docs, qs = dev_docs, dev_questions
-        else:
-            docs, qs = bench_docs, bench_questions
-        bundle = prepare_sharded_dataset_bundle(
-            split_name,
-            docs,
-            qs,
-            dest,
-            **DATASET_SOURCE_FIELDS[split_name],
+        docs, qs = (
+            (dev_docs, dev_questions) if split_name == "enterprise_rag_bench_dev" else (bench_docs, bench_questions)
         )
+        bundle = prepare_sharded_dataset_bundle(split_name, docs, qs, dest, **DATASET_SOURCE_FIELDS[split_name])
         counts[split_name] = len(bundle.documents)
         print(f"[OK] {split_name}: {len(bundle.documents)} documents, {bundle.evaluation_path}")
     return counts
@@ -256,41 +240,28 @@ def _prepare_standard_dataset(
     force: bool,
     sharded: bool = False,
 ) -> None:
+    import tempfile
+
     q_name, c_name = DATASET_REGISTRY[name]
     with tempfile.TemporaryDirectory(prefix=f"yaw-dl-{name}-") as tmp_dir:
         tmp_path = Path(tmp_dir)
         corpus = corpus_path or download_dataset_file(c_name, tmp_path, force=force)
         questions = questions_path or download_dataset_file(q_name, tmp_path, force=force)
-        bundle = prepare_dataset_bundle(
-            name,
-            corpus,
-            questions,
-            dest,
-            **DATASET_SOURCE_FIELDS[name],
-            sharded=sharded,
-        )
+        bundle = prepare_dataset_bundle(name, corpus, questions, dest, **DATASET_SOURCE_FIELDS[name], sharded=sharded)
     print(f"[OK] {name}: {len(bundle.documents)} documents, {bundle.evaluation_path}")
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--dataset", choices=["all", *DATASET_REGISTRY], default="all")
-    parser.add_argument("--dest", type=Path, default=Path("outputs/datasets"))
-    parser.add_argument("--corpus", type=Path, help="Configured corpus JSON for a single dataset")
-    parser.add_argument("--questions", type=Path, help="Configured evaluation JSON for a single dataset")
-    parser.add_argument("--force", action="store_true", help="Redownload sources; unchanged documents stay untouched")
-    parser.add_argument("--check", action="store_true", help="Validate prepared bundles without changing files")
-    parser.add_argument(
-        "--max-distractors",
-        type=int,
-        default=None,
-        help="Optional cap on non-gold distractor documents for EnterpriseRAG-Bench",
-    )
-    parser.add_argument(
-        "--prune",
-        action="store_true",
-        help="Remove sibling EnterpriseRAG-Bench split directory when preparing a single ERB split",
-    )
+    add = parser.add_argument
+    add("--dataset", choices=["all", *DATASET_REGISTRY], default="all")
+    add("--dest", type=Path, default=Path("outputs/datasets"))
+    add("--corpus", type=Path, help="Configured corpus JSON for a single dataset")
+    add("--questions", type=Path, help="Configured evaluation JSON for a single dataset")
+    add("--force", action="store_true", help="Redownload sources; unchanged documents stay untouched")
+    add("--check", action="store_true", help="Validate prepared bundles without changing files")
+    add("--max-distractors", type=int, help="Optional cap on non-gold distractor documents for EnterpriseRAG-Bench")
+    add("--prune", action="store_true", help="Remove sibling ERB split directory when preparing a single ERB split")
     args = parser.parse_args(argv)
     if args.dataset == "all" and (args.corpus or args.questions):
         parser.error("--corpus/--questions require a single --dataset")
@@ -324,11 +295,7 @@ def main(argv: list[str] | None = None) -> None:
     for name in selected:
         if name not in _ERB_SPLITS:
             _prepare_standard_dataset(
-                name,
-                args.dest,
-                corpus_path=args.corpus,
-                questions_path=args.questions,
-                force=args.force,
+                name, args.dest, corpus_path=args.corpus, questions_path=args.questions, force=args.force
             )
 
     if erb_selected:
@@ -344,6 +311,8 @@ def main(argv: list[str] | None = None) -> None:
         else:
             _prepare_erb_splits(erb_selected, args.dest, max_distractors=args.max_distractors)
         if args.prune:
+            import shutil
+
             sibling = _ERB_SPLITS[1] if args.dataset == _ERB_SPLITS[0] else _ERB_SPLITS[0]
             sibling_dir = args.dest / sibling
             if sibling_dir.exists():

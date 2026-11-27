@@ -5,12 +5,11 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
-from numpy.typing import NDArray
-
-from yaw.datasets import doc_matches_gold
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
 
 __all__ = [
     "check_benchmark_integrity",
@@ -26,8 +25,7 @@ def _compute_metric_confidence(yaw_val: float, base_val: float, n: int) -> dict[
     """Compute binomial normal-approximation standard error, z-score, and parity/difference confidence."""
     n_eff = max(1, int(n))
     delta_k = float(yaw_val) - float(base_val)
-    p_k = min(1.0, max(0.0, float(yaw_val)))
-    p0_k = min(1.0, max(0.0, float(base_val)))
+    p_k, p0_k = min(1.0, max(0.0, float(yaw_val))), min(1.0, max(0.0, float(base_val)))
     se_k = math.sqrt(max((p_k * (1.0 - p_k) + p0_k * (1.0 - p0_k)) / n_eff, 1e-9))
     z_k = 0.0 if abs(delta_k) < 1e-12 else delta_k / se_k
     c_k = round(0.5 * (1.0 + math.erf(z_k / math.sqrt(2.0))), 4)
@@ -57,56 +55,44 @@ def _round_diff(a: float | None, b: float | None) -> float | None:
 def _extract_report_blocks(
     rep: Mapping[str, Any],
 ) -> tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]]:
-    eval_metrics = rep.get("evaluation_metrics", {})
-    if isinstance(eval_metrics, Mapping) and "hipporag" in eval_metrics:
-        hippo_block = eval_metrics.get("hipporag", {})
-        raw_ret = hippo_block.get("retrieval") if isinstance(hippo_block, Mapping) else None
-        ret_block = raw_ret if isinstance(raw_ret, Mapping) else {}
-        raw_qa = hippo_block.get("qa") if isinstance(hippo_block, Mapping) else None
-        qa_block = raw_qa if isinstance(raw_qa, Mapping) else {}
-        dpr_block = eval_metrics.get("standard_dpr", {})
-        raw_dpr = dpr_block.get("retrieval") if isinstance(dpr_block, Mapping) else None
-        dpr_ret = raw_dpr if isinstance(raw_dpr, Mapping) else {}
-        raw_rec = eval_metrics.get("recognition_memory")
-        return ret_block, qa_block, dpr_ret, raw_rec if isinstance(raw_rec, Mapping) else {}
-    if "yaw_hipporag" in rep and isinstance(rep["yaw_hipporag"], Mapping):
-        yh = rep["yaw_hipporag"]
-        dpr_ret = rep.get("yaw_dpr", {}) if isinstance(rep.get("yaw_dpr"), Mapping) else {}
-        rec_mem = rep.get("recognition_memory", {}) if isinstance(rep.get("recognition_memory"), Mapping) else {}
-        return yh, yh, dpr_ret, rec_mem
-    if "retrieval" in rep and isinstance(rep["retrieval"], Mapping):
-        raw_qa = rep.get("qa")
-        qa_block = raw_qa if isinstance(raw_qa, Mapping) else {}
-        dpr_ret = rep.get("standard_dpr", {}) if isinstance(rep.get("standard_dpr"), Mapping) else {}
-        rec_mem = rep.get("recognition_memory", {}) if isinstance(rep.get("recognition_memory"), Mapping) else {}
-        return rep["retrieval"], qa_block, dpr_ret, rec_mem
-    dpr_ret = rep.get("dpr", {}) if isinstance(rep.get("dpr"), Mapping) else {}
-    return rep, rep, dpr_ret, {}
+    def _m(v: Any) -> Mapping[str, Any]:
+        return v if isinstance(v, Mapping) else {}
+
+    if isinstance(em := rep.get("evaluation_metrics"), Mapping) and "hipporag" in em:
+        hb = _m(em.get("hipporag"))
+        return (
+            _m(hb.get("retrieval")),
+            _m(hb.get("qa")),
+            _m(_m(em.get("standard_dpr")).get("retrieval")),
+            _m(em.get("recognition_memory")),
+        )
+    if isinstance(yh := rep.get("yaw_hipporag"), Mapping):
+        return yh, yh, _m(rep.get("yaw_dpr")), _m(rep.get("recognition_memory"))
+    if isinstance(ret := rep.get("retrieval"), Mapping):
+        return ret, _m(rep.get("qa")), _m(rep.get("standard_dpr")), _m(rep.get("recognition_memory"))
+    return rep, rep, _m(rep.get("dpr")), {}
 
 
 def _lookup_spec_blocks(
     canonical: str,
     cleaned: str,
     raw_stripped: str,
-    spec_datasets: Mapping[str, Any],
-    spec_datasets_lower: Mapping[str, Any],
-    target_datasets: Mapping[str, Any],
-    target_datasets_lower: Mapping[str, Any],
+    maps: tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]],
     primary_target: str,
 ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-    ds_spec = (
-        spec_datasets.get(canonical)
-        or spec_datasets.get(cleaned)
-        or spec_datasets.get(raw_stripped)
-        or spec_datasets_lower.get(canonical.lower())
-        or spec_datasets_lower.get(cleaned)
-        or target_datasets.get(canonical)
-        or target_datasets.get(cleaned)
-        or target_datasets.get(raw_stripped)
-        or target_datasets_lower.get(canonical.lower())
-        or target_datasets_lower.get(cleaned)
-        or {}
-    )
+    spec_datasets, spec_lower, target_datasets, target_lower = maps
+    ds_spec: Any = None
+    for mapping, keys in (
+        (spec_datasets, (canonical, cleaned, raw_stripped)),
+        (spec_lower, (canonical.lower(), cleaned)),
+        (target_datasets, (canonical, cleaned, raw_stripped)),
+        (target_lower, (canonical.lower(), cleaned)),
+    ):
+        for k in keys:
+            if ds_spec := mapping.get(k):
+                break
+        if ds_spec:
+            break
     if not isinstance(ds_spec, Mapping):
         ds_spec = {}
     base_block = ds_spec.get(primary_target, ds_spec.get("monkeypatched_hipporag", ds_spec))
@@ -163,16 +149,12 @@ def _collect_dataset_failures(
     if (d_r5 := delta_vs_hippo["Recall@5"]) is not None and d_r5 < tolerance - 1e-9:
         failures.append(f"Recall@5 delta vs historical HippoRAG ({d_r5:+.4f}) < {tolerance:+.2f}")
     if effective_mode == "eval":
-        if base_f1_opt is not None:
-            if yaw_metrics["F1"] is None:
-                failures.append("Missing QA F1 metric in eval mode")
-            elif (d_f1 := delta_vs_hippo["F1"]) is not None and d_f1 < tolerance - 1e-9:
-                failures.append(f"QA F1 delta vs historical HippoRAG ({d_f1:+.4f}) < {tolerance:+.2f}")
-        if base_em_opt is not None:
-            if yaw_metrics["ExactMatch"] is None:
-                failures.append("Missing QA ExactMatch metric in eval mode")
-            elif (d_em := delta_vs_hippo["ExactMatch"]) is not None and d_em < tolerance - 1e-9:
-                failures.append(f"ExactMatch delta vs historical HippoRAG ({d_em:+.4f}) < {tolerance:+.2f}")
+        for key, base_val, label in (("F1", base_f1_opt, "QA F1"), ("ExactMatch", base_em_opt, "ExactMatch")):
+            if base_val is not None:
+                if yaw_metrics[key] is None:
+                    failures.append(f"Missing QA {label.removeprefix('QA ')} metric in eval mode")
+                elif (delta_v := delta_vs_hippo[key]) is not None and delta_v < tolerance - 1e-9:
+                    failures.append(f"{label} delta vs historical HippoRAG ({delta_v:+.4f}) < {tolerance:+.2f}")
     return failures
 
 
@@ -182,58 +164,36 @@ def _evaluate_single_dataset(
     raw_stripped: str,
     rep: Mapping[str, Any],
     gate_spec: Mapping[str, Any],
-    spec_datasets: Mapping[str, Any],
-    spec_datasets_lower: Mapping[str, Any],
-    target_datasets: Mapping[str, Any],
-    target_datasets_lower: Mapping[str, Any],
+    maps: tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]],
     *,
     effective_mode: str,
     tolerance: float,
     primary_target: str,
-) -> tuple[dict[str, Any], int, dict[str, float | None], dict[str, float | None], dict[str, float | None]]:
+) -> tuple[dict[str, Any], int, float | None, float | None]:
     ret_block, qa_block, dpr_ret, rec_mem = _extract_report_blocks(rep)
+    ret_keys = ("Recall@1", "Recall@2", "Recall@5")
+    paper_keys = ("Recall@2", "Recall@5", "ExactMatch", "F1")
     yaw_metrics: dict[str, float | None] = {
-        "Recall@1": _round_opt(ret_block.get("Recall@1")),
-        "Recall@2": _round_opt(ret_block.get("Recall@2")),
-        "Recall@5": _round_opt(ret_block.get("Recall@5")),
+        **{k: _round_opt(ret_block.get(k)) for k in ret_keys},
         "ExactMatch": _round_opt(qa_block.get("ExactMatch")),
         "F1": _round_opt(qa_block.get("F1")),
     }
-    dpr_metrics = {k: round(float(dpr_ret.get(k, 0.0) or 0.0), 4) for k in ("Recall@1", "Recall@2", "Recall@5")}
-    base_block, paper_block = _lookup_spec_blocks(
-        canonical,
-        cleaned,
-        raw_stripped,
-        spec_datasets,
-        spec_datasets_lower,
-        target_datasets,
-        target_datasets_lower,
-        primary_target,
-    )
+    dpr_metrics = {k: round(float(dpr_ret.get(k, 0.0) or 0.0), 4) for k in ret_keys}
+    base_block, paper_block = _lookup_spec_blocks(canonical, cleaned, raw_stripped, maps, primary_target)
     base_em_opt, base_f1_opt = _round_opt(base_block.get("ExactMatch")), _round_opt(base_block.get("F1"))
     hippo_metrics: dict[str, float] = {
-        "Recall@1": round(float(base_block.get("Recall@1", 0.0) or 0.0), 4),
-        "Recall@2": round(float(base_block.get("Recall@2", 0.0) or 0.0), 4),
-        "Recall@5": round(float(base_block.get("Recall@5", 0.0) or 0.0), 4),
+        **{k: round(float(base_block.get(k, 0.0) or 0.0), 4) for k in ret_keys},
         "ExactMatch": base_em_opt if base_em_opt is not None else 0.0,
         "F1": base_f1_opt if base_f1_opt is not None else 0.0,
     }
-    paper_metrics: dict[str, float | None] = {
-        k: _round_opt(paper_block.get(k)) for k in ("Recall@2", "Recall@5", "ExactMatch", "F1")
-    }
+    paper_metrics: dict[str, float | None] = {k: _round_opt(paper_block.get(k)) for k in paper_keys}
     delta_vs_hippo: dict[str, float | None] = {
-        "Recall@1": _round_diff(yaw_metrics["Recall@1"], hippo_metrics["Recall@1"]),
-        "Recall@2": _round_diff(yaw_metrics["Recall@2"], hippo_metrics["Recall@2"]),
-        "Recall@5": _round_diff(yaw_metrics["Recall@5"], hippo_metrics["Recall@5"]),
+        **{k: _round_diff(yaw_metrics[k], hippo_metrics[k]) for k in ret_keys},
         "ExactMatch": _round_diff(yaw_metrics["ExactMatch"], base_em_opt),
         "F1": _round_diff(yaw_metrics["F1"], base_f1_opt),
     }
-    delta_vs_paper: dict[str, float | None] = {
-        k: _round_diff(yaw_metrics[k], paper_metrics[k]) for k in ("Recall@2", "Recall@5", "ExactMatch", "F1")
-    }
-    delta_vs_dpr: dict[str, float | None] = {
-        k: _round_diff(yaw_metrics[k], dpr_metrics[k]) for k in ("Recall@1", "Recall@2", "Recall@5")
-    }
+    delta_vs_paper: dict[str, float | None] = {k: _round_diff(yaw_metrics[k], paper_metrics[k]) for k in paper_keys}
+    delta_vs_dpr: dict[str, float | None] = {k: _round_diff(yaw_metrics[k], dpr_metrics[k]) for k in ret_keys}
     failures = _collect_dataset_failures(
         rep, delta_vs_hippo, yaw_metrics, base_em_opt, base_f1_opt, effective_mode, tolerance
     )
@@ -259,8 +219,7 @@ def _evaluate_single_dataset(
         "gate_status": "PASS" if len(failures) == 0 else "FAIL",
         "failure_reasons": failures,
     }
-    base_qa = {"ExactMatch": base_em_opt, "F1": base_f1_opt}
-    return ds_eval, n_queries, yaw_metrics, base_qa, delta_vs_hippo
+    return ds_eval, n_queries, base_em_opt, base_f1_opt
 
 
 def _collect_macro_failures(
@@ -275,12 +234,11 @@ def _collect_macro_failures(
     if not completed:
         return ["No datasets completed"]
     summary_failures = [f"{d['dataset']}: {'; '.join(d['failure_reasons'])}" for d in completed if not d["gate_passed"]]
-    if bool(gate_spec.get("require_mean_recall5_parity", True)):
-        mean_r5_delta = float(macro_means["delta_yaw_vs_hipporag"]["Recall@5"])
-        if mean_r5_delta < -1e-9:
-            summary_failures.append(
-                f"Macro-average Recall@5 delta vs historical HippoRAG ({mean_r5_delta:+.4f}) < 0.0000"
-            )
+    if (
+        gate_spec.get("require_mean_recall5_parity", True)
+        and (mr5 := float(macro_means["delta_yaw_vs_hipporag"]["Recall@5"])) < -1e-9
+    ):
+        summary_failures.append(f"Macro-average Recall@5 delta vs historical HippoRAG ({mr5:+.4f}) < 0.0000")
     if effective_mode != "eval":
         return summary_failures
 
@@ -290,20 +248,16 @@ def _collect_macro_failures(
         ("ExactMatch", "require_mean_em_parity", "ExactMatch"),
     ):
         has_spec = any(
-            isinstance(d_spec, Mapping)
-            and isinstance(
-                b := d_spec.get(primary_target, d_spec.get("monkeypatched_hipporag", d_spec)),
-                Mapping,
-            )
+            isinstance(ds, Mapping)
+            and isinstance(b := ds.get(primary_target, ds.get("monkeypatched_hipporag", ds)), Mapping)
             and b.get(metric_key) is not None
-            for d_spec in all_specs
+            for ds in all_specs
         )
-        if bool(gate_spec.get(gate_key, has_spec)):
-            mean_delta = float(macro_means["delta_yaw_vs_hipporag"][metric_key])
-            if mean_delta < -1e-9:
-                summary_failures.append(
-                    f"Macro-average {label} delta vs historical HippoRAG ({mean_delta:+.4f}) < 0.0000"
-                )
+        if (
+            gate_spec.get(gate_key, has_spec)
+            and (md := float(macro_means["delta_yaw_vs_hipporag"][metric_key])) < -1e-9
+        ):
+            summary_failures.append(f"Macro-average {label} delta vs historical HippoRAG ({md:+.4f}) < 0.0000")
     return summary_failures
 
 
@@ -332,14 +286,11 @@ def evaluate_benchmark_gate(
     )
     spec_datasets_lower = {str(k).strip().lower(): v for k, v in spec_datasets.items()}
     target_datasets_lower = {str(k).strip().lower(): v for k, v in target_datasets.items()}
+    maps = (spec_datasets, spec_datasets_lower, target_datasets, target_datasets_lower)
 
     dataset_evaluations: dict[str, dict[str, Any]] = {}
-    sample_counts: dict[str, int] = {}
-    optional_qa_values: dict[str, dict[str, list[float | None]]] = {
-        "yaw_hipporag": {"ExactMatch": [], "F1": []},
-        "monkeypatched_hipporag": {"ExactMatch": [], "F1": []},
-        "delta_yaw_vs_hipporag": {"ExactMatch": [], "F1": []},
-    }
+    total_queries = 0
+    base_qa_vals: dict[str, list[float | None]] = {"ExactMatch": [], "F1": []}
     for raw_name, rep in dataset_reports.items():
         if not isinstance(rep, Mapping):
             continue
@@ -350,74 +301,46 @@ def evaluate_benchmark_gate(
             if (cleaned in spec_datasets or cleaned in target_datasets or raw_stripped == cleaned)
             else raw_stripped
         )
-        ds_eval, n_queries, yaw_metrics, base_qa, delta_vs_hippo = _evaluate_single_dataset(
+        ds_eval, n_queries, b_em, b_f1 = _evaluate_single_dataset(
             canonical,
             cleaned,
             raw_stripped,
             rep,
             gate_spec,
-            spec_datasets,
-            spec_datasets_lower,
-            target_datasets,
-            target_datasets_lower,
+            maps,
             effective_mode=effective_mode,
             tolerance=tolerance,
             primary_target=primary_target,
         )
         dataset_evaluations[canonical] = ds_eval
-        sample_counts[canonical] = n_queries
-        for qa_key in ("ExactMatch", "F1"):
-            optional_qa_values["yaw_hipporag"][qa_key].append(yaw_metrics[qa_key])
-            optional_qa_values["monkeypatched_hipporag"][qa_key].append(base_qa[qa_key])
-            optional_qa_values["delta_yaw_vs_hipporag"][qa_key].append(delta_vs_hippo[qa_key])
+        total_queries += n_queries
+        base_qa_vals["ExactMatch"].append(b_em)
+        base_qa_vals["F1"].append(b_f1)
 
     completed = list(dataset_evaluations.values())
+    ret_keys = ("Recall@1", "Recall@2", "Recall@5")
+    paper_keys = ("Recall@2", "Recall@5", "ExactMatch", "F1")
+    all_keys = (*ret_keys, "ExactMatch", "F1")
     macro_means: dict[str, Any] = {
-        "yaw_hipporag": {
-            "Recall@1": _mean_defined([d["yaw_hipporag"]["Recall@1"] for d in completed]),
-            "Recall@2": _mean_defined([d["yaw_hipporag"]["Recall@2"] for d in completed]),
-            "Recall@5": _mean_defined([d["yaw_hipporag"]["Recall@5"] for d in completed]),
-            "ExactMatch": _mean_defined(optional_qa_values["yaw_hipporag"]["ExactMatch"]),
-            "F1": _mean_defined(optional_qa_values["yaw_hipporag"]["F1"]),
-        },
-        "monkeypatched_hipporag": {
-            "Recall@1": _mean_defined([d["monkeypatched_hipporag"]["Recall@1"] for d in completed]),
-            "Recall@2": _mean_defined([d["monkeypatched_hipporag"]["Recall@2"] for d in completed]),
-            "Recall@5": _mean_defined([d["monkeypatched_hipporag"]["Recall@5"] for d in completed]),
-            "ExactMatch": _mean_defined(optional_qa_values["monkeypatched_hipporag"]["ExactMatch"]),
-            "F1": _mean_defined(optional_qa_values["monkeypatched_hipporag"]["F1"]),
-        },
-        "paper_70b": {
-            k: _mean_defined([d["paper_70b"][k] for d in completed])
-            for k in ("Recall@2", "Recall@5", "ExactMatch", "F1")
-        },
-        "yaw_dpr": {
-            k: _mean_defined([d["yaw_dpr"][k] for d in completed]) for k in ("Recall@1", "Recall@2", "Recall@5")
-        },
-        "delta_yaw_vs_hipporag": {
-            "Recall@1": _mean_defined([d["delta_yaw_vs_hipporag"]["Recall@1"] for d in completed]),
-            "Recall@2": _mean_defined([d["delta_yaw_vs_hipporag"]["Recall@2"] for d in completed]),
-            "Recall@5": _mean_defined([d["delta_yaw_vs_hipporag"]["Recall@5"] for d in completed]),
-            "ExactMatch": _mean_defined(optional_qa_values["delta_yaw_vs_hipporag"]["ExactMatch"]),
-            "F1": _mean_defined(optional_qa_values["delta_yaw_vs_hipporag"]["F1"]),
-        },
-        "delta_yaw_vs_paper": {
-            k: _mean_defined([d["delta_yaw_vs_paper"][k] for d in completed])
-            for k in ("Recall@2", "Recall@5", "ExactMatch", "F1")
-        },
-        "delta_yaw_vs_dpr": {
-            k: _mean_defined([d["delta_yaw_vs_dpr"][k] for d in completed])
-            for k in ("Recall@1", "Recall@2", "Recall@5")
-        },
+        blk: {k: _mean_defined([d[blk][k] for d in completed]) for k in keys}
+        for blk, keys in (
+            ("yaw_hipporag", all_keys),
+            ("paper_70b", paper_keys),
+            ("yaw_dpr", ret_keys),
+            ("delta_yaw_vs_hipporag", all_keys),
+            ("delta_yaw_vs_paper", paper_keys),
+            ("delta_yaw_vs_dpr", ret_keys),
+        )
+    }
+    macro_means["monkeypatched_hipporag"] = {
+        **{k: _mean_defined([d["monkeypatched_hipporag"][k] for d in completed]) for k in ret_keys},
+        **{k: _mean_defined(base_qa_vals[k]) for k in ("ExactMatch", "F1")},
     }
 
-    total_queries = sum(sample_counts.values())
     pooled_confidence = (
         {
             k: _compute_metric_confidence(
-                float(macro_means["yaw_hipporag"][k]),
-                float(macro_means["monkeypatched_hipporag"][k]),
-                total_queries,
+                float(macro_means["yaw_hipporag"][k]), float(macro_means["monkeypatched_hipporag"][k]), total_queries
             )
             for k in ("Recall@5", "ExactMatch", "F1")
         }
@@ -461,6 +384,8 @@ def _validate_paired_scores(
         raise ValueError("n_resamples must be a positive integer.")
     if isinstance(confidence, bool) or not (0.0 < float(confidence) < 1.0):
         raise ValueError("confidence must be strictly between 0 and 1.")
+    import numpy as np
+
     cand = np.asarray(cand_scores, dtype=np.float64)
     ctrl = np.asarray(ctrl_scores, dtype=np.float64)
     if not np.all(np.isfinite(cand)) or not np.all(np.isfinite(ctrl)):
@@ -477,6 +402,8 @@ def paired_bootstrap_ci(
     confidence: float = 0.95,
 ) -> dict[str, float]:
     """Compute paired delta mean, percentile bootstrap CI, and two-sided sign-flip p-value."""
+    import numpy as np
+
     diffs, n = _validate_paired_scores(cand_scores, ctrl_scores, n_resamples=n_resamples, confidence=confidence)
     delta_mean = float(np.mean(diffs))
     if np.all(diffs == 0.0):
@@ -531,12 +458,7 @@ def holm_bonferroni(
     for rank, (raw_p, orig_idx) in enumerate(sorted(cleaned)):
         p_holm = min(1.0, max(prev, raw_p * (eff_m - rank)))
         prev = p_holm
-        results[orig_idx] = {
-            "index": orig_idx,
-            "p_raw": raw_p,
-            "p_holm": p_holm,
-            "rejected": p_holm < alpha,
-        }
+        results[orig_idx] = {"index": orig_idx, "p_raw": raw_p, "p_holm": p_holm, "rejected": p_holm < alpha}
     return results
 
 
@@ -553,8 +475,7 @@ def evaluate_pareto_promotion_gate(
     seed: int = 42,
 ) -> dict[str, Any]:
     """Evaluate Holm-corrected paired EM/F1 quality and Pareto token-cost promotion gate."""
-    c_tok = float(cand_tokens)
-    b_tok = float(ctrl_tokens)
+    c_tok, b_tok = float(cand_tokens), float(ctrl_tokens)
     if not math.isfinite(c_tok) or c_tok < 0.0 or not math.isfinite(b_tok) or b_tok <= 0.0:
         raise ValueError("cand_tokens must be >= 0 and ctrl_tokens must be > 0 (both finite).")
 
@@ -597,6 +518,8 @@ def _build_query_pool_hit_masks(
     dedup_pool = list(dict.fromkeys(pool_ids))
     if not unique_gold or not dedup_pool:
         return [], len(unique_gold)
+    from yaw.datasets import doc_matches_gold
+
     masks: list[int] = []
     for did in dedup_pool:
         if did not in doc_lookup:
@@ -648,9 +571,10 @@ def run_b5_random_controls(
             total += union_mask.bit_count() / n_gold
         per_draw_recall.append(total / n_queries)
 
+    import numpy as np
+
     arr = np.asarray(per_draw_recall, dtype=np.float64)
-    span_low = float(np.quantile(arr, 0.025))
-    span_high = float(np.quantile(arr, 0.975))
+    span_low, span_high = float(np.quantile(arr, 0.025)), float(np.quantile(arr, 0.975))
     return {
         "top_k": top_k,
         "n_draws": n_draws,
@@ -676,22 +600,25 @@ def check_benchmark_integrity(
         errors.extend(f"extraction_llm: {err}" for err in extraction_errors)
     if include_qa and qa_errors:
         errors.extend(f"qa_llm: {err}" for err in qa_errors)
-    num_indexed = graph_info.get("num_indexed_docs", graph_info.get("num_passage_nodes"))
-    if expected_doc_count is not None and num_indexed != expected_doc_count:
-        errors.append(f"Index passage count mismatch: {num_indexed} != {expected_doc_count}")
-    raw_wiki = graph_info.get("num_wiki_docs")
-    if raw_wiki is not None and (isinstance(raw_wiki, bool) or not isinstance(raw_wiki, int) or raw_wiki < 0):
-        errors.append(f"Invalid num_wiki_docs count: {raw_wiki!r}")
-    raw_chunks = graph_info.get("num_passage_nodes", 0)
-    num_chunks = int(raw_chunks) if isinstance(raw_chunks, (int, float)) and not isinstance(raw_chunks, bool) else 0
+    if (
+        expected_doc_count is not None
+        and (num_idx := graph_info.get("num_indexed_docs", graph_info.get("num_passage_nodes"))) != expected_doc_count
+    ):
+        errors.append(f"Index passage count mismatch: {num_idx} != {expected_doc_count}")
+    if (rw := graph_info.get("num_wiki_docs")) is not None and (
+        isinstance(rw, bool) or not isinstance(rw, int) or rw < 0
+    ):
+        errors.append(f"Invalid num_wiki_docs count: {rw!r}")
+    rc = graph_info.get("num_passage_nodes", 0)
+    num_chunks = int(rc) if isinstance(rc, (int, float)) and not isinstance(rc, bool) else 0
     if (bool(expected_doc_count) or bool(records)) and num_chunks <= 0:
         errors.append("No chunks indexed in SQLite index")
     if include_qa:
-        for idx, record in enumerate(records):
-            if not str(record.get("answer", "")).strip():
-                errors.append(f"Question {idx + 1}: empty QA answer")
-    if len(records) > 1 and not any(
-        record.get("retrieved_chunk_ids") or record.get("graph_seeds") for record in records
-    ):
+        errors.extend(
+            f"Question {idx + 1}: empty QA answer"
+            for idx, r in enumerate(records)
+            if not str(r.get("answer", "")).strip()
+        )
+    if len(records) > 1 and not any(r.get("retrieved_chunk_ids") or r.get("graph_seeds") for r in records):
         errors.append("All queries returned empty retrieval results (retrieved_chunk_ids/graph_seeds)")
     return errors

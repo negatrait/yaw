@@ -185,13 +185,17 @@ def apply_citation_step(
 ) -> NDArray[np.float32]:
     """Execute one uniform-channel citation + non-self-loop PMI transition step."""
     xm = (x * el_f) * ops.inv_m
-    y = np.zeros(size, dtype=np.float32)
+    y: NDArray[np.float32] | None = None
     if ops.d_own is not None:
         assert ops.m_fwd_t is not None and ops.r_rev is not None and ops.d_id_t is not None
-        y = y + (ops.d_own @ (ops.m_fwd_t @ xm)) + (ops.r_rev @ (ops.d_id_t @ xm))
+        y = (ops.d_own @ (ops.m_fwd_t @ xm)) + (ops.r_rev @ (ops.d_id_t @ xm))
     if ops.p2c is not None and ops.c2p_t is not None and ops.self_pmi is not None and ops.pmi_scale is not None:
         xp = xm * ops.pmi_scale
-        y = y + np.maximum(np.float32(0.0), (ops.p2c @ (ops.c2p_t @ xp)) - ops.self_pmi * xp)
+        pmi_y = (ops.p2c @ (ops.c2p_t @ xp)) - ops.self_pmi * xp
+        np.maximum(pmi_y, np.float32(0.0), out=pmi_y)
+        y = pmi_y if y is None else (y + pmi_y)
+    if y is None:
+        return np.zeros(size, dtype=np.float32)
     return (y * el_f).astype(np.float32, copy=False)
 
 
@@ -204,10 +208,14 @@ def diffuse_citation(
 ) -> NDArray[np.float32]:
     """Converged depth-tempered geometric-restart diffusion (rho_stop = 0.5, l_vec**(1/(h+1)))."""
     assert ops.d_own is None or (ops.m_fwd_t is not None and ops.r_rev is not None and ops.d_id_t is not None)
-    w_stop = 1.0 / float(max(2, n_eff))
     w = 0.5
-    acc = (w * a_init).astype(np.float32)
+    acc = w * a_init.astype(np.float64)
+    if ops.d_own is None and ops.p2c is None:
+        st = float(acc.sum())
+        return (acc / st).astype(np.float32, copy=False) if st > 1e-15 else acc.astype(np.float32)
+    w_stop = 1.0 / float(max(2, n_eff))
     l_pos = np.maximum(l_vec.astype(np.float64), 0.0)
+    l_buf = np.empty_like(l_pos)
     a_cur = a_init
     size = int(a_init.size)
     hop = 0
@@ -217,19 +225,19 @@ def diffuse_citation(
         if w < w_stop:
             break
         step_vec = apply_citation_step(ops, a_cur, el_f, size)
-        l_step = np.power(l_pos, 1.0 / float(hop + 1)).astype(np.float32)
-        raw = step_vec * l_step
+        np.power(l_pos, 1.0 / float(hop + 1), out=l_buf)
+        raw = step_vec * l_buf.astype(np.float32)
         s = float(raw.sum())
         if s <= 1e-12:
             break
         a_next = (raw / s).astype(np.float32, copy=False)
-        acc = acc + w * a_next
+        acc += w * a_next
         if float(np.abs(a_next - a_cur).max()) <= 1e-9:
-            acc = acc + w * a_next
+            acc += w * a_next
             break
         a_cur = a_next
     st = float(acc.sum())
-    return (acc / st).astype(np.float32, copy=False) if st > 1e-15 else acc
+    return (acc / st).astype(np.float32, copy=False) if st > 1e-15 else acc.astype(np.float32)
 
 
 def rerank_dpp_1bit(
@@ -245,27 +253,25 @@ def rerank_dpp_1bit(
     k_sel = min(top_k, m)
     if k_sel <= 1:
         return list(pool[:k_sel])
+    pool_arr = np.asarray(pool, dtype=np.intp)
     x_bar = unpack_1bit_signed(idx.codes, pool, idx.dim).astype(np.float64)
     gram = x_bar @ x_bar.T
-    w = float(n_eff) * np.maximum(post[list(pool)].astype(np.float64), 0.0)
+    w = float(n_eff) * np.maximum(post[pool_arr].astype(np.float64), 0.0)
+    cids = idx.chunk_ids[pool_arr]
     diags = np.ones(m, dtype=np.float64)
     chol = np.zeros((m, k_sel), dtype=np.float64)
     n_cols = 0
-    avail = [True] * m
+    avail = np.ones(m, dtype=bool)
     selected: list[int] = []
     for step in range(k_sel):
         if step == 0:
             best = 0
         else:
-            best = max(
-                (i for i in range(m) if avail[i]),
-                key=lambda i: (
-                    math.log1p(float(w[i]) * min(1.0, max(0.0, float(diags[i])))),
-                    -int(idx.chunk_ids[pool[i]]),
-                ),
-            )
+            gains = np.where(avail, np.log1p(w * np.clip(diags, 0.0, 1.0)), -np.inf)
+            cands = np.flatnonzero(gains == gains.max())
+            best = int(cands[0]) if cands.size == 1 else int(cands[np.argmin(cids[cands])])
         avail[best] = False
-        selected.append(pool[best])
+        selected.append(int(pool[best]))
         if step + 1 >= k_sel:
             break
         if diags[best] > 1e-14:
@@ -361,12 +367,12 @@ def _select_frontier_positions(
         sub_e = np.argpartition(-a0_e, m_f - 1)[:m_f]
         cut = float(a0_e[sub_e].min())
         above = elig_pos[a0_e > cut]
-        tied = sorted(elig_pos[a0_e == cut].tolist(), key=lambda p: int(idx.chunk_ids[p]))
-        cand_e = np.concatenate((above, np.asarray(tied[: m_f - int(above.size)], dtype=elig_pos.dtype)))
+        tied_pos = elig_pos[a0_e == cut]
+        tied = tied_pos[np.argsort(idx.chunk_ids[tied_pos])[: m_f - int(above.size)]]
+        cand_e = np.concatenate((above, tied))
     else:
         cand_e = elig_pos
-    cids_e = idx.chunk_ids[cand_e]
-    return [int(cand_e[i]) for i in np.lexsort((cids_e, -a0[cand_e]))]
+    return list(map(int, cand_e[np.lexsort((idx.chunk_ids[cand_e], -a0[cand_e]))]))
 
 
 def _sharpen_hop0_frontier(
@@ -472,20 +478,19 @@ def _score_query_evidence(
             elig_list=elig_list,
         )
 
-        pos_cos = (
-            np.maximum(0.0, all_q_cos.astype(np.float64))
-            if all_elig
-            else np.maximum(0.0, np.where(eligible, all_q_cos.astype(np.float64), 0.0))
-        )
+        pos_cos = all_q_cos.astype(np.float64)
+        np.maximum(pos_cos, 0.0, out=pos_cos)
+        if not all_elig:
+            pos_cos[~eligible] = 0.0
         sem_n = eval_pos_beta_nats_lut(pos_cos, idx.d_eff, idx.sem_beta_lut, idx.sem_beta_lut_diff, idx.sem_beta_scale)
         lex_n = _accumulate_lexical_nats(idx.size, n_eff, q_anchors, q_trefs)
 
+        ev = sem_n + lex_n
+        ev /= t_path
         if all_elig:
-            ev = (sem_n + lex_n) / t_path
             ev_max = float(ev.max())
             ex = np.exp(ev - ev_max)
         else:
-            ev = np.where(eligible, (sem_n + lex_n) / t_path, -np.inf)
             ev_max = float(ev[eligible].max())
             ex = np.where(eligible, np.exp(ev - ev_max), 0.0)
         ex_sum = max(float(ex.sum()), 1e-12)
@@ -500,12 +505,13 @@ def _score_query_evidence(
         t_path,
     )
     el_f = np.ones(idx.size, dtype=np.float32) if all_elig else eligible.astype(np.float32)
-    mx_sem = float((sem_n / t_path).max()) if all_elig else float((sem_n[eligible] / t_path).max())
-    l_vec = (
-        np.exp((sem_n / t_path) - mx_sem).astype(np.float32)
-        if all_elig
-        else np.where(eligible, np.exp((sem_n / t_path) - mx_sem), 0.0).astype(np.float32)
-    )
+    sem_scaled = sem_n / t_path
+    mx_sem = float(sem_scaled.max()) if all_elig else float(sem_scaled[eligible].max())
+    sem_scaled -= mx_sem
+    np.exp(sem_scaled, out=sem_scaled)
+    if not all_elig:
+        sem_scaled[~eligible] = 0.0
+    l_vec = sem_scaled.astype(np.float32)
     post = diffuse_citation(steered_ops, a0, l_vec, el_f, n_eff)
     post = _apply_title_ref_noisy_or(idx, steered_ops, post, q_trefs, sem_n, l_vec, el_f, eligible, n_eff, t_path)
     return q_hat, a0, post, all_q_cos, ev_max, ex_sum, vec_cache
@@ -515,14 +521,19 @@ def _order_candidates_distinct_first(
     idx: RetrievalIndex,
     post: NDArray[np.float32],
     all_q_cos: NDArray[np.float32],
-    pos_list: Sequence[int],
+    pos_list: NDArray[np.intp] | Sequence[int],
 ) -> tuple[list[int], int]:
-    ordered = sorted(pos_list, key=lambda p: (-float(post[p]), -float(all_q_cos[p]), int(idx.chunk_ids[p])))
+    pos_arr = np.asarray(pos_list, dtype=np.intp)
+    if pos_arr.size == 0:
+        return [], 0
+    ord_idx = np.lexsort((idx.chunk_ids[pos_arr], -all_q_cos[pos_arr], -post[pos_arr]))
+    ordered = pos_arr[ord_idx].tolist()
     seen_docs: set[int] = set()
     first_pass: list[int] = []
     rest_pass: list[int] = []
+    pidx = idx.path_idx
     for p in ordered:
-        doc_id = int(idx.path_idx[p])
+        doc_id = int(pidx[p])
         if doc_id not in seen_docs:
             seen_docs.add(doc_id)
             first_pass.append(p)
@@ -544,17 +555,16 @@ def _distinct_pool(
     m_law = math.ceil(2.0 * math.log(float(n_eff) + 1.0))
     m_target = max(dpp_k, m_law)
     k_pool = min(n_elig_int, max(m_target * 8, 256))
-    post_e = post[elig_pos]
-    sub_idx = (
-        np.argpartition(-post_e, k_pool - 1)[:k_pool] if k_pool < n_elig_int else np.arange(n_elig_int, dtype=np.int64)
-    )
-    order, n_distinct_found = _order_candidates_distinct_first(
-        idx, post, all_q_cos, [int(elig_pos[int(i)]) for i in sub_idx]
-    )
-    p_cut = float(post_e[sub_idx].min()) if k_pool < n_elig_int else -math.inf
-    need_n = min(m_target, n_elig_int)
-    if k_pool < n_elig_int and need_n > 0 and (n_distinct_found < need_n or float(post[order[need_n - 1]]) <= p_cut):
-        order, n_distinct_found = _order_candidates_distinct_first(idx, post, all_q_cos, [int(i) for i in elig_pos])
+    if k_pool < n_elig_int:
+        post_e = post[elig_pos]
+        sub_idx = np.argpartition(-post_e, k_pool - 1)[:k_pool]
+        order, n_distinct_found = _order_candidates_distinct_first(idx, post, all_q_cos, elig_pos[sub_idx])
+        p_cut = float(post_e[sub_idx].min())
+        need_n = min(m_target, n_elig_int)
+        if need_n > 0 and (n_distinct_found < need_n or float(post[order[need_n - 1]]) <= p_cut):
+            order, n_distinct_found = _order_candidates_distinct_first(idx, post, all_q_cos, elig_pos)
+    else:
+        order, n_distinct_found = _order_candidates_distinct_first(idx, post, all_q_cos, elig_pos)
     return order, min(n_distinct_found, m_law)
 
 
@@ -853,38 +863,35 @@ def prepare_search_rescore(
             ptr_by_pos = fetch_chunk_pointers(conn, idx, sub)
         else:
             ptr_by_pos = {}
-    if not sub or corpus_root is None:
-        return _build_search_result(
-            idx, post, all_q_cos, eligible, order, m_pool, top_k=top_k, dpp_k=dpp_k, n_eff=n_eff, log_bf=log_bf
+    if sub and corpus_root is not None:
+        sent_offsets, formatted_sentences = _hydrate_keff_sentences(
+            idx, sub, ptr_by_pos, corpus_root, wiki_root, embedding_task_mode
         )
-    sent_offsets, formatted_sentences = _hydrate_keff_sentences(
-        idx, sub, ptr_by_pos, corpus_root, wiki_root, embedding_task_mode
-    )
-    if not formatted_sentences:
-        return _build_search_result(
-            idx, post, all_q_cos, eligible, order, m_pool, top_k=top_k, dpp_k=dpp_k, n_eff=n_eff, log_bf=log_bf
-        )
-    v_chunk = np.vstack([vec_cache[p] for p in sub]).astype(np.float32, copy=False)
-    c_chunk = np.clip(v_chunk.astype(np.float64) @ q_hat.astype(np.float64), -1.0, 1.0)
-    i_chunk = parametric_null_nats_vec(np.maximum(0.0, c_chunk), idx.d_eff)
-    return SentenceRescorePlan(
-        q_hat=q_hat,
-        a0=a0,
-        post=post,
-        all_q_cos=all_q_cos,
-        eligible=eligible,
-        order=tuple(order),
-        cand=tuple(cand),
-        sub=tuple(sub),
-        i_chunk=i_chunk,
-        sent_offsets=sent_offsets,
-        formatted_sentences=formatted_sentences,
-        m_pool=m_pool,
-        top_k=top_k,
-        dpp_k=dpp_k,
-        n_eff=n_eff,
-        t_path=t_path,
-        log_bf=log_bf,
+        if formatted_sentences:
+            v_chunk = np.vstack([vec_cache[p] for p in sub]).astype(np.float32, copy=False)
+            c_chunk = np.clip(v_chunk.astype(np.float64) @ q_hat.astype(np.float64), -1.0, 1.0)
+            i_chunk = parametric_null_nats_vec(np.maximum(0.0, c_chunk), idx.d_eff)
+            return SentenceRescorePlan(
+                q_hat=q_hat,
+                a0=a0,
+                post=post,
+                all_q_cos=all_q_cos,
+                eligible=eligible,
+                order=tuple(order),
+                cand=tuple(cand),
+                sub=tuple(sub),
+                i_chunk=i_chunk,
+                sent_offsets=sent_offsets,
+                formatted_sentences=formatted_sentences,
+                m_pool=m_pool,
+                top_k=top_k,
+                dpp_k=dpp_k,
+                n_eff=n_eff,
+                t_path=t_path,
+                log_bf=log_bf,
+            )
+    return _build_search_result(
+        idx, post, all_q_cos, eligible, order, m_pool, top_k=top_k, dpp_k=dpp_k, n_eff=n_eff, log_bf=log_bf
     )
 
 
@@ -897,15 +904,20 @@ def finalize_search_rescore(
     unit_sents = _validate_sentence_embeddings(
         sentence_embeddings, len(plan.formatted_sentences), idx.dim, idx.mean_vec
     )
-    delta_sent = np.zeros(len(plan.sub), dtype=np.float64)
-    for k in range(len(plan.sub)):
+    n_sub = len(plan.sub)
+    all_c = unit_sents @ plan.q_hat
+    c_arr = np.zeros(n_sub, dtype=np.float64)
+    log_lens = np.zeros(n_sub, dtype=np.float64)
+    has_sent = np.zeros(n_sub, dtype=bool)
+    for k in range(n_sub):
         s0, s1 = plan.sent_offsets[k], plan.sent_offsets[k + 1]
-        if s1 <= s0:
-            continue
-        c_sent = max(0.0, float(np.max(unit_sents[s0:s1] @ plan.q_hat)))
-        raw_n = float(parametric_null_nats_vec(np.array([c_sent], dtype=np.float64), idx.d_eff)[0])
-        i_sent = max(0.0, raw_n - math.log(float(s1 - s0)))
-        delta_sent[k] = max(0.0, i_sent - float(plan.i_chunk[k]))
+        if s1 > s0:
+            has_sent[k] = True
+            c_arr[k] = max(0.0, float(all_c[s0:s1].max()))
+            log_lens[k] = math.log(float(s1 - s0))
+    raw_n = parametric_null_nats_vec(c_arr, idx.d_eff)
+    i_sent = np.maximum(0.0, raw_n - log_lens)
+    delta_sent = np.where(has_sent, np.maximum(0.0, i_sent - plan.i_chunk), 0.0)
 
     sub_arr = np.asarray(plan.sub, dtype=np.intp)
     a0_sub = plan.a0[sub_arr].astype(np.float64)
@@ -982,12 +994,10 @@ def _validate_neighbor_inputs(
     path_glob: str | None,
     masked_rel_paths: Collection[str] | None,
 ) -> tuple[int, NDArray[np.bool_], NDArray[np.intp]] | None:
-    if isinstance(chunk_id, bool) or not isinstance(chunk_id, int):
-        raise YawRuntimeError("INVALID_INPUT", f"chunk_id must be an integer, got {chunk_id!r}")
+    require_strict_int(chunk_id, "chunk_id")
     if (pos := idx.pos_of(chunk_id)) is None:
         raise YawRuntimeError("INVALID_INPUT", f"Unknown chunk_id={chunk_id}.")
-    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
-        raise YawRuntimeError("INVALID_INPUT", f"top_k must be a positive integer, got {top_k!r}")
+    require_strict_int(top_k, "top_k", min_value=1)
     if conn is None:
         raise YawRuntimeError("CONSISTENCY_ERROR", "expand_citation_neighbors requires an active SQLite connection.")
     if idx.size <= 1:
@@ -997,30 +1007,7 @@ def _validate_neighbor_inputs(
     eligible = eligible_mask(idx, path_glob=path_glob, masked_rel_paths=masked_rel_paths)
     eligible[pos] = False
     elig_pos = np.flatnonzero(eligible)
-    if elig_pos.size == 0:
-        return None
-    return pos, eligible, elig_pos
-
-
-def _add_ast_island_nats(
-    idx: RetrievalIndex,
-    pos: int,
-    n_elig_total: int,
-    score_by_pos: dict[int, float],
-) -> None:
-    is_pos, ie_pos = int(idx.ast_island_start[pos]), int(idx.ast_island_end[pos])
-    if (is_pos, ie_pos) == (1, 1):
-        return
-    island = (int(idx.path_idx[pos]), is_pos, ie_pos)
-    same_island_pos = [
-        p
-        for p in score_by_pos
-        if (int(idx.path_idx[p]), int(idx.ast_island_start[p]), int(idx.ast_island_end[p])) == island
-    ]
-    if same_island_pos:
-        island_nats = math.log(max(1.0, float(n_elig_total) / float(len(same_island_pos) + 1)))
-        for p in same_island_pos:
-            score_by_pos[p] += island_nats
+    return (pos, eligible, elig_pos) if elig_pos.size else None
 
 
 def expand_citation_neighbors(
@@ -1065,15 +1052,11 @@ def expand_citation_neighbors(
     sem_nats = eval_pos_beta_nats_lut(
         np.maximum(0.0, cos_scores), idx.d_eff, idx.sem_beta_lut, idx.sem_beta_lut_diff, idx.sem_beta_scale
     )
-    cos_by_pos: dict[int, float] = {}
-    score_by_pos: dict[int, float] = {}
-    for i, ep in enumerate(elig_pos):
-        p_int = int(ep)
-        cos_by_pos[p_int] = float(cos_scores[i])
-        score_by_pos[p_int] = float(sem_nats[i])
+    scores = np.zeros(idx.size, dtype=np.float64)
+    scores[elig_pos] = sem_nats
     for cid, lv in lex_hits:
-        if (p := idx.pos_of(cid)) is not None and p in score_by_pos:
-            score_by_pos[p] += float(lv)
+        if (p := idx.pos_of(cid)) is not None and eligible[p]:
+            scores[p] += float(lv)
 
     elig_with_src = eligible.copy()
     elig_with_src[pos] = True
@@ -1094,19 +1077,31 @@ def expand_citation_neighbors(
     sem_full = np.zeros(idx.size, dtype=np.float64)
     sem_full[elig_pos] = sem_nats
     sem_full[pos] = float(sem_nats.max()) if elig_pos.size > 0 else 0.0
-    mx_sem = float((sem_full[elig_with_src] / t_path).max())
-    l_vec = np.where(elig_with_src, np.exp((sem_full / t_path) - mx_sem), 0.0).astype(np.float32)
+    sem_scaled = sem_full / t_path
+    mx_sem = float(sem_scaled[elig_with_src].max())
+    l_vec = np.where(elig_with_src, np.exp(sem_scaled - mx_sem), 0.0).astype(np.float32)
     seed = np.zeros(idx.size, dtype=np.float32)
     seed[pos] = 1.0
     p_diff = diffuse_citation(ops, seed, l_vec, elig_with_src.astype(np.float32), n_elig_total)
-    for ep in elig_pos:
-        p_int = int(ep)
-        if (pd := float(p_diff[p_int])) > 0.0:
-            score_by_pos[p_int] += math.log1p(float(n_elig_total) * pd)
+    diff_pos = elig_pos[p_diff[elig_pos] > 0.0]
+    if diff_pos.size:
+        scores[diff_pos] += np.log1p(float(n_elig_total) * p_diff[diff_pos].astype(np.float64))
 
-    _add_ast_island_nats(idx, pos, n_elig_total, score_by_pos)
-    ordered = sorted(
-        score_by_pos.items(),
-        key=lambda kv: (-kv[1], -cos_by_pos[kv[0]], int(idx.chunk_ids[kv[0]])),
-    )[:top_k]
-    return [(int(idx.chunk_ids[p]), sc) for p, sc in ordered]
+    is_pos, ie_pos = int(idx.ast_island_start[pos]), int(idx.ast_island_end[pos])
+    if (is_pos, ie_pos) != (1, 1):
+        same_island = elig_pos[
+            (idx.path_idx[elig_pos] == idx.path_idx[pos])
+            & (idx.ast_island_start[elig_pos] == is_pos)
+            & (idx.ast_island_end[elig_pos] == ie_pos)
+        ]
+        if same_island.size:
+            scores[same_island] += math.log(max(1.0, float(n_elig_total) / float(same_island.size + 1)))
+
+    sc_e = scores[elig_pos]
+    if top_k < int(elig_pos.size):
+        cut = float(sc_e[np.argpartition(-sc_e, top_k - 1)[:top_k]].min())
+        cand_e = elig_pos[sc_e >= cut]
+    else:
+        cand_e = elig_pos
+    cand_e = cand_e[np.lexsort((idx.chunk_ids[cand_e], -all_u_cos[cand_e], -scores[cand_e]))[:top_k]]
+    return list(zip(idx.chunk_ids[cand_e].tolist(), scores[cand_e].tolist(), strict=True))

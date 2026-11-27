@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import operator
 import sqlite3
 import unicodedata
 from collections.abc import Collection, Sequence
@@ -19,6 +20,13 @@ from .graph import match_title_keys
 from .types import CACHE_LOCK, CACHE_MAX_ENTRIES, CJK_RUN_RE, WORD_TOK_RE, RetrievalIndex
 
 _ASCII_NORM_TRANS = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
+_ITEM0 = operator.itemgetter(0)
+_U61_FOLD_TABLE = str.maketrans(
+    {
+        cp: "".join(c for c in unicodedata.normalize("NFD", chr(cp)) if unicodedata.category(c) != "Mn")
+        for cp in range(0x00C0, 0x0250)
+    }
+)
 
 
 @dataclass(slots=True)
@@ -28,7 +36,6 @@ class _AnchorCtx:
     eligible: NDArray[np.bool_]
     n_eff: int
     all_eligible: bool
-    elig_list: list[bool] | None
     max_df_filter: int | None
     word_row_limit: int | None
     vocab_doc_counts: dict[str, int] | None
@@ -44,9 +51,8 @@ def eligible_mask(
     masked_rel_paths: Collection[str] | None = None,
 ) -> NDArray[np.bool_]:
     """Compute boolean chunk mask applying path glob and masked relative paths."""
-    n = idx.size
-    if path_glob is None and (masked_rel_paths is None or not bool(masked_rel_paths)):
-        return np.ones(n, dtype=bool)
+    if path_glob is None and not bool(masked_rel_paths):
+        return np.ones(idx.size, dtype=bool)
     masked_set = {p.replace("\\", "/") for p in masked_rel_paths} if masked_rel_paths is not None else set()
     allowed_paths = np.array(
         [
@@ -74,26 +80,32 @@ def match_postings(
     elig_list: list[bool] | None = None,
 ) -> tuple[set[int], bool]:
     """Execute one FTS5 MATCH query and map matching rowids to eligible index positions via searchsorted."""
+    _ = elig_list
     if not expr:
         return set(), False
-    if row_limit is not None:
-        rows = conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ? LIMIT ?", (expr, row_limit)).fetchall()
-        if len(rows) >= row_limit:
-            return set(), True
-    else:
-        rows = conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?", (expr,)).fetchall()
-    if not rows or idx.chunk_ids.size == 0:
+    sql = "SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?"
+    rows = conn.execute(
+        sql if row_limit is None else f"{sql} LIMIT ?", (expr,) if row_limit is None else (expr, row_limit)
+    ).fetchall()
+    if row_limit is not None and len(rows) >= row_limit:
+        return set(), True
+    cids = idx.chunk_ids
+    if not rows or cids.size == 0:
         return set(), False
-    rids = np.fromiter((int(r[0]) for r in rows), dtype=np.int64, count=len(rows))
-    pos = np.searchsorted(idx.chunk_ids, rids)
-    in_bounds = pos < idx.chunk_ids.size
-    valid_pos = pos[in_bounds]
-    matched = valid_pos[idx.chunk_ids[valid_pos] == rids[in_bounds]]
     is_all = bool(eligible.all()) if all_eligible is None else all_eligible
+    if len(rows) == 1:
+        pos = idx.pos_of(rows[0][0])
+        return ({pos}, False) if pos is not None and (is_all or bool(eligible[pos])) else (set(), False)
+    rids = np.fromiter(map(_ITEM0, rows), dtype=np.int64, count=len(rows))
+    pos_arr = cids.searchsorted(rids)
+    in_bounds = pos_arr < cids.size
+    if not bool(in_bounds.all()):
+        pos_arr = pos_arr[in_bounds]
+        rids = rids[in_bounds]
+    matched = pos_arr[cids[pos_arr] == rids]
     if not is_all:
-        _ = elig_list
         matched = matched[eligible[matched]]
-    return {int(p) for p in matched.tolist()}, False
+    return set(matched.tolist()), False
 
 
 def lookup_u61_postings(
@@ -119,12 +131,10 @@ def lookup_u61_postings(
     if row_limit is not None and cache_key in oversized_keys:
         return set()
 
-    if prefix:
+    if prefix or (is_cjk and len(term) == 1):
         expr = f"{fts_quote(term)}*"
     elif is_cjk and len(term) >= 3:
         expr = fts_quote(" ".join(term[i : i + 2] for i in range(len(term) - 1)))
-    elif is_cjk and len(term) == 1:
-        expr = f"{fts_quote(term)}*"
     else:
         expr = fts_quote(term)
 
@@ -140,43 +150,31 @@ def lookup_u61_postings(
 
 def u61_vocab_key(w: str) -> str:
     """Fold Latin-1/Extended-A diacritics (U+00C0..U+024F) to match FTS5 unicode61 remove_diacritics=1."""
-    out: list[str] = []
-    for ch in w:
-        o = ord(ch)
-        if 0x00C0 <= o <= 0x024F:
-            out.append("".join(c for c in unicodedata.normalize("NFD", ch) if unicodedata.category(c) != "Mn"))
-        else:
-            out.append(ch)
-    return "".join(out)
+    return w if w.isascii() else w.translate(_U61_FOLD_TABLE)
 
 
 def fetch_vocab_docs(conn: sqlite3.Connection, terms: Sequence[str], target: dict[str, int]) -> None:
     """Populate `target` with `chunk_vocab` document counts for any uncached `terms`."""
+    if not terms:
+        return
     with CACHE_LOCK:
         missing = list(dict.fromkeys(t for t in terms if t not in target))
     if not missing:
         return
     fetched: dict[str, int] = {}
-    if len(missing) == 1:
-        t0 = missing[0]
-        row = conn.execute("SELECT doc FROM main.chunk_vocab WHERE term = ?", (t0,)).fetchone()
-        fetched[t0] = int(row[0]) if row is not None else 0
-    else:
-        for start in range(0, len(missing), 500):
-            batch_t = missing[start : start + 500]
-            ph = ",".join("?" for _ in batch_t)
-            for term_s, doc_cnt in conn.execute(
-                f"SELECT term, doc FROM main.chunk_vocab WHERE term IN ({ph})",
-                batch_t,
-            ).fetchall():
-                fetched[str(term_s)] = int(doc_cnt)
-            for t in batch_t:
-                fetched.setdefault(t, 0)
+    for start in range(0, len(missing), 500):
+        batch_t = missing[start : start + 500]
+        ph = ",".join("?" * len(batch_t))
+        for term_s, doc_cnt in conn.execute(
+            f"SELECT term, doc FROM main.chunk_vocab WHERE term IN ({ph})",
+            batch_t,
+        ).fetchall():
+            fetched[str(term_s)] = int(doc_cnt)
     with CACHE_LOCK:
-        for k, v in fetched.items():
-            target.setdefault(k, v)
-            while len(target) > CACHE_MAX_ENTRIES:
-                target.pop(next(iter(target)))
+        for k in missing:
+            target.setdefault(k, fetched.get(k, 0))
+        while len(target) > CACHE_MAX_ENTRIES:
+            target.pop(next(iter(target)))
 
 
 def umlaut_primary_variants(tok: str) -> list[str]:
@@ -225,28 +223,8 @@ def _lookup_anchor_term(
         row_limit=row_limit,
         oversized_keys=ctx.oversized,
         all_eligible=ctx.all_eligible,
-        elig_list=ctx.elig_list,
+        elig_list=None,
     )
-
-
-def _probe_vocab_doc_counts(ctx: _AnchorCtx, unique_words: list[str]) -> None:
-    if ctx.vocab_doc_counts is None or not unique_words:
-        return
-    probe_terms: list[str] = []
-    for raw_w in unique_words:
-        cand_vs = umlaut_primary_variants(raw_w)
-        if (rev := umlaut_reverse_variant(raw_w)) is not None:
-            cand_vs.append(rev)
-        for w in cand_vs:
-            pkey = (w, False, False)
-            if pkey in ctx.cache or pkey in ctx.oversized or not w.isalnum():
-                continue
-            vk = u61_vocab_key(w)
-            with CACHE_LOCK:
-                missing_vk = vk not in ctx.vocab_doc_counts
-            if missing_vk:
-                probe_terms.append(vk)
-    fetch_vocab_docs(ctx.conn, probe_terms, ctx.vocab_doc_counts)
 
 
 def _ub_word_variant(ctx: _AnchorCtx, w: str) -> int:
@@ -277,6 +255,14 @@ def _vocab_prunes_variant(ctx: _AnchorCtx, w: str) -> bool:
     return False
 
 
+def _prefix_df(pref_terms: list[tuple[str, int]], prefix: str) -> int:
+    total = 0
+    for t, d in pref_terms:
+        if t.startswith(prefix):
+            total += d
+    return total
+
+
 def _find_best_stem_anchor(
     ctx: _AnchorCtx,
     w: str,
@@ -284,8 +270,7 @@ def _find_best_stem_anchor(
     min_stem_df: int,
 ) -> tuple[str, set[int]] | None:
     for cut in range(len(w) - 1, 3, -1):
-        pk = u61_vocab_key(w[:cut])
-        if sum(d for t, d in pref_terms if t.startswith(pk)) < min_stem_df:
+        if _prefix_df(pref_terms, u61_vocab_key(w[:cut])) < min_stem_df:
             continue
         s_pts = _lookup_anchor_term(ctx, w[:cut], prefix=True, row_limit=ctx.word_row_limit)
         if len(s_pts) >= min_stem_df and (ctx.max_df_filter is None or len(s_pts) <= ctx.max_df_filter):
@@ -301,8 +286,7 @@ def _find_best_decomp_split(
 ) -> tuple[float, str, set[int], str, set[int]] | None:
     best_split: tuple[float, str, set[int], str, set[int]] | None = None
     for a in range(4, len(w) - 3):
-        lk = u61_vocab_key(w[:a])
-        if sum(d for t, d in pref_terms if t.startswith(lk)) < min_split_df:
+        if _prefix_df(pref_terms, u61_vocab_key(w[:a])) < min_split_df:
             continue
         rk = u61_vocab_key(w[a:])
         r_cnt_row = ctx.conn.execute(
@@ -350,30 +334,24 @@ def _decomp_word(ctx: _AnchorCtx, w: str, pts: set[int]) -> None:
 
 
 def _process_one_word_anchors(ctx: _AnchorCtx, raw_w: str, word_postings: dict[str, set[int]]) -> None:
+    cands = umlaut_primary_variants(raw_w)
+    n_prim = len(cands)
+    if (rev := umlaut_reverse_variant(raw_w)) is not None:
+        cands.append(rev)
     decomp_candidates: list[tuple[str, set[int]]] = []
-    for w in umlaut_primary_variants(raw_w):
-        if _vocab_prunes_variant(ctx, w):
-            if len(w) >= 6 and (w, False, False) not in ctx.oversized:
-                decomp_candidates.append((w, set()))
-            continue
-        pts = _lookup_anchor_term(ctx, w, row_limit=ctx.word_row_limit)
-        if (w, False, False) not in ctx.oversized:
-            decomp_candidates.append((w, pts))
+    for idx_v, w in enumerate(cands):
+        is_rev = idx_v >= n_prim
+        if is_rev and bool(word_postings.get(raw_w)):
+            break
+        pts = set() if _vocab_prunes_variant(ctx, w) else _lookup_anchor_term(ctx, w, row_limit=ctx.word_row_limit)
         if pts:
             word_postings.setdefault(raw_w, set()).update(pts)
             _add_anchor(ctx, raw_w, pts)
-
-    if not bool(word_postings.get(raw_w)) and (rev := umlaut_reverse_variant(raw_w)) is not None:
-        if _vocab_prunes_variant(ctx, rev):
-            if len(rev) >= 6 and (rev, False, False) not in ctx.oversized:
-                decomp_candidates.append((rev, set()))
-        else:
-            rev_pts = _lookup_anchor_term(ctx, rev, row_limit=ctx.word_row_limit)
-            if rev_pts:
-                word_postings.setdefault(raw_w, set()).update(rev_pts)
-                _add_anchor(ctx, raw_w, rev_pts)
-                if (rev, False, False) not in ctx.oversized:
-                    decomp_candidates = [(rev, rev_pts)]
+        if (w, False, False) not in ctx.oversized:
+            if is_rev and pts:
+                decomp_candidates = [(w, pts)]
+            elif pts or len(w) >= 6:
+                decomp_candidates.append((w, pts))
 
     for w, pts in decomp_candidates:
         _decomp_word(ctx, w, pts)
@@ -381,7 +359,18 @@ def _process_one_word_anchors(ctx: _AnchorCtx, raw_w: str, word_postings: dict[s
 
 def _collect_word_anchors(ctx: _AnchorCtx, words: list[str]) -> dict[str, set[int]]:
     unique_words = list(dict.fromkeys(words))
-    _probe_vocab_doc_counts(ctx, unique_words)
+    if ctx.vocab_doc_counts is not None and unique_words:
+        probe_terms: list[str] = []
+        for raw_w in unique_words:
+            cand_vs = umlaut_primary_variants(raw_w)
+            if (rev := umlaut_reverse_variant(raw_w)) is not None:
+                cand_vs.append(rev)
+            probe_terms.extend(
+                u61_vocab_key(w)
+                for w in cand_vs
+                if (w, False, False) not in ctx.cache and (w, False, False) not in ctx.oversized and w.isalnum()
+            )
+        fetch_vocab_docs(ctx.conn, probe_terms, ctx.vocab_doc_counts)
     ordered_words = (
         sorted(
             unique_words,
@@ -403,41 +392,29 @@ def _collect_word_bigram_pmi_anchors(
 ) -> None:
     if len(words) < 2:
         return
+    n_eff = ctx.n_eff
     seen_pairs: set[tuple[str, str]] = set()
     for i in range(len(words) - 1):
-        w1, w2 = words[i], words[i + 1]
-        pair = (w1, w2)
+        pair = (words[i], words[i + 1])
         if pair in seen_pairs:
             continue
         seen_pairs.add(pair)
-        p1 = word_postings.get(w1)
-        p2 = word_postings.get(w2)
+        p1, p2 = word_postings.get(pair[0]), word_postings.get(pair[1])
         if p1 is None or not p1 or p2 is None or not p2:
             continue
-        if 2 * len(p1) > ctx.n_eff or 2 * len(p2) > ctx.n_eff:
+        l1, l2 = len(p1), len(p2)
+        if 2 * l1 > n_eff or 2 * l2 > n_eff:
             continue
-        if ctx.max_df_filter is not None and 2 * len(p1) * len(p2) > ctx.n_eff * ctx.max_df_filter:
+        rhs = 2 * l1 * l2
+        if ctx.max_df_filter is not None and rhs > n_eff * ctx.max_df_filter:
             continue
         inter = len(p1 & p2)
-        if inter == 0 or ctx.n_eff * inter < 2 * len(p1) * len(p2):
+        if inter == 0 or n_eff * inter < rhs:
             continue
-        phrase = f"{w1} {w2}"
+        phrase = f"{pair[0]} {pair[1]}"
         p12 = _lookup_anchor_term(ctx, phrase, row_limit=ctx.word_row_limit) if len(phrase) >= 3 else (p1 & p2)
-        if p12 and ctx.n_eff * len(p12) >= 2 * len(p1) * len(p2):
+        if p12 and n_eff * len(p12) >= rhs:
             _add_anchor(ctx, f"pmi:{phrase}", p12)
-
-
-def _collect_cjk_span_pmi(ctx: _AnchorCtx, run: str, bigrams: dict[str, set[int]]) -> None:
-    for span_len in (3, 4):
-        for i in range(len(run) - span_len + 1):
-            sub = run[i : i + span_len]
-            b_left = bigrams.get(sub[:2])
-            b_right = bigrams.get(sub[-2:])
-            if b_left is None or not b_left or b_right is None or not b_right:
-                continue
-            s_pts = _lookup_anchor_term(ctx, sub, is_cjk=True)
-            if s_pts and ctx.n_eff * len(s_pts) >= 2 * len(b_left) * len(b_right):
-                _add_anchor(ctx, f"cjk_pmi:{sub}", s_pts)
 
 
 def _collect_cjk_run_anchors(ctx: _AnchorCtx, run: str) -> None:
@@ -447,12 +424,24 @@ def _collect_cjk_run_anchors(ctx: _AnchorCtx, run: str) -> None:
     bigrams: dict[str, set[int]] = {}
     for i in range(len(run) - 1):
         bg = run[i : i + 2]
-        b_pts = _lookup_anchor_term(ctx, bg, is_cjk=True)
-        if b_pts:
+        if b_pts := _lookup_anchor_term(ctx, bg, is_cjk=True):
             bigrams[bg] = b_pts
             _add_anchor(ctx, bg, b_pts)
-    if len(run) >= 3:
-        _collect_cjk_span_pmi(ctx, run, bigrams)
+    if len(run) < 3:
+        return
+    for span_len in (3, 4):
+        for i in range(len(run) - span_len + 1):
+            sub = run[i : i + span_len]
+            b_left, b_right = bigrams.get(sub[:2]), bigrams.get(sub[-2:])
+            if (
+                b_left is not None
+                and b_left
+                and b_right is not None
+                and b_right
+                and (s_pts := _lookup_anchor_term(ctx, sub, is_cjk=True))
+                and ctx.n_eff * len(s_pts) >= 2 * len(b_left) * len(b_right)
+            ):
+                _add_anchor(ctx, f"cjk_pmi:{sub}", s_pts)
 
 
 def extract_multilingual_anchors(
@@ -465,7 +454,7 @@ def extract_multilingual_anchors(
 ) -> list[tuple[str, set[int]]]:
     """Extract multilingual anchors: unicode61 words, umlauts, decompounds, PMI bigrams, and CJK spans."""
     q_cf = query_text.casefold()
-    n_eff = int(np.sum(eligible))
+    n_eff = int(np.count_nonzero(eligible))
     if n_eff == 0 or not q_cf.strip():
         return []
 
@@ -477,7 +466,6 @@ def extract_multilingual_anchors(
         eligible=eligible,
         n_eff=n_eff,
         all_eligible=all_eligible,
-        elig_list=None if all_eligible else eligible.tolist(),
         max_df_filter=max_df_filter,
         word_row_limit=max_df_filter + 1 if (max_df_filter is not None and all_eligible) else None,
         vocab_doc_counts=idx.vocab_doc_cache if (max_df_filter is not None and bool(words)) else None,
@@ -487,68 +475,6 @@ def extract_multilingual_anchors(
     for run in CJK_RUN_RE.findall(q_cf):
         _collect_cjk_run_anchors(ctx, run)
     return sorted(ctx.anchors.items(), key=lambda kv: (len(kv[1]), kv[0]))
-
-
-def _collect_title_candidates(
-    matched_keys: list[tuple[str, ...]],
-    idx: RetrievalIndex,
-    conn: sqlite3.Connection,
-    eligible: NDArray[np.bool_],
-    elig_list: list[bool] | None,
-    all_eligible: bool,
-    d_bridge: int,
-) -> list[tuple[tuple[str, ...], tuple[int, ...]]]:
-    title_tbl = idx.title_by_first_word
-    filtered: list[tuple[tuple[str, ...], tuple[int, ...]]] = []
-    probe_terms: list[str] = []
-    for tk in matched_keys:
-        pos_tup = title_tbl[tk[0]][1][tk]
-        cand_pos = tuple(v for v in pos_tup if all_eligible or (elig_list[v] if elig_list is not None else eligible[v]))
-        df_title = len(cand_pos)
-        if df_title == 0 or df_title > d_bridge:
-            continue
-        filtered.append((tk, cand_pos))
-        for w in tk:
-            if CJK_RUN_RE.fullmatch(w) is not None:
-                continue
-            vk = u61_vocab_key(w)
-            with CACHE_LOCK:
-                missing_vk = vk not in idx.vocab_doc_cache
-            if missing_vk:
-                probe_terms.append(vk)
-    if filtered:
-        fetch_vocab_docs(conn, probe_terms, idx.vocab_doc_cache)
-    return filtered
-
-
-def _score_title_candidates(
-    filtered: list[tuple[tuple[str, ...], tuple[int, ...]]],
-    idx: RetrievalIndex,
-    n_eff: int,
-    d_query: int,
-    d_bridge: int,
-) -> list[tuple[str, tuple[int, ...], float, int]]:
-    out: list[tuple[str, tuple[int, ...], float, int]] = []
-    for tk, cand_pos in filtered:
-        df_title = len(cand_pos)
-        word_ubs: list[int] = []
-        is_cjk_only = True
-        with CACHE_LOCK:
-            for w in tk:
-                if CJK_RUN_RE.fullmatch(w) is not None:
-                    continue
-                is_cjk_only = False
-                word_ubs.append(idx.vocab_doc_cache.get(u61_vocab_key(w), n_eff))
-        df_body_hat = max(df_title, min(word_ubs)) if word_ubs else df_title
-        eff_q_df = d_bridge if len(tk) == 1 else d_query
-        if df_body_hat > eff_q_df:
-            continue
-        if len(tk) == 1 and len(tk[0]) <= 2 and not is_cjk_only and df_body_hat > d_bridge:
-            continue
-        mi_ref = math.log(max(1.0, (float(n_eff) + 1.0) / (float(min(df_body_hat, n_eff)) + 0.5)))
-        out.append((" ".join(tk), cand_pos, mi_ref, df_title))
-    out.sort(key=lambda item: (-item[2], item[3], item[0]))
-    return out
 
 
 def extract_title_references(
@@ -567,14 +493,38 @@ def extract_title_references(
     title_tbl = idx.title_by_first_word
     if not title_tbl or n_eff <= 0 or not text.strip():
         return []
-    t_cf = text.casefold()
-    matched_keys = match_title_keys(t_cf, title_tbl)
+    matched_keys = match_title_keys(text.casefold(), title_tbl)
     if not matched_keys:
         return []
-    filtered = _collect_title_candidates(matched_keys, idx, conn, eligible, elig_list, all_eligible, d_bridge)
+    filtered: list[tuple[tuple[str, ...], tuple[int, ...]]] = []
+    probe_terms: list[str] = []
+    for tk in matched_keys:
+        pos_tup = title_tbl[tk[0]][1][tk]
+        cand_pos = (
+            pos_tup
+            if all_eligible
+            else tuple(v for v in pos_tup if (elig_list[v] if elig_list is not None else eligible[v]))
+        )
+        if not cand_pos or len(cand_pos) > d_bridge:
+            continue
+        filtered.append((tk, cand_pos))
+        probe_terms.extend(u61_vocab_key(w) for w in tk if CJK_RUN_RE.fullmatch(w) is None)
     if not filtered:
         return []
-    return _score_title_candidates(filtered, idx, n_eff, d_query, d_bridge)
+    fetch_vocab_docs(conn, probe_terms, idx.vocab_doc_cache)
+    out: list[tuple[str, tuple[int, ...], float, int]] = []
+    vcache = idx.vocab_doc_cache
+    with CACHE_LOCK:
+        for tk, cand_pos in filtered:
+            df_title = len(cand_pos)
+            word_ubs = [vcache.get(u61_vocab_key(w), n_eff) for w in tk if CJK_RUN_RE.fullmatch(w) is None]
+            df_body_hat = max(df_title, min(word_ubs)) if word_ubs else df_title
+            if df_body_hat > (d_bridge if len(tk) == 1 else d_query):
+                continue
+            mi_ref = math.log(max(1.0, (float(n_eff) + 1.0) / (float(min(df_body_hat, n_eff)) + 0.5)))
+            out.append((" ".join(tk), cand_pos, mi_ref, df_title))
+    out.sort(key=lambda item: (-item[2], item[3], item[0]))
+    return out
 
 
 def lexical_search(
@@ -592,7 +542,7 @@ def lexical_search(
     if conn is None:
         raise YawRuntimeError("CONSISTENCY_ERROR", "lexical_search requires an active SQLite connection.")
     elig = eligible_mask(idx, path_glob=path_glob, masked_rel_paths=masked_rel_paths)
-    n_eff = int(np.sum(elig))
+    n_eff = int(np.count_nonzero(elig))
     if n_eff == 0:
         return []
 
@@ -607,11 +557,13 @@ def lexical_search(
         if df == 0:
             continue
         idf = math.log(1.0 + (n_eff - df + 0.5) / (df + 0.5))
-        idx_arr = np.fromiter(postings, dtype=np.intp, count=df)
-        scores[idx_arr] += idf
+        if df == 1:
+            scores[next(iter(postings))] += idf
+        else:
+            scores[np.fromiter(postings, dtype=np.intp, count=df)] += idf
 
-    nonzero = np.flatnonzero(scores > 0.0)
+    nonzero = np.flatnonzero(scores)
     if nonzero.size == 0:
         return []
     order = nonzero[np.argsort(-scores[nonzero], kind="stable")][:top_k]
-    return [(int(idx.chunk_ids[int(i)]), float(scores[int(i)])) for i in order]
+    return list(zip(idx.chunk_ids[order].tolist(), scores[order].tolist(), strict=True))

@@ -96,11 +96,10 @@ def canonical_chunk_span_key(
     rel_path: str, start_line: int, end_line: int, char_start: int = 0, char_end: int = 0, source_hash: str = ""
 ) -> str:
     """Build the canonical provenance span key for deterministic chunk identity."""
-    norm_path = rel_path.replace("\\", "/")
-    base = f"{norm_path}:{int(start_line)}:{int(end_line)}"
-    if char_start or char_end:
-        base = f"{base}:{int(char_start)}:{int(char_end)}"
-    return f"{base}:{source_hash}" if source_hash else base
+    norm_path = rel_path.replace("\\", "/") if "\\" in rel_path else rel_path
+    extra = f":{int(char_start)}:{int(char_end)}" if (char_start or char_end) else ""
+    span = f"{norm_path}:{int(start_line)}:{int(end_line)}{extra}"
+    return f"{span}:{source_hash}" if source_hash else span
 
 
 def compute_chunk_int_id(
@@ -108,8 +107,7 @@ def compute_chunk_int_id(
 ) -> int:
     """Compute positive signed 63-bit integer primary key from canonical chunk span."""
     key = canonical_chunk_span_key(rel_path, start_line, end_line, char_start, char_end, source_hash)
-    raw = int.from_bytes(hashlib.sha256(key.encode("utf-8")).digest()[:8], "big") & ((1 << 63) - 1)
-    return raw if raw != 0 else 1
+    return (int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big") & 0x7FFFFFFFFFFFFFFF) or 1
 
 
 def inclusive_end_line(start_line: int, end_line: int, end_column: int) -> int:
@@ -126,6 +124,7 @@ def split_lf_lines(text: str) -> list[str]:
     return text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
 
 
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 DASH_RE = re.compile(r"[\u2010-\u2015\u2212]")
 _LEADING_ATX_RE = re.compile(r"^#+\s*")
 _CLOSING_ATX_RE = re.compile(r"(?:^|\s+)#+$")
@@ -135,7 +134,11 @@ _TITLE_TAG_PREFIX_RE = re.compile(r"^\[[^\]]+\]\s+(.+)$")
 
 def normalize_ast_heading(raw_line: str) -> str:
     """Normalize a Markdown heading or code declaration header into a clean title."""
-    first = next((ln for ln in split_lf_lines(raw_line) if ln.strip()), "")
+    first = ""
+    for ln in split_lf_lines(raw_line):
+        if ln.strip():
+            first = ln
+            break
     head = " ".join(first.split())
     if not head:
         return ""
@@ -150,10 +153,19 @@ def normalize_ast_heading(raw_line: str) -> str:
     return " ".join(head.split())
 
 
+def _strip_commonmark_indent(raw_line: str) -> str | None:
+    stripped = raw_line.lstrip(" ")
+    return None if raw_line.startswith("\t") or len(raw_line) - len(stripped) > 3 else stripped
+
+
+def _atx_level(stripped: str) -> int:
+    hashes = len(stripped) - len(stripped.lstrip("#"))
+    return hashes if 1 <= hashes <= 6 and (len(stripped) == hashes or stripped[hashes] in (" ", "\t")) else 0
+
+
 def advance_markdown_fence(raw_line: str, fence: tuple[str, int]) -> tuple[tuple[str, int], bool]:
     """Advance CommonMark fenced code block state for `raw_line`, returning `(next_fence, is_delimiter)`."""
-    stripped = raw_line.lstrip(" ")
-    if raw_line.startswith("\t") or len(raw_line) - len(stripped) > 3:
+    if (stripped := _strip_commonmark_indent(raw_line)) is None:
         return fence, False
     f_ch, f_len = fence
     if not f_ch and stripped.startswith(("```", "~~~")):
@@ -167,39 +179,34 @@ def advance_markdown_fence(raw_line: str, fence: tuple[str, int]) -> tuple[tuple
 def leading_frontmatter_end(lines: Sequence[str], max_el: int | None = None) -> int:
     """Return the 0-based line index immediately after leading YAML frontmatter, or 0 if absent."""
     limit = len(lines) if max_el is None else min(len(lines), max(0, int(max_el)))
-    first_idx = next((i for i in range(limit) if lines[i].strip()), None)
-    if (
-        first_idx is None
-        or lines[first_idx].strip() != "---"
-        or first_idx + 1 >= limit
-        or not lines[first_idx + 1].strip()
-    ):
+    first_idx = -1
+    for i in range(limit):
+        if lines[i].strip():
+            first_idx = i
+            break
+    if first_idx < 0 or lines[first_idx].strip() != "---" or first_idx + 1 >= limit or not lines[first_idx + 1].strip():
         return 0
     for j in range(first_idx + 1, limit):
-        s = lines[j].strip()
+        ln = lines[j]
+        s = ln.strip()
         if s in ("---", "..."):
             return j + 1
-        if s and not (lines[j][0].isspace() or s.startswith(("#", "-")) or ":" in s):
+        if s and not (ln[0].isspace() or s[0] in ("#", "-") or ":" in s):
             return 0
     return 0
 
 
 def _is_setext_underline(raw_line: str, ch: str) -> bool:
-    stripped = raw_line.lstrip(" ")
-    if raw_line.startswith("\t") or len(raw_line) - len(stripped) > 3:
+    if (stripped := _strip_commonmark_indent(raw_line)) is None:
         return False
     u = stripped.strip()
     return bool(u) and set(u) == {ch}
 
 
 def _is_paragraph_interrupter(raw_line: str) -> bool:
-    stripped = raw_line.lstrip(" ")
-    if raw_line.startswith("\t") or len(raw_line) - len(stripped) > 3:
+    if (stripped := _strip_commonmark_indent(raw_line)) is None:
         return False
-    if stripped.startswith(("```", "~~~", ">")):
-        return True
-    hashes = len(stripped) - len(stripped.lstrip("#"))
-    if 1 <= hashes <= 6 and (len(stripped) == hashes or stripped[hashes] in (" ", "\t")):
+    if stripped.startswith(("```", "~~~", ">")) or _atx_level(stripped):
         return True
     u = stripped.strip()
     if u in ("-", "*", "+") or (len(stripped) >= 2 and stripped[0] in ("-", "*", "+") and stripped[1] in (" ", "\t")):
@@ -213,16 +220,12 @@ def markdown_heading_level(lines: Sequence[str], frame_line: int) -> int | None:
     if frame_line < 1 or frame_line > len(lines):
         return None
     raw = lines[frame_line - 1]
-    stripped = raw.lstrip(" ")
-    if not raw.strip() or raw.startswith("\t") or len(raw) - len(stripped) > 3:
+    if not raw.strip() or (stripped := _strip_commonmark_indent(raw)) is None:
         return None
-    if stripped.startswith(("```", "~~~", ">")):
+    if stripped.startswith(("```", "~~~", ">")) or frame_line <= leading_frontmatter_end(lines):
         return None
-    if frame_line <= leading_frontmatter_end(lines):
-        return None
-    hashes = len(stripped) - len(stripped.lstrip("#"))
-    if 1 <= hashes <= 6 and (len(stripped) == hashes or stripped[hashes] in (" ", "\t")):
-        return hashes
+    if lvl := _atx_level(stripped):
+        return lvl
     if stripped.startswith(("-", "*", "+", "#")) or frame_line >= len(lines):
         return None
     no_ws0 = stripped.strip().replace(" ", "").replace("\t", "")
@@ -258,22 +261,19 @@ def resolve_h1_at(lines: Sequence[str], idx: int) -> tuple[str, int] | None:
     return None
 
 
-def resolve_corpus_path(corpus_root: Path | str, rel_path: str) -> Path:
+def resolve_corpus_path(corpus_root: Path | str, rel_path: str, *, resolved_root: bool = False) -> Path:
     """Resolve `rel_path` strictly inside `corpus_root`, rejecting traversal or absolute paths."""
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise ValueError("Relative corpus path must be a non-empty string.")
-    norm = rel_path.replace("\\", "/")
-    raw_rel = Path(norm)
-    if raw_rel.is_absolute() or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+    norm = rel_path.replace("\\", "/") if "\\" in rel_path else rel_path
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
         raise ValueError(f"Absolute path not allowed: {rel_path!r}")
-    if ".." in raw_rel.parts:
+    if ".." in norm.split("/"):
         raise ValueError(f"Parent traversal not allowed: {rel_path!r}")
-    root = Path(corpus_root).resolve()
-    resolved = (root / raw_rel).resolve()
-    try:
-        resolved.relative_to(root)
-    except ValueError as exc:
-        raise ValueError(f"Path escapes corpus root: {rel_path!r}") from exc
+    root = corpus_root if (resolved_root and isinstance(corpus_root, Path)) else Path(corpus_root).resolve()
+    resolved = (root / norm).resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"Path escapes corpus root: {rel_path!r}")
     return resolved
 
 
@@ -299,7 +299,7 @@ def make_wiki_rel_path(rel_path: str) -> str:
     """Normalize `\\` to `/` and prefix a validated relative wiki path with `wiki:`."""
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise ValueError("Relative wiki path must be a non-empty string.")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in rel_path):
+    if _CTRL_CHAR_RE.search(rel_path):
         raise ValueError(f"Control characters not allowed in wiki path: {rel_path!r}")
     norm = rel_path.replace("\\", "/")
     if norm.startswith(WIKI_REL_PREFIX):
@@ -327,8 +327,7 @@ def resolve_source_path(rel_path: str, corpus_root: Path | str, wiki_root: Path 
     if is_wiki_rel_path(rel_path):
         if wiki_root is None:
             raise YawRuntimeError(
-                "CONSISTENCY_ERROR",
-                f"Cannot resolve wiki path {rel_path!r} when wiki_root is not configured.",
+                "CONSISTENCY_ERROR", f"Cannot resolve wiki path {rel_path!r} when wiki_root is not configured."
             )
         return resolve_corpus_path(wiki_root, strip_wiki_rel_path(rel_path))
     return resolve_corpus_path(corpus_root, rel_path)
@@ -424,14 +423,15 @@ _QUERY_PREFIXES: dict[str, str] = {
     "fact": "task: fact checking | query: ",
 }
 EMBEDDING_TASK_MODES: frozenset[str] = frozenset(_QUERY_PREFIXES)
+_QUERY_PREFIX_VALUES: tuple[str, ...] = tuple(frozenset(_QUERY_PREFIXES.values()))
 _DOCUMENT_PREFIX = "title: none | text: "
 
 
 def render_document_text(title: str, body: str) -> str:
     """Render benchmark dataset fields once, preserving an already present title line."""
-    return (
-        f"{title}\n{body}" if title and body != title and not body.startswith((title + "\n", title + "\r\n")) else body
-    )
+    if title and body != title and not body.startswith((title + "\n", title + "\r\n")):
+        return f"{title}\n{body}"
+    return body
 
 
 def format_query_for_embedding(query: str, task_mode: str = "distinct-titled") -> str:
@@ -440,7 +440,7 @@ def format_query_for_embedding(query: str, task_mode: str = "distinct-titled") -
         raise TypeError("Embedding query must be a string.")
     if task_mode not in _QUERY_PREFIXES:
         raise ValueError(f"Unsupported embedding task_mode: {task_mode!r}")
-    if any(query.startswith(prefix) for prefix in set(_QUERY_PREFIXES.values())):
+    if query.startswith(_QUERY_PREFIX_VALUES):
         raise ValueError("Pass raw query text, not an already prefixed embedding input.")
     return _QUERY_PREFIXES[task_mode] + query
 
@@ -462,17 +462,22 @@ def format_doc_for_embedding(text: str, title: str = "", task_mode: str = "disti
 
 _CITATION_BLOCK_RE = re.compile(r"\[(?:chunk_id=\d+(?:\s*[,;]\s*(?:chunk_id=)?\d+)*)\]")
 _CHUNK_NUM_RE = re.compile(r"\d+")
+_PUNCT_WS_RE = re.compile(r"\s+([.,;:!?])")
 
 
 def extract_inline_chunk_ids(text: str) -> list[int]:
     """Return deduplicated `[chunk_id=<int>]` identifiers in order of appearance."""
-    ids = [int(n) for m in _CITATION_BLOCK_RE.finditer(text) for n in _CHUNK_NUM_RE.findall(m.group(0))]
-    return list(dict.fromkeys(ids))
+    if "[chunk_id=" not in text:
+        return []
+    return list(
+        dict.fromkeys([int(n) for m in _CITATION_BLOCK_RE.finditer(text) for n in _CHUNK_NUM_RE.findall(m.group(0))])
+    )
 
 
 def strip_inline_citations(text: str) -> str:
     """Remove inline `[chunk_id=<int>]` markers from an answer string."""
-    return re.sub(r"\s+([.,;:!?])", r"\1", " ".join(_CITATION_BLOCK_RE.sub("", text).split()))
+    cleaned = _CITATION_BLOCK_RE.sub("", text) if "[chunk_id=" in text else text
+    return _PUNCT_WS_RE.sub(r"\1", " ".join(cleaned.split()))
 
 
 __all__ = [

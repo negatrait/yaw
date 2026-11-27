@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -22,6 +23,10 @@ from yaw.core import (
     split_lf_lines,
     write_text_atomic,
 )
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,21 +57,22 @@ def validate_wiki_slug(slug: str) -> str:
     """Validate and normalize a relative wiki card slug without the `.md` suffix."""
     if not isinstance(slug, str) or not slug.strip():
         raise ValueError("Wiki card slug must be a non-empty string.")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in slug):
+    if _CTRL_CHAR_RE.search(slug):
         raise ValueError(f"Control characters not allowed in wiki slug: {slug!r}")
     norm = slug.strip().replace("\\", "/")
     if norm.startswith("/") or norm.endswith("/") or ":" in norm:
         raise ValueError(f"Invalid wiki card slug path: {slug!r}")
-    if norm.lower().endswith(".tmp"):
+    lower = norm.lower()
+    if lower.endswith(".tmp"):
         raise ValueError(f"Temporary suffix '.tmp' not allowed in wiki slug: {slug!r}")
-    if norm.lower().endswith(".md"):
+    if lower.endswith(".md"):
         norm = norm[:-3]
     if not norm or norm.endswith("/"):
         raise ValueError(f"Wiki card slug must not be empty: {slug!r}")
-    parts = norm.split("/")
-    if any(not part or part in {".", ".."} or part.startswith(".") or part.endswith(".tmp") for part in parts):
-        raise ValueError(f"Forbidden path segment in wiki slug: {slug!r}")
-    return "/".join(parts)
+    for part in norm.split("/"):
+        if not part or part in (".", "..") or part[0] == "." or part.endswith(".tmp"):
+            raise ValueError(f"Forbidden path segment in wiki slug: {slug!r}")
+    return norm
 
 
 def _strip_matching_leading_h1(body: str, clean_title: str) -> str:
@@ -106,15 +112,15 @@ def render_wiki_card(
         "updated_at": ts,
         "sources": [
             {
-                "rel_path": src.rel_path,
-                "start_line": int(src.start_line),
-                "end_line": int(src.end_line),
-                "source_hash": src.source_hash,
+                "rel_path": s.rel_path,
+                "start_line": int(s.start_line),
+                "end_line": int(s.end_line),
+                "source_hash": s.source_hash,
             }
-            for src in sources
+            for s in sources
         ],
     }
-    frontmatter = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True).rstrip("\n")
+    frontmatter = yaml.dump(meta, Dumper=_YAML_DUMPER, sort_keys=False, allow_unicode=True).rstrip("\n")
     body_rest = _strip_matching_leading_h1(body, clean_title)
     md_section = f"# {clean_title}\n\n{body_rest}\n" if body_rest else f"# {clean_title}\n"
     return f"---\n{frontmatter}\n---\n\n{md_section}"
@@ -133,7 +139,7 @@ def _split_card_frontmatter(text: str, rel_path: str) -> tuple[dict[str, Any], s
         md_body = ""
     else:
         raise ValueError(f"Wiki card {rel_path!r} is missing closing YAML frontmatter '---'.")
-    loaded: object = yaml.safe_load(raw_yaml)
+    loaded: object = yaml.load(raw_yaml, Loader=_YAML_LOADER)
     if loaded is None:
         return {}, md_body
     if not isinstance(loaded, dict):
@@ -177,41 +183,36 @@ def _extract_card_h1(md_body: str, rel_path: str) -> tuple[str, str]:
             continue
         if (resolved := resolve_h1_at(lines, idx)) is not None:
             title, drop_end = resolved
-            body = "\n".join([*lines[:idx], *lines[drop_end:]]).strip()
+            body = "\n".join(lines[drop_end:] if idx == 0 else [*lines[:idx], *lines[drop_end:]]).strip()
             return title, body
     raise ValueError(f"Wiki card {rel_path!r} is missing an H1 heading outside fenced code blocks.")
 
 
-def parse_wiki_card(card_path: Path, wiki_root: Path) -> WikiCard:
+def parse_wiki_card(
+    card_path: Path, wiki_root: Path, *, rel_path: str | None = None, slug: str | None = None
+) -> WikiCard:
     """Read and validate a wiki card Markdown file under `wiki_root`."""
-    root = Path(wiki_root).resolve()
-    target = Path(card_path).resolve()
-    rel_path = target.relative_to(root).as_posix()
-    slug = validate_wiki_slug(rel_path)
+    if rel_path is None:
+        target = card_path.resolve()
+        rel = target.relative_to(wiki_root.resolve()).as_posix()
+    else:
+        target, rel = card_path, rel_path
+    clean_slug = validate_wiki_slug(rel) if slug is None else slug
     text = read_utf8_lf(target, label="wiki card")
 
-    meta, md_body = _split_card_frontmatter(text, rel_path)
+    meta, md_body = _split_card_frontmatter(text, rel)
     raw_stale = meta.get("stale", False)
     if not isinstance(raw_stale, bool):
-        raise ValueError(f"Wiki card {rel_path!r} frontmatter 'stale' must be a boolean.")
+        raise ValueError(f"Wiki card {rel!r} frontmatter 'stale' must be a boolean.")
     raw_kind = meta.get("kind", "note")
     if not isinstance(raw_kind, str) or not raw_kind.strip():
-        raise ValueError(f"Wiki card {rel_path!r} frontmatter 'kind' must be a non-empty string.")
+        raise ValueError(f"Wiki card {rel!r} frontmatter 'kind' must be a non-empty string.")
     raw_updated = meta.get("updated_at", "")
     if not isinstance(raw_updated, str):
-        raise ValueError(f"Wiki card {rel_path!r} frontmatter 'updated_at' must be a string.")
-    sources = _parse_card_sources(meta.get("sources"), rel_path)
-    title, body = _extract_card_h1(md_body, rel_path)
-    return WikiCard(
-        slug=slug,
-        rel_path=rel_path,
-        title=title,
-        body=body,
-        sources=sources,
-        stale=raw_stale,
-        kind=raw_kind.strip(),
-        updated_at=raw_updated,
-    )
+        raise ValueError(f"Wiki card {rel!r} frontmatter 'updated_at' must be a string.")
+    sources = _parse_card_sources(meta.get("sources"), rel)
+    title, body = _extract_card_h1(md_body, rel)
+    return WikiCard(clean_slug, rel, title, body, sources, raw_stale, raw_kind.strip(), raw_updated)
 
 
 def write_wiki_card(
@@ -233,15 +234,16 @@ def write_wiki_card(
     clean_kind = kind.strip()
     if not clean_kind:
         raise ValueError("Wiki card kind must be a non-empty string.")
-    root = Path(wiki_root).resolve()
-    target = resolve_corpus_path(root, f"{clean_slug}.md")
+    root = (wiki_root if isinstance(wiki_root, Path) else Path(wiki_root)).resolve()
+    rel_path = f"{clean_slug}.md"
+    target = resolve_corpus_path(root, rel_path, resolved_root=True)
     norm_body = _strip_matching_leading_h1(body, clean_title)
     norm_sources = tuple(sources)
     bool_stale = bool(stale)
 
     if target.is_file():
         try:
-            existing = parse_wiki_card(target, root)
+            existing = parse_wiki_card(target, root, rel_path=rel_path, slug=clean_slug)
         except ValueError, yaml.YAMLError:
             existing = None
         if (
@@ -253,12 +255,7 @@ def write_wiki_card(
             return target, False
 
     rendered = render_wiki_card(
-        clean_title,
-        norm_body,
-        sources=norm_sources,
-        stale=bool_stale,
-        kind=clean_kind,
-        updated_at=updated_at,
+        clean_title, norm_body, sources=norm_sources, stale=bool_stale, kind=clean_kind, updated_at=updated_at
     )
     write_text_atomic(target, rendered, newline="\n")
     return target, True
@@ -269,9 +266,9 @@ def is_ignored_wiki_rel(rel_parts: Sequence[str]) -> bool:
     return any(part.startswith(".") or part.endswith((".tmp", ".tmp.md")) for part in rel_parts)
 
 
-def iter_wiki_card_paths(wiki_root: Path | str) -> list[Path]:
+def iter_wiki_card_paths(wiki_root: Path | str, *, resolved: bool = False) -> list[Path]:
     """Return sorted active `.md` card paths under `wiki_root`, ignoring hidden and temp files."""
-    root = Path(wiki_root).resolve()
+    root = wiki_root if (resolved and isinstance(wiki_root, Path)) else Path(wiki_root).resolve()
     if not root.exists():
         return []
     if not root.is_dir():
@@ -281,11 +278,11 @@ def iter_wiki_card_paths(wiki_root: Path | str) -> list[Path]:
 
 def list_wiki_cards(wiki_root: Path | str) -> list[dict[str, Any]]:
     """List parsed metadata for all active `.md` wiki cards under `wiki_root`."""
-    root = Path(wiki_root).resolve()
+    root = (wiki_root if isinstance(wiki_root, Path) else Path(wiki_root)).resolve()
     cards: list[dict[str, Any]] = []
-    for path in iter_wiki_card_paths(root):
+    for path in iter_wiki_card_paths(root, resolved=True):
         try:
-            card = parse_wiki_card(path, root)
+            card = parse_wiki_card(path, root, rel_path=path.relative_to(root).as_posix())
         except (ValueError, UnicodeDecodeError, yaml.YAMLError) as exc:
             raise YawRuntimeError("CONSISTENCY_ERROR", f"Invalid wiki card {path}: {exc}") from exc
         cards.append(
@@ -305,8 +302,8 @@ def list_wiki_cards(wiki_root: Path | str) -> list[dict[str, Any]]:
 def read_wiki_card(wiki_root: Path | str, slug: str) -> str:
     """Read raw LF-normalized Markdown content for an existing wiki card slug."""
     clean_slug = validate_wiki_slug(slug)
-    root = Path(wiki_root).resolve()
-    target = resolve_corpus_path(root, f"{clean_slug}.md")
+    root = (wiki_root if isinstance(wiki_root, Path) else Path(wiki_root)).resolve()
+    target = resolve_corpus_path(root, f"{clean_slug}.md", resolved_root=True)
     if not target.is_file():
         raise YawRuntimeError("INVALID_INPUT", f"Wiki card not found: {clean_slug!r}")
     return read_utf8_lf(target, label="wiki card")

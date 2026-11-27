@@ -83,9 +83,9 @@ def is_fresh_passage(passage: HydratedPassage) -> bool:
 
 def should_queue_scout(search_result: SearchResult | None, passages: Sequence[HydratedPassage]) -> bool:
     """Return True when recall needs synthesis (weak log_bf, incomplete coverage, or stale wiki card)."""
-    if search_result is None or not any(is_fresh_passage(hp) for hp in passages):
+    if search_result is None or not [1 for hp in passages if is_fresh_passage(hp)]:
         return False
-    if any(hp.stale_on_disk and hp.pointer.provenance == "wiki" for hp in passages):
+    if [1 for hp in passages if hp.stale_on_disk and hp.pointer.provenance == "wiki"]:
         return True
     return (not math.isfinite(search_result.log_bf) or search_result.log_bf <= 0.0) or (
         search_result.coverage < 0.5 and bool(search_result.next_candidates)
@@ -94,13 +94,16 @@ def should_queue_scout(search_result: SearchResult | None, passages: Sequence[Hy
 
 def parse_csv_items(raw: object) -> tuple[str, ...]:
     """Split comma/semicolon/newline text into deduplicated normalized items, dropping placeholders."""
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or not (s := raw.strip()):
         return ()
     dedup: dict[str, str] = {}
-    for part in _ITEM_SPLIT_RE.split(raw):
-        cleaned = " ".join(part.strip().lstrip("-*•").strip().strip("`\"'").split())
-        if cleaned and (cf := cleaned.casefold()) not in _PLACEHOLDER_ITEMS:
-            dedup.setdefault(cf, cleaned)
+    for part in _ITEM_SPLIT_RE.split(s):
+        if item := part.strip():
+            item = (item.lstrip("-*•").strip() if item[0] in "-*•" else item).strip("`\"'")
+            if " " in item or "\t" in item:
+                item = " ".join(item.split())
+            if item and (cf := item.casefold()) not in _PLACEHOLDER_ITEMS:
+                dedup.setdefault(cf, item)
     return tuple(dedup.values())
 
 
@@ -148,14 +151,19 @@ def evaluate_scout_prediction(
         clean_slug = validate_wiki_slug(raw_slug.lower().replace(" ", "-"))
     except ValueError as exc:
         return None, f"Invalid slug {raw_slug!r}: {exc}"
-    fresh_ids = tuple(hp.pointer.chunk_id for hp in fresh_passages)
+    fresh_ids = tuple([hp.pointer.chunk_id for hp in fresh_passages])
     if inline_ids := extract_inline_chunk_ids(clean_body):
-        if any(cid not in set(fresh_ids) for cid in inline_ids):
-            return None, f"Body cites ungrounded [chunk_id]; allowed fresh IDs: {sorted(set(fresh_ids))}."
+        fresh_id_set = frozenset(fresh_ids)
+        if not fresh_id_set.issuperset(inline_ids):
+            return None, f"Body cites ungrounded [chunk_id]; allowed fresh IDs: {sorted(fresh_id_set)}."
         cited_ids, cited_body = tuple(inline_ids), clean_body
     else:
-        cited_ids, cited_body = fresh_ids, f"{clean_body} {' '.join(f'[chunk_id={cid}]' for cid in fresh_ids)}".strip()
-    alt = [lbl for lbl in parse_csv_items(getattr(pred, "alt_labels", "")) if lbl.casefold() != clean_pref.casefold()]
+        cited_ids, cited_body = (
+            fresh_ids,
+            f"{clean_body} {' '.join([f'[chunk_id={cid}]' for cid in fresh_ids])}".strip(),
+        )
+    pref_cf = clean_pref.casefold()
+    alt = [lbl for lbl in parse_csv_items(getattr(pred, "alt_labels", "")) if lbl.casefold() != pref_cf]
     rel = _verified_related(getattr(pred, "related_titles", ""), cited_ids, source_titles, auto_attach_related)
     rk = getattr(pred, "kind", "")
     clean_kind = str(k) if isinstance(rk, str) and (k := rk.strip().lower()) in _VALID_SCOUT_KINDS else "concept"

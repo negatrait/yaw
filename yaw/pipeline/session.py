@@ -10,14 +10,16 @@ import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cocoindex as coco
-import numpy as np
 from cocoindex.connectorkits.fingerprint import fingerprint_str
 from cocoindex.connectors import sqlite
 from dspy.utils.exceptions import DSPyError
-from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
 
 from yaw.core import YawConfig, YawRuntimeError, resolve_coco_state_root
 
@@ -202,25 +204,6 @@ def _reconcile_session(session: PipelineSession) -> bool:
     )
 
 
-async def _reconcile_until_settled(
-    session: PipelineSession,
-    tracker: SinkMutationTracker,
-    last_reconciled_seq: int,
-    *,
-    initial: bool,
-    stop_requested: list[bool],
-) -> tuple[bool, int]:
-    changed_any = False
-    pending_initial = initial
-    while (pending_initial or tracker.seq != last_reconciled_seq) and not stop_requested[0]:
-        seq_snapshot = tracker.seq
-        changed = await _to_thread_joined(_reconcile_session, session)
-        changed_any = changed_any or changed
-        last_reconciled_seq = seq_snapshot
-        pending_initial = False
-    return changed_any, last_reconciled_seq
-
-
 async def _reconcile_snapshot_step(
     session: PipelineSession,
     tracker: SinkMutationTracker,
@@ -230,18 +213,20 @@ async def _reconcile_snapshot_step(
     stop_requested: list[bool],
     on_reconciled: Callable[[bool, bool], Awaitable[None]] | None,
 ) -> int:
-    changed, next_seq = await _reconcile_until_settled(
-        session,
-        tracker,
-        last_reconciled_seq,
-        initial=is_initial,
-        stop_requested=stop_requested,
-    )
-    if not stop_requested[0] and on_reconciled is not None:
-        await on_reconciled(changed, is_initial)
-    if not stop_requested[0] and session.ready_event is not None:
-        session.ready_event.set()
-    return next_seq
+    changed_any = False
+    pending_initial = is_initial
+    while (pending_initial or tracker.seq != last_reconciled_seq) and not stop_requested[0]:
+        seq_snapshot = tracker.seq
+        changed = await _to_thread_joined(_reconcile_session, session)
+        changed_any = changed_any or changed
+        last_reconciled_seq = seq_snapshot
+        pending_initial = False
+    if not stop_requested[0]:
+        if on_reconciled is not None:
+            await on_reconciled(changed_any, is_initial)
+        if session.ready_event is not None:
+            session.ready_event.set()
+    return last_reconciled_seq
 
 
 async def _consume_watch_snapshots(
@@ -288,15 +273,33 @@ async def _consume_watch_snapshots(
     return had_errors
 
 
+def _rethrow_if_fatal(res: object, cur: asyncio.Task[Any] | None = None) -> None:
+    if isinstance(res, (KeyboardInterrupt, SystemExit)) or (
+        isinstance(res, asyncio.CancelledError) and cur is not None and cur.cancelling() > 0
+    ):
+        raise res
+
+
+def _signal_session_error(
+    session: PipelineSession,
+    exc: BaseException | None,
+    on_error: Callable[[Exception], None] | None,
+) -> None:
+    if exc is not None and session.error is None:
+        session.error = _normalize_worker_error(exc)
+    if session.error is not None:
+        if on_error is not None:
+            on_error(session.error)
+        if session.ready_event is not None:
+            session.ready_event.set()
+
+
 def _finalize_watch_result(
     session: PipelineSession,
     watch_res: int | BaseException,
     cur: asyncio.Task[Any] | None,
 ) -> None:
-    if isinstance(watch_res, (KeyboardInterrupt, SystemExit)) or (
-        isinstance(watch_res, asyncio.CancelledError) and cur is not None and cur.cancelling() > 0
-    ):
-        raise watch_res
+    _rethrow_if_fatal(watch_res, cur)
     if isinstance(watch_res, BaseException):
         if session.error is None:
             session.error = _normalize_worker_error(watch_res)
@@ -324,12 +327,7 @@ async def _watch_pipeline(
         snaps = handle.watch()
         snaps_box.append(snaps)
         return await _consume_watch_snapshots(
-            session,
-            snaps,
-            tracker,
-            inflight_reconcile,
-            stop_requested,
-            on_reconciled,
+            session, snaps, tracker, inflight_reconcile, stop_requested, on_reconciled
         )
 
     try:
@@ -337,11 +335,7 @@ async def _watch_pipeline(
         _finalize_watch_result(session, watch_res, cur)
     finally:
         try:
-            if session.error is not None:
-                if on_error is not None:
-                    on_error(session.error)
-                if session.ready_event is not None:
-                    session.ready_event.set()
+            _signal_session_error(session, None, on_error)
         finally:
             if snaps_box and isinstance(snaps_box[0], AsyncGenerator):
                 await snaps_box[0].aclose()
@@ -353,16 +347,9 @@ def _record_async_results(
     on_error: Callable[[Exception], None] | None,
 ) -> None:
     for res in results:
-        if isinstance(res, (KeyboardInterrupt, SystemExit)):
-            raise res
+        _rethrow_if_fatal(res)
         if isinstance(res, BaseException) and not isinstance(res, asyncio.CancelledError):
-            if session.error is None:
-                session.error = _normalize_worker_error(res)
-            err = session.error
-            if on_error is not None:
-                on_error(err)
-            if session.ready_event is not None:
-                session.ready_event.set()
+            _signal_session_error(session, res, on_error)
 
 
 async def _stop_live_handle(
@@ -377,13 +364,10 @@ async def _stop_live_handle(
 ) -> None:
     stop_requested[0] = True
     watch_task.cancel()
-    results = await asyncio.gather(watch_task, return_exceptions=True)
-    _record_async_results(session, results, on_error)
-    pending_reconcile = inflight_reconcile[0]
-    if pending_reconcile is not None:
+    _record_async_results(session, await asyncio.gather(watch_task, return_exceptions=True), on_error)
+    if (pending_reconcile := inflight_reconcile[0]) is not None:
         inflight_reconcile[0] = None
-        reconcile_results = await asyncio.gather(pending_reconcile, return_exceptions=True)
-        _record_async_results(session, reconcile_results, on_error)
+        _record_async_results(session, await asyncio.gather(pending_reconcile, return_exceptions=True), on_error)
     cur = asyncio.current_task()
     live_tasks = [
         t
@@ -395,25 +379,19 @@ async def _stop_live_handle(
     if live_tasks:
         await asyncio.gather(*live_tasks, return_exceptions=True)
     (shutdown_res,) = await asyncio.gather(asyncio.wait_for(handle.result(), timeout=2.0), return_exceptions=True)
-    if isinstance(shutdown_res, (KeyboardInterrupt, SystemExit)) or (
-        isinstance(shutdown_res, asyncio.CancelledError) and cur is not None and cur.cancelling() > 0
-    ):
-        raise shutdown_res
+    _rethrow_if_fatal(shutdown_res, cur)
     if isinstance(shutdown_res, BaseException) and not isinstance(shutdown_res, (TimeoutError, asyncio.CancelledError)):
-        if session.error is None:
-            session.error = _normalize_worker_error(shutdown_res)
-        err = session.error
-        if on_error is not None:
-            on_error(err)
-        if session.ready_event is not None:
-            session.ready_event.set()
+        _signal_session_error(session, shutdown_res, on_error)
 
 
-def _prepare_session_paths(
+def _init_session(
     cfg: YawConfig,
+    *,
     embed_fn: Callable[[list[str]], NDArray[np.float32]] | None,
+    live: bool,
     app_name: str | None,
-) -> tuple[Path, Path, Path, Path | None, sqlite.ManagedConnection, PipelineEmbedder, str]:
+    ready_event: asyncio.Event | None = None,
+) -> PipelineSession:
     assert cfg.db_path is not None and cfg.state_dir is not None and cfg.corpus_root is not None
     db_path = Path(cfg.db_path).resolve()
     corpus_root = Path(cfg.corpus_root).resolve()
@@ -425,15 +403,26 @@ def _prepare_session_paths(
     state_dir.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("COCOINDEX_BANNER", "false")
     active_embed = embed_fn or DspyBatchEmbedder(cfg)
-    conn_mgr = open_managed_db(db_path)
     embedder = PipelineEmbedder(
         active_embed,
         memo_key=_build_embedder_memo_key(cfg, active_embed),
         batch_size=cfg.embed_batch_size,
         max_in_flight=cfg.embed_max_in_flight,
     )
-    resolved_app = app_name or f"yaw_{fingerprint_str(db_path.as_posix()).hex()[:12]}"
-    return db_path, state_dir, corpus_root, wiki_root, conn_mgr, embedder, resolved_app
+    return PipelineSession(
+        db_path=db_path,
+        state_dir=state_dir,
+        corpus_root=corpus_root,
+        embedding_model=cfg.embedding_model,
+        task_mode=cfg.embedding_task_mode,
+        cfg=cfg,
+        resolved_app=app_name or f"yaw_{fingerprint_str(db_path.as_posix()).hex()[:12]}",
+        embedder=embedder,
+        conn_mgr=open_managed_db(db_path),
+        live=live,
+        wiki_root=wiki_root,
+        ready_event=ready_event,
+    )
 
 
 @contextlib.asynccontextmanager
@@ -448,12 +437,10 @@ async def open_pipeline_lifespan(
 ) -> AsyncGenerator[PipelineSession]:
     """Run declarative CocoIndex lifecycle directly on the caller's asyncio event loop."""
     loop = asyncio.get_running_loop()
-    db_path, state_dir, corpus_root, wiki_root, conn_mgr, embedder, resolved_app = _prepare_session_paths(
-        cfg, embed_fn, app_name
-    )
     ready_event = asyncio.Event()
+    session = _init_session(cfg, embed_fn=embed_fn, live=live, app_name=app_name, ready_event=ready_event)
     err_lock = threading.Lock()
-    holder: dict[str, Any] = {"session": None, "error": None}
+    holder: dict[str, Any] = {"session": session, "error": None}
     error_notified = False
 
     def _notify_once(exc: Exception) -> None:
@@ -468,38 +455,20 @@ async def open_pipeline_lifespan(
     env: coco.Environment | None = None
     try:
         env, app, tracker = _build_coco_env_and_app(
-            state_dir=state_dir,
-            corpus_root=corpus_root,
-            wiki_root=wiki_root,
-            conn_mgr=conn_mgr,
-            embedder=embedder,
+            state_dir=session.state_dir,
+            corpus_root=session.corpus_root,
+            wiki_root=session.wiki_root,
+            conn_mgr=session.conn_mgr,
+            embedder=session.embedder,
             cfg=cfg,
-            resolved_app=resolved_app,
+            resolved_app=session.resolved_app,
             live=live,
             loop=loop,
             on_component_error=on_err,
         )
-        session = PipelineSession(
-            db_path=db_path,
-            state_dir=state_dir,
-            corpus_root=corpus_root,
-            embedding_model=cfg.embedding_model,
-            task_mode=cfg.embedding_task_mode,
-            cfg=cfg,
-            resolved_app=resolved_app,
-            embedder=embedder,
-            conn_mgr=conn_mgr,
-            live=live,
-            wiki_root=wiki_root,
-            env=env,
-            app=app,
-            sink_tracker=tracker,
-            ready_event=ready_event,
-        )
-        with err_lock:
-            holder["session"] = session
-            if holder["error"] is not None and session.error is None:
-                session.error = holder["error"]
+        session.env = env
+        session.app = app
+        session.sink_tracker = tracker
         if live:
             handle = app.update(live=True)
             inflight_reconcile: list[asyncio.Task[int] | None] = [None]
@@ -537,12 +506,12 @@ async def open_pipeline_lifespan(
     finally:
         try:
             try:
-                await embedder.aclose()
+                await session.embedder.aclose()
             finally:
                 if env is not None:
                     env.close()
         finally:
-            conn_mgr.close()
+            session.conn_mgr.close()
 
 
 def start_pipeline(
@@ -558,22 +527,7 @@ def start_pipeline(
             "INVALID_INPUT",
             "start_pipeline() supports live=False only; use open_pipeline_lifespan() for live pipelines.",
         )
-    db_path, state_dir, corpus_root, wiki_root, conn_mgr, embedder, resolved_app = _prepare_session_paths(
-        cfg, embed_fn, app_name
-    )
-    return PipelineSession(
-        db_path=db_path,
-        state_dir=state_dir,
-        corpus_root=corpus_root,
-        embedding_model=cfg.embedding_model,
-        task_mode=cfg.embedding_task_mode,
-        cfg=cfg,
-        resolved_app=resolved_app,
-        embedder=embedder,
-        conn_mgr=conn_mgr,
-        live=False,
-        wiki_root=wiki_root,
-    )
+    return _init_session(cfg, embed_fn=embed_fn, live=False, app_name=app_name)
 
 
 async def _run_catchup_action(session: PipelineSession, *, drop: bool) -> None:

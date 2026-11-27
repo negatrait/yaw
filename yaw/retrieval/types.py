@@ -140,11 +140,12 @@ class RetrievalIndex:
 
     def pos_of(self, chunk_id: int) -> int | None:
         """Return the sorted array position for `chunk_id` via O(log N) binary search, or None."""
-        if self.chunk_ids.size == 0:
+        cids = self.chunk_ids
+        if cids.size == 0:
             return None
         cid = int(chunk_id)
-        pos = int(np.searchsorted(self.chunk_ids, cid))
-        if pos < int(self.chunk_ids.size) and int(self.chunk_ids[pos]) == cid:
+        pos = int(cids.searchsorted(cid))
+        if pos < cids.size and int(cids[pos]) == cid:
             return pos
         return None
 

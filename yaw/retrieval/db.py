@@ -16,7 +16,7 @@ import numpy as np
 
 from yaw.core import DASH_RE, YawRuntimeError, is_strict_int
 
-from .types import CJK_RUN_RE, POSS_RE, WS_RUN_RE, ChunkColumns, empty_chunk_columns
+from .types import CJK_RUN_RE, POSS_RE, ChunkColumns, empty_chunk_columns
 
 _CONN_LOCKS_GUARD = threading.Lock()
 _CONN_LOCKS: dict[int, threading.RLock] = {}
@@ -39,10 +39,8 @@ def open_readonly_db(db_path: Path | str) -> sqlite3.Connection:
         raise YawRuntimeError("INDEX_NOT_READY", f"SQLite database does not exist: {target}")
     conn = sqlite3.connect(f"file:{target.as_posix()}?mode=ro", uri=True, check_same_thread=False, isolation_level=None)
     try:
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA cache_size=-65536")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        conn.execute("PRAGMA query_only=ON")
+        for pragma in ("busy_timeout=30000", "cache_size=-65536", "temp_store=MEMORY", "query_only=ON"):
+            conn.execute(f"PRAGMA {pragma}")
     except Exception:
         conn.close()
         raise
@@ -55,7 +53,7 @@ def snapshot_tx(conn: sqlite3.Connection, *, require_fts: bool = True) -> Genera
     with _get_conn_lock(conn):
         if require_fts:
             present = {
-                str(r[0])
+                r[0]
                 for r in conn.execute(
                     "SELECT name FROM main.sqlite_master WHERE type='table' AND name IN ('chunk_fts', 'chunk_vocab')"
                 ).fetchall()
@@ -76,7 +74,7 @@ def snapshot_tx(conn: sqlite3.Connection, *, require_fts: bool = True) -> Genera
 
 def normalize_fts_unicode61(text: str) -> str:
     """Casefold text and expand CJK runs into overlapping bigrams for unicode61 FTS5 indexing."""
-    norm = WS_RUN_RE.sub(" ", text.casefold()).strip()
+    norm = " ".join(text.casefold().split())
     if not norm or CJK_RUN_RE.search(norm) is None:
         return norm
 
@@ -86,7 +84,7 @@ def normalize_fts_unicode61(text: str) -> str:
             return f" {run} "
         return " " + " ".join(run[i : i + 2] for i in range(len(run) - 1)) + " "
 
-    return WS_RUN_RE.sub(" ", CJK_RUN_RE.sub(_cjk_repl, norm)).strip()
+    return " ".join(CJK_RUN_RE.sub(_cjk_repl, norm).split())
 
 
 def norm_entity_text(text: str) -> str:
@@ -98,7 +96,7 @@ def validate_chunk_embedding_bytes(raw_emb: Any, cid: int, expected_dim: int | N
     """Validate float16 blob presence and byte alignment, returning `(dim, bytes)`."""
     if raw_emb is None:
         raise YawRuntimeError("CONSISTENCY_ERROR", f"Missing embedding_f16 blob for chunk_id={cid}.")
-    ebytes = bytes(raw_emb)
+    ebytes = raw_emb if isinstance(raw_emb, bytes) else bytes(raw_emb)
     nbytes = len(ebytes)
     if nbytes == 0 or (nbytes % 2) != 0:
         raise YawRuntimeError(
@@ -124,7 +122,7 @@ def hash_chunk_metadata(row: Any, cid: int, ebytes: bytes, vec_h: Any, src_h: An
 def decode_f16_batch(chunks_bytes: bytearray | bytes, m: int, dim: int) -> Any:
     """Decode `m * dim` little-endian float16 bytes and reject non-finite values."""
     batch_f32 = np.frombuffer(chunks_bytes, dtype="<f2").reshape(m, dim).astype(np.float32)
-    if not np.all(np.isfinite(batch_f32)):
+    if not np.isfinite(batch_f32).all():
         raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite embedding_f16 value in chunks table.")
     return batch_f32
 
@@ -220,7 +218,7 @@ def compute_db_fingerprints_and_mean(
     )
     vec_h = hashlib.sha256()
     src_h = hashlib.sha256()
-    col_bufs = new_column_buffers()
+    col_bufs = new_column_buffers() if collect_columns else None
     dim: int | None = None
     sum_vec: Any = None
     n = 0
@@ -237,7 +235,7 @@ def compute_db_fingerprints_and_mean(
             hash_chunk_metadata(r, cid, ebytes, vec_h, src_h)
             if buf is not None:
                 buf.extend(ebytes)
-            if collect_columns:
+            if col_bufs is not None:
                 append_column_row(
                     col_bufs,
                     cid,
@@ -259,7 +257,7 @@ def compute_db_fingerprints_and_mean(
         mean_out = np.zeros(0, dtype=np.float32) if compute_mean else None
         return 0, 0, empty, empty, empty_chunk_columns(), mean_out
     assert dim is not None
-    cols = freeze_column_buffers(col_bufs) if collect_columns else empty_chunk_columns()
+    cols = freeze_column_buffers(col_bufs) if col_bufs is not None else empty_chunk_columns()
     mean_out = None
     if compute_mean:
         mean_out = (sum_vec / float(n)).astype(np.float32) if n >= 2 else np.zeros(dim, dtype=np.float32)

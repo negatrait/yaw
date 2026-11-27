@@ -21,21 +21,21 @@ def _fetch_index_rows(
     conn: sqlite3.Connection,
 ) -> tuple[int, int, str, str, ChunkColumns, tuple[Any, ...], tuple[Any, ...]] | None:
     with snapshot_tx(conn, require_fts=False):
-        if conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='chunks'").fetchone() is None:
+        tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM main.sqlite_master WHERE type='table' "
+                "AND name IN ('chunks', 'rabitq_index', 'citation_graph')"
+            ).fetchall()
+        }
+        if "chunks" not in tables:
             return None
         n, dim, vec_sha, src_sha, cols, _ = compute_db_fingerprints_and_mean(conn)
         if n == 0:
             return None
-        if (
-            conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='rabitq_index'").fetchone()
-            is None
-        ):
-            raise YawRuntimeError("INDEX_NOT_READY", "Missing rabitq_index table in SQLite index.")
-        if (
-            conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='citation_graph'").fetchone()
-            is None
-        ):
-            raise YawRuntimeError("INDEX_NOT_READY", "Missing citation_graph table in SQLite index.")
+        for tbl in ("rabitq_index", "citation_graph"):
+            if tbl not in tables:
+                raise YawRuntimeError("INDEX_NOT_READY", f"Missing {tbl} table in SQLite index.")
         r_row = conn.execute(
             "SELECT n_chunks, dim, embedding_model, task_mode, vec_sha256, source_sha256, "
             "n_words, codes_blob, ip_norm_blob, mean_blob, d_eff_shannon "
@@ -49,7 +49,7 @@ def _fetch_index_rows(
         ).fetchone()
         if g_row is None:
             raise YawRuntimeError("INDEX_NOT_READY", "Missing persisted row id=1 in citation_graph.")
-    return n, dim, vec_sha, src_sha, cols, tuple(r_row), tuple(g_row)
+    return n, dim, vec_sha, src_sha, cols, r_row, g_row
 
 
 def _validate_rabitq_blobs(
@@ -78,24 +78,24 @@ def _validate_rabitq_blobs(
         raise YawRuntimeError(
             "CONSISTENCY_ERROR", f"Invalid n_words={n_words} in rabitq_index (expected {expected_words})."
         )
-    codes_raw = bytes(r_row[7]) if not isinstance(r_row[7], bytes) else r_row[7]
-    ip_norm_bytes = memoryview(r_row[8])
-    mean_bytes = memoryview(r_row[9])
-    if len(codes_raw) != n_words * 8 * n:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Corrupt codes_blob length in rabitq_index.")
-    if len(ip_norm_bytes) != n * 4:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Corrupt ip_norm_blob length in rabitq_index.")
-    if len(mean_bytes) != dim * 4:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Corrupt mean_blob length in rabitq_index.")
+    codes_raw = r_row[7] if isinstance(r_row[7], bytes) else bytes(r_row[7])
+    ip_norm_raw, mean_raw = r_row[8], r_row[9]
+    for name, actual, expected in (
+        ("codes_blob", len(codes_raw), n_words * 8 * n),
+        ("ip_norm_blob", len(ip_norm_raw), n * 4),
+        ("mean_blob", len(mean_raw), dim * 4),
+    ):
+        if actual != expected:
+            raise YawRuntimeError("CONSISTENCY_ERROR", f"Corrupt {name} length in rabitq_index.")
     d_eff = float(r_row[10])
     if not math.isfinite(d_eff) or d_eff < 2.0:
         raise YawRuntimeError("CONSISTENCY_ERROR", f"Invalid d_eff_shannon={d_eff!r} in rabitq_index.")
 
     # Zero-copy read-only view over SQLite bytes buffer avoids duplicating 191+ MiB at 2M scale.
     codes = np.frombuffer(codes_raw, dtype=np.uint8).reshape(n_words * 8, n)
-    ip_norm = np.frombuffer(ip_norm_bytes, dtype="<f4").astype(np.float32, copy=True)
-    mean_vec = np.frombuffer(mean_bytes, dtype="<f4").astype(np.float32, copy=True)
-    if not np.all(np.isfinite(ip_norm)) or not np.all(ip_norm > 0.0) or not np.all(np.isfinite(mean_vec)):
+    ip_norm = np.frombuffer(ip_norm_raw, dtype="<f4").astype(np.float32, copy=True)
+    mean_vec = np.frombuffer(mean_raw, dtype="<f4").astype(np.float32, copy=True)
+    if not (np.isfinite(ip_norm).all() and float(ip_norm.min()) > 0.0 and np.isfinite(mean_vec).all()):
         raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite or invalid numeric values in rabitq_index blobs.")
     return codes, ip_norm, mean_vec, d_eff
 

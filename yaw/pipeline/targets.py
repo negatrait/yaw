@@ -127,6 +127,9 @@ class _FtsRowAction:
     body: str | None
 
 
+_FtsRowOutput = coco.TargetReconcileOutput[_FtsRowAction, bytes, None]
+
+
 class _FtsRowHandler(coco.TargetHandler[tuple[str, str], bytes]):
     """Declarative target handler reconciling contentless FTS5 rows in `chunk_fts`."""
 
@@ -135,22 +138,24 @@ class _FtsRowHandler(coco.TargetHandler[tuple[str, str], bytes]):
     def __init__(self, conn_mgr: sqlite.ManagedConnection, table_name: str) -> None:
         self._conn_mgr = conn_mgr
         self._table_name = validate_identifier(table_name)
-        self._sink = coco.TargetActionSink[_FtsRowAction].from_fn(self._apply)
+        self._delete_sql = f'DELETE FROM "{self._table_name}" WHERE rowid = ?'
+        self._insert_sql = f'INSERT INTO "{self._table_name}"(rowid, title, body) VALUES (?, ?, ?)'
+        self._sink = coco.TargetActionSink.from_fn(self._apply)
 
     def _apply(self, context_provider: coco.ContextProvider, actions: Sequence[_FtsRowAction], /) -> None:
         if not actions:
             return
-        deletes = [(act.chunk_id,) for act in actions]
-        inserts = [
-            (act.chunk_id, act.title, act.body) for act in actions if act.title is not None and act.body is not None
-        ]
+        deletes: list[tuple[int]] = []
+        inserts: list[tuple[int, str, str]] = []
+        for act in actions:
+            cid = act.chunk_id
+            deletes.append((cid,))
+            if act.title is not None and act.body is not None:
+                inserts.append((cid, act.title, act.body))
         with self._conn_mgr.transaction() as conn:
-            conn.executemany(f'DELETE FROM "{self._table_name}" WHERE rowid = ?', deletes)
+            conn.executemany(self._delete_sql, deletes)
             if inserts:
-                conn.executemany(
-                    f'INSERT INTO "{self._table_name}"(rowid, title, body) VALUES (?, ?, ?)',
-                    inserts,
-                )
+                conn.executemany(self._insert_sql, inserts)
         _bump_sink_tracker(context_provider)
 
     @override
@@ -168,7 +173,7 @@ class _FtsRowHandler(coco.TargetHandler[tuple[str, str], bytes]):
         if coco.is_non_existence(desired):
             if not prev_possible_records and not prev_may_be_missing:
                 return None
-            return coco.TargetReconcileOutput[_FtsRowAction, bytes, None](
+            return _FtsRowOutput(
                 action=_FtsRowAction(row_id, None, None),
                 sink=self._sink,
                 tracking_record=coco.NON_EXISTENCE,
@@ -176,7 +181,7 @@ class _FtsRowHandler(coco.TargetHandler[tuple[str, str], bytes]):
         fp = fingerprint_object(desired)
         if not prev_may_be_missing and prev_possible_records and all(p == fp for p in prev_possible_records):
             return None
-        return coco.TargetReconcileOutput[_FtsRowAction, bytes, None](
+        return _FtsRowOutput(
             action=_FtsRowAction(row_id, desired[0], desired[1]),
             sink=self._sink,
             tracking_record=fp,
@@ -184,8 +189,7 @@ class _FtsRowHandler(coco.TargetHandler[tuple[str, str], bytes]):
 
 
 def _fts_row_handler_factory(context_provider: coco.ContextProvider, action: _FtsTableAction) -> _FtsRowHandler:
-    conn_mgr = context_provider.get(action.key.db_key, sqlite.ManagedConnection)
-    return _FtsRowHandler(conn_mgr, validate_identifier(action.table_name))
+    return _FtsRowHandler(context_provider.get(action.key.db_key, sqlite.ManagedConnection), action.table_name)
 
 
 def _apply_fts_tables(context_provider: coco.ContextProvider, actions: Sequence[_FtsTableAction], /) -> None:
@@ -197,14 +201,12 @@ def _apply_fts_tables(context_provider: coco.ContextProvider, actions: Sequence[
         did_mutate = False
         with conn_mgr.transaction() as conn:
             for act in db_actions:
-                table = validate_identifier(act.table_name)
+                table = act.table_name
                 if act.action in ("delete", "replace"):
                     conn.execute('DROP TABLE IF EXISTS "chunk_vocab"')
                     conn.execute(f'DROP TABLE IF EXISTS "{table}"')
                     did_mutate = True
-                if coco.is_non_existence(act.desired_mode):
-                    continue
-                if act.action in ("insert", "upsert", "replace"):
+                if not coco.is_non_existence(act.desired_mode) and act.action in ("insert", "upsert", "replace"):
                     conn.execute(
                         f'CREATE VIRTUAL TABLE IF NOT EXISTS "{table}" '
                         "USING fts5(title, body, content='', contentless_delete=1, "
@@ -216,10 +218,13 @@ def _apply_fts_tables(context_provider: coco.ContextProvider, actions: Sequence[
             _bump_sink_tracker(context_provider)
 
 
-_FTS_TABLE_SINK = coco.TargetActionSink[_FtsTableAction].from_fn(
+_FTS_TABLE_SINK = coco.TargetActionSink.from_fn(
     _apply_fts_tables,
     child_handler=_fts_row_handler_factory,
 )
+
+
+_FtsTableOutput = coco.TargetReconcileOutput[_FtsTableAction, str, _FtsRowHandler]
 
 
 class _FtsTableHandler(coco.TargetHandler[str, str, _FtsRowHandler]):
@@ -237,7 +242,7 @@ class _FtsTableHandler(coco.TargetHandler[str, str, _FtsRowHandler]):
         t_key = FtsTableKey(str(key[0]), validate_identifier(str(key[1])))
         action = statediff.diff(statediff.TrackingRecordTransition(desired, prev_possible_records, prev_may_be_missing))
         invalid: Literal["destructive"] | None = "destructive" if action in ("delete", "replace") else None
-        return coco.TargetReconcileOutput[_FtsTableAction, str, _FtsRowHandler](
+        return _FtsTableOutput(
             action=_FtsTableAction(t_key, t_key.table_name, action, desired),
             sink=_FTS_TABLE_SINK,
             tracking_record=desired,
@@ -293,12 +298,16 @@ def _create_index_tables(conn: sqlite3.Connection) -> None:
     )
 
 
+def _table_cols(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {str(r[1]) for r in conn.execute(f'PRAGMA table_info("{table}")')}
+
+
 def _persisted_artifact_state(
     conn: sqlite3.Connection, n_chunks: int, embedding_model: str, task_mode: str
 ) -> tuple[bool, tuple[int, str, str] | None]:
-    r_cols = {str(r[1]) for r in conn.execute('PRAGMA table_info("rabitq_index")').fetchall()}
-    g_cols = {str(r[1]) for r in conn.execute('PRAGMA table_info("citation_graph")').fetchall()}
-    if not (_RABITQ_COLS.issubset(r_cols) and _CITATION_GRAPH_COLS.issubset(g_cols)):
+    if not _RABITQ_COLS.issubset(_table_cols(conn, "rabitq_index")):
+        return False, None
+    if not _CITATION_GRAPH_COLS.issubset(_table_cols(conn, "citation_graph")):
         return False, None
     if n_chunks == 0:
         has_r = conn.execute('SELECT 1 FROM "rabitq_index" WHERE id = 1').fetchone() is not None
@@ -369,12 +378,10 @@ def reconcile_index_tables(
     with conn_mgr.transaction() as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunk_fts'").fetchone() is not None:
             conn.execute("INSERT INTO chunk_fts(chunk_fts) VALUES('optimize')")
-        cur_r_cols = {str(r[1]) for r in conn.execute('PRAGMA table_info("rabitq_index")').fetchall()}
-        if cur_r_cols and not _RABITQ_COLS.issubset(cur_r_cols):
-            conn.execute('DROP TABLE IF EXISTS "rabitq_index"')
-        cur_g_cols = {str(r[1]) for r in conn.execute('PRAGMA table_info("citation_graph")').fetchall()}
-        if cur_g_cols and not _CITATION_GRAPH_COLS.issubset(cur_g_cols):
-            conn.execute('DROP TABLE IF EXISTS "citation_graph"')
+        for tbl, req_cols in (("rabitq_index", _RABITQ_COLS), ("citation_graph", _CITATION_GRAPH_COLS)):
+            cur_cols = _table_cols(conn, tbl)
+            if cur_cols and not req_cols.issubset(cur_cols):
+                conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
         _create_index_tables(conn)
         conn.execute(
             """
@@ -416,11 +423,8 @@ def reconcile_index_tables(
 
 def list_user_tables(conn: sqlite3.Connection) -> tuple[str, ...]:
     """Return top-level logical tables in yaw.db excluding FTS5 and SQLite internal shadow tables."""
-    rows = conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
-    logical: list[str] = []
-    shadow_prefixes = ("chunk_fts_", "sqlite_")
-    for name, _ in rows:
-        name_s = str(name)
-        if not name_s.startswith(shadow_prefixes):
-            logical.append(name_s)
-    return tuple(logical)
+    return tuple(
+        str(name)
+        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        if not str(name).startswith(("chunk_fts_", "sqlite_"))
+    )

@@ -25,11 +25,10 @@ class DspyBatchEmbedder:
 
     def __init__(self, cfg: YawConfig) -> None:
         self._model_provider = cfg.provider
-        self._model_name = cfg.embedding_model
         self._base_url = cfg.base_url
         self._api_key = cfg.api_key or "yaw"
         self._batch_size = max(1, int(cfg.embed_batch_size))
-        model_str = f"{self._model_provider}/{self._model_name}"
+        model_str = f"{self._model_provider}/{cfg.embedding_model}"
         self._embed_model = model_str.split("/", 1)[-1]
         kwargs: dict[str, Any] = {
             "api_base": self._base_url,
@@ -49,6 +48,12 @@ class DspyBatchEmbedder:
         self._async_client: openai.AsyncOpenAI | None = None
         self._async_loop: asyncio.AbstractEventLoop | None = None
 
+    def _grant_async_waiter(self, fut: asyncio.Future[Any]) -> None:
+        if fut.done():
+            self._release_slot()
+            return
+        fut.set_result(None)
+
     def _release_slot_locked(self) -> None:
         self._slot_in_flight -= 1
         while self._async_waiters:
@@ -56,15 +61,8 @@ class DspyBatchEmbedder:
             if w_loop.is_closed() or w_fut.done():
                 continue
             self._slot_in_flight += 1
-
-            def _grant(fut: asyncio.Future[Any] = w_fut) -> None:
-                if fut.done():
-                    self._release_slot()
-                    return
-                fut.set_result(None)
-
             try:
-                w_loop.call_soon_threadsafe(_grant)
+                w_loop.call_soon_threadsafe(self._grant_async_waiter, w_fut)
             except RuntimeError:
                 self._slot_in_flight -= 1
                 continue
@@ -125,18 +123,20 @@ class DspyBatchEmbedder:
 
     @staticmethod
     def _decode_embeddings_response(resp: Any, expected_count: int) -> list[Any]:
-        vectors: list[Any] = [
-            np.frombuffer(base64.b64decode(item.embedding), dtype="<f4").tolist()
-            if isinstance(item.embedding, str)
-            else list(item.embedding)
-            for item in sorted(resp.data, key=lambda d: d.index)
-        ]
-        if len(vectors) != expected_count:
+        data = resp.data
+        if len(data) != expected_count:
             raise YawRuntimeError(
                 "MODEL_ERROR",
-                f"Expected {expected_count} embedding vectors, got {len(vectors)}.",
+                f"Expected {expected_count} embedding vectors, got {len(data)}.",
             )
-        return vectors
+        if len(data) > 1:
+            data = sorted(data, key=lambda d: d.index)
+        return [
+            np.frombuffer(base64.b64decode(item.embedding), dtype="<f4")
+            if isinstance(item.embedding, str)
+            else item.embedding
+            for item in data
+        ]
 
     def __call__(self, texts: list[str]) -> NDArray[np.float32]:
         if not texts:
@@ -154,16 +154,16 @@ class DspyBatchEmbedder:
                 raw = await self._embedder.acall(texts)
             return normalize_embedding_batch(raw, label="Embedder")
         client = self._get_async_client()
+        n = len(texts)
         vectors: list[Any] = []
-        for start in range(0, len(texts), self._batch_size):
+        for start in range(0, n, self._batch_size):
             batch = texts[start : start + self._batch_size]
             async with self._async_slot():
-                resp = await client.embeddings.create(
-                    model=self._embed_model,
-                    input=batch,
-                    encoding_format="float",
-                )
-            vectors.extend(self._decode_embeddings_response(resp, len(batch)))
+                resp = await client.embeddings.create(model=self._embed_model, input=batch, encoding_format="float")
+            decoded = self._decode_embeddings_response(resp, len(batch))
+            if n <= self._batch_size:
+                return normalize_embedding_batch(decoded, label="Embedder")
+            vectors.extend(decoded)
         return normalize_embedding_batch(vectors, label="Embedder")
 
     async def aclose(self) -> None:
@@ -217,23 +217,23 @@ class PipelineEmbedder:
     async def _embed_batch(self, texts: list[str]) -> list[NDArray[np.float32]]:
         if not texts:
             return []
-        arr = np.ascontiguousarray(await self.invoke(texts), dtype=np.float32)
+        arr = np.asarray(await self.invoke(texts), dtype=np.float32)
         if arr.ndim == 1 and len(texts) == 1:
             arr = arr.reshape(1, -1)
         if (arr.ndim != 2 or arr.shape[0] != len(texts) or arr.shape[1] < 1) and len(texts) > 1:
             raise coco.RetryWithSmallerBatch()
-        with self._dim_lock:
-            expected_dim = self._dim
+        expected_dim = self._dim
         unit = normalize_embedding_batch(
             arr,
             expected_rows=len(texts),
             expected_dim=expected_dim,
             label="Embedder",
         )
-        with self._dim_lock:
-            if self._dim is None:
-                self._dim = int(unit.shape[1])
-        return [unit[i] for i in range(len(texts))]
+        if expected_dim is None:
+            with self._dim_lock:
+                if self._dim is None:
+                    self._dim = int(unit.shape[1])
+        return list(unit)
 
 
 EMBEDDER = coco.ContextKey[PipelineEmbedder]("yaw/pipeline/embedder", detect_change=True)

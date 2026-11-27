@@ -46,22 +46,13 @@ class LintReport:
         return asdict(self)
 
 
-def find_stale_card_sources(
-    card: WikiCard,
-    corpus_root: Path,
-    wiki_root: Path,
-) -> list[tuple[WikiCardSource, str]]:
+def find_stale_card_sources(card: WikiCard, corpus_root: Path, wiki_root: Path) -> list[tuple[WikiCardSource, str]]:
     """Verify every provenance source in `card` against disk and return `(source, detail)` drifts."""
     stale: list[tuple[WikiCardSource, str]] = []
     for src in card.sources:
         try:
             matched, actual = verify_source_fingerprint(
-                corpus_root,
-                src.rel_path,
-                src.start_line,
-                src.end_line,
-                src.source_hash,
-                wiki_root=wiki_root,
+                corpus_root, src.rel_path, src.start_line, src.end_line, src.source_hash, wiki_root=wiki_root
             )
         except ValueError as exc:
             stale.append((src, str(exc)))
@@ -75,18 +66,20 @@ def find_stale_card_sources(
     return stale
 
 
-def is_wiki_card_stale_on_disk(card_rel_path: str, corpus_root: Path, wiki_root: Path) -> bool:
+def is_wiki_card_stale_on_disk(
+    card_rel_path: str, corpus_root: Path, wiki_root: Path, *, resolved: bool = False
+) -> bool:
     """Return True when a wiki card is missing, corrupt, marked stale, or has drifted source fingerprints."""
+    wiki_dir = wiki_root if resolved else wiki_root.resolve()
+    corpus_dir = corpus_root if resolved else corpus_root.resolve()
     try:
-        card_path = resolve_corpus_path(wiki_root, card_rel_path)
+        card_path = resolve_corpus_path(wiki_dir, card_rel_path, resolved_root=True)
         if not card_path.is_file():
             return True
-        card = parse_wiki_card(card_path, wiki_root)
+        card = parse_wiki_card(card_path, wiki_dir, rel_path=card_rel_path)
     except YawRuntimeError, ValueError, yaml.YAMLError:
         return True
-    if card.stale:
-        return True
-    return bool(find_stale_card_sources(card, corpus_root, wiki_root))
+    return card.stale or bool(find_stale_card_sources(card, corpus_dir, wiki_dir))
 
 
 def verify_wiki_passages_freshness(
@@ -97,13 +90,15 @@ def verify_wiki_passages_freshness(
     """Lazily verify cited `source_hash` receipts for `wiki:` passages and mark drifted cards stale."""
     if wiki_root is None or not passages:
         return tuple(passages)
+    wiki_dir = wiki_root.resolve()
+    corpus_dir = corpus_root.resolve()
     cache: dict[str, bool] = {}
     out: list[HydratedPassage] = []
     for hp in passages:
         if not hp.stale_on_disk and hp.pointer.provenance == "wiki":
             rel = strip_wiki_rel_path(hp.pointer.rel_posix_path)
             if rel not in cache:
-                cache[rel] = is_wiki_card_stale_on_disk(rel, corpus_root, wiki_root)
+                cache[rel] = is_wiki_card_stale_on_disk(rel, corpus_dir, wiki_dir, resolved=True)
             if cache[rel]:
                 out.append(replace(hp, text="", stale_on_disk=True))
                 continue
@@ -111,15 +106,10 @@ def verify_wiki_passages_freshness(
     return tuple(out)
 
 
-def _lint_single_card(
-    card_path: Path,
-    wiki_root: Path,
-    corpus_root: Path,
-    issues: list[LintIssue],
-) -> bool:
+def _lint_single_card(card_path: Path, wiki_root: Path, corpus_root: Path, issues: list[LintIssue]) -> bool:
     card_rel = card_path.relative_to(wiki_root).as_posix()
     try:
-        card = parse_wiki_card(card_path, wiki_root)
+        card = parse_wiki_card(card_path, wiki_root, rel_path=card_rel)
     except (ValueError, yaml.YAMLError) as exc:
         issues.append(LintIssue("error", "INVALID_CARD", card_rel, str(exc)))
         return False
@@ -153,7 +143,7 @@ def lint_wiki(cfg: YawConfig) -> LintReport:
         return LintReport(wiki_root=None, cards_checked=0, stale_cards=(), issues=(), ok=True)
 
     wiki_root = Path(cfg.wiki_root).resolve()
-    card_paths = iter_wiki_card_paths(wiki_root)
+    card_paths = iter_wiki_card_paths(wiki_root, resolved=True)
     if not card_paths:
         return LintReport(wiki_root=str(wiki_root), cards_checked=0, stale_cards=(), issues=(), ok=True)
 
@@ -161,16 +151,7 @@ def lint_wiki(cfg: YawConfig) -> LintReport:
     corpus_root = require_corpus_dir(cfg.corpus_root)
     issues: list[LintIssue] = []
     stale_cards = [
-        card_path.relative_to(wiki_root).as_posix()
-        for card_path in card_paths
-        if _lint_single_card(card_path, wiki_root, corpus_root, issues)
+        p.relative_to(wiki_root).as_posix() for p in card_paths if _lint_single_card(p, wiki_root, corpus_root, issues)
     ]
-
-    ok = not any(issue.severity == "error" for issue in issues)
-    return LintReport(
-        wiki_root=str(wiki_root),
-        cards_checked=len(card_paths),
-        stale_cards=tuple(stale_cards),
-        issues=tuple(issues),
-        ok=ok,
-    )
+    ok = not [1 for issue in issues if issue.severity == "error"]
+    return LintReport(str(wiki_root), len(card_paths), tuple(stale_cards), tuple(issues), ok)

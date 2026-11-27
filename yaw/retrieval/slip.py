@@ -90,29 +90,30 @@ def build_recall_payload(
     results = [_serialize_result_item(rank, hp) for rank, hp in enumerate(passages, start=1)]
     payload: dict[str, Any] = {"results": results}
 
-    eff_log_bf = log_bf if log_bf is not None else (search_result.log_bf if search_result is not None else None)
-    eff_coverage = coverage if coverage is not None else (search_result.coverage if search_result is not None else None)
-    eff_next = (
-        next_candidates
-        if next_candidates is not None
-        else (search_result.next_candidates if search_result is not None else ())
-    )
-    eff_links = links if links is not None else (search_result.links if search_result is not None else ())
+    if search_result is not None:
+        if log_bf is None:
+            log_bf = search_result.log_bf
+        if coverage is None:
+            coverage = search_result.coverage
+        if next_candidates is None:
+            next_candidates = search_result.next_candidates
+        if links is None:
+            links = search_result.links
 
-    if _is_finite_number(eff_log_bf):
-        payload["log_bf"] = float(eff_log_bf)
-    if results and _is_finite_number(eff_coverage):
-        payload["coverage"] = float(eff_coverage)
-    if eff_next:
+    if _is_finite_number(log_bf):
+        payload["log_bf"] = float(log_bf)
+    if results and _is_finite_number(coverage):
+        payload["coverage"] = float(coverage)
+    if next_candidates is not None and bool(next_candidates):
         payload["next"] = [
             {
                 "chunk_id": int(cid),
                 "score": float(sc),
                 "label": _resolve_next_label(int(cid), index, next_titles),
             }
-            for cid, sc in eff_next
+            for cid, sc in next_candidates
         ]
-    if eff_links and (serialized_links := _serialize_links(eff_links)):
+    if links is not None and bool(links) and (serialized_links := _serialize_links(links)):
         payload["links"] = serialized_links
     if card_queued:
         payload["card_queued"] = True
@@ -123,14 +124,11 @@ def _format_links_line(raw_links: Sequence[Mapping[str, Any]]) -> str | None:
     parts: list[str] = []
     for link in raw_links:
         kind = link.get("kind")
-        src = int(link["src"])
-        dst = int(link["dst"])
+        src, dst = int(link["src"]), int(link["dst"])
         if kind == "cite":
             parts.append(f"{src}->{dst}")
-        elif kind == "pmi":
-            clean_t = sanitize_slip_label(str(link.get("term", "")))
-            if clean_t:
-                parts.append(f'{src}~pmi("{clean_t}")~{dst}')
+        elif kind == "pmi" and (clean_t := sanitize_slip_label(str(link.get("term", "")))):
+            parts.append(f'{src}~pmi("{clean_t}")~{dst}')
     return f"links: {', '.join(parts)}" if parts else None
 
 
@@ -150,12 +148,11 @@ def format_recall_text(payload: Mapping[str, Any]) -> str:
     for item in results:
         src = item["source"]
         rel = str(src["rel_posix_path"])
-        sl = int(src["start_line"])
-        el = int(src["end_line"])
-        cid = int(item["chunk_id"])
-        score = float(item["score"])
         body = f"[STALE ON DISK] {rel}" if item.get("stale") else str(item.get("text", ""))
-        blocks.append(f"[chunk_id={cid}] ({rel}:{sl}-{el}) score={score:.3f}:\n{body}")
+        blocks.append(
+            f"[chunk_id={int(item['chunk_id'])}] ({rel}:{int(src['start_line'])}-{int(src['end_line'])}) "
+            f"score={float(item['score']):.3f}:\n{body}"
+        )
     lines.append("\n\n".join(blocks))
 
     if raw_next := payload.get("next"):

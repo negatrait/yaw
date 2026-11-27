@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import re
@@ -11,20 +12,28 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
-
-import dspy
-import numpy as np
-from dspy.teleprompt.gepa.gepa_utils import DSPyTrace, ScoreWithFeedback
-from filelock import FileLock, Timeout
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaw.core as yc
 import yaw.datasets as yds
-import yaw.qa as yqa
-import yaw.retrieval as yret
-import yaw.runtime as yrt
-import yaw.wiki as ywiki
-from yaw.retrieval.graph import build_title_index, extract_title_keys, match_title_keys
+
+if TYPE_CHECKING:
+    import dspy
+    from dspy.teleprompt.gepa.gepa_utils import DSPyTrace, ScoreWithFeedback
+
+    import yaw.runtime as yrt
+
+
+@functools.cache
+def _swf_cls() -> type[ScoreWithFeedback]:
+    from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
+
+    return ScoreWithFeedback
+
+
+def _score_feedback(score: float, feedback: str) -> ScoreWithFeedback:
+    return _swf_cls()(score=float(score), feedback=feedback)
+
 
 _VALID_STAGES: frozenset[str] = frozenset({"all", "scout", "qa"})
 _WORDS_RE = re.compile(r"[a-z0-9]+")
@@ -40,9 +49,13 @@ _REFUSAL_MARKERS: tuple[str, ...] = (
 
 def _extract_gold_strings(gold: dspy.Example) -> tuple[list[str] | None, list[str]]:
     raw_ans = x if (x := getattr(gold, "gold_answers", None)) is not None else getattr(gold, "answer", None)
-    ans: list[str] = [s] if isinstance(raw_ans, str) and (s := raw_ans.strip()) else []
-    if not isinstance(raw_ans, str) and isinstance(raw_ans, Sequence):
+    ans: list[str]
+    if isinstance(raw_ans, str):
+        ans = [s] if (s := raw_ans.strip()) else []
+    elif isinstance(raw_ans, Sequence):
         ans = [s for a in raw_ans if a is not None and (s := str(a).strip())]
+    else:
+        ans = []
     raw_docs = getattr(gold, "gold_docs", None)
     docs = (
         [s for d in raw_docs if d is not None and (s := str(d).strip())]
@@ -60,6 +73,8 @@ def qa_gepa_metric(
     pred_trace: DSPyTrace | None = None,
 ) -> ScoreWithFeedback:
     """5-argument GEPA metric returning ScoreWithFeedback with diagnostic grounding critique."""
+    import yaw.qa as yqa
+
     _ = (trace, pred_name, pred_trace)
     raw_ans = str(getattr(pred, "answer", "") or "").strip()
     gold_docs, gold_answers = _extract_gold_strings(gold)
@@ -85,7 +100,7 @@ def qa_gepa_metric(
         notes.append(
             f"Evidence coverage={ev_recall:.2f}; issue follow-up `search_passages` or `expand_neighbors` calls."
         )
-    return ScoreWithFeedback(score=float(score), feedback=" ".join(notes))
+    return _score_feedback(score, " ".join(notes))
 
 
 def _int_seq(raw: object) -> list[int] | None:
@@ -95,29 +110,33 @@ def _int_seq(raw: object) -> list[int] | None:
 def _build_scout_eval_inputs(
     gold: dspy.Example, gold_docs: Sequence[str] | None
 ) -> tuple[list[yc.HydratedPassage], list[int], dict[int, str] | None]:
+    import yaw.qa as yqa
+
     p_text = str(getattr(gold, "passages", "") or "")
     matches = list(yqa.PASSAGE_HEAD_RE.finditer(p_text))
     blocks: list[tuple[int, str]] = []
     for idx, m in enumerate(matches):
-        body = p_text[m.end() : (matches[idx + 1].start() if idx + 1 < len(matches) else len(p_text))].strip()
-        for marker in ("\nnext:", "\nlinks:", "\nscout:"):
-            if (pos := body.find(marker)) != -1:
-                body = body[:pos].strip()
+        body = (
+            p_text[m.end() : (matches[idx + 1].start() if idx + 1 < len(matches) else len(p_text))]
+            .split("\nnext:", 1)[0]
+            .split("\nlinks:", 1)[0]
+            .split("\nscout:", 1)[0]
+            .strip()
+        )
         blocks.append((int(m.group(1)), body))
     bmap, gd = dict(blocks), gold_docs or ()
-    rf, rg = _int_seq(getattr(gold, "fresh_ids", None)), _int_seq(getattr(gold, "gold_chunk_ids", None))
-    raw_st = getattr(gold, "source_titles", None)
-    f_ids = [c for c, _ in blocks] if rf is None else rf
+    f_ids = [c for c, _ in blocks] if (rf := _int_seq(getattr(gold, "fresh_ids", None))) is None else rf
+    rg = _int_seq(getattr(gold, "gold_chunk_ids", None))
     gold_cids = [c for c, t in blocks if any(yds.doc_matches_gold(t, g) for g in gd)] if rg is None else rg
-    st = {int(k): str(v) for k, v in raw_st.items()} if isinstance(raw_st, Mapping) else None
-    tmap = {} if st is None else st
+    raw_st = getattr(gold, "source_titles", None)
+    st = {int(k): str(v) for k, v in raw_st.items()} if isinstance(raw_st, Mapping) else {}
     fps = [
         yc.HydratedPassage(
-            yc.ChunkPointer(c, f"c_{c}.md", "", 1, 1, title=tmap.get(c, "")), bmap.get(c) or f"chunk {c}", 1.0
+            yc.ChunkPointer(c, f"c_{c}.md", "", 1, 1, title=st.get(c, "")), bmap.get(c) or f"chunk {c}", 1.0
         )
         for c in f_ids
     ]
-    return fps, gold_cids, st
+    return fps, gold_cids, (st or None)
 
 
 def _scout_graph_edge_and_targets(
@@ -127,8 +146,16 @@ def _scout_graph_edge_and_targets(
     cited_body: str,
     related_part: str,
 ) -> tuple[float, list[str]]:
-    raw_lines = [next((ln for ln in gd.splitlines() if ln.strip()), "") for gd in (gold_docs or ())]
-    has_st = source_titles is not None and bool(source_titles)
+    import numpy as np
+
+    from yaw.retrieval.graph import build_title_index, extract_title_keys, match_title_keys
+
+    raw_lines: list[str] = []
+    for gd in gold_docs or ():
+        for ln in gd.splitlines():
+            if ln.strip():
+                raw_lines.append(ln)
+                break
     if source_titles is not None and bool(source_titles):
         raw_lines.extend(source_titles.get(cid, "") for cid in gold_chunk_ids)
     seen: dict[str, str] = {}
@@ -138,19 +165,23 @@ def _scout_graph_edge_and_targets(
     targets = list(seen.values())
     has_rel = bool(related_part and related_part != "none")
     if not targets:
-        return ((1.0 if has_rel else 0.0) if has_st else 1.0), targets
+        return ((1.0 if has_rel else 0.0) if bool(source_titles) else 1.0), targets
     paths = [f"g_{i}.md" for i in range(len(targets))]
     tbl = build_title_index(np.arange(len(targets), dtype=np.uint32), paths, dict(zip(paths, targets, strict=True)))
     matched = set(match_title_keys(f"{cited_body}\n{related_part if has_rel else ''}".casefold(), tbl))
-    return (sum(1 for t in targets if any(tk in matched for tk in extract_title_keys(t))) / len(targets)), targets
+    return sum(1 for t in targets if not matched.isdisjoint(extract_title_keys(t))) / len(targets), targets
+
+
+def _vocab_tokens(text: str) -> set[str]:
+    return {t for t in _WORDS_RE.findall(text.casefold()) if len(t) >= 2}
 
 
 def _compute_vocab_bridge(
     query: str, clean_pref: str, alt_labels: Sequence[str], gold_docs: Sequence[str] | None, gold_answers: Sequence[str]
 ) -> float:
-    q_toks = {t for t in _WORDS_RE.findall(query.casefold()) if len(t) >= 2}
-    g_toks = {t for t in _WORDS_RE.findall(" ".join(gold_docs or gold_answers).casefold()) if len(t) >= 2}
-    lbl_toks = {t for t in _WORDS_RE.findall(f"{clean_pref} {' '.join(alt_labels)}".casefold()) if len(t) >= 2}
+    q_toks = _vocab_tokens(query)
+    g_toks = _vocab_tokens(" ".join(gold_docs or gold_answers))
+    lbl_toks = _vocab_tokens(f"{clean_pref} {' '.join(alt_labels)}")
     targets = (g_toks - q_toks) or g_toks
     if not targets:
         return 1.0 if alt_labels else 0.0
@@ -166,12 +197,17 @@ def scout_gepa_metric(
     pred_trace: DSPyTrace | None = None,
 ) -> ScoreWithFeedback:
     """5-argument GEPA metric scoring grounded SKOS wiki card synthesis strictly in `[0.0, 1.0]`."""
+    import yaw.wiki as ywiki
+
     _ = (trace, pred_name, pred_trace)
     clean_body = raw_body.strip() if isinstance(raw_body := getattr(pred, "body", ""), str) else ""
-    if bool(getattr(gold, "should_abstain", False)):
-        if clean_body.casefold() == "abstain":
-            return ScoreWithFeedback(score=1.0, feedback="Correctly abstained on insufficient grounded evidence.")
-        return ScoreWithFeedback(score=0.0, feedback="Evidence insufficient; output 'ABSTAIN' in body.")
+    if getattr(gold, "should_abstain", False):
+        return _score_feedback(
+            1.0 if clean_body.casefold() == "abstain" else 0.0,
+            "Correctly abstained on insufficient grounded evidence."
+            if clean_body.casefold() == "abstain"
+            else "Evidence insufficient; output 'ABSTAIN' in body.",
+        )
 
     gold_docs, gold_answers = _extract_gold_strings(gold)
     fresh_passages, gold_cids, source_titles = _build_scout_eval_inputs(gold, gold_docs)
@@ -181,7 +217,7 @@ def scout_gepa_metric(
     )
     if evaluated is None:
         abstain_msg = "Do not abstain when fresh passages are present; synthesize a concise SKOS card."
-        return ScoreWithFeedback(score=0.0, feedback=abstain_msg if reason == "abstain" else reason)
+        return _score_feedback(0.0, abstain_msg if reason == "abstain" else reason)
 
     clean_slug, clean_pref, rendered_body, _kind, _cited_ids = evaluated
     cited_body, _, tail = rendered_body.partition("\n\n**Aliases (`skos:altLabel`):**")
@@ -208,33 +244,31 @@ def scout_gepa_metric(
         f"graph_edge_hit={graph_hit:.2f}, vocab_bridge={vocab_bridge:.2f}, "
         f"source_recall={src_rec:.2f}, conciseness={conc:.2f}."
     ]
-    hints = (
-        (
-            graph_hit < 1.0 and bool(target_titles),
-            f"Include exact target H1 title(s) in related_titles: {', '.join(target_titles)}.",
-        ),
-        (
-            not alt_labels or vocab_bridge < 0.8,
-            "Provide distinct skos:altLabel synonyms bridging query terms to corpus vocabulary.",
-        ),
-        (
-            not inline_ids or src_rec < 1.0,
-            "Cite supporting source passages explicitly with inline [chunk_id=<int>] markers.",
-        ),
-        (slug_ok == 0.0, f"Choose a slug distinct from existing_slugs ({clean_slug!r} collides)."),
-    )
-    notes.extend(msg for cond, msg in hints if cond)
-    return ScoreWithFeedback(score=float(score), feedback=" ".join(notes))
+    if graph_hit < 1.0 and target_titles:
+        notes.append(f"Include exact target H1 title(s) in related_titles: {', '.join(target_titles)}.")
+    if not alt_labels or vocab_bridge < 0.8:
+        notes.append("Provide distinct skos:altLabel synonyms bridging query terms to corpus vocabulary.")
+    if not inline_ids or src_rec < 1.0:
+        notes.append("Cite supporting source passages explicitly with inline [chunk_id=<int>] markers.")
+    if slug_ok == 0.0:
+        notes.append(f"Choose a slug distinct from existing_slugs ({clean_slug!r} collides).")
+    return _score_feedback(score, " ".join(notes))
 
 
-class ProposeInstruction(dspy.Signature):
-    """Inspect reflective traces via tools and refine the predictor instruction to fix failure modes."""
+@functools.cache
+def _propose_instruction_cls() -> type[Any]:
+    import dspy
 
-    component_name: str = dspy.InputField(desc="Name of the DSPy predictor component being updated.")
-    current_instruction: str = dspy.InputField(desc="Current system instruction for the target predictor.")
-    num_examples: int = dspy.InputField(desc="Number of reflective trace examples available via tools.")
-    length_guidance: str = dspy.InputField(desc="Maximum length or conciseness guidance for the instruction.")
-    improved_instruction: str = dspy.OutputField(desc="Improved concise instruction addressing failure modes.")
+    class ProposeInstruction(dspy.Signature):
+        """Inspect reflective traces via tools and refine the predictor instruction to fix failure modes."""
+
+        component_name: str = dspy.InputField(desc="Name of the DSPy predictor component being updated.")
+        current_instruction: str = dspy.InputField(desc="Current system instruction for the target predictor.")
+        num_examples: int = dspy.InputField(desc="Number of reflective trace examples available via tools.")
+        length_guidance: str = dspy.InputField(desc="Maximum length or conciseness guidance for the instruction.")
+        improved_instruction: str = dspy.OutputField(desc="Improved concise instruction addressing failure modes.")
+
+    return ProposeInstruction
 
 
 def _format_reflective_overview(cleaned_rows: Sequence[Mapping[str, Any]]) -> str:
@@ -243,13 +277,13 @@ def _format_reflective_overview(cleaned_rows: Sequence[Mapping[str, Any]]) -> st
         entry: dict[str, Any] = {"index": idx, "fields": list(row.keys())}
         if isinstance(inputs := row.get("Inputs"), Mapping):
             entry["input_keys"] = list(inputs.keys())
-            if (qkey := next((k for k in ("question", "query") if k in inputs), None)) is not None:
+            if (qkey := "question" if "question" in inputs else ("query" if "query" in inputs else None)) is not None:
                 entry[qkey] = inputs[qkey]
         if isinstance(outputs := row.get("Generated Outputs"), Mapping):
             entry["output_keys"] = list(outputs.keys())
         if (score_val := row.get("score", row.get("Score"))) is not None or "score" in row or "Score" in row:
             entry["score"] = score_val
-        if (fb_key := next((k for k in ("Feedback", "feedback") if k in row), None)) is not None:
+        if (fb_key := "Feedback" if "Feedback" in row else ("feedback" if "feedback" in row else None)) is not None:
             entry["feedback"] = row[fb_key]
         overview.append(entry)
     return json.dumps(overview, ensure_ascii=False, default=str)
@@ -295,7 +329,9 @@ def _propose_single_component(
         """Return the full uncropped JSON for one reflective example or a single top-level field."""
         return _inspect_reflective_example(cleaned, index, field)
 
-    proposer = dspy.ReAct(ProposeInstruction, tools=[list_examples, inspect_example], max_iters=max_iters)
+    import dspy
+
+    proposer = dspy.ReAct(_propose_instruction_cls(), tools=[list_examples, inspect_example], max_iters=max_iters)
     proposer.react.update_config(tool_choice="required")
     with dspy.context(lm=reflection_lm):
         res = proposer(
@@ -456,6 +492,8 @@ def _load_slice(ref: _DatasetSpecRef) -> tuple[list[str], list[str], list[list[s
 def _build_train_val_splits(
     loaded: Sequence[tuple[list[str], list[str], list[list[str]] | None, list[list[str]], int]],
 ) -> tuple[list[dspy.Example], list[dspy.Example]]:
+    import dspy
+
     trainset: list[dspy.Example] = []
     valset: list[dspy.Example] = []
     for _, questions, gold_docs, gold_answers, split_at in loaded:
@@ -486,28 +524,46 @@ def _corpus_recall_5(payload: Mapping[str, Any], gold_docs: Sequence[str]) -> fl
 def _collect_split_scout_examples(
     rt: yrt.YawRuntime, examples: Sequence[dspy.Example], *, chunk_size: int
 ) -> tuple[list[dspy.Example], float | None]:
+    import dspy
+
+    import yaw.retrieval as yret
+    import yaw.runtime as yrt
+    import yaw.wiki as ywiki
+
     collected: list[dspy.Example] = []
     r5_scores: list[float] = []
     for ex in examples:
         payload = yrt.call_on_loop(rt, yrt.arecall_payload(rt, str(ex.question), top_k=5, allow_scout=False))
-        passages: list[yc.HydratedPassage] = []
-        for it in payload.get("results") or ():
-            s, cid = it["source"], int(it["chunk_id"])
-            sl, el = int(s["start_line"]), int(s["end_line"])
-            ptr = yc.ChunkPointer(cid, str(s["rel_posix_path"]), "", sl, el, title=str(s.get("title", "")))
-            passages.append(yc.HydratedPassage(ptr, str(it.get("text", "")), float(it["score"]), bool(it.get("stale"))))
-        next_cands = tuple((int(n["chunk_id"]), float(n["score"])) for n in (payload.get("next") or ()))
+        passages = [
+            yc.HydratedPassage(
+                yc.ChunkPointer(
+                    int(it["chunk_id"]),
+                    str(s["rel_posix_path"]),
+                    "",
+                    int(s["start_line"]),
+                    int(s["end_line"]),
+                    title=str(s.get("title", "")),
+                ),
+                str(it.get("text", "")),
+                float(it["score"]),
+                bool(it.get("stale")),
+            )
+            for it in payload.get("results") or ()
+            for s in (it["source"],)
+        ]
+        next_cands = tuple([(int(n["chunk_id"]), float(n["score"])) for n in (payload.get("next") or ())])
         sr: yret.SearchResult | None = None
         if passages or "log_bf" in payload:
-            ranked = tuple((hp.pointer.chunk_id, hp.score) for hp in passages)
+            ranked = tuple([(hp.pointer.chunk_id, hp.score) for hp in passages])
             lbf, cov = float(payload.get("log_bf", float("nan"))), float(payload.get("coverage", 0.0))
-            max_sc = max((hp.score for hp in passages), default=0.0)
+            max_sc = max([hp.score for hp in passages], default=0.0)
             sr = yret.SearchResult(ranked, lbf, max_sc, 0.0, 0.0, len(passages), cov, next_candidates=next_cands)
         gold_docs, gold_answers = getattr(ex, "gold_docs", None), getattr(ex, "gold_answers", ()) or ()
         if (r5 := _corpus_recall_5(payload, gold_docs) if gold_docs else None) is not None:
             r5_scores.append(r5)
         no_docs = gold_docs is not None and len(gold_docs) == 0
-        should_abstain = no_docs and any(m in a.casefold() for a in gold_answers for m in _REFUSAL_MARKERS)
+        ga_lows = [a.casefold() for a in gold_answers] if no_docs else ()
+        should_abstain = no_docs and any(m in a for a in ga_lows for m in _REFUSAL_MARKERS)
         if not (should_abstain or ywiki.should_queue_scout(sr, passages) or (r5 is not None and r5 < 1.0)):
             continue
         fresh, slugs, src_titles = yrt.prepare_scout_context(rt, passages, next_cands)
@@ -515,33 +571,36 @@ def _collect_split_scout_examples(
             continue
         gd = gold_docs or ()
         gcids = [hp.pointer.chunk_id for hp in fresh if any(yds.doc_matches_gold(hp.text, g) for g in gd)] if gd else []
-        collected.append(
-            dspy.Example(
-                query=str(ex.question),
-                passages=yret.format_recall_text(yret.build_recall_payload(fresh)),
-                existing_slugs=", ".join(slugs) if slugs else "none",
-                source_titles=src_titles,
-                fresh_ids=[hp.pointer.chunk_id for hp in fresh],
-                gold_chunk_ids=gcids,
-                gold_docs=gold_docs,
-                gold_answers=list(gold_answers),
-                should_abstain=should_abstain,
-                chunk_size=chunk_size,
-            ).with_inputs("query", "passages", "existing_slugs")
-        )
+        ex_out = dspy.Example(
+            query=str(ex.question),
+            passages=yret.format_recall_text(yret.build_recall_payload(fresh)),
+            existing_slugs=", ".join(slugs) if slugs else "none",
+            source_titles=src_titles,
+            fresh_ids=[hp.pointer.chunk_id for hp in fresh],
+            gold_chunk_ids=gcids,
+            gold_docs=gold_docs,
+            gold_answers=list(gold_answers),
+            should_abstain=should_abstain,
+            chunk_size=chunk_size,
+        ).with_inputs("query", "passages", "existing_slugs")
+        collected.append(ex_out)
     return collected, (sum(r5_scores) / len(r5_scores) if r5_scores else None)
 
 
 def _warm_trainset_wiki(rt: yrt.YawRuntime, trainset: Sequence[dspy.Example], scout_prog_path: Path) -> float | None:
+    import yaw.runtime as yrt
+
     if scout_prog_path.is_file():
         yrt.reload_scout_predictor(rt, scout_prog_path)
     for ex in trainset:
         yrt.call_on_loop(rt, yrt.arecall_payload(rt, str(ex.question), top_k=5, allow_scout=True))
     yrt.call_on_loop(rt, yrt.wait_for_scout_idle(rt, timeout=120.0))
-    q_gd = [(str(ex.question), gd) for ex in trainset if (gd := getattr(ex, "gold_docs", None))]
     scores = [
-        _corpus_recall_5(yrt.call_on_loop(rt, yrt.arecall_payload(rt, q, top_k=5, allow_scout=False)), gd)
-        for q, gd in q_gd
+        _corpus_recall_5(
+            yrt.call_on_loop(rt, yrt.arecall_payload(rt, str(ex.question), top_k=5, allow_scout=False)), gd
+        )
+        for ex in trainset
+        if (gd := getattr(ex, "gold_docs", None))
     ]
     return (sum(scores) / len(scores)) if scores else None
 
@@ -555,23 +614,26 @@ def _run_gepa_compile(
     save_path: Path,
     log_dir: Path,
 ) -> tuple[float | None, int, list[float]]:
+    import dspy
+
     log_dir.mkdir(parents=True, exist_ok=True)
     budget: dict[str, Any] = (
         {"max_metric_calls": opts.max_metric_calls}
         if opts.max_metric_calls is not None
         else {"auto": opts.auto if opts.auto is not None else opts.default_auto}
     )
+    compiled = dspy.GEPA(
+        metric=metric,
+        reflection_lm=opts.r_lm,
+        instruction_proposer=opts.proposer,
+        num_threads=opts.threads,
+        log_dir=str(log_dir),
+        track_stats=True,
+        seed=42,
+        **budget,
+    )
     with dspy.context(lm=opts.s_lm):
-        compiled = dspy.GEPA(
-            metric=metric,
-            reflection_lm=opts.r_lm,
-            instruction_proposer=opts.proposer,
-            num_threads=opts.threads,
-            log_dir=str(log_dir),
-            track_stats=True,
-            seed=42,
-            **budget,
-        ).compile(student, trainset=trainset, valset=valset)
+        compiled = compiled.compile(student, trainset=trainset, valset=valset)
     compiled.save(str(save_path))
     vs = [float(s) for s in getattr(getattr(compiled, "detailed_results", None), "val_aggregate_scores", ())]
     return (float(max(vs)) if vs else None), len(vs), vs
@@ -592,6 +654,9 @@ def _execute_4_stage_pipeline(
     paths: tuple[Path, Path, Path, Path],
 ) -> dict[str, Any]:
     prog_path, scout_prog_path, telem_dir, eff_wiki_root = paths
+    import yaw.qa as yqa
+    import yaw.wiki as ywiki
+
     scout_train, scout_val, pass1_r5, pass2_r5 = [], [], None, None
     best_scout, scout_n, scout_scores = None, 0, []
     if stage in ("all", "scout"):
@@ -667,6 +732,11 @@ def optimize_dspy(
     eff_calls = None if max_metric_calls is None else si(max_metric_calls, "max_metric_calls", min_value=1)
     eff_max_q = cfg.optimize_max_queries if max_queries is None else si(max_queries, "max_queries", min_value=1)
     eff_offset = cfg.optimize_query_offset if query_offset is None else si(query_offset, "query_offset", min_value=0)
+    from filelock import FileLock, Timeout
+
+    import yaw.runtime as yrt
+    import yaw.wiki as ywiki
+
     opt_cfg = cfg.for_optimization(db_override=db_override, wiki_root=wiki_root)
     lock_path = yc.require_path(opt_cfg.lock_path, "lock_path")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -695,10 +765,15 @@ def optimize_dspy(
         _write_json(status_path, {"state": "running", "pid": os.getpid(), "started_at": time.time()})
         try:
             if fresh:
-                wipe = [prog_path, scout_prog_path, audit_path, telem_dir]
-                wipe.extend(Path(f"{db_path}{s}") for s in ("", "-wal", "-shm", "-journal"))
-                wipe.extend([] if opt_cfg.wiki_root is not None else [eff_wiki_root])
-                wipe.extend([] if opt_cfg.state_dir is None else [yc.resolve_coco_state_root(opt_cfg.state_dir)])
+                wipe = (
+                    prog_path,
+                    scout_prog_path,
+                    audit_path,
+                    telem_dir,
+                    *(Path(f"{db_path}{s}") for s in ("", "-wal", "-shm", "-journal")),
+                    *([] if opt_cfg.wiki_root is not None else [eff_wiki_root]),
+                    *([] if opt_cfg.state_dir is None else [yc.resolve_coco_state_root(opt_cfg.state_dir)]),
+                )
                 for p in wipe:
                     shutil.rmtree(p) if p.is_dir() else p.unlink(missing_ok=True)
             eff_wiki_root.mkdir(parents=True, exist_ok=True)

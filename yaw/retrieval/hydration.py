@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sqlite3
 import zlib
 from collections.abc import Collection, Iterator, Mapping, Sequence
@@ -24,10 +25,10 @@ from yaw.core import (
     is_wiki_rel_path,
     leading_frontmatter_end,
     normalize_ast_heading,
-    read_utf8_lf,
+    normalize_lf,
     resolve_h1_at,
-    resolve_source_path,
     split_lf_lines,
+    strip_wiki_rel_path,
 )
 
 from .db import open_readonly_db, snapshot_tx
@@ -77,10 +78,10 @@ def resolve_hydrated_line_span(
 ) -> tuple[int, int]:
     """Resolve effective 1-indexed inclusive `[es, ee]` hydration lines without widening sentinel `(1, 1)`."""
     return _resolve_island_bounds(
-        int(ptr.start_line),
-        int(ptr.end_line),
-        int(ptr.ast_island_start),
-        int(ptr.ast_island_end),
+        ptr.start_line,
+        ptr.end_line,
+        ptr.ast_island_start,
+        ptr.ast_island_end,
         include_island=include_island,
         total_lines=total_lines,
     )
@@ -104,7 +105,7 @@ def _fetch_meta_by_chunk_ids(
     with snapshot_tx(conn, require_fts=False):
         for start in range(0, len(uniq_cids), 500):
             batch = uniq_cids[start : start + 500]
-            ph = ",".join("?" for _ in batch)
+            ph = ",".join("?" * len(batch))
             for cid_val, src_hash, title in conn.execute(
                 f"SELECT chunk_id, source_hash, title FROM chunks WHERE chunk_id IN ({ph})",
                 batch,
@@ -219,47 +220,70 @@ def _crop_text(text: str, max_chars: int) -> str:
 
 
 def _resolve_cached_path(
-    corpus_root: Path,
+    corpus_root: Path | str,
     rel_posix_path: str,
     path_cache: dict[tuple[Path, str], Path] | None,
     *,
-    wiki_root: Path | None = None,
+    wiki_root: Path | str | None = None,
 ) -> Path:
-    if path_cache is None:
-        return resolve_source_path(rel_posix_path, corpus_root, wiki_root)
-    cache_root = wiki_root if (wiki_root is not None and is_wiki_rel_path(rel_posix_path)) else corpus_root
-    p_key = (cache_root, rel_posix_path)
-    with CACHE_LOCK:
-        cached = path_cache.get(p_key)
-    if cached is not None:
-        return cached
-    target = resolve_source_path(rel_posix_path, corpus_root, wiki_root)
-    with CACHE_LOCK:
-        path_cache[p_key] = target
-        while len(path_cache) > CACHE_MAX_ENTRIES:
-            path_cache.pop(next(iter(path_cache)))
+    if is_wiki_rel_path(rel_posix_path):
+        if wiki_root is None:
+            raise YawRuntimeError(
+                "CONSISTENCY_ERROR",
+                f"Cannot resolve wiki path {rel_posix_path!r} when wiki_root is not configured.",
+            )
+        base_root, rel = wiki_root, strip_wiki_rel_path(rel_posix_path)
+    else:
+        base_root, rel = corpus_root, rel_posix_path
+    p_key = (base_root, rel_posix_path) if path_cache is not None and isinstance(base_root, Path) else None
+    resolved_root: Path | None = None
+    if p_key is not None and path_cache is not None:
+        with CACHE_LOCK:
+            if (cached := path_cache.get(p_key)) is not None:
+                return cached
+            resolved_root = path_cache.get((p_key[0], ""))
+    if not isinstance(rel, str) or not rel.strip():
+        raise ValueError("Relative corpus path must be a non-empty string.")
+    norm = rel.replace("\\", "/")
+    if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":") or ".." in norm.split("/"):
+        raise ValueError(f"Invalid relative corpus path: {rel!r}")
+    root_str = os.fspath(resolved_root) if resolved_root is not None else os.path.realpath(os.fspath(base_root))
+    cand = os.path.realpath(f"{root_str.rstrip(os.sep)}{os.sep}{norm}")
+    root_nc = os.path.normcase(root_str)
+    if os.path.commonpath((root_nc, os.path.normcase(cand))) != root_nc:
+        raise ValueError(f"Path escapes corpus root: {rel!r}")
+    target = Path(cand)
+    if p_key is not None and path_cache is not None:
+        with CACHE_LOCK:
+            path_cache[(p_key[0], "")] = resolved_root if resolved_root is not None else Path(root_str)
+            path_cache[p_key] = target
+            while len(path_cache) > CACHE_MAX_ENTRIES:
+                path_cache.pop(next(iter(path_cache)))
     return target
 
 
-def _load_corpus_file(
-    corpus_root: Path,
-    rel_posix_path: str,
-    file_cache: _FileCache | None,
-    path_cache: dict[tuple[Path, str], Path] | None,
-    *,
-    wiki_root: Path | None = None,
-) -> tuple[Path, str, list[str]] | None:
-    if file_cache is not None and rel_posix_path in file_cache:
-        return file_cache[rel_posix_path]
-    target = _resolve_cached_path(corpus_root, rel_posix_path, path_cache, wiki_root=wiki_root)
-    if not target.is_file():
-        loaded: tuple[Path, str, list[str]] | None = None
-    else:
-        text = read_utf8_lf(target, label="source file")
-        loaded = (target, text, split_lf_lines(text))
-    if file_cache is not None:
-        file_cache[rel_posix_path] = loaded
-    return loaded
+def _read_text_lf(target: Path, *, max_line: int | None = None) -> str | None:
+    try:
+        with target.open("rb") as fh:
+            if max_line is None:
+                raw = fh.read()
+            else:
+                parts: list[bytes] = []
+                for _ in range(max_line):
+                    if not (ln := fh.readline()):
+                        break
+                    parts.append(ln)
+                    if b"\r" in ln and not ln.endswith(b"\n"):
+                        parts.append(fh.read())
+                        break
+                raw = b"".join(parts)
+        return normalize_lf(raw.decode("utf-8"))
+    except FileNotFoundError, IsADirectoryError, NotADirectoryError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        if isinstance(exc, PermissionError) and not target.is_file():
+            return None
+        raise YawRuntimeError("CONSISTENCY_ERROR", f"Invalid UTF-8 or unreadable source file {target}: {exc}") from exc
 
 
 def _render_hydrated_slice(
@@ -274,7 +298,7 @@ def _render_hydrated_slice(
     *,
     prepend_title: bool = True,
 ) -> str:
-    sl, el = int(ptr.start_line), int(ptr.end_line)
+    sl, el = ptr.start_line, ptr.end_line
     if (es, ee) != (sl, el):
         rendered = "\n".join(lines[es - 1 : ee])
     elif not full_span and ptr.char_end > ptr.char_start:
@@ -283,12 +307,12 @@ def _render_hydrated_slice(
         rendered = raw_slice
     if prepend_title and ptr.title:
         head_span = max(1, el - es + 1)
-        rendered_lines = split_lf_lines(rendered)
-        has_opening = (
-            rendered == ptr.title
-            or rendered.startswith(f"{ptr.title}\n")
-            or any(normalize_ast_heading(ln) == ptr.title for ln in rendered_lines[:head_span])
-        )
+        has_opening = rendered == ptr.title or rendered.startswith(f"{ptr.title}\n")
+        if not has_opening:
+            for ln in rendered.split("\n", head_span)[:head_span]:
+                if normalize_ast_heading(ln) == ptr.title:
+                    has_opening = True
+                    break
         if not has_opening:
             rendered = f"{ptr.title}\n{rendered}"
     if limit is not None and limit > 0:
@@ -312,14 +336,23 @@ def hydrate_passage(
 ) -> HydratedPassage:
     """Hydrate one verified slice from disk, enforcing line bounds and fingerprint freshness."""
     limit = _validate_max_chars(max_chars)
-    sl, el = int(ptr.start_line), int(ptr.end_line)
+    sl, el = ptr.start_line, ptr.end_line
     if sl < 1 or el < sl or (el - sl + 1) > _MAX_HYDRATE_SPAN:
         raise ValueError(f"Invalid hydration line range [{sl}, {el}] for {ptr.rel_posix_path}")
 
-    loaded = _load_corpus_file(corpus_root, ptr.rel_posix_path, file_cache, path_cache, wiki_root=wiki_root)
+    rel = ptr.rel_posix_path
+    if file_cache is not None and rel in file_cache:
+        loaded = file_cache[rel]
+    else:
+        target = _resolve_cached_path(corpus_root, rel, path_cache, wiki_root=wiki_root)
+        text_opt = _read_text_lf(target)
+        loaded = None if text_opt is None else (target, text_opt, split_lf_lines(text_opt))
+        if file_cache is not None:
+            file_cache[rel] = loaded
+
     if loaded is None:
         if strict:
-            raise YawRuntimeError("CONSISTENCY_ERROR", f"Missing corpus source file: {ptr.rel_posix_path}")
+            raise YawRuntimeError("CONSISTENCY_ERROR", f"Missing corpus source file: {rel}")
         return HydratedPassage(ptr, "", float(score), stale_on_disk=True)
 
     target, text, lines = loaded
@@ -369,11 +402,13 @@ def verify_source_fingerprint(
         raise ValueError(f"start_line must be an int >= 1, got {start_line!r}")
     if not is_strict_int(end_line, min_value=start_line):
         raise ValueError(f"end_line must be an int >= start_line, got {end_line!r}")
-    target = resolve_source_path(rel_path, corpus_root, wiki_root)
-    if not target.is_file():
+    target = _resolve_cached_path(corpus_root, rel_path, None, wiki_root=wiki_root)
+    text = _read_text_lf(target, max_line=end_line)
+    if text is None or not text:
         return False, ""
-    lines = split_lf_lines(read_utf8_lf(target, label="source file"))
-    if end_line > len(lines):
+    trimmed = text[:-1] if text.endswith("\n") else text
+    lines = trimmed.split("\n", end_line)[:end_line]
+    if len(lines) < end_line:
         return False, ""
     actual = fingerprint_str("\n".join(lines[start_line - 1 : end_line])).hex()
     return actual == expected_hash, actual
@@ -398,23 +433,54 @@ def dedup_ranked_positions(
         p_idx = int(idx.path_idx[pos])
         sl, el = int(idx.start_line[pos]), int(idx.end_line[pos])
         cs, ce = int(idx.char_start[pos]), int(idx.char_end[pos])
+        span: tuple[Any, ...] = (p_idx, sl, el, cs, ce)
         if include_island:
             es, ee = _resolve_island_bounds(
-                sl,
-                el,
-                int(idx.ast_island_start[pos]),
-                int(idx.ast_island_end[pos]),
-                include_island=True,
+                sl, el, int(idx.ast_island_start[pos]), int(idx.ast_island_end[pos]), include_island=True
             )
-            span: tuple[Any, ...] = (p_idx, es, ee) if es < ee else (p_idx, sl, el, cs, ce)
-        else:
-            span = (p_idx, sl, el, cs, ce)
+            if es < ee:
+                span = (p_idx, es, ee)
         if span in seen_spans:
             continue
         seen_spans.add(span)
         out.append((pos, cid_int, float(score)))
         if limit is not None and len(out) >= limit:
             break
+    return tuple(out)
+
+
+def _hydrate_entries(
+    idx: RetrievalIndex,
+    entries: Sequence[tuple[int, float]],
+    ptr_by_pos: Mapping[int, ChunkPointer],
+    corpus_root: Path,
+    *,
+    max_chars: int | None = None,
+    include_island: bool = False,
+    full_span: bool = False,
+    strict: bool = False,
+    wiki_root: Path | None = None,
+) -> tuple[HydratedPassage, ...]:
+    file_cache: _FileCache = {}
+    out: list[HydratedPassage] = []
+    for pos, score in entries:
+        if (ptr := ptr_by_pos.get(pos)) is None:
+            out.append(HydratedPassage(_pointer_from_cols(idx, pos, "", ""), "", float(score), stale_on_disk=True))
+            continue
+        out.append(
+            hydrate_passage(
+                ptr,
+                corpus_root,
+                score=score,
+                max_chars=max_chars,
+                include_island=include_island,
+                full_span=full_span,
+                strict=strict,
+                file_cache=file_cache,
+                path_cache=idx.resolved_path_cache,
+                wiki_root=wiki_root,
+            )
+        )
     return tuple(out)
 
 
@@ -439,28 +505,16 @@ def hydrate_ranked_passages(
         return ()
     with snapshot_tx(conn, require_fts=False):
         ptr_by_pos = fetch_chunk_pointers(conn, idx, [pos for pos, _, _ in deduped], strict=False)
-    file_cache: _FileCache = {}
-    out: list[HydratedPassage] = []
-    for pos, _cid, score in deduped:
-        if (ptr := ptr_by_pos.get(pos)) is None:
-            missing_ptr = _pointer_from_cols(idx, pos, "", "")
-            out.append(HydratedPassage(missing_ptr, "", float(score), stale_on_disk=True))
-            continue
-        out.append(
-            hydrate_passage(
-                ptr,
-                corpus_root,
-                score=score,
-                max_chars=limit,
-                include_island=include_island,
-                full_span=full_span,
-                strict=False,
-                file_cache=file_cache,
-                path_cache=idx.resolved_path_cache,
-                wiki_root=wiki_root,
-            )
-        )
-    return tuple(out)
+    return _hydrate_entries(
+        idx,
+        [(pos, sc) for pos, _cid, sc in deduped],
+        ptr_by_pos,
+        corpus_root,
+        max_chars=limit,
+        include_island=include_island,
+        full_span=full_span,
+        wiki_root=wiki_root,
+    )
 
 
 def hydrate_chunk_ids(
@@ -479,43 +533,22 @@ def hydrate_chunk_ids(
     entries = [(pos, float(sc)) for cid, sc in ranked if (pos := idx.pos_of(int(cid))) is not None]
     if not entries:
         return ()
-    positions = [pos for pos, _ in entries]
-    if isinstance(conn, Path):
-        with contextlib.closing(open_readonly_db(conn)) as local_conn, snapshot_tx(local_conn, require_fts=False):
-            ptr_by_pos = fetch_chunk_pointers(local_conn, idx, positions, strict=strict)
-    else:
-        with snapshot_tx(conn, require_fts=False):
-            ptr_by_pos = fetch_chunk_pointers(conn, idx, positions, strict=strict)
-    file_cache: _FileCache = {}
-    out: list[HydratedPassage] = []
-    for pos, score in entries:
-        if (ptr := ptr_by_pos.get(pos)) is None:
-            out.append(HydratedPassage(_pointer_from_cols(idx, pos, "", ""), "", score, stale_on_disk=True))
-            continue
-        out.append(
-            hydrate_passage(
-                ptr,
-                corpus_root,
-                score=score,
-                include_island=include_island,
-                strict=strict,
-                file_cache=file_cache,
-                path_cache=idx.resolved_path_cache,
-                wiki_root=wiki_root,
-            )
-        )
-    return tuple(out)
-
-
-def _collect_h1_by_line(lines: Sequence[str], max_el: int) -> dict[int, str]:
-    start_idx = leading_frontmatter_end(lines, max_el)
-    fence = ("", 0)
-    h1_by_line: dict[int, str] = {}
-    for idx in range(start_idx, max_el):
-        fence, is_delim = advance_markdown_fence(lines[idx], fence)
-        if not is_delim and not fence[0] and (resolved := resolve_h1_at(lines, idx)) is not None:
-            h1_by_line[idx + 1] = resolved[0]
-    return h1_by_line
+    with (
+        (
+            contextlib.closing(open_readonly_db(conn)) if isinstance(conn, Path) else contextlib.nullcontext(conn)
+        ) as active_conn,
+        snapshot_tx(active_conn, require_fts=False),
+    ):
+        ptr_by_pos = fetch_chunk_pointers(active_conn, idx, [pos for pos, _ in entries], strict=strict)
+    return _hydrate_entries(
+        idx,
+        entries,
+        ptr_by_pos,
+        corpus_root,
+        include_island=include_island,
+        strict=strict,
+        wiki_root=wiki_root,
+    )
 
 
 def _resolve_chunk_doc_h1(lines: Sequence[str], ptrs: Sequence[ChunkPointer]) -> str:
@@ -523,17 +556,27 @@ def _resolve_chunk_doc_h1(lines: Sequence[str], ptrs: Sequence[ChunkPointer]) ->
         return ""
     ordered = sorted(ptrs, key=lambda p: (int(p.start_line), int(p.char_start)))
     max_el = min(len(lines), max(int(p.end_line) for p in ordered))
-    h1_by_line = _collect_h1_by_line(lines, max_el)
+    start_idx = leading_frontmatter_end(lines, max_el)
+    fence = ("", 0)
+    h1_by_line: dict[int, str] = {}
+    for idx in range(start_idx, max_el):
+        fence, is_delim = advance_markdown_fence(lines[idx], fence)
+        if not is_delim and not fence[0] and (resolved := resolve_h1_at(lines, idx)) is not None:
+            h1_by_line[idx + 1] = resolved[0]
     has_titled_chunk = any(p.title.strip() for p in ordered)
     for ptr in ordered:
         t_ptr = DASH_RE.sub("-", ptr.title.strip())
         if has_titled_chunk and not t_ptr:
             continue
-        sl = max(1, int(ptr.start_line))
-        el = min(max_el, int(ptr.end_line))
-        hits = [h1_by_line[ln] for ln in range(sl, el + 1) if ln in h1_by_line]
-        if hits:
-            return t_ptr if t_ptr in hits else hits[0]
+        first_hit = ""
+        for ln in range(max(1, int(ptr.start_line)), min(max_el, int(ptr.end_line)) + 1):
+            if (h := h1_by_line.get(ln)) is not None:
+                if h == t_ptr:
+                    return t_ptr
+                if not first_hit:
+                    first_hit = h
+        if first_hit:
+            return first_hit
     return ""
 
 
@@ -544,6 +587,7 @@ def _flush_doc_batch(
     c_root: Path,
     w_root: Path | None,
     title_targets: set[int],
+    path_cache: dict[tuple[Path, str], Path] | None = None,
 ) -> Iterator[tuple[int, str, str, list[tuple[int, str]]]]:
     if not pending_docs:
         return
@@ -561,6 +605,7 @@ def _flush_doc_batch(
                     strict=True,
                     prepend_title=False,
                     file_cache=local_cache,
+                    path_cache=path_cache,
                     wiki_root=w_root,
                 ).text,
             )
@@ -585,21 +630,22 @@ def hydrate_doc_chunks_iter(
     """Stream raw chunk texts and optional H1 titles using 500-chunk SQLite batches and 1 file in RAM."""
     if cols.chunk_ids.size == 0:
         return
-    c_root = corpus_root if corpus_root.is_absolute() else corpus_root.resolve()
-    w_root = None if wiki_root is None else (wiki_root if wiki_root.is_absolute() else wiki_root.resolve())
+    c_root = corpus_root.resolve()
+    w_root = None if wiki_root is None else wiki_root.resolve()
+    path_cache: dict[tuple[Path, str], Path] = {}
     title_targets = set(extract_titles_for)
     pending_docs: list[tuple[int, str, list[int]]] = []
     pending_chunks = 0
     for doc_pos, rel in enumerate(cols.distinct_paths):
         s, e = int(dc_indptr[doc_pos]), int(dc_indptr[doc_pos + 1])
-        pos_list = [int(p) for p in dc_indices[s:e]]
-        if not pos_list:
+        if s >= e:
             continue
+        pos_list = dc_indices[s:e].tolist()
         pending_docs.append((doc_pos, rel, pos_list))
-        pending_chunks += len(pos_list)
+        pending_chunks += e - s
         if pending_chunks >= 500:
-            yield from _flush_doc_batch(conn, cols, pending_docs, c_root, w_root, title_targets)
+            yield from _flush_doc_batch(conn, cols, pending_docs, c_root, w_root, title_targets, path_cache)
             pending_docs.clear()
             pending_chunks = 0
     if pending_docs:
-        yield from _flush_doc_batch(conn, cols, pending_docs, c_root, w_root, title_targets)
+        yield from _flush_doc_batch(conn, cols, pending_docs, c_root, w_root, title_targets, path_cache)
