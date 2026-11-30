@@ -7,7 +7,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any, TypeIs
+from typing import Any, TypeGuard
 
 from yaw.core import HydratedPassage
 
@@ -23,7 +23,7 @@ def sanitize_slip_label(raw: str) -> str:
     return cleaned.strip()[:64].rstrip()
 
 
-def _is_finite_number(val: Any) -> TypeIs[int | float]:
+def _is_finite_number(val: Any) -> TypeGuard[int | float]:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
@@ -120,16 +120,103 @@ def build_recall_payload(
     return payload
 
 
-def _format_links_line(raw_links: Sequence[Mapping[str, Any]]) -> str | None:
+def _format_link_part(kind: object, src: int, dst: int, term: object = "") -> str | None:
+    if kind == "cite":
+        return f"{int(src)}->{int(dst)}"
+    if kind == "pmi":
+        if clean_t := sanitize_slip_label(str(term or "")):
+            return f'{int(src)}~pmi("{clean_t}")~{int(dst)}'
+        return None
+    raise ValueError(f"Unsupported recall link kind: {kind!r}")
+
+
+def _format_links_line(raw_links: Sequence[Mapping[str, Any] | tuple[str, int, int, str]]) -> str | None:
     parts: list[str] = []
     for link in raw_links:
-        kind = link.get("kind")
-        src, dst = int(link["src"]), int(link["dst"])
-        if kind == "cite":
-            parts.append(f"{src}->{dst}")
-        elif kind == "pmi" and (clean_t := sanitize_slip_label(str(link.get("term", "")))):
-            parts.append(f'{src}~pmi("{clean_t}")~{dst}')
+        if isinstance(link, Mapping):
+            kind, src, dst, term = link.get("kind"), int(link["src"]), int(link["dst"]), link.get("term", "")
+        else:
+            kind, src, dst, term = link
+        if (part := _format_link_part(kind, int(src), int(dst), term)) is not None:
+            parts.append(part)
     return f"links: {', '.join(parts)}" if parts else None
+
+
+def _format_passage_block(
+    chunk_id: int,
+    rel: str,
+    start_line: int,
+    end_line: int,
+    score: float,
+    raw_text: str,
+    *,
+    stale: bool,
+    title: str,
+    include_title: bool,
+) -> str:
+    body = f"[STALE ON DISK] {rel}" if stale else raw_text
+    if include_title and not stale and (clean_title := title.strip()) and not body.startswith(f"Title: {clean_title}"):
+        body = f"Title: {clean_title}\n{body}"
+    return f"[chunk_id={int(chunk_id)}] ({rel}:{int(start_line)}-{int(end_line)}) score={float(score):.3f}:\n{body}"
+
+
+def format_passages_text(
+    passages: Sequence[HydratedPassage],
+    *,
+    index: RetrievalIndex | None = None,
+    search_result: SearchResult | None = None,
+    next_titles: Mapping[int, str] | None = None,
+    card_queued: bool = False,
+    include_title: bool = False,
+) -> str:
+    """Render hydrated passages and optional SearchResult metadata directly as terse ASCII."""
+    if not passages:
+        return NO_MATCHES_TEXT
+
+    lines: list[str] = []
+    if (
+        search_result is not None
+        and _is_finite_number(search_result.log_bf)
+        and _is_finite_number(search_result.coverage)
+    ):
+        lines.append(
+            f"certainty: log_bf={float(search_result.log_bf):.3f} coverage={float(search_result.coverage):.3f}"
+        )
+
+    blocks = [
+        _format_passage_block(
+            hp.pointer.chunk_id,
+            hp.pointer.rel_posix_path,
+            hp.resolved_start_line,
+            hp.resolved_end_line,
+            hp.score,
+            hp.text,
+            stale=hp.stale_on_disk,
+            title=hp.pointer.title,
+            include_title=include_title,
+        )
+        for hp in passages
+    ]
+    lines.append("\n\n".join(blocks))
+
+    if search_result is not None and search_result.next_candidates:
+        next_parts = [
+            f'{int(cid)} "{_resolve_next_label(int(cid), index, next_titles)}" ({float(sc):.3f})'
+            for cid, sc in search_result.next_candidates
+        ]
+        lines.append(f"next: {', '.join(next_parts)}")
+
+    if (
+        search_result is not None
+        and search_result.links
+        and (links_line := _format_links_line(search_result.links)) is not None
+    ):
+        lines.append(links_line)
+
+    if card_queued:
+        lines.append("scout: queued")
+
+    return "\n".join(lines)
 
 
 def format_recall_text(payload: Mapping[str, Any], *, include_title: bool = False) -> str:
@@ -144,23 +231,21 @@ def format_recall_text(payload: Mapping[str, Any], *, include_title: bool = Fals
     if _is_finite_number(log_bf) and _is_finite_number(cov):
         lines.append(f"certainty: log_bf={float(log_bf):.3f} coverage={float(cov):.3f}")
 
-    blocks: list[str] = []
-    for item in results:
-        src = item["source"]
-        rel = str(src["rel_posix_path"])
-        stale = bool(item.get("stale"))
-        body = f"[STALE ON DISK] {rel}" if stale else str(item.get("text", ""))
-        if (
-            include_title
-            and not stale
-            and (title := str(src.get("title") or "").strip())
-            and not body.startswith(f"Title: {title}")
-        ):
-            body = f"Title: {title}\n{body}"
-        blocks.append(
-            f"[chunk_id={int(item['chunk_id'])}] ({rel}:{int(src['start_line'])}-{int(src['end_line'])}) "
-            f"score={float(item['score']):.3f}:\n{body}"
+    blocks = [
+        _format_passage_block(
+            int(item["chunk_id"]),
+            str(src["rel_posix_path"]),
+            int(src["start_line"]),
+            int(src["end_line"]),
+            float(item["score"]),
+            str(item.get("text", "")),
+            stale=bool(item.get("stale")),
+            title=str(src.get("title") or ""),
+            include_title=include_title,
         )
+        for item in results
+        for src in (item["source"],)
+    ]
     lines.append("\n\n".join(blocks))
 
     if raw_next := payload.get("next"):

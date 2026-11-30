@@ -695,11 +695,9 @@ def test_manifest_direct_bundle_slice_zero_distractor_opens_and_quotas(
     opened: list[Path] = []
     orig_read_text = Path.read_text
 
-    def spy_read_text(
-        self: Path, encoding: str | None = None, errors: str | None = None, newline: str | None = None
-    ) -> str:
+    def spy_read_text(self: Path, encoding: str | None = None, errors: str | None = None) -> str:
         opened.append(self)
-        return orig_read_text(self, encoding=encoding, errors=errors, newline=newline)
+        return orig_read_text(self, encoding=encoding, errors=errors)
 
     monkeypatch.setattr(Path, "read_text", spy_read_text)
     doc_ids, queries, gold_docs, gold_answers, probe_docs = build_bundle_benchmark_slice(bundle, max_queries=2)
@@ -744,11 +742,9 @@ def test_manifest_direct_bundle_slice_custom_title_and_body_keys(
     opened: list[Path] = []
     orig_read_text = Path.read_text
 
-    def spy_read_text(
-        self: Path, encoding: str | None = None, errors: str | None = None, newline: str | None = None
-    ) -> str:
+    def spy_read_text(self: Path, encoding: str | None = None, errors: str | None = None) -> str:
         opened.append(self)
-        return orig_read_text(self, encoding=encoding, errors=errors, newline=newline)
+        return orig_read_text(self, encoding=encoding, errors=errors)
 
     monkeypatch.setattr(Path, "read_text", spy_read_text)
     doc_ids, queries, gold_docs, gold_answers, probe_docs = build_bundle_benchmark_slice(bundle, max_queries=2)
@@ -1315,3 +1311,88 @@ def test_bundle_slice_selected_exclude_and_narrativeqa_doc_scoping(tmp_path: Pat
     all_ids, all_q, _, _, _ = build_bundle_benchmark_slice(nqa_bundle, full_corpus=False)
     assert all_q == ["QA?", "QB?", "QC?"]
     assert all_ids == ["storyA_0", "storyA_1", "storyB_0", "storyC_0"]
+
+
+def test_load_dataset_bundle_single_parse_and_non_full_slice_content_hash_hydration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hp_docs = [
+        {"idx": "gold_1", "title": "Gold One", "text": "Alpha lunar telemetry."},
+        {"idx": "gold_2", "title": "Gold Two", "text": "Beta orbital relay."},
+        *[{"idx": f"dist_{i}", "title": f"Dist {i}", "text": f"Distractor prose {i}."} for i in range(8)],
+    ]
+    hp_qs = [
+        {
+            "question": "Q1?",
+            "answer": "Alpha",
+            "supporting_facts": [["Gold One", 0]],
+            "context": [["Gold One", ["Alpha lunar telemetry."]], ["Gold Two", ["Beta orbital relay."]]],
+        },
+        {
+            "question": "Q2?",
+            "answer": "Beta",
+            "supporting_facts": [["Gold Two", 0]],
+            "context": [["Gold Two", ["Beta orbital relay."]]],
+        },
+    ]
+    hp_bundle = prepare_sharded_dataset_bundle("hotpotqa", hp_docs, hp_qs, tmp_path / "hp")
+
+    nq_docs = [
+        {"idx": "nq_gold", "title": "NQ Gold", "text": "Target passage."},
+        *[{"idx": f"nq_dist_{i}", "title": f"NQ Dist {i}", "text": f"Noise {i}."} for i in range(8)],
+    ]
+    nq_qs = [
+        {"question": "Q_nq?", "answer": "Target", "expected_doc_ids": ["nq_gold"]},
+        {"question": "Q_nq2?", "answer": "Noise", "expected_doc_ids": ["nq_dist_7"]},
+    ]
+    nq_bundle = prepare_sharded_dataset_bundle("nq", nq_docs, nq_qs, tmp_path / "nq")
+
+    bytes_reads: list[Path] = []
+    text_reads: list[Path] = []
+    orig_read_bytes = Path.read_bytes
+    orig_read_text = Path.read_text
+
+    def spy_read_bytes(self: Path) -> bytes:
+        bytes_reads.append(self)
+        return orig_read_bytes(self)
+
+    def spy_read_text(self: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        text_reads.append(self)
+        return orig_read_text(self, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_bytes", spy_read_bytes)
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+
+    # Normal load_dataset_bundle reads manifest.json once and hashes zero corpus/eval files
+    loaded_hp = load_dataset_bundle(hp_bundle.root)
+    assert loaded_hp == hp_bundle
+    assert [p.name for p in bytes_reads] == ["manifest.json"]
+    assert text_reads == []
+
+    # verify=True also parses manifest.json once while verifying all document hashes
+    bytes_reads.clear()
+    assert load_dataset_bundle(hp_bundle.root, verify=True) == hp_bundle
+    assert sum(1 for p in bytes_reads if p.name == "manifest.json") == 1
+    assert sum(1 for p in bytes_reads if p.suffix == ".md") == len(hp_docs)
+
+    # Non-full-corpus inline slice (hotpotqa) resolves via content_hash without reading distractors
+    bytes_reads.clear()
+    text_reads.clear()
+    hp_ids, hp_q, hp_gd, hp_ga, hp_probes = build_bundle_benchmark_slice(loaded_hp, max_queries=1)
+    assert hp_ids == ["gold_1", "gold_2"]
+    assert hp_q == ["Q1?"]
+    assert hp_gd == [["Gold One\nAlpha lunar telemetry."]]
+    assert hp_ga == [["Alpha"]]
+    assert hp_probes == ["Gold One\nAlpha lunar telemetry.", "Gold Two\nBeta orbital relay."]
+    assert all(f"dist_{i}.md" not in p.name for p in text_reads for i in range(8))
+
+    # Non-full-corpus expected_doc_ids slice (nq) hydrates only needed_ids without reading distractors
+    bytes_reads.clear()
+    text_reads.clear()
+    nq_ids, nq_q, nq_gd, nq_ga, nq_probes = build_bundle_benchmark_slice(nq_bundle, max_queries=1)
+    assert nq_ids == ["nq_gold"]
+    assert nq_q == ["Q_nq?"]
+    assert nq_gd == [["NQ Gold\nTarget passage."]]
+    assert nq_ga == [["Target"]]
+    assert nq_probes == ["NQ Gold\nTarget passage."]
+    assert [p.name for p in text_reads] == ["nq_gold.md"]

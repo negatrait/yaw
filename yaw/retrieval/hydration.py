@@ -7,7 +7,7 @@ import json
 import os
 import sqlite3
 import zlib
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +39,7 @@ from .types import CACHE_LOCK, ChunkColumns, RetrievalIndex, trim_fifo_cache
 
 _MAX_HYDRATE_SPAN = 10_000
 _MARKDOWN_SUFFIXES = (".md", ".markdown", ".mdx")
+_MISSING_FILE_ERRORS = (FileNotFoundError, IsADirectoryError, NotADirectoryError)
 
 type _FileCache = dict[str, tuple[Path, str, list[str]] | None]
 
@@ -94,6 +95,19 @@ def pack_doc_titles_blob(doc_titles: Mapping[str, str]) -> bytes:
     """Serialize and zlib-compress the relative-path to title mapping."""
     payload = json.dumps(dict(doc_titles), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return zlib.compress(payload, level=6)
+
+
+def unpack_doc_titles_blob(blob: bytes) -> dict[str, str]:
+    """Decompress and validate the relative-path to title mapping from `doc_titles_blob`."""
+    if not blob:
+        raise YawRuntimeError("CONSISTENCY_ERROR", "Empty doc_titles_blob in citation_graph.")
+    try:
+        loaded = json.loads(zlib.decompress(blob).decode("utf-8"))
+    except (zlib.error, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise YawRuntimeError("CONSISTENCY_ERROR", f"Corrupt citation_graph.doc_titles_blob: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise YawRuntimeError("CONSISTENCY_ERROR", "Corrupt citation_graph.doc_titles_blob structure.")
+    return {str(k): str(v) for k, v in loaded.items() if v}
 
 
 def _fetch_meta_by_chunk_ids(
@@ -281,7 +295,7 @@ def _read_text_lf(target: Path, *, max_line: int | None = None) -> str | None:
                         break
                 raw = b"".join(parts)
         return normalize_lf(raw.decode("utf-8"))
-    except FileNotFoundError, IsADirectoryError, NotADirectoryError:
+    except _MISSING_FILE_ERRORS:
         return None
     except (OSError, UnicodeDecodeError) as exc:
         if isinstance(exc, PermissionError) and not target.is_file():
@@ -392,6 +406,27 @@ def hydrate_passage(
     )
 
 
+def read_corpus_file_lines(
+    rel_path: str,
+    corpus_root: Path | str,
+    *,
+    wiki_root: Path | str | None = None,
+    raw_root: Path | str | None = None,
+    file_cache: _FileCache | None = None,
+    path_cache: dict[tuple[Path, str], Path] | None = None,
+) -> list[str] | None:
+    """Resolve and read LF-normalized lines for `rel_path`, optionally memoizing in `file_cache`."""
+    if file_cache is not None and rel_path in file_cache:
+        loaded = file_cache[rel_path]
+        return None if loaded is None else loaded[2]
+    target = _resolve_cached_path(corpus_root, rel_path, path_cache, wiki_root=wiki_root, raw_root=raw_root)
+    text_opt = _read_text_lf(target)
+    loaded = None if text_opt is None else (target, text_opt, split_lf_lines(text_opt))
+    if file_cache is not None:
+        file_cache[rel_path] = loaded
+    return None if loaded is None else loaded[2]
+
+
 def verify_source_fingerprint(
     corpus_root: Path | str,
     rel_path: str,
@@ -401,20 +436,34 @@ def verify_source_fingerprint(
     *,
     wiki_root: Path | str | None = None,
     raw_root: Path | str | None = None,
+    file_cache: _FileCache | None = None,
+    path_cache: dict[tuple[Path, str], Path] | None = None,
 ) -> tuple[bool, str]:
     """Verify the CocoIndex fingerprint_str hex digest for a 1-indexed source line range on disk."""
     if not is_strict_int(start_line, min_value=1):
         raise ValueError(f"start_line must be an int >= 1, got {start_line!r}")
     if not is_strict_int(end_line, min_value=start_line):
         raise ValueError(f"end_line must be an int >= start_line, got {end_line!r}")
-    target = _resolve_cached_path(corpus_root, rel_path, None, wiki_root=wiki_root, raw_root=raw_root)
-    text = _read_text_lf(target, max_line=end_line)
-    if text is None or not text:
-        return False, ""
-    trimmed = text[:-1] if text.endswith("\n") else text
-    lines = trimmed.split("\n", end_line)[:end_line]
-    if len(lines) < end_line:
-        return False, ""
+    if file_cache is not None:
+        lines = read_corpus_file_lines(
+            rel_path,
+            corpus_root,
+            wiki_root=wiki_root,
+            raw_root=raw_root,
+            file_cache=file_cache,
+            path_cache=path_cache,
+        )
+        if lines is None or len(lines) < end_line:
+            return False, ""
+    else:
+        target = _resolve_cached_path(corpus_root, rel_path, path_cache, wiki_root=wiki_root, raw_root=raw_root)
+        text = _read_text_lf(target, max_line=end_line)
+        if text is None or not text:
+            return False, ""
+        trimmed = text[:-1] if text.endswith("\n") else text
+        lines = trimmed.split("\n", end_line)[:end_line]
+        if len(lines) < end_line:
+            return False, ""
     actual = fingerprint_str("\n".join(lines[start_line - 1 : end_line])).hex()
     return actual == expected_hash, actual
 
@@ -600,6 +649,7 @@ def _flush_doc_batch(
     title_targets: set[int],
     path_cache: dict[tuple[Path, str], Path] | None = None,
     r_root: Path | None = None,
+    on_doc_lines: Callable[[int, str, Sequence[str]], None] | None = None,
 ) -> Iterator[tuple[int, str, str, list[tuple[int, str]]]]:
     if not pending_docs:
         return
@@ -625,8 +675,11 @@ def _flush_doc_batch(
             for pos in pos_list
         ]
         doc_title = ""
-        if doc_pos in title_targets and (loaded := local_cache.get(rel)) is not None:
-            doc_title = _resolve_chunk_doc_h1(loaded[2], [ptr_by_pos[pos] for pos in pos_list])
+        if (loaded := local_cache.get(rel)) is not None:
+            if on_doc_lines is not None:
+                on_doc_lines(doc_pos, rel, loaded[2])
+            if doc_pos in title_targets:
+                doc_title = _resolve_chunk_doc_h1(loaded[2], [ptr_by_pos[pos] for pos in pos_list])
         yield doc_pos, rel, doc_title, chunk_texts
 
 
@@ -640,6 +693,7 @@ def hydrate_doc_chunks_iter(
     extract_titles_for: Collection[int] = (),
     wiki_root: Path | None = None,
     raw_root: Path | None = None,
+    on_doc_lines: Callable[[int, str, Sequence[str]], None] | None = None,
 ) -> Iterator[tuple[int, str, str, list[tuple[int, str]]]]:
     """Stream raw chunk texts and optional H1 titles using 500-chunk SQLite batches and 1 file in RAM."""
     if cols.chunk_ids.size == 0:
@@ -659,8 +713,12 @@ def hydrate_doc_chunks_iter(
         pending_docs.append((doc_pos, rel, pos_list))
         pending_chunks += e - s
         if pending_chunks >= 500:
-            yield from _flush_doc_batch(conn, cols, pending_docs, c_root, w_root, title_targets, path_cache, r_root)
+            yield from _flush_doc_batch(
+                conn, cols, pending_docs, c_root, w_root, title_targets, path_cache, r_root, on_doc_lines
+            )
             pending_docs.clear()
             pending_chunks = 0
     if pending_docs:
-        yield from _flush_doc_batch(conn, cols, pending_docs, c_root, w_root, title_targets, path_cache, r_root)
+        yield from _flush_doc_batch(
+            conn, cols, pending_docs, c_root, w_root, title_targets, path_cache, r_root, on_doc_lines
+        )

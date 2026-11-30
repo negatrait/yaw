@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
-from yaw.core import format_doc_for_embedding
+from yaw.core import ChunkPointer, format_doc_for_embedding
 
 from .hydration import hydrate_passage
 from .rabitq import normalize_embedding_batch, parametric_null_nats_vec, transform_vectors
 from .slip import sanitize_slip_label
-from .types import SENT_SPLIT_RE, CitationGraph, RetrievalIndex, SentenceRescorePlan
+from .types import (
+    CACHE_LOCK,
+    SENT_SPLIT_RE,
+    CitationGraph,
+    RetrievalIndex,
+    SentenceRescorePlan,
+    trim_fifo_cache,
+)
 
 
 def _merge_short_sentences(pieces: Sequence[str]) -> list[str]:
@@ -87,35 +94,94 @@ def resolve_roots(
 def hydrate_keff_sentences(
     idx: RetrievalIndex,
     sub: Sequence[int],
-    ptr_by_pos: dict[int, Any],
+    ptr_by_pos: Mapping[int, ChunkPointer],
     corpus_root: Path | str,
     wiki_root: Path | str | None,
     embedding_task_mode: str,
     raw_root: Path | str | None = None,
+    *,
+    file_cache: dict[str, tuple[Path, str, list[str]] | None] | None = None,
+    cached_positions: Collection[int] = (),
 ) -> tuple[tuple[int, ...], tuple[str, ...]]:
-    """Hydrate and format sentence slices for Keff candidates from disk."""
+    """Hydrate and format multi-sentence slices for uncached Keff candidates from disk."""
     c_root, w_root, r_root = resolve_roots(corpus_root, wiki_root, raw_root)
-    file_cache: dict[str, tuple[Path, str, list[str]] | None] = {}
+    local_cache: dict[str, tuple[Path, str, list[str]] | None] = {} if file_cache is None else file_cache
     formatted: list[str] = []
     offsets: list[int] = [0]
     for p in sub:
-        ptr = ptr_by_pos[p]
+        if p in cached_positions or (ptr := ptr_by_pos.get(p)) is None:
+            offsets.append(len(formatted))
+            continue
         hp = hydrate_passage(
             ptr,
             c_root,
             score=1.0,
             prepend_title=False,
-            file_cache=file_cache,
+            file_cache=local_cache,
             path_cache=idx.resolved_path_cache,
             wiki_root=w_root,
             raw_root=r_root,
         )
         if not hp.stale_on_disk and hp.text.strip():
-            doc_title = idx.doc_titles.get(ptr.rel_posix_path, ptr.title)
             sents = split_chunk_sentences(hp.text)
-            formatted.extend(format_doc_for_embedding(s, title=doc_title, task_mode=embedding_task_mode) for s in sents)
+            if len(sents) > 1:
+                doc_title = idx.doc_titles.get(ptr.rel_posix_path, ptr.title)
+                formatted.extend(
+                    format_doc_for_embedding(s, title=doc_title, task_mode=embedding_task_mode) for s in sents
+                )
         offsets.append(len(formatted))
     return tuple(offsets), tuple(formatted)
+
+
+def prune_inert_keff_candidates(
+    idx: RetrievalIndex,
+    *,
+    post: NDArray[np.float32],
+    a0: NDArray[np.float32],
+    cand: Sequence[int],
+    sub: Sequence[int],
+    i_chunk: NDArray[np.float64],
+    t_path: float,
+    k_win: int,
+) -> list[int]:
+    """Prune provably rank-inert low-a0_sub candidates via exact Hop-0 mass conservation bounds."""
+    if len(sub) <= 1:
+        return []
+    sub_arr = np.asarray(sub, dtype=np.intp)
+    a0_sub = a0[sub_arr].astype(np.float64)
+    m_a0 = float(a0_sub.sum())
+    if m_a0 <= 1e-12:
+        return []
+
+    sub_set = set(sub)
+    doc_best_lb: dict[int, float] = {}
+    for v in cand:
+        lb_v = max(0.0, float(post[v]) - 0.5 * float(a0[v])) if v in sub_set else float(post[v])
+        doc_v = int(idx.path_idx[v])
+        if lb_v > doc_best_lb.get(doc_v, -1.0):
+            doc_best_lb[doc_v] = lb_v
+    k_win_eff = min(len(cand), max(1, k_win))
+    has_doc_cutoff = len(doc_best_lb) >= k_win_eff
+    doc_cutoff = sorted(doc_best_lb.values(), reverse=True)[k_win_eff - 1] if has_doc_cutoff else 0.0
+
+    i_max = float(parametric_null_nats_vec(np.array([1.0], dtype=np.float64), idx.d_eff)[0])
+    inv_t = 1.0 / max(float(t_path), 1e-12)
+    kept: list[int] = []
+    for k, u in enumerate(sub):
+        a0_u = float(a0_sub[k])
+        rem_a0 = m_a0 - a0_u
+        if rem_a0 <= 1e-30:
+            a0_max_k = m_a0
+        else:
+            delta_ub = max(0.0, i_max - float(i_chunk[k]))
+            log_ratio = math.log(max(a0_u, 1e-30)) + delta_ub * inv_t - math.log(rem_a0)
+            frac = 1.0 if log_ratio >= 50.0 else (0.0 if log_ratio <= -50.0 else 1.0 / (1.0 + math.exp(-log_ratio)))
+            a0_max_k = m_a0 * frac
+        post_ub_u = max(0.0, float(post[u]) - 0.5 * a0_u) + 0.5 * a0_max_k
+        if has_doc_cutoff and a0_max_k <= 1e-7 * m_a0 and post_ub_u < doc_cutoff:
+            continue
+        kept.append(u)
+    return kept if len(kept) > 1 else []
 
 
 def validate_sentence_embeddings(
@@ -142,16 +208,30 @@ def apply_keff_rescore_mass(
     """Compute Bonferroni sentence MaxSim mass-conserving Hop-0 posterior vector over `plan`."""
     unit_sents = validate_sentence_embeddings(sentence_embeddings, len(plan.formatted_sentences), idx.dim, idx.mean_vec)
     n_sub = len(plan.sub)
-    all_c = unit_sents @ plan.q_hat
+    all_c = unit_sents @ plan.q_hat if unit_sents.shape[0] > 0 else np.zeros(0, dtype=np.float32)
     c_arr = np.zeros(n_sub, dtype=np.float64)
     log_lens = np.zeros(n_sub, dtype=np.float64)
     has_sent = np.zeros(n_sub, dtype=bool)
-    for k in range(n_sub):
+    new_cached: list[tuple[tuple[int, str], NDArray[np.float16]]] = []
+    for k, p in enumerate(plan.sub):
+        if (cached_mat := plan.cached_sent_vecs.get(p)) is not None:
+            if cached_mat.shape[0] > 0:
+                has_sent[k] = True
+                c_arr[k] = max(0.0, float((cached_mat.astype(np.float32, copy=False) @ plan.q_hat).max()))
+                log_lens[k] = math.log(float(cached_mat.shape[0]))
+            continue
         s0, s1 = plan.sent_offsets[k], plan.sent_offsets[k + 1]
         if s1 > s0:
             has_sent[k] = True
             c_arr[k] = max(0.0, float(all_c[s0:s1].max()))
             log_lens[k] = math.log(float(s1 - s0))
+            if (ptr := plan.ptr_by_pos.get(p)) is not None:
+                new_cached.append(((int(ptr.chunk_id), ptr.source_hash), unit_sents[s0:s1].astype("<f2", copy=True)))
+    if new_cached:
+        with CACHE_LOCK:
+            for cache_key, mat_f16 in new_cached:
+                idx.sent_vec_cache[cache_key] = mat_f16
+            trim_fifo_cache(idx.sent_vec_cache)
     raw_n = parametric_null_nats_vec(c_arr, idx.d_eff)
     i_sent = np.maximum(0.0, raw_n - log_lens)
     delta_sent = np.where(has_sent, np.maximum(0.0, i_sent - plan.i_chunk), 0.0)

@@ -12,8 +12,9 @@ import os
 import re
 import socket
 import sys
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import yaw.runtime as yrt
@@ -50,59 +51,113 @@ _RUNTIME_ERROR_STATUS: dict[str, int] = {
 }
 _MCP_INSTRUCTIONS = (
     "YAW Lazy Librarian MCP server (zero-LLM hybrid retrieval + disk-verified Markdown wiki). "
-    "recall(query, top_k=5) returns disk-verified slips with log_bf certainty, coverage, next candidates, "
-    "cite/pmi links, stale drift flags on drifted wiki cards, and card_queued ('scout: queued' in text) "
-    "when background synthesis starts. "
+    "recall(query, top_k=5, fast=False) returns disk-verified slips with log_bf certainty, coverage, "
+    "next candidates, cite/pmi links, stale drift flags on drifted wiki cards, and card_queued ('scout: queued' "
+    "in text) when background synthesis starts (fast=True skips Keff HTTP rescoring for sub-30ms recall). "
     "Follow next/links with expand_neighbors(chunk_id, top_k=6) or read_chunk(chunk_id), and persist durable "
-    "syntheses or raw notes via write(slug, title, body, target='wiki', source_chunk_ids=None, kind='note', "
-    "wait_for_sync=True). "
+    "syntheses or raw notes via write(slug, title, body, target='wiki', source_chunk_ids=None, relations=None, "
+    "kind='note', wait_for_sync=True). "
     "Resources: yaw://status, yaw://wiki, yaw://wiki/{slug*}, yaw://chunk/{chunk_id}. "
     "Multi-hop QA (qa) and read-only provenance linting (lint) are CLI-only (`yaw qa`, `yaw lint`)."
 )
 
 
-def _validate_loopback_bind(host: str) -> None:
-    if not isinstance(host, str) or not host or host != host.strip():
-        raise YawRuntimeError("INVALID_INPUT", f"Non-loopback http_host {host!r} is forbidden.")
+def _is_loopback_host(host: str) -> bool:
+    if not host or host != host.strip():
+        return False
     stripped = strip_host_brackets(host)
     if stripped.lower() == "localhost":
-        return
+        return True
     try:
-        if ipaddress.ip_address(stripped).is_loopback:
-            return
+        return ipaddress.ip_address(stripped).is_loopback
     except ValueError:
-        pass
-    raise YawRuntimeError("INVALID_INPUT", f"Non-loopback http_host {host!r} is forbidden.")
-
-
-def _is_valid_loopback_authority(raw: str) -> bool:
-    if not raw or not raw.isascii():
         return False
-    for ch in raw:
-        if ch.isspace() or ch in "@/?#\\,":
-            return False
+
+
+def _parse_authority(raw: str) -> tuple[str, int | None, bool] | None:
+    if not raw or not raw.isascii() or any(ch.isspace() or ch in "@/?#\\," for ch in raw):
+        return None
     port_s: str | None = None
-    if raw.startswith("["):
+    is_bracketed = raw.startswith("[")
+    if is_bracketed:
         host_part, sep, rest = raw[1:].partition("]")
         if not sep or ":" not in host_part or (rest and not rest.startswith(":")):
-            return False
+            return None
         if rest:
             port_s = rest[1:]
     elif ":" in raw:
         host_part, _, port_s = raw.rpartition(":")
-        if ":" in host_part:
-            return False
+        if ":" in host_part or not host_part:
+            return None
     else:
         host_part = raw
+    if "*" in host_part:
+        return None
     if port_s is not None and (not port_s.isdigit() or not 1 <= int(port_s) <= 65535):
-        return False
-    if not raw.startswith("[") and host_part.lower() == "localhost":
-        return True
+        return None
+    port = int(port_s) if port_s is not None else None
     try:
         addr = ipaddress.ip_address(host_part)
-        return addr.is_loopback and (addr.version == 6) == raw.startswith("[")
     except ValueError:
+        return None if is_bracketed else (host_part.lower(), port, False)
+    if (addr.version == 6) != is_bracketed:
+        return None
+    norm_host = f"[{addr.compressed}]" if addr.version == 6 else addr.compressed
+    return norm_host, port, addr.is_loopback
+
+
+def _is_valid_loopback_authority(raw: str) -> bool:
+    parsed = _parse_authority(raw)
+    if parsed is None:
         return False
+    host_part, _, is_loopback_ip = parsed
+    return host_part == "localhost" or is_loopback_ip
+
+
+def _is_allowed_host_authority(raw: str, allowed_hosts: tuple[str, ...]) -> bool:
+    parsed = _parse_authority(raw)
+    if parsed is None:
+        return False
+    req_host, req_port, _ = parsed
+    for entry in allowed_hosts:
+        allowed = _parse_authority(entry)
+        if allowed is None:
+            continue
+        allowed_host, allowed_port, _ = allowed
+        if req_host == allowed_host and (allowed_port is None or req_port == allowed_port):
+            return True
+    return False
+
+
+def _validate_allowed_hosts(raw_hosts: Sequence[str]) -> tuple[str, ...]:
+    cleaned: list[str] = []
+    for item in raw_hosts:
+        if not isinstance(item, str) or not (entry := item.strip()) or _parse_authority(entry) is None:
+            raise YawRuntimeError("INVALID_INPUT", f"Invalid allowed_hosts entry: {item!r}.")
+        cleaned.append(entry)
+    return tuple(cleaned)
+
+
+def _validate_bind_parts(
+    host: str, raw_auth_token: str, raw_allowed_hosts: Sequence[str]
+) -> tuple[bool, str, tuple[str, ...]]:
+    if not host or host != host.strip():
+        raise YawRuntimeError("INVALID_INPUT", f"Non-loopback http_host {host!r} is forbidden.")
+    auth_token = raw_auth_token.strip() or os.environ.get("YAW_AUTH_TOKEN", "").strip()
+    allowed_hosts = _validate_allowed_hosts(raw_allowed_hosts)
+    if _is_loopback_host(host):
+        return False, auth_token, allowed_hosts
+    if not auth_token or not allowed_hosts:
+        raise YawRuntimeError(
+            "INVALID_INPUT",
+            f"Non-loopback http_host {host!r} is forbidden without both "
+            "auth_token (or YAW_AUTH_TOKEN) and allowed_hosts.",
+        )
+    return True, auth_token, allowed_hosts
+
+
+def _validate_server_bind(cfg: YawConfig) -> tuple[bool, str, tuple[str, ...]]:
+    return _validate_bind_parts(cfg.http_host, cfg.auth_token, cfg.allowed_hosts)
 
 
 def _json_resp(data: Any, *, status_code: int = 200, headers: dict[str, str] | None = None) -> JSONResponse:
@@ -111,48 +166,105 @@ def _json_resp(data: Any, *, status_code: int = 200, headers: dict[str, str] | N
     return JSONResponse(data, status_code=status_code, headers=headers)
 
 
-def _is_valid_loopback_origin(origin_val: str | None) -> bool:
+def _is_valid_origin(origin_val: str | None, *, non_loopback: bool, allowed_hosts: tuple[str, ...]) -> bool:
     if origin_val is None:
         return True
     lower = origin_val.lower()
     if lower.startswith("http://"):
-        return _is_valid_loopback_authority(origin_val[7:])
-    if lower.startswith("https://"):
-        return _is_valid_loopback_authority(origin_val[8:])
-    return False
+        auth = origin_val[7:]
+    elif lower.startswith("https://"):
+        auth = origin_val[8:]
+    else:
+        return False
+    if _is_valid_loopback_authority(auth):
+        return True
+    return non_loopback and _is_allowed_host_authority(auth, allowed_hosts)
 
 
-class _LoopbackGuardMiddleware:
-    """Pre-dispatch ASGI middleware enforcing single loopback Host and optional loopback Origin."""
+@dataclass(slots=True)
+class _GuardState:
+    non_loopback: bool = False
+    auth_token: str = ""
+    allowed_hosts: tuple[str, ...] = ()
 
-    def __init__(self, app: Any) -> None:
+
+def _extract_guard_headers(scope: dict[str, Any]) -> tuple[str | None, str | None, str | None, bool]:
+    host_val: str | None = None
+    origin_val: str | None = None
+    auth_val: str | None = None
+    dup_auth = False
+    for raw_name, raw_val in scope.get("headers", ()):
+        name = bytes(raw_name).lower()
+        val_str = bytes(raw_val).decode("latin1")
+        if name == b"host":
+            if host_val is not None:
+                return "", origin_val, auth_val, dup_auth
+            host_val = val_str
+        elif name == b"origin":
+            if origin_val is not None:
+                return host_val, "", auth_val, dup_auth
+            origin_val = val_str
+        elif name == b"authorization":
+            if auth_val is not None:
+                dup_auth = True
+            else:
+                auth_val = val_str
+    return host_val, origin_val, auth_val, dup_auth
+
+
+def _is_bearer_authorized(auth_val: str | None, dup_auth: bool, expected_token: str) -> bool:
+    if dup_auth or auth_val is None:
+        return False
+    scheme, sep, token = auth_val.partition(" ")
+    return sep == " " and scheme.lower() == "bearer" and bool(token) and hmac.compare_digest(token, expected_token)
+
+
+async def _send_json_error(
+    send: Any, status: int, body: bytes, *, extra_headers: Sequence[tuple[bytes, bytes]] = ()
+) -> None:
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode("ascii")),
+        *extra_headers,
+    ]
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
+class _HttpSecurityMiddleware:
+    """Pre-dispatch ASGI middleware enforcing Host/Origin validation and optional /mcp Bearer auth."""
+
+    def __init__(self, app: Any, *, guard_state: _GuardState, mcp_path: str) -> None:
         self.app = app
+        self.guard_state = guard_state
+        self.mcp_path = mcp_path.rstrip("/") or "/"
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope.get("type") == "http":
-            host_val: Any = None
-            origin_val: Any = None
-            for raw_name, raw_val in scope.get("headers", ()):
-                name = raw_name.lower()
-                if name == b"host":
-                    if host_val is not None:
-                        host_val = ""
-                        break
-                    host_val = raw_val.decode("latin1")
-                elif name == b"origin":
-                    if origin_val is not None:
-                        origin_val = ""
-                        break
-                    origin_val = raw_val.decode("latin1")
-            if not host_val or not _is_valid_loopback_authority(host_val) or not _is_valid_loopback_origin(origin_val):
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 403,
-                        "headers": [(b"content-type", b"application/json"), (b"content-length", b"21")],
-                    }
+            host_val, origin_val, auth_val, dup_auth = _extract_guard_headers(scope)
+            non_loopback = self.guard_state.non_loopback
+            allowed_hosts = self.guard_state.allowed_hosts
+            host_ok = bool(host_val) and (
+                _is_valid_loopback_authority(host_val)
+                or (non_loopback and _is_allowed_host_authority(host_val, allowed_hosts))
+            )
+            origin_ok = _is_valid_origin(origin_val, non_loopback=non_loopback, allowed_hosts=allowed_hosts)
+            if not host_ok or not origin_ok:
+                await _send_json_error(send, 403, b'{"error":"Forbidden"}')
+                return
+            auth_token = self.guard_state.auth_token
+            req_path = str(scope.get("path") or "")
+            is_operational = req_path in ("/healthz", "/readyz", "/status") or req_path.startswith("/_internal/")
+            is_mcp = not is_operational and (
+                self.mcp_path == "/" or req_path == self.mcp_path or req_path.startswith(f"{self.mcp_path}/")
+            )
+            if auth_token and is_mcp and not _is_bearer_authorized(auth_val, dup_auth, auth_token):
+                await _send_json_error(
+                    send,
+                    401,
+                    b'{"error":"Unauthorized"}',
+                    extra_headers=[(b"www-authenticate", b"Bearer")],
                 )
-                await send({"type": "http.response.body", "body": b'{"error":"Forbidden"}'})
                 return
         await self.app(scope, receive, send)
 
@@ -191,7 +303,9 @@ def _read_optimization_status(active: YawRuntime) -> dict[str, Any] | None:
     opt: dict[str, Any] = {}
     for key in _OPT_STATUS_KEYS:
         if (val := data.get(key)) is not None:
-            opt[key] = redact_secrets(str(val), active.config.api_key) if key == "error" else val
+            opt[key] = (
+                redact_secrets(str(val), active.config.api_key, active.config.auth_token) if key == "error" else val
+            )
     return opt or None
 
 
@@ -220,7 +334,7 @@ async def _run_rt_op[T, E: Exception](
     try:
         return await op(active, *args, **kwargs)
     except YawRuntimeError as exc:
-        raise exc_cls(redact_secrets(str(exc), active.config.api_key)) from exc
+        raise exc_cls(redact_secrets(str(exc), active.config.api_key, active.config.auth_token)) from exc
 
 
 def _render_tool_result(payload: dict[str, Any]) -> ToolResult:
@@ -253,6 +367,9 @@ async def _dispatch_internal_json(
     handler: Callable[[YawRuntime, dict[str, Any]], Awaitable[dict[str, Any]]],
 ) -> JSONResponse:
     if (denied := _verify_control_token(request, control_token)) is not None:
+        raw_cl = request.headers.get("content-length", "0").strip()
+        if raw_cl.isdigit() and 0 < int(raw_cl) <= 65536:
+            await request.body()
         return denied
     try:
         body = json.loads(await request.body())
@@ -272,18 +389,27 @@ async def _dispatch_internal_json(
         return _json_resp(await handler(active, body))
     except YawRuntimeError as exc:
         return _json_resp(
-            {"code": exc.code, "error": redact_secrets(str(exc), active.config.api_key)},
+            {"code": exc.code, "error": redact_secrets(str(exc), active.config.api_key, active.config.auth_token)},
             status_code=_RUNTIME_ERROR_STATUS.get(exc.code, 500),
         )
 
 
 async def _handle_internal_recall(active: YawRuntime, body: dict[str, Any]) -> dict[str, Any]:
-    raw_query, raw_top_k = body.get("query"), body.get("top_k", 5)
+    raw_query, raw_top_k, raw_fast = body.get("query"), body.get("top_k", 5), body.get("fast", False)
     if not isinstance(raw_query, str):
         raise YawRuntimeError("INVALID_INPUT", "query must be a string.")
     if not is_strict_int(raw_top_k, min_value=1, max_value=_MAX_RECALL_TOP_K):
         raise YawRuntimeError("INVALID_INPUT", f"top_k must be an integer in 1..{_MAX_RECALL_TOP_K}.")
-    return await yrt.arecall_payload(active, raw_query, top_k=raw_top_k)
+    if not isinstance(raw_fast, bool):
+        raise YawRuntimeError("INVALID_INPUT", "fast must be a boolean.")
+    return await yrt.arecall_payload(active, raw_query, top_k=raw_top_k, fast=raw_fast)
+
+
+async def _handle_internal_heal(active: YawRuntime, body: dict[str, Any]) -> dict[str, Any]:
+    raw_max_cards = body.get("max_cards", 10)
+    if not is_strict_int(raw_max_cards, min_value=1):
+        raise YawRuntimeError("INVALID_INPUT", "max_cards must be a positive integer.")
+    return await yrt.aheal_stale_wiki(active, max_cards=raw_max_cards)
 
 
 async def _handle_internal_qa(active: YawRuntime, body: dict[str, Any]) -> dict[str, Any]:
@@ -348,9 +474,27 @@ def _register_http_routes(
     async def internal_qa(request: Request) -> JSONResponse:
         return await _dispatch_internal_json(request, holder, control_token, _handle_internal_qa)
 
+    @mcp.custom_route("/_internal/heal", methods=["POST"])
+    async def internal_heal(request: Request) -> JSONResponse:
+        return await _dispatch_internal_json(request, holder, control_token, _handle_internal_heal)
+
 
 _RO_ANN = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 _RW_ANN = {**_RO_ANN, "readOnlyHint": False}
+
+
+def _ctx_session_key(ctx: Context | None) -> str:
+    if ctx is None:
+        return "default"
+    try:
+        sid = getattr(ctx, "session_id", None)
+    except RuntimeError:
+        return "default"
+    if isinstance(sid, str):
+        cleaned = str(sid).strip()
+        if cleaned:
+            return cleaned
+    return "default"
 
 
 def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> None:
@@ -363,10 +507,24 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
         top_k: Annotated[
             int, Field(ge=1, le=_MAX_RECALL_TOP_K, description=f"Max passages to return (1..{_MAX_RECALL_TOP_K}).")
         ] = 5,
+        fast: Annotated[
+            bool, Field(description="Skip sentence-level Keff HTTP rescoring for sub-30ms fast recall.")
+        ] = False,
         ctx: Context | None = None,
     ) -> ToolResult:
         """Retrieve ranked disk-hydrated corpus and wiki passages using zero-LLM RetrievalIndex."""
-        return _render_tool_result(await _run_rt_op(ctx, holder, ToolError, yrt.arecall_payload, query, top_k=top_k))
+        return _render_tool_result(
+            await _run_rt_op(
+                ctx,
+                holder,
+                ToolError,
+                yrt.arecall_payload,
+                query,
+                top_k=top_k,
+                fast=fast,
+                session_key=_ctx_session_key(ctx),
+            )
+        )
 
     @mcp.tool(annotations=_RO_ANN)
     async def expand_neighbors(
@@ -379,7 +537,15 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
     ) -> ToolResult:
         """Expand citation, lexical, semantic, and AST-island neighbors around a verified chunk_id."""
         return _render_tool_result(
-            await _run_rt_op(ctx, holder, ToolError, yrt.aexpand_neighbors_payload, chunk_id, top_k=top_k)
+            await _run_rt_op(
+                ctx,
+                holder,
+                ToolError,
+                yrt.aexpand_neighbors_payload,
+                chunk_id,
+                top_k=top_k,
+                session_key=_ctx_session_key(ctx),
+            )
         )
 
     @mcp.tool(annotations=_RO_ANN)
@@ -388,7 +554,16 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
         ctx: Context | None = None,
     ) -> ToolResult:
         """Read the exact verified disk span for a single chunk_id."""
-        return _render_tool_result(await _run_rt_op(ctx, holder, ToolError, yrt.aread_chunk_payload, chunk_id))
+        return _render_tool_result(
+            await _run_rt_op(
+                ctx,
+                holder,
+                ToolError,
+                yrt.aread_chunk_payload,
+                chunk_id,
+                session_key=_ctx_session_key(ctx),
+            )
+        )
 
     @mcp.tool(annotations=_RW_ANN)
     async def write(
@@ -403,6 +578,15 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
             list[Annotated[int, Field(ge=1)]] | None,
             Field(description="Verified source chunk_ids for YAML provenance ('wiki' target only)."),
         ] = None,
+        relations: Annotated[
+            list[dict[str, Any]] | None,
+            Field(
+                description=(
+                    "Typed primary-corpus relations for YAML provenance ('wiki' target only): "
+                    "list of {'relation': 'implements'|'supersedes'|'contradicts', 'chunk_id': <int>}."
+                )
+            ),
+        ] = None,
         kind: Annotated[
             str, Field(min_length=1, description="Note kind (e.g. 'note', 'concept', 'synthesis', 'session').")
         ] = "note",
@@ -413,6 +597,8 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
         if target == "raw":
             if source_chunk_ids is not None and len(source_chunk_ids) > 0:
                 raise ToolError("[INVALID_INPUT] source_chunk_ids are only supported when target='wiki'.")
+            if relations is not None and len(relations) > 0:
+                raise ToolError("[INVALID_INPUT] relations are only supported when target='wiki'.")
             return await _run_rt_op(
                 ctx,
                 holder,
@@ -433,6 +619,7 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
             title=title,
             body=body,
             source_chunk_ids=tuple(source_chunk_ids or ()),
+            relations=tuple(relations or ()),
             kind=kind,
             wait_for_sync=wait_for_sync,
         )
@@ -475,6 +662,9 @@ def create_mcp_app(
     cfg: YawConfig | None = None,
     runtime_lifespan_factory: Callable[[asyncio.Event], AbstractAsyncContextManager[YawRuntime]] | None = None,
     http_path: str | None = None,
+    http_host: str | None = None,
+    auth_token: str | None = None,
+    allowed_hosts: Sequence[str] | None = None,
     ready_evt: asyncio.Event | None = None,
     control_token: str | None = None,
     stop_cb: Callable[[], None] | None = None,
@@ -491,8 +681,26 @@ def create_mcp_app(
         mount_path = "/mcp"
     if not isinstance(mount_path, str) or not mount_path.startswith("/"):
         raise YawRuntimeError("INVALID_INPUT", f"http_path must start with '/', got {mount_path!r}.")
+
+    guard_state = _GuardState()
     if src_cfg is not None:
-        _validate_loopback_bind(src_cfg.http_host)
+        non_loopback, eff_token, eff_hosts = _validate_server_bind(src_cfg)
+        guard_state.non_loopback, guard_state.auth_token, guard_state.allowed_hosts = (
+            non_loopback,
+            eff_token,
+            eff_hosts,
+        )
+    elif http_host is not None or auth_token is not None or allowed_hosts is not None:
+        non_loopback, eff_token, eff_hosts = _validate_bind_parts(
+            "127.0.0.1" if http_host is None else http_host,
+            auth_token or "",
+            allowed_hosts or (),
+        )
+        guard_state.non_loopback, guard_state.auth_token, guard_state.allowed_hosts = (
+            non_loopback,
+            eff_token,
+            eff_hosts,
+        )
 
     from fastmcp import Context, FastMCP
     from fastmcp.tools import ToolResult
@@ -527,7 +735,8 @@ def create_mcp_app(
             cm = yrt.runtime_lifespan(cfg, live=True, wait_for_ready=False, ready_evt=evt)
         try:
             async with cm as active_rt:
-                _validate_loopback_bind(active_rt.config.http_host)
+                nlb, tok, hosts = _validate_server_bind(active_rt.config)
+                guard_state.non_loopback, guard_state.auth_token, guard_state.allowed_hosts = nlb, tok, hosts
                 holder["rt"] = active_rt
                 try:
                     yield {"rt": active_rt}
@@ -541,13 +750,16 @@ def create_mcp_app(
     _register_http_routes(mcp, holder, evt, control_token, stop_cb)
     _register_mcp_tools(mcp, holder)
     _register_mcp_resources(mcp, holder)
-    app = mcp.http_app(path=mount_path, middleware=[StarletteMiddleware(_LoopbackGuardMiddleware)])
+    app = mcp.http_app(
+        path=mount_path,
+        middleware=[StarletteMiddleware(_HttpSecurityMiddleware, guard_state=guard_state, mcp_path=mount_path)],
+    )
     return mcp, app
 
 
 def serve_http(cfg: YawConfig, *, notify_stdout: bool = False) -> None:
-    """Bind loopback Streamable HTTP transport and run unified YawRuntime until stopped."""
-    _validate_loopback_bind(cfg.http_host)
+    """Bind Streamable HTTP transport and run unified YawRuntime until stopped."""
+    _validate_server_bind(cfg)
     if not is_strict_int(cfg.http_port, min_value=1, max_value=65535):
         raise YawRuntimeError("INVALID_INPUT", f"http_port must be in 1..65535, got {cfg.http_port!r}.")
     if not isinstance(cfg.http_path, str) or not cfg.http_path.startswith("/"):
@@ -584,6 +796,9 @@ def serve_http(cfg: YawConfig, *, notify_stdout: bool = False) -> None:
                     cfg, live=True, wait_for_ready=False, file_lock=file_lock, ready_evt=ready_e
                 ),
                 http_path=cfg.http_path,
+                http_host=cfg.http_host,
+                auth_token=cfg.auth_token,
+                allowed_hosts=cfg.allowed_hosts,
                 ready_evt=evt,
                 control_token=control_token,
                 stop_cb=_stop_cb,

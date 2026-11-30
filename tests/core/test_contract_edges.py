@@ -122,8 +122,11 @@ def test_python_module_entrypoint_exits_successfully_for_help(monkeypatch, capsy
 
 
 def test_dynamic_config_normalization_retains_defaults_for_missing_sequences(tmp_path):
-    raw = json.loads('{"optimize_datasets": null, "included_patterns": null, "excluded_patterns": null}')
+    raw = json.loads(
+        '{"optimize_datasets": null, "included_patterns": null, "excluded_patterns": null, "allowed_hosts": null}'
+    )
     config = YawConfig(workspace_root=tmp_path, **raw)
     assert config.optimize_datasets == ("enterprise_rag_bench_dev",)
     assert config.included_patterns == DEFAULT_INCLUDED_PATTERNS
     assert config.excluded_patterns == DEFAULT_EXCLUDED_PATTERNS
+    assert config.allowed_hosts == ()

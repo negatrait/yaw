@@ -237,3 +237,69 @@ def test_set_config_value_replaces_multiline_toml_array_cleanly(tmp_path) -> Non
     edge_cfg = load_config(bracket_edge)
     assert edge_cfg.included_patterns == ("*.md",)
     assert edge_cfg.chunk_size == 500
+
+
+def test_runtime_auth_hosts_and_optimization_reflection_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("YAW_AUTH_TOKEN", "env-bearer-secret")
+    env_cfg = YawConfig(workspace_root=tmp_path)
+    assert env_cfg.auth_token == "env-bearer-secret"
+    assert env_cfg.allowed_hosts == ()
+    assert env_cfg.reflection_model == ""
+    assert env_cfg.reflection_base_url == ""
+
+    toml_path = tmp_path / "yaw.toml"
+    toml_path.write_text(
+        "[runtime]\n"
+        'auth_token = "toml-token-override"\n'
+        'allowed_hosts = ["yaw:13306", "localhost:13306"]\n'
+        "[optimization]\n"
+        'reflection_model = "frontier-reflect"\n'
+        'reflection_base_url = "http://127.0.0.1:9999/v1"\n',
+        encoding="utf-8",
+    )
+    assert load_config(toml_path).auth_token == "env-bearer-secret"
+    monkeypatch.delenv("YAW_AUTH_TOKEN", raising=False)
+    loaded = load_config(toml_path)
+    assert loaded.auth_token == "toml-token-override"
+    assert loaded.allowed_hosts == ("yaw:13306", "localhost:13306")
+    assert loaded.reflection_model == "frontier-reflect"
+    assert loaded.reflection_base_url == "http://127.0.0.1:9999/v1"
+
+    assert set_config_value("runtime.allowed_hosts", "alpha:13306, beta:13306", toml_path) == (
+        "runtime.allowed_hosts",
+        "alpha:13306, beta:13306",
+    )
+    assert get_config_value(toml_path, "runtime.allowed_hosts") == ["alpha:13306", "beta:13306"]
+    assert set_config_value("optimization.reflection_model", "model-v2", toml_path) == (
+        "optimization.reflection_model",
+        "model-v2",
+    )
+    assert get_config_value(toml_path, "reflection_model") == "model-v2"
+
+    for bad_kwargs in (
+        {"auth_token": 123},
+        {"allowed_hosts": 123},
+        {"allowed_hosts": [1]},
+        {"reflection_model": 123},
+        {"reflection_base_url": ["http://x"]},
+    ):
+        with pytest.raises(YawRuntimeError) as exc_info:
+            YawConfig(workspace_root=tmp_path, **cast(dict[str, Any], bad_kwargs))
+        assert exc_info.value.code == "INVALID_INPUT"
+
+    for bad_key in ("inference.reflection_model", "inference.reflection_base_url", "paths.auth_token"):
+        with pytest.raises(YawRuntimeError) as exc_sec:
+            set_config_value(bad_key, "x", toml_path)
+        assert exc_sec.value.code == "INVALID_INPUT"
+
+
+def test_load_config_applies_api_key_env_override_symmetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    toml_path = tmp_path / "yaw.toml"
+    toml_path.write_text('[inference]\napi_key = ""\n', encoding="utf-8")
+
+    monkeypatch.delenv("YAW_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-fallback")
+    assert load_config(toml_path).api_key == "sk-openai-fallback"
+
+    monkeypatch.setenv("YAW_API_KEY", "sk-yaw-preferred")
+    assert load_config(toml_path).api_key == "sk-yaw-preferred"

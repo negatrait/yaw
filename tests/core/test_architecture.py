@@ -1,6 +1,7 @@
 """AST-enforced architecture containment and zero-cross-domain import boundary tests."""
 
 import ast
+import fnmatch
 import io
 import re
 import sys
@@ -9,7 +10,7 @@ import tokenize
 import unittest
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import yaml
 
@@ -389,6 +390,8 @@ def is_allowed_internal_import(importer_pkg: str, imported_mod: str) -> bool:
 
     if imported_domain not in allowed_domains:
         return False
+    if imported_domain == "yaw.retrieval" and importer_domain != "yaw.retrieval":
+        return imported_mod == "yaw.retrieval"
     if imported_domain == importer_domain:
         return imported_mod == importer_pkg or imported_mod.startswith(f"{importer_pkg}.")
     return True
@@ -622,6 +625,18 @@ def _is_self_cls_super(val_node: ast.AST) -> bool:
     return bool(isinstance(val_node, ast.Call) and isinstance(val_node.func, ast.Name) and val_node.func.id == "super")
 
 
+_DYNAMIC_ATTR_BUILTINS = frozenset({"getattr", "setattr", "hasattr", "delattr"})
+
+
+def _dynamic_private_attr(node: ast.Call) -> tuple[ast.expr, str] | None:
+    if not (isinstance(node.func, ast.Name) and node.func.id in _DYNAMIC_ATTR_BUILTINS and len(node.args) >= 2):
+        return None
+    name_arg = node.args[1]
+    if isinstance(name_arg, ast.Constant) and isinstance(name_arg.value, str):
+        return node.args[0], name_arg.value
+    return None
+
+
 def _find_private_attr_violations(py_files: Sequence[Path]) -> tuple[list[str], list[str]]:
     violations: list[str] = []
     provider_violations: list[str] = []
@@ -629,15 +644,34 @@ def _find_private_attr_violations(py_files: Sequence[Path]) -> tuple[list[str], 
         rel = py_file.relative_to(PROJECT_ROOT) if py_file.is_relative_to(PROJECT_ROOT) else py_file.name
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Attribute):
+            if isinstance(node, ast.Attribute):
+                target_obj, attr_name = node.value, node.attr
+            elif isinstance(node, ast.Call) and (dyn := _dynamic_private_attr(node)) is not None:
+                target_obj, attr_name = dyn
+            else:
                 continue
-            if node.attr.startswith("_") and not node.attr.startswith("__") and not _is_self_cls_super(node.value):
-                if isinstance(node.value, ast.Name) and node.value.id == "os" and node.attr == "_exit":
+            if attr_name.startswith("_") and not attr_name.startswith("__") and not _is_self_cls_super(target_obj):
+                if isinstance(target_obj, ast.Name) and target_obj.id == "os" and attr_name == "_exit":
                     continue
-                violations.append(f"{rel}:{node.lineno}: cross-object access of private attribute '{node.attr}'")
-            if node.attr == "_provider":
+                violations.append(f"{rel}:{node.lineno}: cross-object access of private attribute '{attr_name}'")
+            if attr_name == "_provider":
                 provider_violations.append(f"{rel}:{node.lineno}: access of ._provider attribute is forbidden")
     return violations, provider_violations
+
+
+def _posix_full_match(path_str: str, pattern: str) -> bool:
+    p_parts = path_str.split("/")
+    g_parts = pattern.split("/")
+
+    def _match(pi: int, gi: int) -> bool:
+        if gi == len(g_parts):
+            return pi == len(p_parts)
+        g = g_parts[gi]
+        if g == "**":
+            return _match(pi, gi + 1) or (pi < len(p_parts) and _match(pi + 1, gi))
+        return pi < len(p_parts) and fnmatch.fnmatchcase(p_parts[pi], g) and _match(pi + 1, gi + 1)
+
+    return _match(0, 0)
 
 
 class ArchitectureTests(unittest.TestCase):
@@ -966,7 +1000,8 @@ class ArchitectureTests(unittest.TestCase):
         self.assertTrue(is_allowed_internal_import("yaw.pkg_a", "yaw.core.types"))
         self.assertTrue(is_allowed_internal_import("yaw.retrieval", "yaw.retrieval.graph"))
         self.assertTrue(is_allowed_internal_import("yaw.retrieval.sub", "yaw.core.types"))
-        self.assertTrue(is_allowed_internal_import("yaw.pipeline", "yaw.retrieval.graph"))
+        self.assertFalse(is_allowed_internal_import("yaw.pipeline", "yaw.retrieval.graph"))
+        self.assertTrue(is_allowed_internal_import("yaw.pipeline", "yaw.retrieval"))
         self.assertTrue(is_allowed_internal_import("yaw.qa", "yaw.retrieval"))
         self.assertTrue(is_allowed_internal_import("yaw.qa", "yaw.wiki"))
         self.assertTrue(is_allowed_internal_import("yaw.qa", "yaw.runtime"))
@@ -1263,15 +1298,15 @@ class ArchitectureTests(unittest.TestCase):
         unmatched: list[str] = []
         overlapping: list[str] = []
         for file_path in target_files:
-            rel_posix = PurePosixPath(file_path.relative_to(PROJECT_ROOT).as_posix())
+            rel_posix = file_path.relative_to(PROJECT_ROOT).as_posix()
             matched_rules = [
                 rule_name
                 for rule_name, patterns in rule_globs_by_name.items()
-                if any(rel_posix.full_match(pattern) for pattern in patterns)
+                if any(_posix_full_match(rel_posix, pattern) for pattern in patterns)
             ]
             if not matched_rules:
-                unmatched.append(str(rel_posix))
-            elif len(matched_rules) > 1 and str(rel_posix) != "tests/core/test_architecture.py":
+                unmatched.append(rel_posix)
+            elif len(matched_rules) > 1 and rel_posix != "tests/core/test_architecture.py":
                 overlapping.append(f"{rel_posix}: matched multiple rules {matched_rules}")
 
         self.assertEqual(
@@ -1433,7 +1468,7 @@ class ArchitectureTests(unittest.TestCase):
                 f"docs/{spec_name} Owns code row must list explicit paths or '*' globs without brace expansion",
             )
             for token in re.findall(r"\byaw/[A-Za-z0-9_./*-]+", owns_cell):
-                matched = [rel for rel in yaw_files if PurePosixPath(rel).full_match(token)]
+                matched = [rel for rel in yaw_files if _posix_full_match(rel, token)]
                 self.assertTrue(matched, f"docs/{spec_name} Owns code token {token!r} matched 0 files under yaw/")
                 for rel in matched:
                     owners_by_yaw_file[rel].append(spec_name)
@@ -1686,11 +1721,13 @@ class ArchitectureTests(unittest.TestCase):
 
             bad_attr_pipeline = tmp_path / "pipeline_bad_attr.py"
             bad_attr_pipeline.write_text(
-                "import cocoindex\nx = cocoindex._internal.core.render_ranges\n",
+                "import cocoindex\n"
+                "x = cocoindex._internal.core.render_ranges\n"
+                "y = getattr(cocoindex, '_secret', None)\n",
                 encoding="utf-8",
             )
             bad_attr_hits, _ = _find_private_attr_violations([bad_attr_pipeline])
-            self.assertEqual(len(bad_attr_hits), 1)
+            self.assertEqual(len(bad_attr_hits), 2)
 
     def test_rule12_wiki_and_yaml_markdown_boundaries(self):
         """Verify L2 yaw.wiki boundaries and forbidden yaml/markdown_it imports in L1/L2."""
@@ -1807,9 +1844,10 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(sorted(setuptools_cfg["packages"]), expected_packages)
         self.assertNotIn("py-modules", setuptools_cfg)
         self.assertNotIn("find", setuptools_cfg)
-        self.assertLessEqual({"py.typed", "baselines.json"}, set(setuptools_cfg["package-data"]["yaw"]))
-        self.assertTrue((YAW_DIR / "py.typed").is_file())
-        self.assertTrue((YAW_DIR / "baselines.json").is_file())
+        package_data_yaw = set(setuptools_cfg["package-data"]["yaw"])
+        self.assertLessEqual({"py.typed", "baselines.json"}, package_data_yaw)
+        for rel in sorted(package_data_yaw):
+            self.assertTrue((YAW_DIR / rel).is_file(), f"Declared package-data missing on disk: yaw/{rel}")
 
         def _req_names(reqs: list[str]) -> set[str]:
             names: set[str] = set()

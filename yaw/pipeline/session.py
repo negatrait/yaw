@@ -219,19 +219,15 @@ async def _reconcile_snapshot_step(
     stop_requested: list[bool],
     on_reconciled: Callable[[bool, bool], Awaitable[None]] | None,
 ) -> int:
-    changed_any = False
-    pending_initial = is_initial
-    while (pending_initial or tracker.seq != last_reconciled_seq) and not stop_requested[0]:
+    while (is_initial or tracker.seq != last_reconciled_seq) and not stop_requested[0]:
         seq_snapshot = tracker.seq
         changed = await _to_thread_joined(_reconcile_session, session)
-        changed_any = changed_any or changed
         last_reconciled_seq = seq_snapshot
-        pending_initial = False
-    if not stop_requested[0]:
         if on_reconciled is not None:
-            await on_reconciled(changed_any, is_initial)
+            await on_reconciled(changed, is_initial)
         if session.ready_event is not None:
             session.ready_event.set()
+        is_initial = False
     return last_reconciled_seq
 
 

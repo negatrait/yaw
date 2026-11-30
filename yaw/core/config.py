@@ -1,5 +1,7 @@
 """Frozen TOML configuration contract and loader for YAW (stdlib-only)."""
 
+from __future__ import annotations
+
 import contextlib
 import json
 import os
@@ -50,8 +52,15 @@ _SECTION_FIELDS: dict[str, tuple[str, ...]] = {
     + ("chunk_overlap", "min_chunk_size", "embed_batch_size"),
     "inference": ("base_url", "api_key", "provider", "embedding_model", "embedding_task_mode")
     + ("embed_max_in_flight", "qa_model", "max_output_tokens", "react_max_iters"),
-    "runtime": ("queue_maxsize", "http_host", "http_port", "http_path"),
-    "optimization": ("optimize_datasets", "optimize_max_queries", "optimize_query_offset", "optimize_auto"),
+    "runtime": ("queue_maxsize", "http_host", "http_port", "http_path", "auth_token", "allowed_hosts"),
+    "optimization": (
+        "optimize_datasets",
+        "optimize_max_queries",
+        "optimize_query_offset",
+        "optimize_auto",
+        "reflection_model",
+        "reflection_base_url",
+    ),
 }
 _ALLOWED_SECTIONS: frozenset[str] = frozenset(_SECTION_FIELDS)
 _FIELD_TO_SECTION: dict[str, str] = {name: sec for sec, names in _SECTION_FIELDS.items() for name in names}
@@ -158,15 +167,23 @@ def _resolve_optional_root(
     field_name: str,
     *,
     disjoint_from: Sequence[tuple[str, Path | None]],
+    dot_dirs_excluded: bool = False,
 ) -> Path | None:
     if raw_val is None:
         return None
     val = _require_path_arg(raw_val, field_name)
     resolved = val.resolve() if val.is_absolute() else (ws / val).resolve()
     for other_name, other_path in disjoint_from:
-        if other_path is not None and (
-            resolved == other_path or resolved.is_relative_to(other_path) or other_path.is_relative_to(resolved)
-        ):
+        if other_path is None:
+            continue
+        if resolved == other_path or other_path.is_relative_to(resolved):
+            raise _invalid(
+                f"Configuration field {field_name!r} ({resolved}) must be disjoint from {other_name!r} ({other_path})"
+            )
+        if resolved.is_relative_to(other_path):
+            rel_parts = resolved.relative_to(other_path).parts
+            if other_name == "corpus_root" and dot_dirs_excluded and rel_parts and rel_parts[0].startswith("."):
+                continue
             raise _invalid(
                 f"Configuration field {field_name!r} ({resolved}) must be disjoint from {other_name!r} ({other_path})"
             )
@@ -203,6 +220,43 @@ def _validate_str_and_bounds(cfg: YawConfig) -> None:
         raise _invalid(f"YawConfig(): Unsupported embedding_task_mode: {cfg.embedding_task_mode!r}")
 
 
+def _env_http_port() -> int | None:
+    raw = os.environ.get("YAW_HTTP_PORT", "").strip()
+    if not raw:
+        return None
+    if not re.fullmatch(r"-?\d+", raw) or not (1 <= (port := int(raw)) <= 65535):
+        raise _invalid(f"YAW_HTTP_PORT must be an integer in 1..65535, got {raw!r}")
+    return port
+
+
+def _env_allowed_hosts() -> tuple[str, ...] | None:
+    raw = os.environ.get("YAW_ALLOWED_HOSTS", "").strip()
+    if not raw:
+        return None
+    return _normalize_str_tuple(raw, (), field_name="allowed_hosts") or None
+
+
+def _apply_runtime_env_overrides(cfg: YawConfig) -> YawConfig:
+    updates: dict[str, Any] = {}
+    if host := os.environ.get("YAW_HTTP_HOST", "").strip():
+        updates["http_host"] = host
+    if (port := _env_http_port()) is not None:
+        updates["http_port"] = port
+    if (hosts := _env_allowed_hosts()) is not None:
+        updates["allowed_hosts"] = hosts
+    if auth_token := os.environ.get("YAW_AUTH_TOKEN", "").strip():
+        updates["auth_token"] = auth_token
+    if base_url := os.environ.get("YAW_BASE_URL", "").strip():
+        updates["base_url"] = base_url
+    if api_key := (os.environ.get("YAW_API_KEY", "").strip() or os.environ.get("OPENAI_API_KEY", "").strip()):
+        updates["api_key"] = api_key
+    if embedding_model := os.environ.get("YAW_EMBEDDING_MODEL", "").strip():
+        updates["embedding_model"] = embedding_model
+    if "YAW_QA_MODEL" in os.environ:
+        updates["qa_model"] = os.environ["YAW_QA_MODEL"].strip()
+    return replace(cfg, **updates) if updates else cfg
+
+
 @dataclass(slots=True, frozen=True)
 class YawConfig:
     """Immutable daemon, ingestion, inference, runtime, and optimization configuration."""
@@ -228,29 +282,39 @@ class YawConfig:
     embed_batch_size: int = 16
 
     # Inference settings ([inference])
-    base_url: str = "http://127.0.0.1:8888/v1"
+    base_url: str = field(
+        default_factory=lambda: os.environ.get("YAW_BASE_URL", "").strip() or "http://127.0.0.1:8888/v1"
+    )
     api_key: str = field(
         default_factory=lambda: os.environ.get("YAW_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
     )
     provider: str = "openai"
-    embedding_model: str = DEFAULT_EMBEDDING_MODEL
+    embedding_model: str = field(
+        default_factory=lambda: os.environ.get("YAW_EMBEDDING_MODEL", "").strip() or DEFAULT_EMBEDDING_MODEL
+    )
     embedding_task_mode: str = "distinct-titled"
     embed_max_in_flight: int = 4
-    qa_model: str = "gemma-4-e4b"
+    qa_model: str = field(
+        default_factory=lambda: os.environ["YAW_QA_MODEL"].strip() if "YAW_QA_MODEL" in os.environ else "gemma-4-e4b"
+    )
     max_output_tokens: int | None = None
     react_max_iters: int = 6
 
     # Runtime & HTTP transport settings ([runtime])
     queue_maxsize: int = 32
-    http_host: str = "127.0.0.1"
-    http_port: int = 13306
+    http_host: str = field(default_factory=lambda: os.environ.get("YAW_HTTP_HOST", "").strip() or "127.0.0.1")
+    http_port: int = field(default_factory=lambda: _env_http_port() or 13306)
     http_path: str = "/mcp"
+    auth_token: str = field(default_factory=lambda: os.environ.get("YAW_AUTH_TOKEN", "").strip())
+    allowed_hosts: tuple[str, ...] = field(default_factory=lambda: _env_allowed_hosts() or ())
 
     # Prompt optimization settings ([optimization])
     optimize_datasets: tuple[str, ...] = ("enterprise_rag_bench_dev",)
     optimize_max_queries: int = 162
     optimize_query_offset: int = 0
     optimize_auto: Literal["light", "medium", "heavy"] = "light"
+    reflection_model: str = ""
+    reflection_base_url: str = ""
 
     def __post_init__(self) -> None:
         ws = _require_path_arg(self.workspace_root, "workspace_root").resolve()
@@ -267,19 +331,6 @@ class YawConfig:
             else:
                 resolved_p = _resolve_path(ws, raw, default_rel, field_name=attr, parents=parent_strs)
             object.__setattr__(self, attr, resolved_p)
-        assert self.corpus_root is not None
-        wiki_resolved = _resolve_optional_root(
-            ws, self.wiki_root, "wiki_root", disjoint_from=(("corpus_root", self.corpus_root),)
-        )
-        raw_resolved = _resolve_optional_root(
-            ws,
-            self.raw_root,
-            "raw_root",
-            disjoint_from=(("corpus_root", self.corpus_root), ("wiki_root", wiki_resolved)),
-        )
-        object.__setattr__(self, "wiki_root", wiki_resolved)
-        object.__setattr__(self, "raw_root", raw_resolved)
-
         _validate_int_fields(self)
         _validate_str_and_bounds(self)
 
@@ -287,12 +338,32 @@ class YawConfig:
             ("optimize_datasets", ("enterprise_rag_bench_dev",)),
             ("included_patterns", DEFAULT_INCLUDED_PATTERNS),
             ("excluded_patterns", DEFAULT_EXCLUDED_PATTERNS),
+            ("allowed_hosts", ()),
         ):
             val = getattr(self, attr)
             if val is not default:
                 object.__setattr__(self, attr, _normalize_str_tuple(val, default, field_name=attr))
         if not self.optimize_datasets:
             raise _invalid("YawConfig(): optimize_datasets must not be empty")
+
+        assert self.corpus_root is not None
+        dot_dirs_excluded = "**/.*" in self.excluded_patterns and "**/.*/**" in self.excluded_patterns
+        wiki_resolved = _resolve_optional_root(
+            ws,
+            self.wiki_root,
+            "wiki_root",
+            disjoint_from=(("corpus_root", self.corpus_root),),
+            dot_dirs_excluded=dot_dirs_excluded,
+        )
+        raw_resolved = _resolve_optional_root(
+            ws,
+            self.raw_root,
+            "raw_root",
+            disjoint_from=(("corpus_root", self.corpus_root), ("wiki_root", wiki_resolved)),
+            dot_dirs_excluded=dot_dirs_excluded,
+        )
+        object.__setattr__(self, "wiki_root", wiki_resolved)
+        object.__setattr__(self, "raw_root", raw_resolved)
 
     def for_optimization(
         self,
@@ -331,7 +402,9 @@ class YawConfig:
         )
 
 
-_SEQUENCE_FIELDS: frozenset[str] = frozenset({"included_patterns", "excluded_patterns", "optimize_datasets"})
+_SEQUENCE_FIELDS: frozenset[str] = frozenset(
+    {"included_patterns", "excluded_patterns", "optimize_datasets", "allowed_hosts"}
+)
 _OPTIONAL_INT_FIELDS: frozenset[str] = frozenset({"max_output_tokens"})
 _INT_FIELDS: frozenset[str] = (
     _OPTIONAL_INT_FIELDS
@@ -479,7 +552,8 @@ def load_config(path: Path | str | None = None, *, workspace_override: Path | st
     base_dir, toml_file = _resolve_toml_target(path, workspace_override, require_exists=False, caller="load_config")
     if toml_file is None:
         return YawConfig(workspace_root=base_dir)
-    return _parse_toml_config(toml_file.read_text(encoding="utf-8"), toml_file, base_dir, bool(workspace_override))
+    cfg = _parse_toml_config(toml_file.read_text(encoding="utf-8"), toml_file, base_dir, bool(workspace_override))
+    return _apply_runtime_env_overrides(cfg)
 
 
 def _serialize_config_value(val: Any) -> Any:

@@ -16,8 +16,10 @@ from yaw.core import YawRuntimeError
 from .db import decode_f16_batch, iter_sql_in_batches, validate_chunk_embedding_bytes
 from .rabitq import (
     build_beta_nats_lut,
+    compute_shannon_d_eff,
     eval_signed_beta_nats_lut,
     grouped_softmax,
+    parametric_null_nats_vec,
     rabitq_dot_lut,
     rotate_vectors,
     transform_vectors,
@@ -31,6 +33,8 @@ def fetch_point_vectors(
     idx: RetrievalIndex,
     positions: Sequence[int],
     cache: dict[int, NDArray[np.float32]],
+    *,
+    strict: bool = True,
 ) -> None:
     """Load and normalize exact float16 chunk embeddings for `positions` into `cache`."""
     missing = list(dict.fromkeys(int(p) for p in positions if int(p) not in cache))
@@ -46,16 +50,22 @@ def fetch_point_vectors(
             cid_int = int(cid_val)
             _, ebytes = validate_chunk_embedding_bytes(blob, cid_int, idx.dim)
             fetched[cid_int] = ebytes
+    present_pos: list[int] = []
     buf = bytearray()
-    for cid_int in missing_cids:
+    for p, cid_int in zip(missing, missing_cids, strict=True):
         if (ebytes := fetched.get(cid_int)) is None:
-            raise YawRuntimeError(
-                "CONSISTENCY_ERROR", f"Missing chunk_id={cid_int} in chunks table during point lookup."
-            )
+            if strict:
+                raise YawRuntimeError(
+                    "CONSISTENCY_ERROR", f"Missing chunk_id={cid_int} in chunks table during point lookup."
+                )
+            continue
+        present_pos.append(p)
         buf.extend(ebytes)
-    mat = decode_f16_batch(buf, len(missing_cids), idx.dim)
+    if not present_pos:
+        return
+    mat = decode_f16_batch(buf, len(present_pos), idx.dim)
     unit = transform_vectors(mat, idx.mean_vec)
-    for k, p in enumerate(missing):
+    for k, p in enumerate(present_pos):
         cache[p] = unit[k]
 
 
@@ -158,11 +168,11 @@ def apply_tangent_steer_ops(
 def apply_citation_step(
     ops: DiffusionOperators,
     x: NDArray[np.float32],
-    el_f: NDArray[np.float32],
+    el_f: NDArray[np.float32] | None,
     size: int,
 ) -> NDArray[np.float32]:
     """Execute one uniform-channel citation + non-self-loop PMI transition step."""
-    xm = (x * el_f) * ops.inv_m
+    xm = (x if el_f is None else x * el_f) * ops.inv_m
     y: NDArray[np.float32] | None = None
     if ops.d_own is not None:
         assert ops.m_fwd_t is not None and ops.r_rev is not None and ops.d_id_t is not None
@@ -174,14 +184,14 @@ def apply_citation_step(
         y = pmi_y if y is None else (y + pmi_y)
     if y is None:
         return np.zeros(size, dtype=np.float32)
-    return (y * el_f).astype(np.float32, copy=False)
+    return y.astype(np.float32, copy=False) if el_f is None else (y * el_f).astype(np.float32, copy=False)
 
 
 def diffuse_citation(
     ops: DiffusionOperators,
     a_init: NDArray[np.float32],
     l_vec: NDArray[np.float32],
-    el_f: NDArray[np.float32],
+    el_f: NDArray[np.float32] | None,
     n_eff: int,
 ) -> NDArray[np.float32]:
     """Converged depth-tempered geometric-restart diffusion (rho_stop = 0.5, l_vec**(1/(h+1)))."""
@@ -192,7 +202,7 @@ def diffuse_citation(
         st = float(acc.sum())
         return (acc / st).astype(np.float32, copy=False) if st > 1e-15 else acc.astype(np.float32)
     w_stop = 1.0 / float(max(2, n_eff))
-    l_pos = np.maximum(l_vec.astype(np.float64), 0.0)
+    l_pos = np.maximum(l_vec.astype(np.float32, copy=False), np.float32(0.0))
     l_buf = np.empty_like(l_pos)
     a_cur = a_init
     size = int(a_init.size)
@@ -203,8 +213,8 @@ def diffuse_citation(
         if w < w_stop:
             break
         step_vec = apply_citation_step(ops, a_cur, el_f, size)
-        np.power(l_pos, 1.0 / float(hop + 1), out=l_buf)
-        raw = step_vec * l_buf.astype(np.float32)
+        np.power(l_pos, np.float32(1.0 / float(hop + 1)), out=l_buf)
+        raw = step_vec * l_buf
         s = float(raw.sum())
         if s <= 1e-12:
             break
@@ -218,46 +228,122 @@ def diffuse_citation(
     return (acc / st).astype(np.float32, copy=False) if st > 1e-15 else acc.astype(np.float32)
 
 
-def rerank_dpp_1bit(
+def _update_1bit_chol(
+    gram: NDArray[np.float64],
+    chol: NDArray[np.float64],
+    diags: NDArray[np.float64],
+    n_cols: int,
+    best: int,
+) -> tuple[NDArray[np.float64], int]:
+    if diags[best] <= 1e-14:
+        return diags, n_cols
+    d_val = math.sqrt(float(diags[best]))
+    if d_val <= 1e-7:
+        return diags, n_cols
+    proj = chol[:, :n_cols] @ chol[best, :n_cols] if n_cols > 0 else 0.0
+    col = (gram[:, best] - proj) / d_val
+    chol[:, n_cols] = col
+    return np.maximum(0.0, diags - col * col), n_cols + 1
+
+
+def _update_orth_basis(q_basis: NDArray[np.float64], n_q: int, vec: NDArray[np.float64]) -> int:
+    u = vec.copy()
+    if n_q > 0:
+        q_cur = q_basis[:, :n_q]
+        u = u - q_cur @ (q_cur.T @ u)
+        u = u - q_cur @ (q_cur.T @ u)
+    u_norm = math.sqrt(float(u @ u))
+    if u_norm > 1e-8:
+        q_basis[:, n_q] = u / u_norm
+        return n_q + 1
+    return n_q
+
+
+def rerank_twospace_orth(
     idx: RetrievalIndex,
     post: NDArray[np.float32],
     pool: Sequence[int],
     *,
+    q_hat: NDArray[np.float32],
+    v_pool: NDArray[np.float32],
     top_k: int,
-    n_eff: int,
+    t_path: float,
+    lex_mask: NDArray[np.bool_] | None = None,
+    lex_weights: NDArray[np.float64] | None = None,
 ) -> list[int]:
-    """Rank-1 Cholesky greedy L-ensemble 1-bit DPP over distinct-doc pool (d_1 = argmax post)."""
+    """Greedy C6a_ALPHA2 + KF1a_LEX_UNCOV two-space orthogonal-residual and uncovered-RSJ reranking."""
     m = len(pool)
     k_sel = min(top_k, m)
     if k_sel <= 1:
         return list(pool[:k_sel])
     pool_arr = np.asarray(pool, dtype=np.intp)
-    x_bar = unpack_1bit_signed(idx.codes, pool, idx.dim).astype(np.float64)
+    v_f32 = np.asarray(v_pool, dtype=np.float32)
+    v_64 = v_f32.astype(np.float64)
+    q64 = np.asarray(q_hat, dtype=np.float64).ravel()
+    dim = idx.dim
+
+    x_bar = unpack_1bit_signed(idx.codes, pool, dim).astype(np.float64)
     gram = x_bar @ x_bar.T
-    w = float(n_eff) * np.maximum(post[pool_arr].astype(np.float64), 0.0)
-    cids = idx.chunk_ids[pool_arr]
     diags = np.ones(m, dtype=np.float64)
     chol = np.zeros((m, k_sel), dtype=np.float64)
     n_cols = 0
+
+    v_til = transform_vectors(v_f32, np.mean(v_f32, axis=0))
+    d_pool = compute_shannon_d_eff(v_til)
+    v_til64 = v_til.astype(np.float64)
+    ctil_1j = np.clip(v_til64 @ v_til64[0], -1.0, 1.0)
+    i_cor = parametric_null_nats_vec(np.maximum(0.0, ctil_1j), d_pool)
+    i_cor[0] = 0.0
+
+    log_p = np.log(np.maximum(post[pool_arr].astype(np.float64), 1e-30))
+    inv_t = 1.0 / max(float(t_path), 1e-12)
+    cids = idx.chunk_ids[pool_arr]
+    q_basis = np.zeros((dim, k_sel), dtype=np.float64)
+    n_q = 0
     avail = np.ones(m, dtype=bool)
     selected: list[int] = []
+    if lex_mask is not None and lex_weights is not None and lex_weights.size > 0:
+        lex_b: NDArray[np.bool_] | None = np.asarray(lex_mask, dtype=np.bool_)
+        lex_w: NDArray[np.float64] | None = np.asarray(lex_weights, dtype=np.float64)
+        cov: NDArray[np.bool_] | None = np.zeros(lex_w.size, dtype=np.bool_)
+    else:
+        lex_b = None
+        lex_w = None
+        cov = None
+
     for step in range(k_sel):
         if step == 0:
             best = 0
         else:
-            gains = np.where(avail, np.log1p(w * np.clip(diags, 0.0, 1.0)), -np.inf)
+            if n_q > 0:
+                q_cur = q_basis[:, :n_q]
+                q_perp = q64 - q_cur @ (q_cur.T @ q64)
+                v_perp = v_64 - (v_64 @ q_cur) @ q_cur.T
+            else:
+                q_perp = q64
+                v_perp = v_64
+            r_i = np.sqrt(np.clip(np.sum(v_perp * v_perp, axis=1), 0.0, 1.0))
+            alpha2 = float(q_perp @ q_perp)
+            alpha = math.sqrt(max(0.0, alpha2))
+            d_rem = max(2.0, float(idx.d_eff) - float(n_q))
+            rho_p = np.zeros(m, dtype=np.float64)
+            if alpha > 1e-8:
+                valid = r_i > 1e-6
+                if np.any(valid):
+                    rho_p[valid] = np.clip((v_perp[valid] @ q_perp) / (np.maximum(r_i[valid], 1e-12) * alpha), 0.0, 1.0)
+            i_part = alpha2 * parametric_null_nats_vec(rho_p, d_rem)
+            if lex_b is not None and lex_w is not None and cov is not None and bool((uncov := ~cov).any()):
+                i_part = i_part + (lex_b[:, uncov].astype(np.float64) @ lex_w[uncov])
+            d1b = np.clip(diags, 0.0, 1.0)
+            gains = np.where(avail, log_p + np.maximum(d1b * i_cor, i_part) * inv_t, -np.inf)
             cands = np.flatnonzero(gains == gains.max())
             best = int(cands[0]) if cands.size == 1 else int(cands[np.argmin(cids[cands])])
         avail[best] = False
         selected.append(int(pool[best]))
         if step + 1 >= k_sel:
             break
-        if diags[best] > 1e-14:
-            d_val = math.sqrt(float(diags[best]))
-            if d_val > 1e-7:
-                proj = chol[:, :n_cols] @ chol[best, :n_cols] if n_cols > 0 else 0.0
-                col = (gram[:, best] - proj) / d_val
-                chol[:, n_cols] = col
-                n_cols += 1
-                diags = np.maximum(0.0, diags - col * col)
+        diags, n_cols = _update_1bit_chol(gram, chol, diags, n_cols, best)
+        n_q = _update_orth_basis(q_basis, n_q, v_64[best])
+        if cov is not None and lex_b is not None:
+            cov |= lex_b[best]
     return selected

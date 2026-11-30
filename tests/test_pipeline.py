@@ -79,6 +79,7 @@ def _make_cfg(
     chunk_overlap: int = 40,
     min_chunk_size: int = 20,
     embed_batch_size: int | None = None,
+    embed_max_in_flight: int | None = None,
 ) -> YawConfig:
     overrides: dict[str, Any] = {
         "chunk_size": chunk_size,
@@ -87,6 +88,8 @@ def _make_cfg(
     }
     if embed_batch_size is not None:
         overrides["embed_batch_size"] = embed_batch_size
+    if embed_max_in_flight is not None:
+        overrides["embed_max_in_flight"] = embed_max_in_flight
     return make_test_config(root, **overrides)
 
 
@@ -756,7 +759,13 @@ def test_dspy_batch_embedder_acall_batches_errors_and_drop_pipeline(tmp_path: Pa
         sent_batches = [
             req[2]["input"] for req in state["requests"] if req[0].endswith("/embeddings") and req[2] is not None
         ]
-        assert sent_batches == [["one", "two"], ["b64-three"], ["four"], ["four"]]
+        assert sorted(sent_batches[:2]) == sorted([["one", "two"], ["b64-three"]])
+        assert sent_batches[2:] == [["four"], ["four"]]
+        assert all(
+            req[2]["encoding_format"] == "base64"
+            for req in state["requests"]
+            if req[0].endswith("/embeddings") and req[2] is not None
+        )
 
         # Exercise base64 wire shape via wire_replay + DspyBatchEmbedder._decode_embeddings_response
         client = openai.OpenAI(base_url=state["base_url"], api_key="test-token")
@@ -847,7 +856,14 @@ def _loopback_embed_server_handler(handler_cls: type[BaseHTTPRequestHandler]) ->
 
 
 def test_memo_hit_and_cross_file_batching(tmp_path: Path) -> None:
-    cfg = _make_cfg(tmp_path, chunk_size=500, chunk_overlap=0, min_chunk_size=10, embed_batch_size=16)
+    cfg = _make_cfg(
+        tmp_path,
+        chunk_size=500,
+        chunk_overlap=0,
+        min_chunk_size=10,
+        embed_batch_size=16,
+        embed_max_in_flight=1,
+    )
     assert cfg.corpus_root is not None and cfg.db_path is not None
     sub_dir = cfg.corpus_root / "sub" / "nested"
     sub_dir.mkdir(parents=True)
@@ -1418,12 +1434,12 @@ def test_dspy_batch_embedder_pooled_keepalive_waves_azure_and_aclose(
             assert stats["tcp_conns"] == 1
             assert len(stats["requests"]) == 10
             assert all(r["model"] == "pooled-model" for r in stats["requests"])
-            assert all(r["encoding_format"] == "float" for r in stats["requests"])
+            assert all(r["encoding_format"] == "base64" for r in stats["requests"])
 
             # Verify batch_size slicing + reversed index sorting + base64 decode on pooled client
             sliced = await embedder.acall(["s0", "s1-b64", "s2"])
             assert np.allclose(sliced, _hash_embed(["s0", "s1-b64", "s2"], dim=8), atol=1e-5)
-            assert [r["texts"] for r in stats["requests"][-2:]] == [["s0", "s1-b64"], ["s2"]]
+            assert sorted(r["texts"] for r in stats["requests"][-2:]) == sorted([["s0", "s1-b64"], ["s2"]])
 
             await asyncio.gather(*(embedder.acall([f"w1-{i}"]) for i in range(32)))
             threads_after_w1 = {t.name for t in threading.enumerate() if t.name.startswith("asyncio_")}
@@ -2551,3 +2567,186 @@ def test_raw_root_empty_corpus_indexing_and_memo_isolation(tmp_path: Path) -> No
             assert rels == ["notes.md", "raw:notes.md", "wiki:notes.md"]
     finally:
         close_pipeline(sess)
+
+
+def test_embedder_base64_parallel_gather_capability_fallback_and_no_double_norm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaw.pipeline.embedder as embedder_mod
+
+    # 1. Multi-batch acall parallelizes via asyncio.gather under _async_slot()
+    with _wire_server(embed_dim=8, embed_delay_s=0.05) as (_srv, state):
+        cfg = replace(
+            _make_http_cfg(tmp_path / "gather", base_url=state["base_url"], embedding_model="gather-model"),
+            embed_batch_size=2,
+            embed_max_in_flight=3,
+        )
+        emb = DspyBatchEmbedder(cfg)
+
+        async def _run_gather() -> NDArray[np.float32]:
+            try:
+                return await emb.acall([f"item-{i}" for i in range(6)])
+            finally:
+                await emb.aclose()
+
+        vecs = asyncio.run(_run_gather())
+        assert vecs.shape == (6, 8)
+        assert np.allclose(vecs, _hash_embed([f"item-{i}" for i in range(6)], dim=8), atol=1e-5)
+        assert state["peak"] >= 2 and state["peak"] <= 3
+
+    # 2. Capability fallback: only when endpoint explicitly rejects base64 (400/422 mentioning encoding_format/base64)
+    seen_formats: list[str | None] = []
+    reject_unrelated_400 = [False]
+
+    class _NoB64Handler(BaseHTTPRequestHandler):
+        @override
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            enc_fmt = payload.get("encoding_format")
+            seen_formats.append(enc_fmt)
+            if reject_unrelated_400[0]:
+                err = json.dumps({"error": {"message": "Invalid model name"}}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            if enc_fmt == "base64":
+                err = json.dumps({"error": {"message": "Unsupported encoding_format: 'base64'"}}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            raw_in = payload["input"]
+            texts = [raw_in] if isinstance(raw_in, str) else [str(x) for x in raw_in]
+            body = json.dumps(render_embeddings_response(texts, dim=4, encoding_format="float")).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with _loopback_embed_server_handler(_NoB64Handler) as port:
+        fb_cfg = _make_http_cfg(tmp_path / "fb", base_url=f"http://127.0.0.1:{port}/v1", embedding_model="fb-model")
+        fb_emb = DspyBatchEmbedder(fb_cfg)
+
+        async def _check_fb() -> None:
+            v1 = await fb_emb.acall(["alpha"])
+            v2 = await fb_emb.acall(["beta"])
+            assert np.allclose(v1, _hash_embed(["alpha"], dim=4), atol=1e-5)
+            assert np.allclose(v2, _hash_embed(["beta"], dim=4), atol=1e-5)
+            await fb_emb.aclose()
+
+        asyncio.run(_check_fb())
+        assert seen_formats == ["base64", "float", "float"]
+        # Subsequent sync call also remembers float without extra base64 roundtrip
+        v3 = fb_emb(["gamma"])
+        assert np.allclose(v3, _hash_embed(["gamma"], dim=4), atol=1e-5)
+        assert seen_formats == ["base64", "float", "float", "float"]
+
+        # Unrelated 400 fails fast without retrying as float
+        seen_formats.clear()
+        reject_unrelated_400[0] = True
+        fb_emb2 = DspyBatchEmbedder(fb_cfg)
+        with pytest.raises(openai.BadRequestError):
+            fb_emb2(["bad-model"])
+        assert seen_formats == ["base64"]
+
+    # 3. PipelineEmbedder._embed_batch does not double-normalize DspyBatchEmbedder outputs
+    with _wire_server(embed_dim=4) as (_srv, state):
+        pe_cfg = _make_http_cfg(tmp_path / "no_dup_norm", base_url=state["base_url"], embedding_model="m")
+        dspy_emb = DspyBatchEmbedder(pe_cfg)
+        pe = PipelineEmbedder(dspy_emb, batch_size=4, max_in_flight=2)
+        norm_calls = 0
+        orig_norm = embedder_mod.normalize_embedding_batch
+
+        def _counting_norm(*args: Any, **kwargs: Any) -> NDArray[np.float32]:
+            nonlocal norm_calls
+            norm_calls += 1
+            return orig_norm(*args, **kwargs)
+
+        monkeypatch.setattr(embedder_mod, "normalize_embedding_batch", _counting_norm)
+
+        async def _check_no_double_norm() -> None:
+            try:
+                rows = await pe._embed_batch(["one", "two"])
+                assert len(rows) == 2 and rows[0].shape == (4,)
+                assert norm_calls == 1
+            finally:
+                await pe.aclose()
+
+        asyncio.run(_check_no_double_norm())
+
+
+def test_targets_skip_fts_delete_on_pure_insert_and_skip_noop_transactions(tmp_path: Path) -> None:
+    mgr = open_managed_db(tmp_path / "fts_opt.db")
+    sql_log: list[str] = []
+    tracker = SinkMutationTracker()
+    ctx = coco.ContextProvider()
+    ctx.provide(pipeline_flow.SQLITE_DB, mgr)
+    ctx.provide(pipeline_targets.SINK_TRACKER, tracker)
+    try:
+        with mgr.readonly() as conn:
+            conn.set_trace_callback(sql_log.append)
+
+        tbl_handler = pipeline_targets._FtsTableHandler()
+        t_key = (pipeline_flow.SQLITE_DB.key, "chunk_fts")
+        init_out = tbl_handler.reconcile(t_key, pipeline_targets.FTS_MODE, (), True)
+        assert init_out is not None and init_out.action.action == "insert"
+        pipeline_targets._apply_fts_tables(ctx, [init_out.action])
+        assert tracker.seq == 1
+
+        # No-op table action opens zero write transactions
+        sql_log.clear()
+        noop_out = tbl_handler.reconcile(t_key, pipeline_targets.FTS_MODE, [pipeline_targets.FTS_MODE], False)
+        assert noop_out is not None and noop_out.action.action is None
+        pipeline_targets._apply_fts_tables(ctx, [noop_out.action])
+        assert sql_log == []
+        assert tracker.seq == 1
+
+        # Pure insert (even with CocoIndex prev_may_be_missing=True) executes INSERT OR REPLACE with zero DELETE
+        row_handler = pipeline_targets._FtsRowHandler(mgr, "chunk_fts")
+        sql_log.clear()
+        ins_out = row_handler.reconcile((1,), ("Title", "pure insert body"), (), True)
+        assert ins_out is not None
+        row_handler._apply(ctx, [ins_out.action])
+        assert any('INSERT OR REPLACE INTO "chunk_fts"' in s for s in sql_log)
+        assert not any('DELETE FROM "chunk_fts"' in s for s in sql_log)
+        assert tracker.seq == 2
+
+        # Replacing an existing rowid via INSERT OR REPLACE removes stale tokens cleanly in FTS5 + fts5vocab
+        sql_log.clear()
+        upd_out = row_handler.reconcile((1,), ("Title", "updated replacement"), [ins_out.tracking_record], False)
+        assert upd_out is not None
+        row_handler._apply(ctx, [upd_out.action])
+        assert not any('DELETE FROM "chunk_fts"' in s for s in sql_log)
+        assert tracker.seq == 3
+        with mgr.readonly() as conn:
+            assert conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'pure'").fetchall() == []
+            assert conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'updated'").fetchall() == [(1,)]
+
+        # Explicit delete runs DELETE FROM "chunk_fts"
+        sql_log.clear()
+        del_out = row_handler.reconcile((1,), coco.NON_EXISTENCE, [upd_out.tracking_record], False)
+        assert del_out is not None
+        row_handler._apply(ctx, [del_out.action])
+        assert any('DELETE FROM "chunk_fts"' in s for s in sql_log)
+        assert not any("INSERT" in s for s in sql_log)
+        assert tracker.seq == 4
+
+        # Empty action list skips transaction completely
+        sql_log.clear()
+        row_handler._apply(ctx, [])
+        assert sql_log == []
+        assert tracker.seq == 4
+    finally:
+        with mgr.readonly() as conn:
+            conn.set_trace_callback(None)
+        mgr.close()

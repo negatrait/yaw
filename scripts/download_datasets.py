@@ -281,7 +281,7 @@ def main(argv: list[str] | None = None) -> None:
         failed = False
         for name in selected:
             try:
-                bundle = load_dataset_bundle(args.dest / name)
+                bundle = load_dataset_bundle(args.dest / name, verify=True)
             except (OSError, ValueError, KeyError) as exc:
                 print(f"[FAIL] {name}: {exc}")
                 failed = True

@@ -1,0 +1,53 @@
+services:
+  yaw:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: yaw:latest
+    ports:
+      - "${YAW_BIND_HOST:-127.0.0.1}:13306:13306"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # With `--profile local-inference`, set YAW_BASE_URL=http://inference:11434/v1.
+    environment:
+      - YAW_HTTP_HOST=0.0.0.0
+      - YAW_HTTP_PORT=13306
+      - YAW_ALLOWED_HOSTS=${YAW_ALLOWED_HOSTS:-yaw:13306,localhost:13306}
+      - YAW_AUTH_TOKEN=${YAW_AUTH_TOKEN:?Set YAW_AUTH_TOKEN before starting container}
+      - YAW_BASE_URL=${YAW_BASE_URL:-http://host.docker.internal:8888/v1}
+      - YAW_EMBEDDING_MODEL
+      - YAW_QA_MODEL
+      - YAW_API_KEY=${YAW_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+    volumes:
+      - yaw_state:/workspace/.yaw
+      - ${YAW_CORPUS_DIR:-./corpus}:/workspace/corpus
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:13306/healthz', timeout=3).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+  inference:
+    image: ollama/ollama:latest
+    profiles:
+      - local-inference
+    ports:
+      - "127.0.0.1:11434:11434"
+    environment:
+      - OLLAMA_HOST=0.0.0.0:11434
+    volumes:
+      - inference_models:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  yaw_state:
+  inference_models:

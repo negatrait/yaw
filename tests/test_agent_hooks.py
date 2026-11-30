@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.util
+import http.server
+import importlib
 import json
 import os
 import re
@@ -14,7 +15,7 @@ import threading
 import time
 from collections.abc import Generator
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import uvicorn
 import yaml
@@ -51,11 +52,7 @@ _HYGIENE_RE = re.compile(
 
 
 def _load_hook_module() -> Any:
-    spec = importlib.util.spec_from_file_location("yaw_session_hook", HOOK_SCRIPT_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return importlib.import_module("yaw.runtime.session_hook")
 
 
 def _run_raw_hook_subprocess(
@@ -80,6 +77,24 @@ def _run_raw_hook_subprocess(
 
 def _run_hook_subprocess(payload: dict[str, Any], *, env_extra: dict[str, str] | None = None) -> dict[str, Any]:
     proc = _run_raw_hook_subprocess(json.dumps(payload).encode("utf-8"), env_extra=env_extra, check=True)
+    return json.loads(proc.stdout.decode("utf-8"))
+
+
+def _run_cli_hook_subprocess(
+    payload: dict[str, Any], *, cwd: Path, env_extra: dict[str, str] | None = None
+) -> dict[str, Any]:
+    env = os.environ.copy()
+    if env_extra is not None:
+        env.update(env_extra)
+    proc = subprocess.run(
+        [sys.executable, "-m", "yaw", "hooks", "run"],
+        input=json.dumps(payload).encode("utf-8"),
+        capture_output=True,
+        cwd=str(cwd),
+        env=env,
+        timeout=15,
+        check=True,
+    )
     return json.loads(proc.stdout.decode("utf-8"))
 
 
@@ -166,14 +181,27 @@ def test_workspace_plugin_manifest_mcp_hooks_skill_and_hygiene(tmp_path: Path) -
     assert not (PROJECT_ROOT / ".agents" / "hooks").exists()
     assert not (PROJECT_ROOT / ".agents" / "skills" / "yaw").exists()
 
-    for path in (PLUGIN_JSON_PATH, MCP_CONFIG_PATH, HOOKS_JSON_PATH, HOOK_SCRIPT_PATH, SKILL_MD_PATH):
+    for path in (
+        PLUGIN_JSON_PATH,
+        MCP_CONFIG_PATH,
+        HOOKS_JSON_PATH,
+        HOOK_SCRIPT_PATH,
+        SKILL_MD_PATH,
+        PROJECT_ROOT / "yaw" / "runtime" / "session_hook.py",
+    ):
         text = path.read_text(encoding="utf-8")
         assert _HYGIENE_RE.search(text) is None, f"Rule 15 hygiene leak in {path}"
+
+    wrapper_text = HOOK_SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "yaw.runtime.session_hook" in wrapper_text
+    assert "mcp_config.json" in wrapper_text
+    assert len(wrapper_text.splitlines()) <= 25
 
     mod = _load_hook_module()
     old_env = {k: os.environ.pop(k, None) for k in ("YAW_MCP_URL", "YAW_HTTP_HOST", "YAW_HTTP_PORT")}
     try:
         assert mod._resolve_mcp_url() == "http://127.0.0.1:13306/mcp"
+        assert mod._resolve_mcp_url(MCP_CONFIG_PATH) == "http://127.0.0.1:13306/mcp"
         os.environ["YAW_HTTP_HOST"] = "localhost"
         os.environ["YAW_HTTP_PORT"] = "19999"
         assert mod._resolve_mcp_url(tmp_path / "missing_mcp_config.json") == "http://localhost:19999/mcp"
@@ -495,3 +523,574 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(tm
     assert "password = [REDACTED]" in redacted_samples
     assert "token: [REDACTED]" in redacted_samples
     assert "OPENAI_API_KEY=[REDACTED]" in redacted_samples
+
+
+def _make_keepalive_mcp_server(
+    *, chunked: bool = False
+) -> tuple[http.server.ThreadingHTTPServer, list[dict[str, Any]], dict[str, int]]:
+    recorded_calls: list[dict[str, Any]] = []
+    stats: dict[str, int] = {"tcp_accepts": 0, "http_requests": 0, "deletes": 0}
+    session_id = "sess-keepalive-1"
+
+    class _KeepAliveServer(http.server.ThreadingHTTPServer):
+        @override
+        def get_request(self) -> tuple[Any, Any]:
+            conn, addr = super().get_request()
+            stats["tcp_accepts"] += 1
+            return conn, addr
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        @override
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+        def _send_json_or_chunked(self, status: int, body: bytes, ctype: str, sid: str | None = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            if sid is not None and sid != "":
+                self.send_header("Mcp-Session-Id", sid)
+            if chunked and body:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                mid = max(1, len(body) // 2)
+                for part in (body[:mid], body[mid:]):
+                    self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+            else:
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            stats["http_requests"] += 1
+            length = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req.get("method")
+            if method == "initialize":
+                body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-03-26"}})
+                self._send_json_or_chunked(200, body.encode("utf-8"), "application/json", sid=session_id)
+                return
+            assert self.headers.get("Mcp-Session-Id") == session_id
+            if method == "notifications/initialized":
+                self._send_json_or_chunked(202, b"", "application/json")
+                return
+            recorded_calls.append(req)
+            recall_result = {
+                "structuredContent": {
+                    "log_bf": 1.8,
+                    "results": [
+                        {
+                            "chunk_id": 77,
+                            "score": 0.91,
+                            "stale": False,
+                            "text": "Apollo 11 orbital booster calibration valve",
+                            "source": {"rel_posix_path": "apollo.md", "start_line": 1, "end_line": 3},
+                        }
+                    ],
+                }
+            }
+            rpc_resp = {"jsonrpc": "2.0", "id": req["id"], "result": recall_result}
+            if chunked:
+                sse = f"event: message\ndata: {json.dumps(rpc_resp)}\n\n".encode()
+                self._send_json_or_chunked(200, sse, "text/event-stream")
+            else:
+                self._send_json_or_chunked(200, json.dumps(rpc_resp).encode("utf-8"), "application/json")
+
+        def do_DELETE(self) -> None:
+            stats["http_requests"] += 1
+            stats["deletes"] += 1
+            assert self.headers.get("Mcp-Session-Id") == session_id
+            self._send_json_or_chunked(204, b"", "application/json")
+
+    srv = _KeepAliveServer(("127.0.0.1", 0), _Handler)
+    return srv, recorded_calls, stats
+
+
+def test_transcript_tail_seek_large_jsonl_and_utf8_boundary(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    transcript = tmp_path / "large_transcript.jsonl"
+    old_user = json.dumps({"role": "user", "content": "OLD_USER_PROMPT_SHOULD_BE_SKIPPED"})
+    old_assistant = json.dumps({"role": "assistant", "content": "OLD_ASSISTANT_INTENT_SHOULD_BE_SKIPPED"})
+    # Pad older lines cleanly past 128 KiB and place multi-byte UTF-8 across size - 65536
+    filler_line = json.dumps({"role": "assistant", "content": "caf\u00e9 " * 60})
+    lines: list[str] = [old_user, old_assistant]
+    total_bytes = sum(len(line.encode("utf-8")) + 1 for line in lines)
+    while total_bytes < 90_000:
+        lines.append(filler_line)
+        total_bytes += len(filler_line.encode("utf-8")) + 1
+    # Ensure a multi-byte UTF-8 line straddles the size - 65536 seek boundary and total > 128 KiB
+    boundary_utf8 = json.dumps({"role": "assistant", "content": "\U0001f680\u00e9" * 2000})
+    boundary_start = total_bytes
+    lines.append(boundary_utf8)
+    boundary_end = boundary_start + len(boundary_utf8.encode("utf-8")) + 1
+    tail_user = json.dumps({"role": "user", "content": "LATEST_USER_GOAL_PROMPT"})
+    tail_assistant = json.dumps(
+        {
+            "role": "assistant",
+            "thinking": "Inspecting Quantum Cryo Valve telemetry",
+            "tool_calls": [{"name": "recall", "arguments": {"query": "Quantum Cryo Valve"}}],
+        }
+    )
+    tail_pad = json.dumps({"role": "system", "content": "x" * 29_000})
+    lines.extend([tail_pad, tail_user, tail_pad, tail_assistant])
+    transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    file_size = transcript.stat().st_size
+    assert file_size > 128 * 1024
+    assert boundary_start < file_size - 65536 < boundary_end
+
+    seeks: list[tuple[int, int]] = []
+    bytes_read: list[int] = []
+    orig_open = Path.open
+
+    class _SpyFile:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            pos = int(self._inner.seek(offset, whence))
+            seeks.append((offset, whence))
+            return pos
+
+        def read(self, size: int = -1) -> bytes:
+            data = self._inner.read(size)
+            assert isinstance(data, bytes)
+            bytes_read.append(len(data))
+            return data
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        def __enter__(self) -> Any:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args: Any) -> Any:
+            return self._inner.__exit__(*args)
+
+    def _spy_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        fh = orig_open(self, *args, **kwargs)
+        return _SpyFile(fh) if self == transcript else fh
+
+    monkeypatch.setattr(Path, "open", _spy_open)
+    query = mod._extract_invocation_query(
+        {"invocationNum": 3, "transcriptPath": str(transcript), "lastUserInput": "fallback query text"}
+    )
+    assert "Inspecting Quantum Cryo Valve telemetry" in query
+    assert "recall Quantum Cryo Valve" in query
+    assert "OLD_ASSISTANT_INTENT_SHOULD_BE_SKIPPED" not in query
+
+    goal = mod._extract_goal_summary(transcript, "fallback goal")
+    assert goal == "LATEST_USER_GOAL_PROMPT"
+
+    expected_offset = transcript.stat().st_size - 65536
+    assert any(whence == 0 and offset == expected_offset for offset, whence in seeks)
+    assert all(n <= 65536 for n in bytes_read)
+
+
+def test_keepalive_http_connection_reuse_and_fast_recall_flag(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    plugin_data = tmp_path / "plugin_data"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+
+    for use_chunked in (False, True):
+        srv, recorded_calls, stats = _make_keepalive_mcp_server(chunked=use_chunked)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            mcp_url = f"http://127.0.0.1:{srv.server_address[1]}/mcp"
+            monkeypatch.setenv("YAW_MCP_URL", mcp_url)
+            out = mod._handle_pre_invocation(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": f"conv-keepalive-{use_chunked}",
+                    "invocationNum": 0,
+                    "lastUserInput": "Check Apollo 11 orbital booster",
+                }
+            )
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "apollo.md" in msg
+            assert stats["tcp_accepts"] == 1
+            assert stats["http_requests"] == 4
+            assert stats["deletes"] == 1
+            assert len(recorded_calls) == 1
+            assert recorded_calls[0]["method"] == "tools/call"
+            assert recorded_calls[0]["params"] == {
+                "name": "recall",
+                "arguments": {"query": "Check Apollo 11 orbital booster", "top_k": 2, "fast": True},
+            }
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5.0)
+
+    assert not hasattr(mod, "_is_unsupported_fast_arg")
+    call_args: list[dict[str, Any]] = []
+
+    def _error_mcp_call(_url: str, _method: str, params: dict[str, Any], *, timeout: float = 2.0) -> dict[str, Any]:
+        _ = timeout
+        call_args.append(params)
+        return {"isError": True, "content": [{"type": "text", "text": "fast: unexpected keyword argument"}]}
+
+    monkeypatch.setattr(mod, "_mcp_call", _error_mcp_call)
+    assert mod._handle_pre_invocation({"hookEventName": "PreInvocation", "lastUserInput": "Check Apollo 11"}) == {}
+    assert call_args == [{"name": "recall", "arguments": {"query": "Check Apollo 11", "top_k": 2, "fast": True}}]
+
+
+def test_hook_db_single_connection_and_read_fast_path(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    plugin_data = tmp_path / "plugin_data"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+
+    srv, _, _ = _make_keepalive_mcp_server(chunked=False)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("YAW_MCP_URL", f"http://127.0.0.1:{srv.server_address[1]}/mcp")
+
+        connect_calls = 0
+        sql_log: list[str] = []
+        orig_connect = sqlite3.connect
+
+        def _spy_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            nonlocal connect_calls
+            connect_calls += 1
+            conn = orig_connect(*args, **kwargs)
+            assert isinstance(conn, sqlite3.Connection)
+            conn.set_trace_callback(sql_log.append)
+            return conn
+
+        monkeypatch.setattr(mod.sqlite3, "connect", _spy_connect)
+
+        # 1. Fresh DB: first PreInvocation writes chunk 77 using ONE connection
+        out1 = mod._handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-sqlite-1",
+                "invocationNum": 0,
+                "lastUserInput": "Check Apollo 11 orbital booster",
+            }
+        )
+        assert "apollo.md" in out1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert connect_calls == 1
+        assert any("CREATE TABLE IF NOT EXISTS" in s for s in sql_log)
+        assert any("INSERT OR REPLACE INTO seen_injections" in s for s in sql_log)
+
+        # Insert an expired 8-day-old row out-of-band
+        with contextlib.closing(orig_connect(str(plugin_data / "hook_state.db"))) as raw_conn:
+            raw_conn.execute(
+                "INSERT OR REPLACE INTO seen_injections(conv_id, chunk_id, seen_at) VALUES (?, ?, ?)",
+                ("conv-expired", 8888, time.time() - 8 * 86400),
+            )
+            raw_conn.commit()
+
+        # 2. Existing DB dedup hit: ONE connection, NO DDL, NO DELETE retention, NO INSERT, NO WAL pragma
+        connect_calls = 0
+        sql_log.clear()
+        out2 = mod._handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-sqlite-1",
+                "invocationNum": 0,
+                "lastUserInput": "Check Apollo 11 orbital booster",
+            }
+        )
+        assert out2 == {}
+        assert connect_calls == 1
+        assert any("SELECT chunk_id FROM seen_injections" in s for s in sql_log)
+        assert not any("CREATE TABLE" in s for s in sql_log)
+        assert not any("DELETE FROM" in s for s in sql_log)
+        assert not any("INSERT" in s for s in sql_log)
+        assert not any("journal_mode" in s for s in sql_log)
+
+        # 3. Existing DB read + write (new conversationId): still ONE connection, prunes expired row on write
+        connect_calls = 0
+        sql_log.clear()
+        out3 = mod._handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-sqlite-2",
+                "invocationNum": 0,
+                "lastUserInput": "Check Apollo 11 orbital booster",
+            }
+        )
+        assert "apollo.md" in out3["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert connect_calls == 1
+        assert any("DELETE FROM seen_injections" in s for s in sql_log)
+        with contextlib.closing(orig_connect(str(plugin_data / "hook_state.db"))) as raw_conn:
+            remaining = raw_conn.execute(
+                "SELECT chunk_id FROM seen_injections WHERE conv_id = 'conv-expired'"
+            ).fetchall()
+            assert remaining == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_oci_dockerfile_and_compose_contracts() -> None:
+    dockerfile_path = PROJECT_ROOT / "Dockerfile"
+    compose_path = PROJECT_ROOT / "docker-compose.yml"
+    assert dockerfile_path.is_file()
+    assert compose_path.is_file()
+
+    df_text = dockerfile_path.read_text(encoding="utf-8")
+    assert _HYGIENE_RE.search(df_text) is None
+    assert df_text.count("FROM ") >= 2
+    assert re.search(r"python:3\.(?:12|13)", df_text)
+    assert "13306" in df_text
+    assert "/healthz" in df_text
+    assert "HEALTHCHECK" in df_text
+    assert re.search(r"^USER\s+(?!root\b)\S+", df_text, re.MULTILINE)
+    assert "yaw" in df_text and "daemon" in df_text and "run" in df_text
+
+    compose_text = compose_path.read_text(encoding="utf-8")
+    assert _HYGIENE_RE.search(compose_text) is None
+    compose = yaml.safe_load(compose_text)
+    services = compose["services"]
+    assert "yaw" in services
+    yaw_svc = services["yaw"]
+    assert "host.docker.internal:host-gateway" in (yaw_svc.get("extra_hosts") or [])
+    env_items = yaw_svc["environment"]
+    env_str = "\n".join(env_items) if isinstance(env_items, list) else json.dumps(env_items)
+    assert "YAW_HTTP_HOST=0.0.0.0" in env_str
+    assert "YAW_AUTH_TOKEN=${YAW_AUTH_TOKEN:?" in env_str
+    assert "YAW_BASE_URL=${YAW_BASE_URL:-http://host.docker.internal:8888/v1}" in env_str
+    assert isinstance(env_items, list)
+    assert "YAW_EMBEDDING_MODEL" in env_items
+    assert "YAW_QA_MODEL" in env_items
+    assert "--profile local-inference" in compose_text
+    assert "http://inference:11434/v1" in compose_text
+    assert "yaw:13306" in env_str and "localhost:13306" in env_str
+    volumes_str = "\n".join(str(v) for v in yaw_svc["volumes"])
+    assert ".yaw" in volumes_str
+    assert "corpus" in volumes_str
+    hc_test = " ".join(str(x) for x in yaw_svc["healthcheck"]["test"])
+    assert "/healthz" in hc_test
+
+    sidecars = [
+        svc
+        for name, svc in services.items()
+        if name != "yaw" and isinstance(svc, dict) and "local-inference" in (svc.get("profiles") or [])
+    ]
+    assert len(sidecars) == 1
+
+
+def test_yaw_hooks_run_cli_and_claude_cursor_harnesses_e2e(tmp_path: Path) -> None:
+    empty_repo = tmp_path / "external_repo_without_yaw_toml"
+    empty_repo.mkdir()
+    plugin_data = tmp_path / "plugin_data"
+    transcript = tmp_path / "harness_transcript.jsonl"
+    transcript.write_text(
+        json.dumps({"role": "user", "content": "Summarize Apollo 11 orbital booster telemetry"}) + "\n",
+        encoding="utf-8",
+    )
+
+    with _start_live_mcp_server(tmp_path / "srv") as (mcp_url, _, server_raw_root):
+        env_live = {"YAW_MCP_URL": mcp_url, "PLUGIN_DATA": str(plugin_data)}
+
+        # Portable `yaw hooks run` works from any repo without yaw.toml
+        start_out = _run_cli_hook_subprocess(
+            {"hookEventName": "SessionStart", "conversationId": "cli-conv-1"},
+            cwd=empty_repo,
+            env_extra=env_live,
+        )
+        assert "YAW Librarian daemon is ready" in start_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # Claude Code payload (`UserPromptSubmit`, `prompt`, `session_id`)
+        claude_pre = _run_cli_hook_subprocess(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "claude-sess-1",
+                "prompt": "Check Apollo 11 orbital booster calibration valve",
+            },
+            cwd=empty_repo,
+            env_extra=env_live,
+        )
+        claude_msg = claude_pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "apollo.md" in claude_msg
+        assert (
+            _run_cli_hook_subprocess(
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "claude-sess-1",
+                    "prompt": "Check Apollo 11 orbital booster calibration valve",
+                },
+                cwd=empty_repo,
+                env_extra=env_live,
+            )
+            == {}
+        )
+
+        # Cursor payloads (`sessionStart`, `beforeSubmitPrompt`, `stop`, `conversation_id`, `prompt`, `transcript_path`)
+        cursor_start = _run_cli_hook_subprocess(
+            {"hook_event_name": "sessionStart", "conversation_id": "cursor-conv-1"},
+            cwd=empty_repo,
+            env_extra=env_live,
+        )
+        assert "YAW Librarian daemon is ready" in cursor_start["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        cursor_pre = _run_cli_hook_subprocess(
+            {
+                "hook_event_name": "beforeSubmitPrompt",
+                "conversation_id": "cursor-conv-1",
+                "prompt": "Quantum Cryo Valve superfluid helium temperature",
+                "transcript_path": str(transcript),
+            },
+            cwd=empty_repo,
+            env_extra=env_live,
+        )
+        assert "cryo.md" in cursor_pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        cursor_stop = _run_cli_hook_subprocess(
+            {
+                "hook_event_name": "stop",
+                "conversation_id": "cursor-conv-1",
+                "transcript_path": str(transcript),
+                "prompt": "fallback prompt",
+            },
+            cwd=empty_repo,
+            env_extra=env_live,
+        )
+        assert cursor_stop == {"decision": "allow"}
+        note_path = server_raw_root / "sessions" / "cursor-conv-1.md"
+        assert note_path.is_file()
+        assert "Summarize Apollo 11 orbital booster telemetry" in note_path.read_text(encoding="utf-8")
+
+    # Offline fail-open preserves allow on lowercase stop
+    closed_port = free_port()
+    env_offline = {"YAW_MCP_URL": f"http://127.0.0.1:{closed_port}/mcp", "PLUGIN_DATA": str(plugin_data)}
+    assert _run_cli_hook_subprocess(
+        {"hook_event_name": "stop", "conversation_id": "cursor-offline", "prompt": "offline prompt"},
+        cwd=empty_repo,
+        env_extra=env_offline,
+    ) == {"decision": "allow"}
+
+
+def test_yaw_hooks_run_config_url_path_and_bearer_auth(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    for var in ("YAW_MCP_URL", "YAW_HTTP_HOST", "YAW_HTTP_PORT", "YAW_HTTP_PATH", "YAW_AUTH_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+
+    custom_toml = tmp_path / "custom_yaw.toml"
+    custom_toml.write_text(
+        '[runtime]\nhttp_host = "0.0.0.0"\nhttp_port = 18888\nhttp_path = "custom-mcp"\nauth_token = "toml-tok-99"\n',
+        encoding="utf-8",
+    )
+    assert mod._resolve_mcp_url(config_path=custom_toml) == "http://127.0.0.1:18888/custom-mcp"
+    assert mod._resolve_auth_token(custom_toml) == "toml-tok-99"
+
+    # YAW_HTTP_PATH / YAW_HTTP_HOST / YAW_HTTP_PORT / YAW_AUTH_TOKEN override yaw.toml
+    monkeypatch.setenv("YAW_HTTP_HOST", "::")
+    monkeypatch.setenv("YAW_HTTP_PATH", "env/mcp")
+    monkeypatch.setenv("YAW_AUTH_TOKEN", "env-tok-77")
+    assert mod._resolve_mcp_url(config_path=custom_toml) == "http://[::1]:18888/env/mcp"
+    assert mod._resolve_auth_token(custom_toml) == "env-tok-77"
+    monkeypatch.delenv("YAW_HTTP_HOST")
+    monkeypatch.delenv("YAW_HTTP_PATH")
+    monkeypatch.delenv("YAW_AUTH_TOKEN")
+
+    # End-to-end `yaw hooks run --config <custom.toml>` against bearer-authenticated custom path HTTP server
+    seen_paths: list[str] = []
+    seen_auths: list[str | None] = []
+
+    class _CustomAuthMcpHandler(http.server.BaseHTTPRequestHandler):
+        @override
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            seen_paths.append(self.path)
+            seen_auths.append(self.headers.get("Authorization"))
+            if self.headers.get("Authorization") != "Bearer custom-hook-secret":
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length") or "0")
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req.get("method")
+            req_id = req.get("id")
+            if method == "initialize":
+                res: dict[str, Any] = {"protocolVersion": "2025-03-26", "capabilities": {}}
+            elif method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Mcp-Session-Id", "sess-custom")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            elif method == "resources/read":
+                res = {
+                    "contents": [
+                        {
+                            "uri": "yaw://status",
+                            "text": json.dumps({"lifecycle": "ready", "num_chunks": 5, "wiki_cards": 1, "raw_docs": 0}),
+                        }
+                    ]
+                }
+            else:
+                res = {"isError": False, "structuredContent": {"log_bf": 1.5, "results": []}}
+            body = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Mcp-Session-Id", "sess-custom")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_DELETE(self) -> None:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CustomAuthMcpHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cli_toml = tmp_path / "cli_custom.toml"
+        cli_toml.write_text(
+            f'[runtime]\nhttp_host = "0.0.0.0"\nhttp_port = {srv.server_address[1]}\n'
+            'http_path = "/custom-hook-mcp"\nauth_token = "custom-hook-secret"\n',
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-m", "yaw", "--config", str(cli_toml), "hooks", "run"],
+            input=json.dumps({"hookEventName": "SessionStart", "conversationId": "cfg-1"}).encode("utf-8"),
+            capture_output=True,
+            cwd=str(tmp_path),
+            timeout=15,
+            check=True,
+        )
+        out = json.loads(proc.stdout.decode("utf-8"))
+        assert (
+            "YAW Librarian daemon is ready (5 chunks indexed" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        )
+        assert all(p == "/custom-hook-mcp" for p in seen_paths)
+        assert all(a == "Bearer custom-hook-secret" for a in seen_auths)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=5.0)
+
+
+def test_plugin_mcp_config_precedence_with_yaw_toml_and_env(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    for var in ("YAW_MCP_URL", "YAW_HTTP_HOST", "YAW_HTTP_PORT", "YAW_HTTP_PATH"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    # Without yaw.toml or env overrides, real plugin mcp_config.json provides default endpoint.
+    assert mod._resolve_mcp_url(MCP_CONFIG_PATH) == "http://127.0.0.1:13306/mcp"
+
+    # Workspace yaw.toml overrides plugin mcp_config.json.
+    (tmp_path / "yaw.toml").write_text('[runtime]\nhttp_port = 17777\nhttp_path = "/toml-mcp"\n', encoding="utf-8")
+    assert mod._resolve_mcp_url(MCP_CONFIG_PATH) == "http://127.0.0.1:17777/toml-mcp"
+
+    # YAW_HTTP_* env vars override both yaw.toml and plugin mcp_config.json.
+    monkeypatch.setenv("YAW_HTTP_PORT", "19999")
+    assert mod._resolve_mcp_url(MCP_CONFIG_PATH) == "http://127.0.0.1:19999/toml-mcp"
+
+    monkeypatch.setenv("YAW_MCP_URL", "http://127.0.0.1:21111/direct")
+    assert mod._resolve_mcp_url(MCP_CONFIG_PATH) == "http://127.0.0.1:21111/direct"

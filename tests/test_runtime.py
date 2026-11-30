@@ -39,6 +39,7 @@ from yaw.core import YawConfig, YawRuntimeError, make_raw_rel_path, redact_secre
 from yaw.pipeline import DspyBatchEmbedder
 from yaw.qa import aask_runtime, build_qa_agent, make_qa_tools
 from yaw.retrieval import (
+    SearchResult,
     build_retrieval_index,
     dump_recall_json,
     format_recall_text,
@@ -72,7 +73,7 @@ from yaw.runtime import (
     wait_ready_async,
     write_wiki_and_sync,
 )
-from yaw.wiki import build_scout_predictor, create_lm, lint_wiki
+from yaw.wiki import build_scout_predictor, create_lm, lint_wiki, should_queue_scout
 
 
 def _cfg(root: Path, **overrides: Any) -> YawConfig:
@@ -439,22 +440,31 @@ def test_bounded_semaphore_busy_program_load_redaction_and_control_token(tmp_pat
                 assert qa_res_comp.answer == "XylophoneZither"
                 assert "CUSTOM_COMPILED_MARKER" in json.dumps(seen_reqs[-1]["messages"])
 
-                # Secret redaction in get_status and persisted status.json
+                # Secret redaction (including raw auth_token without Bearer prefix) in get_status and status.json
+                cfg_with_tok = replace(cfg, auth_token="raw_auth_tok_secret_789")
+                rt.config = cfg_with_tok
                 raw_leak = (
-                    f"key={cfg.api_key} auth=Bearer tok_abc123 oai=sk-live987654321 "
-                    "url=http://user:secretpass@127.0.0.1:8888/v1"
+                    f"key={cfg.api_key} auth=Bearer tok_abc123 raw=raw_auth_tok_secret_789 "
+                    "oai=sk-live987654321 url=http://user:secretpass@127.0.0.1:8888/v1"
                 )
-                assert "super-secret-xyz987" not in redact_secrets(raw_leak, cfg.api_key)
+                assert "super-secret-xyz987" not in redact_secrets(raw_leak, cfg.api_key, cfg_with_tok.auth_token)
                 rt.last_error = raw_leak
                 redacted_st = get_status(rt)
                 assert cfg.status_path is not None
                 disk_text = cfg.status_path.read_text(encoding="utf-8")
-                for leaked in ("super-secret-xyz987", "tok_abc123", "sk-live987654321", "secretpass"):
+                for leaked in (
+                    "super-secret-xyz987",
+                    "tok_abc123",
+                    "raw_auth_tok_secret_789",
+                    "sk-live987654321",
+                    "secretpass",
+                ):
                     assert redacted_st.last_error is not None and leaked not in redacted_st.last_error
                     assert leaked not in disk_text
+                rt.config = cfg
 
-                # Verify headroom clamp calculation
-                expected_cap = max(1, min(32, min(32, (os.process_cpu_count() or 1) + 4) - 4))
+                # Verify headroom clamp calculation (Python >=3.12)
+                expected_cap = max(1, min(32, min(32, rt_state._available_cpu_count() + 4) - 4))
                 assert sync_embed_concurrency_limit(32) == expected_cap
 
         try:
@@ -647,6 +657,7 @@ def test_live_initial_http_500_transitions_to_error_and_redacts_status(tmp_path:
     finally:
         srv.shutdown()
         srv.server_close()
+
         srv_thread.join(timeout=5.0)
 
 
@@ -1015,16 +1026,17 @@ def test_background_scout_queue_with_and_without_slm(tmp_path: Path) -> None:
 
     def _scout_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         chat_gate.wait(timeout=10.0)
-        m = re.search(r"\[chunk_id=(\d+)\]", json.dumps(req.get("messages", [])))
-        assert m is not None, "Expected [chunk_id=<int>] in scout prompt"
-        cid = int(m.group(1))
+        cids = list(
+            dict.fromkeys(int(x) for x in re.findall(r"\[chunk_id=(\d+)\]", json.dumps(req.get("messages", []))))
+        )
+        assert len(cids) >= 2, "Expected >=2 [chunk_id=<int>] in scout prompt"
         fields = {
             "slug": "scout-bridge",
             "pref_label": "Scout Bridge",
             "alt_labels": "apollo telemetry, booster bridge",
             "related_titles": "Apollo Note 0",
             "kind": "concept",
-            "body": f"Grounded Apollo telemetry synthesis note [chunk_id={cid}].",
+            "body": f"Grounded Apollo telemetry synthesis note [chunk_id={cids[0]}] [chunk_id={cids[1]}].",
         }
         return 200, tool_reply("Submit", [{"name": "submit", "args": fields}])
 
@@ -1118,16 +1130,17 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
         )
 
     def _mixed_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        m = re.search(r"\[chunk_id=(\d+)\]", json.dumps(req.get("messages", [])))
-        assert m is not None, "Expected fresh [chunk_id=<int>] in scout prompt"
-        cid = int(m.group(1))
+        cids = list(
+            dict.fromkeys(int(x) for x in re.findall(r"\[chunk_id=(\d+)\]", json.dumps(req.get("messages", []))))
+        )
+        assert len(cids) >= 2, "Expected >=2 fresh [chunk_id=<int>] in scout prompt"
         fields = {
             "slug": "mixed-scout-card",
             "pref_label": "Mixed Scout Card",
             "alt_labels": "shared rover telemetry, fresh apollo",
             "related_titles": "Fresh",
             "kind": "concept",
-            "body": f"Synthesized strictly from fresh source [chunk_id={cid}].",
+            "body": f"Synthesized strictly from fresh sources [chunk_id={cids[0]}] [chunk_id={cids[-1]}].",
         }
         return 200, tool_reply("Submit", [{"name": "submit", "args": fields}])
 
@@ -1637,7 +1650,7 @@ def test_aask_runtime_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, mon
                 # _process_scout_item edges: all-stale, inactive runtime, deactivated during lm_sem / after synthesis
                 assert rt.lm is not None
                 stale_passage = replace(hits[0], stale_on_disk=True)
-                await rt_scout.process_scout_item(rt, ("q", (stale_passage,), (), rt.index_generation), rt.lm)
+                await rt_scout.process_scout_item(rt, ("q", (stale_passage,), (), rt.index_generation, None), rt.lm)
 
                 # Trigger _await_wiki_card_sync stop_event exit + process_scout_item inactive branches
                 async def _stop_soon() -> None:
@@ -1658,7 +1671,7 @@ def test_aask_runtime_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, mon
                 await stopper
                 assert stop_res["synced"] is False
 
-                await rt_scout.process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
+                await rt_scout.process_scout_item(rt, ("q", hits, (), rt.index_generation, None), rt.lm)
 
                 # Deactivated inside lm_sem & after synthesize_scout_card
                 rt.stop_event.clear()
@@ -1666,7 +1679,7 @@ def test_aask_runtime_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, mon
                 _, _, lm_sem = rt_state.ensure_async_primitives(rt)
                 await lm_sem.acquire()
                 t_sem = asyncio.create_task(
-                    rt_scout.process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
+                    rt_scout.process_scout_item(rt, ("q", hits, (), rt.index_generation, None), rt.lm)
                 )
                 await asyncio.sleep(0.02)
                 rt.lifecycle = "stopping"
@@ -1681,12 +1694,12 @@ def test_aask_runtime_busy_wiki_edges_and_scout_worker_paths(tmp_path: Path, mon
 
                 with monkeypatch.context() as mp:
                     mp.setattr(rt_scout, "synthesize_scout_card", _deactivating_scout)
-                    await rt_scout.process_scout_item(rt, ("q", hits, (), rt.index_generation), rt.lm)
+                    await rt_scout.process_scout_item(rt, ("q", hits, (), rt.index_generation, None), rt.lm)
 
                 # run_scout_worker with on_error=None records runtime error
                 rt.lifecycle = "ready"
                 q_err: asyncio.Queue[yaw_runtime.ScoutQueueItem] = asyncio.Queue()
-                await q_err.put(("q", hits, (), rt.index_generation))
+                await q_err.put(("q", hits, (), rt.index_generation, None))
                 with monkeypatch.context() as mp:
                     mp.setattr(
                         rt_scout,
@@ -1721,9 +1734,9 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
         assert replies, "Unexpected scout LM call with exhausted reply script"
         fields = dict(replies.pop(0))
         if "[chunk_id=" not in fields["body"]:
-            m = re.search(r"\[chunk_id=(\d+)\]", msgs_json)
-            assert m is not None, f"Expected [chunk_id=<int>] in scout prompt: {msgs_json}"
-            fields["body"] = f"{fields['body']} [chunk_id={int(m.group(1))}]"
+            cids = list(dict.fromkeys(int(x) for x in re.findall(r"\[chunk_id=(\d+)\]\s+\((?!wiki:)", msgs_json)))
+            assert len(cids) >= 2, f"Expected >=2 primary [chunk_id=<int>] in scout prompt: {msgs_json}"
+            fields["body"] = f"{fields['body']} [chunk_id={cids[0]}] [chunk_id={cids[-1]}]"
         return 200, tool_reply("Submit", [{"name": "submit", "args": fields}])
 
     srv, state = start_wire_replay_server(chat_responder=_chat_handler)
@@ -1899,7 +1912,7 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
                 seen_gen_before = rt.scout_seen_gen
                 seen_queries_before = set(rt.scout_seen_queries)
                 assert rt.lm is not None
-                await rt_scout.process_scout_item(rt, ("obsolete gen", (), (), 0), rt.lm)
+                await rt_scout.process_scout_item(rt, ("obsolete gen", (), (), 0, None), rt.lm)
                 assert state["chat"] == chat_count_before_obsolete
 
                 assert cfg.db_path is not None
@@ -2032,6 +2045,9 @@ def test_gate_g2_skos_vocabulary_gap_citation_edge_and_pass2_lift(
         ("continuous", "batching", "iteration", "scheduling"),
         ("unrelated", "archive", "telemetry", "mineral"),
         ("static", "padding", "uneven", "buffer"),
+        ("glacier", "fjord"),
+        ("cobalt", "quartz"),
+        ("obsidian", "arctic"),
     )
 
     def g2_embed(texts: list[str]) -> NDArray[np.float32]:
@@ -2067,16 +2083,17 @@ def test_gate_g2_skos_vocabulary_gap_citation_edge_and_pass2_lift(
         cfg.corpus_root.mkdir(parents=True)
         cfg.wiki_root.mkdir(parents=True)
 
-        # Target corpus doc omits "uneven", "prompt", and "lengths" completely
+        # Target corpus doc omits "uneven", "prompt", "lengths", and "requests" completely
         (cfg.corpus_root / "continuous_batching.md").write_text(
             "# Continuous Batching\n"
-            "Iteration-level scheduling packs incoming decoder requests into active slots without fixed barriers.\n",
+            "Iteration-level scheduling packs incoming decoder items into active slots without fixed barriers.\n",
             encoding="utf-8",
         )
-        # 9 distractors share "uneven" (df=9 > d_query=8) so Pass-1 has weak certainty (coverage < 0.5) and p1_rank > 1
+        # 9 distractors share "uneven" (df=9 > d_query=8) with balanced topics so p1_rank > 1 deterministically
+        ortho = ("glacier fjord", "cobalt quartz", "obsidian arctic")
         for i in range(9):
             (cfg.corpus_root / f"distractor_{i}.md").write_text(
-                f"# Static Padding Notes {i}\nUneven buffer padding wastes static slot capacity {i}.\n",
+                f"# Static Padding Notes {i}\nUneven buffer padding wastes static slot capacity {ortho[i % 3]} {i}.\n",
                 encoding="utf-8",
             )
         (cfg.corpus_root / "distractor_9.md").write_text(
@@ -2375,9 +2392,8 @@ def test_burst_scout_writes_all_cards_across_index_generation_bumps_and_queue_fu
             while rt_obj.index_generation <= gen_state["gen_initial"] and time.monotonic() < deadline:
                 time.sleep(0.05)
         msgs_blob = json.dumps(req.get("messages", []))
-        m_cid = re.search(r"\[chunk_id=(\d+)\]", msgs_blob)
-        assert m_cid is not None, f"Expected [chunk_id=<int>] in scout prompt: {msgs_blob}"
-        cid = int(m_cid.group(1))
+        cids = list(dict.fromkeys(int(x) for x in re.findall(r"\[chunk_id=(\d+)\]", msgs_blob)))
+        assert len(cids) >= 2, f"Expected >=2 [chunk_id=<int>] in scout prompt: {msgs_blob}"
         m_tok = re.search(r"bursttoken(\d+)", msgs_blob, re.IGNORECASE)
         idx = int(m_tok.group(1)) if m_tok is not None else call_idx
         fields = {
@@ -2386,7 +2402,7 @@ def test_burst_scout_writes_all_cards_across_index_generation_bumps_and_queue_fu
             "alt_labels": f"burst alias {idx}, bursttoken{idx}",
             "related_titles": f"Burst Topic {idx}",
             "kind": "concept",
-            "body": f"Grounded burst synthesis for topic {idx} [chunk_id={cid}].",
+            "body": f"Grounded burst synthesis for topic {idx} [chunk_id={cids[0]}] [chunk_id={cids[-1]}].",
         }
         return 200, tool_reply("Submit", [{"name": "submit", "args": fields}])
 
@@ -2424,7 +2440,7 @@ def test_burst_scout_writes_all_cards_across_index_generation_bumps_and_queue_fu
                 # Run before burst writes while wiki_root is empty so no watcher reload races gen_initial
                 orig_q = rt.scout_queue
                 tiny_q: asyncio.Queue[yaw_runtime.ScoutQueueItem] = asyncio.Queue(maxsize=1)
-                tiny_q.put_nowait(("dummy", (), (), gen_initial))
+                tiny_q.put_nowait(("dummy", (), (), gen_initial, None))
                 rt.scout_queue = tiny_q
                 runtime_logger = logging.getLogger("yaw.runtime")
                 caplog.clear()
@@ -2502,8 +2518,8 @@ def test_runtime_lifespan_preserves_compiled_scout_instructions_without_tool_nam
         msgs = payload.get("messages", [])
         captured_prompts.append("\n".join(str(m.get("content", "")) for m in msgs))
         first_user = next((str(m.get("content", "")) for m in msgs if m.get("role") == "user"), "")
-        m_cid = re.search(r"\[chunk_id=(\d+)\]", first_user)
-        cid = int(m_cid.group(1)) if m_cid else 1
+        cids = list(dict.fromkeys(int(x) for x in re.findall(r"\[chunk_id=(\d+)\]", first_user)))
+        assert len(cids) >= 2
         return 200, tool_reply(
             "Submit",
             [
@@ -2515,7 +2531,9 @@ def test_runtime_lifespan_preserves_compiled_scout_instructions_without_tool_nam
                         "alt_labels": "quantum xenon telemetry",
                         "related_titles": "Xenon Cryostat",
                         "kind": "concept",
-                        "body": f"Xenon cryostat aperture regulates telemetry [chunk_id={cid}].",
+                        "body": (
+                            f"Xenon cryostat aperture regulates telemetry [chunk_id={cids[0]}] [chunk_id={cids[-1]}]."
+                        ),
                     },
                 }
             ],
@@ -2711,6 +2729,660 @@ def test_scout_survives_concurrent_corpus_edit_and_delete(tmp_path: Path, monkey
                 assert any(r["source"]["rel_posix_path"] == "beta.md" for r in live_recall["results"])
 
         asyncio.run(_verify())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_fast_recall_skips_keff_and_single_pass_keff_hydration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import yaw.retrieval.search as yr_search
+
+    cfg = _cfg(tmp_path, corpus_root=tmp_path / "corpus")
+    assert cfg.corpus_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "a.md").write_text(
+        "# Doc A\nOrbital booster valve pressure log. Secondary telemetry reading confirms stability.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "b.md").write_text(
+        "# Doc B\nOrbital booster cryogenic nozzle spec. Secondary helium purge check.\n",
+        encoding="utf-8",
+    )
+
+    embed_calls: list[list[str]] = []
+
+    def _counting_embed(texts: list[str]) -> NDArray[np.float32]:
+        embed_calls.append(list(texts))
+        return topic_embed(texts)
+
+    fetch_calls = 0
+    orig_fetch = yr_search.fetch_chunk_pointers
+
+    def _counting_fetch(*args: Any, **kwargs: Any) -> Any:
+        nonlocal fetch_calls
+        fetch_calls += 1
+        return orig_fetch(*args, **kwargs)
+
+    monkeypatch.setattr(yr_search, "fetch_chunk_pointers", _counting_fetch)
+
+    async def _run() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=_counting_embed, lm=None) as rt:
+            embed_calls.clear()
+            fetch_calls_before = fetch_calls
+            p_fast = await arecall_payload(rt, "Orbital booster valve", top_k=2, allow_scout=False, fast=True)
+            assert len(p_fast["results"]) == 2
+            assert len(embed_calls) == 1
+            assert fetch_calls - fetch_calls_before == 0
+
+            embed_calls.clear()
+            fetch_before_keff = fetch_calls
+            p_keff = await arecall_payload(rt, "Orbital booster valve", top_k=2, allow_scout=False, fast=False)
+            assert len(p_keff["results"]) == 2
+            assert len(embed_calls) == 2
+            assert fetch_calls - fetch_before_keff == 1
+
+    asyncio.run(_run())
+
+
+def test_gate1_should_queue_recall_scout_facet_and_dispersion_triggers(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path, corpus_root=tmp_path / "corpus")
+    assert cfg.corpus_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "sharp.md").write_text(
+        "# Apollo Lunar\nApollo lunar moon commander Armstrong record.\n", encoding="utf-8"
+    )
+    for idx in range(7):
+        (cfg.corpus_root / f"orb_{idx}.md").write_text(
+            f"# Orbital Stage {idx}\nOrbital booster specification note {idx}.\n", encoding="utf-8"
+        )
+    (cfg.corpus_root / "valve.md").write_text(
+        "# Valve Reserve\nEmergency calibration valve archive.\n", encoding="utf-8"
+    )
+
+    async def _run() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
+            idx = get_retrieval_index(rt)
+            _, sr_sharp, pass_sharp, _, _ = await rt_queries._arecall_core(rt, "Apollo lunar moon", top_k=1)
+            assert should_queue_scout(sr_sharp, pass_sharp, query="Apollo lunar moon", index=idx) is False
+
+            _, sr_facet, pass_facet, _, _ = await rt_queries._arecall_core(rt, "Apollo lunar valve", top_k=1)
+            assert should_queue_scout(sr_facet, pass_facet, query="Apollo lunar valve", index=idx) is True
+
+            _, sr_disp, pass_disp, _, _ = await rt_queries._arecall_core(rt, "Orbital booster specification", top_k=5)
+            assert should_queue_scout(sr_disp, pass_disp, query="Orbital booster specification", index=idx) is True
+
+    asyncio.run(_run())
+
+
+def test_gate1_passive_navigation_harvesting_and_counterfactual_gates(tmp_path: Path) -> None:
+    def _novelty_fail_chat(_turn: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        blob = json.dumps(req.get("messages", []))
+        cids = list(dict.fromkeys(int(x) for x in re.findall(r"\[chunk_id=(\d+)\]", blob)))
+        assert len(cids) >= 2
+        args = {
+            "slug": "no-novelty",
+            "pref_label": "No Novelty",
+            "alt_labels": "orbital",
+            "related_titles": "Orbital Note 0",
+            "kind": "concept",
+            "body": f"Repeats top hits only [chunk_id={cids[0]}] [chunk_id={cids[1]}].",
+        }
+        return 200, tool_reply("Submit", [{"name": "submit", "args": args}])
+
+    srv, state = start_wire_replay_server(chat_responder=_novelty_fail_chat)
+    try:
+        cfg = _cfg(
+            tmp_path,
+            base_url=state["base_url"],
+            wiki_root=tmp_path / "wiki",
+            corpus_root=tmp_path / "corpus",
+        )
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        wiki_root = cfg.wiki_root
+        cfg.corpus_root.mkdir(parents=True)
+        wiki_root.mkdir(parents=True)
+        (cfg.corpus_root / "apollo.md").write_text("# Apollo\nApollo lunar moon record.\n", encoding="utf-8")
+        for i in range(6):
+            (cfg.corpus_root / f"bg_{i}.md").write_text(
+                f"# Apollo Bg {i}\nApollo lunar moon archive {i}.\n", encoding="utf-8"
+            )
+        (cfg.corpus_root / "cryo.md").write_text("# Cryo\nCryo helium superfluid reserve.\n", encoding="utf-8")
+
+        async def _run() -> None:
+            async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed) as rt:
+                idx = get_retrieval_index(rt)
+                apollo_cid = next(int(idx.chunk_ids[p]) for p in range(idx.size) if idx.rel_path_at(p) == "apollo.md")
+                cryo_cid = next(int(idx.chunk_ids[p]) for p in range(idx.size) if idx.rel_path_at(p) == "cryo.md")
+                await arecall_payload(rt, "Apollo lunar moon", top_k=1, allow_scout=True)
+                await aread_chunk_payload(rt, cryo_cid)
+                with rt.state_lock:
+                    assert any(cryo_cid in entry[2] for entry in rt.nav_harvested)
+                assert await wait_for_scout_idle(rt, timeout=20.0)
+                # Novelty gate drops cards repeating only top-5 chunk_id=[apollo_cid]
+                assert not (wiki_root / "no-novelty.md").exists()
+                assert apollo_cid != cryo_cid
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_gate7_aheal_stale_wiki_bounds_and_tier0_skip(tmp_path: Path) -> None:
+    def _heal_chat(_turn: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        blob = json.dumps(req.get("messages", []))
+        cids = list(dict.fromkeys(int(x) for x in re.findall(r"\[chunk_id=(\d+)\]", blob)))
+        assert cids
+        return 200, tool_reply(
+            "Submit",
+            [
+                {
+                    "name": "submit",
+                    "args": {
+                        "slug": "healed-card",
+                        "pref_label": "Healed Card",
+                        "alt_labels": "none",
+                        "related_titles": "none",
+                        "kind": "concept",
+                        "body": f"Healed [chunk_id={cids[0]}].",
+                    },
+                }
+            ],
+        )
+
+    srv, state = start_wire_replay_server(chat_responder=_heal_chat)
+    try:
+        cfg = _cfg(
+            tmp_path / "heal",
+            base_url=state["base_url"],
+            wiki_root=tmp_path / "heal" / "wiki",
+            corpus_root=tmp_path / "heal" / "corpus",
+        )
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        cfg.wiki_root.mkdir(parents=True)
+        sa = cfg.corpus_root / "sa.md"
+        sb = cfg.corpus_root / "sb.md"
+        sc = cfg.corpus_root / "sc.md"
+        sa.write_text("# Src A\nGlacier fjord initial A.\n", encoding="utf-8")
+        sb.write_text("# Src B\nCobalt rover initial B.\n", encoding="utf-8")
+        sc.write_text("# Src C\nQuartz turbine reserve C.\n", encoding="utf-8")
+
+        async def _run() -> None:
+            async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed) as rt:
+                idx = get_retrieval_index(rt)
+                cid_a = next(int(idx.chunk_ids[p]) for p in range(idx.size) if idx.rel_path_at(p) == "sa.md")
+                cid_b = next(int(idx.chunk_ids[p]) for p in range(idx.size) if idx.rel_path_at(p) == "sb.md")
+                cid_c = next(int(idx.chunk_ids[p]) for p in range(idx.size) if idx.rel_path_at(p) == "sc.md")
+                await write_wiki_and_sync(
+                    rt,
+                    slug="heal-a",
+                    title="Heal Card A",
+                    body=f"A [chunk_id={cid_a}] [chunk_id={cid_c}].",
+                    source_chunk_ids=[cid_a, cid_c],
+                    wait_for_sync=True,
+                )
+                await write_wiki_and_sync(
+                    rt,
+                    slug="heal-b",
+                    title="Heal Card B",
+                    body=f"B [chunk_id={cid_b}] [chunk_id={cid_c}].",
+                    source_chunk_ids=[cid_b, cid_c],
+                    wait_for_sync=True,
+                )
+                gen = rt.index_generation
+                sa.write_text("# Src A\nGlacier fjord updated much longer text A.\n", encoding="utf-8")
+                deadline = time.monotonic() + 15.0
+                while rt.index_generation <= gen and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                assert rt.index_generation > gen, f"last_error={rt.last_error}"
+                gen_b = rt.index_generation
+                sb.write_text("# Src B\nCobalt rover updated much longer text B.\n", encoding="utf-8")
+                deadline = time.monotonic() + 15.0
+                while rt.index_generation <= gen_b and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                assert rt.index_generation > gen_b, f"last_error={rt.last_error}"
+                res1 = await yaw_runtime.aheal_stale_wiki(rt, max_cards=1)
+                assert len(res1["queued"]) == 1 and len(res1["skipped"]) == 1 and res1["ok"] is False
+                assert await wait_for_scout_idle(rt, timeout=20.0)
+                assert not lint_wiki(cfg).ok
+                res2 = await yaw_runtime.aheal_stale_wiki(rt, max_cards=5)
+                assert len(res2["queued"]) == 1 and res2["skipped"] == []
+                assert await wait_for_scout_idle(rt, timeout=20.0)
+                assert lint_wiki(cfg).ok
+
+            # Tier-0 (qa_model="", lm=None) places stale cards in skipped cleanly
+            cfg_t0 = _cfg(
+                tmp_path / "t0", qa_model="", wiki_root=tmp_path / "t0" / "wiki", corpus_root=tmp_path / "t0" / "corpus"
+            )
+            assert cfg_t0.corpus_root is not None
+            cfg_t0.corpus_root.mkdir(parents=True)
+            s0 = cfg_t0.corpus_root / "s0.md"
+            s0.write_text("# S0\nGlacier note.\n", encoding="utf-8")
+            async with runtime_lifespan(cfg_t0, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt0:
+                idx0 = get_retrieval_index(rt0)
+                c0 = int(idx0.chunk_ids[0])
+                await write_wiki_and_sync(
+                    rt0,
+                    slug="stale-t0",
+                    title="Stale T0",
+                    body=f"T0 [chunk_id={c0}].",
+                    source_chunk_ids=[c0],
+                    wait_for_sync=True,
+                )
+                gen0 = rt0.index_generation
+                s0.write_text("# S0\nGlacier edited.\n", encoding="utf-8")
+                deadline = time.monotonic() + 15.0
+                while rt0.index_generation <= gen0 and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                res_t0 = await yaw_runtime.aheal_stale_wiki(rt0, max_cards=5)
+                assert res_t0["queued"] == [] and res_t0["skipped"] == ["stale-t0.md"] and res_t0["ok"] is False
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_off_loop_enqueue_scout_query_and_harvest_navigation_thread_safety(tmp_path: Path) -> None:
+    srv, state = start_wire_replay_server()
+    try:
+        cfg = _cfg(
+            tmp_path / "thread_scout",
+            base_url=state["base_url"],
+            wiki_root=tmp_path / "thread_scout" / "wiki",
+            corpus_root=tmp_path / "thread_scout" / "corpus",
+        )
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        cfg.wiki_root.mkdir(parents=True)
+        (cfg.corpus_root / "a.md").write_text("# Doc A\nApollo lunar booster valve.\n", encoding="utf-8")
+        (cfg.corpus_root / "b.md").write_text("# Doc B\nCryo helium superfluid stage.\n", encoding="utf-8")
+
+        async def _run() -> None:
+            async with runtime_lifespan(
+                cfg,
+                live=True,
+                wait_for_ready=True,
+                embed_fn=topic_embed,
+                lm=None,
+                enable_scout=False,
+            ) as rt:
+                # Attach bounded scout_queue without starting a background consumer to observe items directly.
+                rt.scout_queue = asyncio.Queue(maxsize=2)
+                idx = get_retrieval_index(rt)
+                assert idx.size == 2
+                db_path, corpus_root, _ = rt_state.resolve_rt_paths(rt)
+                conn = rt_state.get_ro_conn(rt, db_path)
+                p_all = hydrate_chunk_ids(
+                    idx, [(int(idx.chunk_ids[0]), 1.0), (int(idx.chunk_ids[1]), 0.9)], corpus_root, conn=conn
+                )
+                assert len(p_all) == 2
+                gen = rt.index_generation
+
+                # Record a recall with top5=[p_all[0]], then harvest p_all[1] from a background thread.
+                rt_queries._record_recall_for_harvest(rt, idx, "off loop harvest query", None, (p_all[0],), (), gen)
+
+                results: dict[str, Any] = {}
+
+                def _worker() -> None:
+                    rt_queries._harvest_navigation(rt, (p_all[1],), allow_scout=True)
+                    results["direct_ok"] = rt_queries._enqueue_scout_query(
+                        rt, "second off loop query", (p_all[0],), (), gen
+                    )
+                    # Queue is maxsize=2; third item must trigger QueueFull on loop and discard seen reservation.
+                    results["full_scheduled"] = rt_queries._enqueue_scout_query(
+                        rt, "overflow off loop query", (p_all[0],), (), gen
+                    )
+
+                t = threading.Thread(target=_worker)
+                t.start()
+                t.join(timeout=5.0)
+                assert not t.is_alive()
+                assert results["direct_ok"] is True
+                assert results["full_scheduled"] is True
+
+                # Yield to the event loop so call_soon_threadsafe callbacks execute on rt.async_loop.
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+
+                items: list[rt_state.ScoutQueueItem] = []
+                while not rt.scout_queue.empty():
+                    items.append(rt.scout_queue.get_nowait())
+                assert [it[0] for it in items] == ["off loop harvest query", "second off loop query"]
+                with rt.state_lock:
+                    assert "overflow off loop query" not in rt.scout_seen_queries
+
+                # After draining queue, the overflow query can now be re-enqueued cleanly.
+                def _retry_worker() -> None:
+                    results["retry_ok"] = rt_queries._enqueue_scout_query(
+                        rt, "overflow off loop query", (p_all[0],), (), gen
+                    )
+
+                t2 = threading.Thread(target=_retry_worker)
+                t2.start()
+                t2.join(timeout=5.0)
+                assert results["retry_ok"] is True
+                await asyncio.sleep(0)
+                assert rt.scout_queue.get_nowait()[0] == "overflow off loop query"
+
+                # Closed loop handles RuntimeError cleanly and rolls back seen reservation.
+                closed_loop = asyncio.new_event_loop()
+                closed_loop.close()
+                saved_loop = rt.async_loop
+                rt.async_loop = closed_loop
+                try:
+                    assert rt_queries._enqueue_scout_query(rt, "closed loop query", (p_all[0],), (), gen) is False
+                    with rt.state_lock:
+                        assert "closed loop query" not in rt.scout_seen_queries
+                finally:
+                    rt.async_loop = saved_loop
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_fast_recall_leaves_harvest_and_scout_queue_untouched(tmp_path: Path) -> None:
+    srv, state = start_wire_replay_server()
+    try:
+        cfg = _cfg(
+            tmp_path,
+            base_url=state["base_url"],
+            wiki_root=tmp_path / "wiki",
+            corpus_root=tmp_path / "corpus",
+        )
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        cfg.wiki_root.mkdir(parents=True)
+        (cfg.corpus_root / "alpha.md").write_text("# Alpha\nCryo valve telemetry record.\n", encoding="utf-8")
+
+        async def _run() -> None:
+            async with runtime_lifespan(
+                cfg,
+                live=False,
+                wait_for_ready=True,
+                embed_fn=topic_embed,
+                lm=None,
+                enable_scout=False,
+            ) as rt:
+                rt.scout_queue = asyncio.Queue(maxsize=8)
+                payload = await arecall_payload(rt, "unrelated hook probe", top_k=2, allow_scout=True, fast=True)
+                assert payload["results"]
+                assert payload.get("card_queued") is not True
+                with rt.state_lock:
+                    assert len(rt.nav_recent_recalls) == 0
+                    assert rt.scout_queue.empty()
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_record_recall_for_harvest_island_deduped_top5_prevents_false_harvest(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path, corpus_root=tmp_path / "corpus", chunk_size=60, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    # Build one multi-chunk AST section (5 chunks sharing an AST island) and one separate document.
+    (cfg.corpus_root / "island.py").write_text(
+        "def big_fn():\n" + "".join(f"    val_{i} = 'apollo orbital telemetry {i}'\n" for i in range(18)),
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "other.md").write_text("# Other\nCryo xenon reserve note.\n", encoding="utf-8")
+
+    async def _run() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
+            idx = get_retrieval_index(rt)
+            island_pos = [p for p in range(idx.size) if idx.rel_path_at(p) == "island.py"]
+            other_pos = next(p for p in range(idx.size) if idx.rel_path_at(p) == "other.md")
+            assert len(island_pos) >= 5
+            db_path, corpus_root, _ = rt_state.resolve_rt_paths(rt)
+            conn = rt_state.get_ro_conn(rt, db_path)
+            island_cids = [int(idx.chunk_ids[p]) for p in island_pos[:5]]
+            other_cid = int(idx.chunk_ids[other_pos])
+            # res.ranked[:5] contains only island chunks; after island dedup rank 2 is other_cid.
+            ranked = tuple((cid, 1.0 - 0.05 * i) for i, cid in enumerate((*island_cids, other_cid)))
+            sr = SearchResult(
+                ranked=ranked, log_bf=2.0, max_chunk_score=1.0, top1_cosine=0.8, d_eff=8.0, n_candidates=6
+            )
+            p_top2 = hydrate_chunk_ids(idx, [(island_cids[0], 1.0), (other_cid, 0.75)], corpus_root, conn=conn)
+            assert len(p_top2) == 2
+            gen = rt.index_generation
+            rt_queries._record_recall_for_harvest(rt, idx, "island dedup probe", sr, p_top2, (), gen)
+            with rt.state_lock:
+                _, top5_cids, _, _, _ = rt.nav_recent_recalls["default"][-1]
+            assert other_cid in top5_cids
+            rt_queries._harvest_navigation(rt, (p_top2[1],), allow_scout=True)
+            with rt.state_lock:
+                assert len(rt.nav_harvested) == 0
+
+    asyncio.run(_run())
+
+
+def test_heal_card_marked_stale_pins_drifted_slug_and_handles_reserved_prefix_h1(tmp_path: Path) -> None:
+    def _heal_chat(_turn: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        blob = json.dumps(req.get("messages", []))
+        cids = list(dict.fromkeys(int(x) for x in re.findall(r"\[chunk_id=(\d+)\]", blob)))
+        assert cids
+        return 200, tool_reply(
+            "Submit",
+            [
+                {
+                    "name": "submit",
+                    "args": {
+                        "slug": "drifted-duplicate-slug",
+                        "pref_label": "Apollo Alpha Healed",
+                        "alt_labels": "none",
+                        "related_titles": "Src Alpha",
+                        "kind": "concept",
+                        "body": f"Healed card body citing [chunk_id={cids[0]}].",
+                    },
+                }
+            ],
+        )
+
+    srv, state = start_wire_replay_server(chat_responder=_heal_chat)
+    try:
+        cfg = _cfg(
+            tmp_path / "heal_marked",
+            base_url=state["base_url"],
+            wiki_root=tmp_path / "heal_marked" / "wiki",
+            corpus_root=tmp_path / "heal_marked" / "corpus",
+        )
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        wiki_root = cfg.wiki_root
+        cfg.corpus_root.mkdir(parents=True)
+        wiki_root.mkdir(parents=True)
+        (cfg.corpus_root / "src_a.md").write_text(
+            "# Src Alpha\nGlacier fjord orbital booster note.\n", encoding="utf-8"
+        )
+
+        async def _run() -> None:
+            async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed) as rt:
+                idx = get_retrieval_index(rt)
+                cid_a = int(idx.chunk_ids[0])
+                await write_wiki_and_sync(
+                    rt,
+                    slug="original-card",
+                    title="task: question answering | query: Alpha Card",
+                    body=f"Initial body [chunk_id={cid_a}].",
+                    source_chunk_ids=[cid_a],
+                    wait_for_sync=True,
+                )
+                orig_path = wiki_root / "original-card.md"
+                raw_text = orig_path.read_text(encoding="utf-8")
+                marked_text = raw_text.replace("stale: false", "stale: true", 1)
+                assert "stale: true" in marked_text
+                orig_path.write_text(marked_text, encoding="utf-8")
+                assert not lint_wiki(cfg).ok
+
+                res = await yaw_runtime.aheal_stale_wiki(rt, max_cards=5)
+                assert res["queued"] == ["original-card.md"]
+                assert res["skipped"] == []
+                assert await wait_for_scout_idle(rt, timeout=20.0)
+                assert lint_wiki(cfg).ok
+                assert not (wiki_root / "drifted-duplicate-slug.md").exists()
+                healed_text = orig_path.read_text(encoding="utf-8")
+                assert "stale: true" not in healed_text
+                assert "# Apollo Alpha Healed" in healed_text
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_session_scoped_harvest_isolation_and_enriched_enqueue(tmp_path: Path) -> None:
+    srv, state = start_wire_replay_server()
+    try:
+        cfg = _cfg(tmp_path / "sess_iso", base_url=state["base_url"], wiki_root=tmp_path / "sess_iso" / "wiki")
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        cfg.wiki_root.mkdir(parents=True)
+        (cfg.corpus_root / "a.md").write_text("# Doc A\nApollo thruster primary.\n", encoding="utf-8")
+        for i in range(4):
+            (cfg.corpus_root / f"apollo_{i}.md").write_text(
+                f"# Apollo {i}\nApollo orbital thruster subsystem {i}.\n", encoding="utf-8"
+            )
+        (cfg.corpus_root / "b.md").write_text("# Doc B\nCryo xenon buffer archive.\n", encoding="utf-8")
+
+        async def _run() -> None:
+            async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed) as rt:
+                idx = get_retrieval_index(rt)
+                cid_b = int(idx.chunk_ids[next(p for p in range(idx.size) if idx.rel_path_at(p) == "b.md")])
+                rt.scout_queue = asyncio.Queue(maxsize=8)
+                rt.async_loop = asyncio.get_running_loop()
+
+                await arecall_payload(rt, "apollo thruster", top_k=1, allow_scout=True, session_key="sess-a")
+                await arecall_payload(rt, "cryo archive", top_k=1, allow_scout=True, session_key="sess-b")
+                assert rt.scout_queue.qsize() == 2
+
+                # sess-a reads cid_b -> must correlate with sess-a's recall and STILL enqueue enriched tail
+                await rt_queries.aread_chunk_payload(rt, cid_b, session_key="sess-a")
+                await asyncio.sleep(0)
+                assert rt.scout_queue.qsize() == 3
+                assert rt.nav_harvested[-1][0] == "apollo thruster"
+                assert cid_b in rt.nav_harvested[-1][2]
+
+                # Repeating the identical harvest deduplicates cleanly via nav_seen_harvests
+                await rt_queries.aread_chunk_payload(rt, cid_b, session_key="sess-a")
+                await asyncio.sleep(0)
+                assert rt.scout_queue.qsize() == 3
+
+                drained = [rt.scout_queue.get_nowait() for _ in range(3)]
+                assert drained[0][0] == "apollo thruster"
+                assert drained[1][0] == "cryo archive"
+                assert drained[2][0] == "apollo thruster"
+                assert cid_b in {cid for cid, _ in drained[2][2]}
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_duplicate_h1_heal_cards_and_recall_do_not_collide_or_hijack(tmp_path: Path, monkeypatch: Any) -> None:
+    srv, state = start_wire_replay_server()
+    try:
+        cfg = _cfg(tmp_path / "dup_h1", base_url=state["base_url"], wiki_root=tmp_path / "dup_h1" / "wiki")
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        cfg.wiki_root.mkdir(parents=True)
+        (cfg.corpus_root / "src1.md").write_text("# Source One\nIon valve primary telemetry.\n", encoding="utf-8")
+        (cfg.corpus_root / "src2.md").write_text("# Source Two\nSolar vane backup telemetry.\n", encoding="utf-8")
+
+        async def _run() -> None:
+            async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed) as rt:
+                idx = get_retrieval_index(rt)
+                cid1 = int(idx.chunk_ids[next(p for p in range(idx.size) if idx.rel_path_at(p) == "src1.md")])
+                cid2 = int(idx.chunk_ids[next(p for p in range(idx.size) if idx.rel_path_at(p) == "src2.md")])
+                db_path, corpus_root, wiki_root = rt_state.resolve_rt_paths(rt)
+                assert wiki_root is not None
+
+                await write_wiki_and_sync(
+                    rt, slug="card-one", title="Shared H1", body=f"One [chunk_id={cid1}].", source_chunk_ids=[cid1]
+                )
+                await write_wiki_and_sync(
+                    rt, slug="card-two", title="Shared H1", body=f"Two [chunk_id={cid2}].", source_chunk_ids=[cid2]
+                )
+                p_one = wiki_root / "card-one.md"
+                p_two = wiki_root / "card-two.md"
+                p_one.write_text(
+                    p_one.read_text(encoding="utf-8").replace("stale: false", "stale: true", 1), encoding="utf-8"
+                )
+                p_two.write_text(
+                    p_two.read_text(encoding="utf-8").replace("stale: false", "stale: true", 1), encoding="utf-8"
+                )
+
+                conn = rt_state.get_ro_conn(rt, db_path)
+                q_vec = np.asarray(topic_embed(["Shared H1"])[0], dtype=np.float32)
+                item1 = rt_scout._build_heal_item_sync(
+                    rt,
+                    idx,
+                    rt.index_generation,
+                    db_path,
+                    corpus_root,
+                    wiki_root,
+                    None,
+                    "card-one.md",
+                    "Shared H1",
+                    ("src1.md",),
+                    q_vec,
+                )
+                item2 = rt_scout._build_heal_item_sync(
+                    rt,
+                    idx,
+                    rt.index_generation,
+                    db_path,
+                    corpus_root,
+                    wiki_root,
+                    None,
+                    "card-two.md",
+                    "Shared H1",
+                    ("src2.md",),
+                    q_vec,
+                )
+                assert item1 is not None and item1[4] == "card-one.md"
+                assert item2 is not None and item2[4] == "card-two.md"
+
+                # Regular recall with matching query "Shared H1" has heal_target_rel=None and cannot hijack heal targets
+                hp1 = hydrate_chunk_ids(idx, [(cid1, 1.0)], corpus_root, conn=conn)
+                regular_item: yaw_runtime.ScoutQueueItem = ("Shared H1", hp1, (), rt.index_generation, None)
+                seen_pass1: list[Any] = []
+
+                def _fake_scout(
+                    _q: str,
+                    _top: Any,
+                    _lm: Any,
+                    *,
+                    pass1_top5_ids: Any = None,
+                    **_kw: Any,
+                ) -> tuple[str, str, str, str, tuple[int, ...]]:
+                    seen_pass1.append(pass1_top5_ids)
+                    return ("drifted-slug", "Healed H1", f"Healed [chunk_id={cid2}].", "concept", (cid2,))
+
+                async def _allow_cf(*_a: Any, **_kw: Any) -> bool:
+                    return True
+
+                monkeypatch.setattr(rt_scout, "synthesize_scout_card", _fake_scout)
+                monkeypatch.setattr(rt_scout, "_passes_counterfactual_rerank", _allow_cf)
+                rt.lifecycle = "ready"
+                assert rt.lm is not None
+
+                await rt_scout.process_scout_item(rt, regular_item, rt.lm)
+                await rt_scout.process_scout_item(rt, item1, rt.lm)
+                await rt_scout.process_scout_item(rt, item2, rt.lm)
+
+                # Regular recall kept novelty gate while both heal items pinned their exact files
+                assert seen_pass1[0] == frozenset({cid1})
+                assert seen_pass1[1] is None and seen_pass1[2] is None
+                assert "stale: false" in p_one.read_text(encoding="utf-8")
+                assert "stale: false" in p_two.read_text(encoding="utf-8")
+                assert (wiki_root / "drifted-slug.md").is_file()
+
+        asyncio.run(_run())
     finally:
         srv.shutdown()
         srv.server_close()

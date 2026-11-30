@@ -109,10 +109,21 @@ Swarm red-teaming established that the following persistent-memory additions add
 
 ## Part II — Post-1.0 Scale & Research
 
-### 9. Sub-20ms `2M+` Recall Kernel & Full-Corpus ERB Verification
+### 9. `1.0.0-rc1` Swarm Debugging & Live Gate Verification Round (First Post-Push Work Item)
+- Run a dedicated blind Critic + swarm debugging sweep directly against the pushed `origin/dev` `1.0.0-rc1` snapshot (continuing from audit rounds `R1–R10`).
+- Execute the remaining live-model/session gates on real inference endpoints: Gate 2 live `dspy.GEPA` Scout training (`yaw optimize dspy`) to produce verified bundled `yaw/compiled_scout.json` weights (and register them in `pyproject.toml` `[tool.setuptools.package-data]`) plus the Gate 8 live cold-session coding-agent A/B study.
+- Re-run full multi-corpus benchmark parity and latency profiling on freshly rebuilt `1.0.0-rc1` SQLite indexes (`2-element` `YCG1` metadata).
+
+### 10. Sub-20ms `2M+` Recall Kernel & Full-Corpus ERB Verification
 - Pure Python/NumPy hits a `~237–251 ms` GIL wall at `N = 2,083,651, D = 768`.
 - Next performance gear: evaluate a zero-sidecar SIMD 4-bit nibble FastScan (`vpshufb`) or C extension over the existing SQLite `codes_blob` to push `2M+` dense scoring under `< 20 ms`, followed by full `512k`-doc / `5,755`-query Enterprise RAG Benchmark verification.
 
-### 10. Gold Digger RL / GRPO & Sleep-Time Graph Consolidation
+### 11. Gold Digger RL / GRPO & Sleep-Time Graph Consolidation
 - Off-thread async `dspy.ReAct` Gold Digger scouting (`search_passages`, `expand_neighbors`, `lexical_grep`, `read_chunk`, `SHA-256` provenance verification) is implemented in `0.9.0`.
 - Post-`1.0.0` research focuses on verifiable-reward RL / GRPO fine-tuning over the exact counterfactual `ΔRecall@5 / KB` and `ABSTAIN` accuracy objective, plus deterministic offline "sleep-time" consolidation that mines structural graph blind spots (high-PMI entity pairs lacking direct citation edges) so wiki cards lift cold, unseen queries as well.
+
+### 12. Residual-FSM Pursuit Kernels & Residual-Steered `Keff`
+- `rerank_twospace_orth` (`C6a_ALPHA2 + KF1a_LEX_UNCOV`) already tracks the minimal two-part residual state $(Q_t,\; \text{cov}_t)$ — Double-Gram-Schmidt orthogonal basis $Q_t$ plus covered query `fts5vocab` RSJ bitmask $\text{cov}_t$.
+- **Exact Schur-Complement Pursuit Kernel:** Precompute the $m \times m$ candidate Gram matrix $G = V V^\top$ and $c = V q$ once before step `0`, collapsing per-step $D$-dimensional re-orthogonalization ($O(k^2 m D)$) into incremental $O(k m)$ Cholesky/Schur-complement updates matching the exact math to machine precision (`< 1 ms` CPU rerank).
+- **Subtractive `uint64` Bitmask Lexical Transitions:** Pack query lexical incidence ($\le 64$ anchors/title-refs) into per-candidate `uint64` bitmasks, initialize `uncov_nats` once, and subtract only newly covered bits (`newly = mask[best] & ~cov`) so lexical cost drops to zero once coverage saturates.
+- **FSM-Gated Residual-Steered `Keff` & Dynamic Context Halting:** Use unexplained energy $\alpha_t^2 = \|q_\perp\|^2$ and uncovered lexical state $\neg\text{cov}_t$ to spend sentence-level `Keff` budget selectively on near-top-2 multi-hop bridges competing against $(q_\perp,\; \neg\text{cov}_1)$ rather than rescoring already-explained chunks against raw $q$, and halt early when $(\alpha_t^2,\; \text{cov}_t)$ certifies top-$k$ saturation to save hook and Tier-1 QA prompt tokens.

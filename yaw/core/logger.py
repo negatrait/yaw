@@ -13,6 +13,9 @@ _QUIET_DOT_PREFIXES = tuple([f"{prefix}." for prefix in _QUIET_PREFIXES])
 _QUIET_LOGGERS = (*_QUIET_PREFIXES, "LiteLLM Router", "LiteLLM Proxy")
 
 
+_EMIT_ERRORS = (OSError, ValueError, TypeError, LookupError, ArithmeticError, UnicodeError)
+
+
 class FIFOLineRotatingHandler(logging.Handler):
     """A logging handler that maintains at most `max_lines` in a FIFO ring buffer on disk."""
 
@@ -47,7 +50,7 @@ class FIFOLineRotatingHandler(logging.Handler):
         except RecursionError:
             raise
         # logging.Handler.emit delegates format/flush failures to handleError without crashing callers.
-        except OSError, ValueError, TypeError, LookupError, ArithmeticError, UnicodeError:
+        except _EMIT_ERRORS:
             self.handleError(record)
 
     @override

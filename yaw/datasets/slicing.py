@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -19,6 +20,7 @@ from .bundles import (
     dataset_spec,
     document_identity,
     normalize_category_key,
+    render_document_markdown,
 )
 
 DEFAULT_GEPA_DATASETS: tuple[str, ...] = (
@@ -675,6 +677,46 @@ def _slice_full_corpus_bundle(
     return document_ids, queries, gold_docs, gold_answers, [id_map[did] for did in probe_ids if did in id_map]
 
 
+def _candidate_markdown_hashes(text: str) -> tuple[str, ...]:
+    plain = hashlib.sha256(render_document_markdown("", text).encode("utf-8")).hexdigest()
+    if "\n" not in text:
+        return (plain,)
+    title, body = text.split("\n", 1)
+    titled = hashlib.sha256(render_document_markdown(title, body).encode("utf-8")).hexdigest()
+    return (plain,) if titled == plain else (plain, titled)
+
+
+def _select_bundle_doc_ids_by_hash(bundle: DatasetBundle, selected_text: set[str], minimum_docs: int) -> list[str]:
+    target_hashes = {h for text in selected_text for h in _candidate_markdown_hashes(text)}
+    doc_ids: list[str] = []
+    extra_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for doc in bundle.documents:
+        if doc.content_hash in target_hashes:
+            doc_ids.append(doc.document_id)
+            seen_ids.add(doc.document_id)
+        elif len(extra_ids) < minimum_docs and doc.document_id not in seen_ids:
+            extra_ids.append(doc.document_id)
+            seen_ids.add(doc.document_id)
+    if len(doc_ids) < minimum_docs:
+        doc_ids.extend(extra_ids[: minimum_docs - len(doc_ids)])
+    return doc_ids
+
+
+def _needed_expected_doc_ids(
+    active: Sequence[Mapping[str, Any]],
+    selected: Sequence[Mapping[str, Any]],
+    spec: Mapping[str, Any],
+    *,
+    start: int,
+    max_queries: int | None,
+    index_queries: int | None,
+) -> list[str]:
+    eff_iq = int(max_queries * 1.4) if (max_queries is not None and index_queries is None) else index_queries
+    pool = active if (eff_iq is None or int(spec.get("min_docs_per_query", 0)) > 0) else active[start : start + eff_iq]
+    return list(dict.fromkeys(str(did) for s in (*selected, *pool) for did in s.get("expected_doc_ids", ())))
+
+
 def build_bundle_benchmark_slice(
     bundle: DatasetBundle,
     *,
@@ -713,18 +755,39 @@ def build_bundle_benchmark_slice(
         eff_max: int | None = len(active)
     else:
         eff_max = max_queries
-    document_ids, queries, gold_docs, gold_answers = build_benchmark_slice(
-        bundle.dataset,
-        active,
-        bundle.read_documents(),
-        max_queries=eff_max,
-        query_offset=query_offset,
-        full_corpus=full_corpus,
-        index_queries=index_queries,
+    selected = _select_slice_samples(active, spec, max_queries=eff_max, query_offset=query_offset)
+    needed_ids = _needed_expected_doc_ids(
+        active, selected, spec, start=query_offset, max_queries=eff_max, index_queries=index_queries
     )
+    id_map = bundle.corpus_texts_by_ids(needed_ids) if needed_ids else {}
+    gold_docs = get_gold_docs(selected, bundle.dataset, corpus_by_id=id_map)
+    if eff_max is None:
+        document_ids = [doc.document_id for doc in bundle.documents]
+    else:
+        docs, minimum_docs = _collect_slice_texts(
+            active,
+            (),
+            spec,
+            id_map,
+            start=query_offset,
+            max_queries=eff_max,
+            full_corpus=False,
+            index_queries=index_queries,
+        )
+        if gold_docs is not None:
+            docs.extend(g for glist in gold_docs for g in glist)
+        document_ids = _select_bundle_doc_ids_by_hash(bundle, set(docs), minimum_docs)
     probe_ids = document_ids[:3]
-    id_map = bundle.corpus_texts_by_ids(probe_ids)
-    return document_ids, queries, gold_docs, gold_answers, [id_map[did] for did in probe_ids if did in id_map]
+    missing_probes = [did for did in probe_ids if did not in id_map]
+    if missing_probes:
+        id_map = {**id_map, **bundle.corpus_texts_by_ids(missing_probes)}
+    return (
+        document_ids,
+        [str(s["question"]) for s in selected],
+        gold_docs,
+        get_gold_answers(selected),
+        [id_map[did] for did in probe_ids if did in id_map],
+    )
 
 
 def resolve_slice_corpus_scope(

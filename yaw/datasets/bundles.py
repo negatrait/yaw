@@ -325,7 +325,7 @@ def _sync_bundle_files(
             "evaluation_sha256": hashlib.sha256(question_bytes).hexdigest(),
         }
         write_text_atomic(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", newline="")
-        validate_dataset_bundle(bundle)
+        validate_dataset_bundle(bundle, _manifest=manifest)
         return bundle
 
 
@@ -390,8 +390,23 @@ def prepare_sharded_dataset_bundle(
     )
 
 
-def load_dataset_bundle(root: Path | str) -> DatasetBundle:
-    """Load and validate a prepared DatasetBundle from `root`."""
+def _validate_bundle_structure(bundle: DatasetBundle) -> None:
+    if not bundle.evaluation_path.is_file():
+        raise ValueError(f"Incomplete or corrupt evaluation export: {bundle.evaluation_path}")
+    seen_ids: set[str] = set()
+    for doc in bundle.documents:
+        if "\\" in doc.path or not doc.path.startswith("documents/") or not doc.path.endswith(".md"):
+            raise ValueError(f"Invalid document path: {doc.path}")
+        parts = doc.path.split("/")
+        if len(parts) < 2 or any(p in ("", ".", "..") for p in parts):
+            raise ValueError(f"Invalid document path: {doc.path}")
+        if doc.document_id in seen_ids:
+            raise ValueError(f"Duplicate document ID: {doc.document_id}")
+        seen_ids.add(doc.document_id)
+
+
+def load_dataset_bundle(root: Path | str, *, verify: bool = False) -> DatasetBundle:
+    """Load and structurally validate a DatasetBundle (pass `verify=True` for full SHA-256 audit)."""
     resolved = Path(root).resolve()
     manifest_file = resolved / "manifest.json"
     if not manifest_file.is_file():
@@ -402,22 +417,28 @@ def load_dataset_bundle(root: Path | str) -> DatasetBundle:
             raise ValueError("Unsupported dataset manifest version; prepare a fresh bundle")
         docs = tuple(DatasetDocument(**doc) for doc in data["documents"])
         bundle = DatasetBundle(data["dataset"], resolved, docs, data["title_key"], data["body_key"], data["id_key"])
-        validate_dataset_bundle(bundle)
+        if verify:
+            validate_dataset_bundle(bundle, _manifest=data)
+        else:
+            _validate_bundle_structure(bundle)
         return bundle
 
 
-def validate_dataset_bundle(bundle: DatasetBundle) -> None:
+def validate_dataset_bundle(bundle: DatasetBundle, *, _manifest: Mapping[str, Any] | None = None) -> None:
     """Verify manifest metadata, evaluation checksum, per-document hashes, and file inventory."""
-    try:
-        manifest = json.loads(bundle.manifest_path.read_bytes())
-    except FileNotFoundError as exc:
-        raise ValueError(f"Dataset manifest missing: {bundle.manifest_path}") from exc
-    if manifest.get("version") != 2:
-        raise ValueError("Unsupported dataset manifest version")
-    current = (manifest["dataset"], manifest["title_key"], manifest["body_key"], manifest["id_key"])
-    docs = tuple(DatasetDocument(**doc) for doc in manifest["documents"])
-    if current != (bundle.dataset, bundle.title_key, bundle.body_key, bundle.id_key) or docs != bundle.documents:
-        raise ValueError("Dataset bundle changed; resolve the current manifest before reading")
+    if _manifest is None:
+        try:
+            manifest = json.loads(bundle.manifest_path.read_bytes())
+        except FileNotFoundError as exc:
+            raise ValueError(f"Dataset manifest missing: {bundle.manifest_path}") from exc
+        if manifest.get("version") != 2:
+            raise ValueError("Unsupported dataset manifest version")
+        current = (manifest["dataset"], manifest["title_key"], manifest["body_key"], manifest["id_key"])
+        docs = tuple(DatasetDocument(**doc) for doc in manifest["documents"])
+        if current != (bundle.dataset, bundle.title_key, bundle.body_key, bundle.id_key) or docs != bundle.documents:
+            raise ValueError("Dataset bundle changed; resolve the current manifest before reading")
+    else:
+        manifest = _manifest
     if hashlib.sha256(bundle.evaluation_path.read_bytes()).hexdigest() != manifest["evaluation_sha256"]:
         raise ValueError(f"Incomplete or corrupt evaluation export: {bundle.evaluation_path}")
     seen_ids: set[str] = set()

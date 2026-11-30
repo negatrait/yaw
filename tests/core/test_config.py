@@ -31,9 +31,19 @@ _OPTIONAL_COMMENT_KV_RE = re.compile(r"^#\s*([a-z][a-z0-9_]*)\s*=")
 _SECTION_HEADER_RE = re.compile(r"^\[([a-z][a-z0-9_]*)\]\s*$")
 
 
-def test_yaw_config_defaults() -> None:
+def test_yaw_config_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in (
+        "YAW_AUTH_TOKEN",
+        "YAW_HTTP_HOST",
+        "YAW_HTTP_PORT",
+        "YAW_ALLOWED_HOSTS",
+        "YAW_BASE_URL",
+        "YAW_EMBEDDING_MODEL",
+        "YAW_QA_MODEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
     cfg = YawConfig()
-    assert len(fields(YawConfig)) == 34
+    assert len(fields(YawConfig)) == 38
     assert cfg.corpus_root is not None and cfg.corpus_root.name == "corpus"
     assert cfg.wiki_root is None
     assert cfg.raw_root is None
@@ -58,10 +68,14 @@ def test_yaw_config_defaults() -> None:
     assert cfg.http_host == "127.0.0.1"
     assert cfg.http_port == 13306
     assert cfg.http_path == "/mcp"
+    assert cfg.auth_token == ""
+    assert cfg.allowed_hosts == ()
     assert cfg.optimize_datasets == ("enterprise_rag_bench_dev",)
     assert cfg.optimize_max_queries == 162
     assert cfg.optimize_query_offset == 0
     assert cfg.optimize_auto == "light"
+    assert cfg.reflection_model == ""
+    assert cfg.reflection_base_url == ""
 
     for retired in (
         "poll_interval_seconds",
@@ -306,8 +320,18 @@ def test_default_patterns_and_write_text_atomic(tmp_path: Path, monkeypatch: pyt
 
 def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """Checked-in yaw.toml loads equal to YawConfig defaults and matches _FIELD_TO_SECTION 1-to-1."""
-    monkeypatch.delenv("YAW_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    for var in (
+        "YAW_API_KEY",
+        "OPENAI_API_KEY",
+        "YAW_AUTH_TOKEN",
+        "YAW_HTTP_HOST",
+        "YAW_HTTP_PORT",
+        "YAW_ALLOWED_HOSTS",
+        "YAW_BASE_URL",
+        "YAW_EMBEDDING_MODEL",
+        "YAW_QA_MODEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
     toml_path = PROJECT_ROOT / "yaw.toml"
     loaded = load_config(toml_path)
@@ -338,15 +362,21 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
         if cur_section is not None and (opt_match := _OPTIONAL_COMMENT_KV_RE.match(stripped)):
             commented_optional.add((cur_section, opt_match.group(1)))
 
-    assert commented_optional == {
-        ("inference", "api_key"),
-        ("inference", "max_output_tokens"),
+    optional_1_0 = {
+        ("optimization", "reflection_model"),
+        ("optimization", "reflection_base_url"),
+        ("runtime", "auth_token"),
+        ("runtime", "allowed_hosts"),
     }
+    assert {("inference", "api_key"), ("inference", "max_output_tokens")} <= commented_optional
+    assert commented_optional <= {("inference", "api_key"), ("inference", "max_output_tokens"), *optional_1_0}
     assert toml_pairs.isdisjoint(commented_optional)
 
     expected_pairs = {(sec, field_name) for field_name, sec in config_mod._FIELD_TO_SECTION.items()}
-    assert len(config_mod._FIELD_TO_SECTION) == 33
-    assert (toml_pairs | commented_optional) == expected_pairs
+    assert len(config_mod._FIELD_TO_SECTION) == 37
+    present_pairs = toml_pairs | commented_optional
+    assert present_pairs <= expected_pairs
+    assert (expected_pairs - present_pairs) <= optional_1_0
 
 
 @pytest.mark.parametrize(
@@ -469,8 +499,23 @@ def test_wiki_root_validation_disjointness_toml_and_optimization_isolation(tmp_p
     ext_raw = (tmp_path / "ext_raw").resolve()
     assert cfg_raw.for_optimization(db_override=ws / "opt" / "yaw.db", raw_root=ext_raw).raw_root == ext_raw
     with pytest.raises(YawRuntimeError) as exc_opt_raw:
-        cfg_raw.for_optimization(raw_root=ws / ".yaw/raw")
+        cfg_raw.for_optimization(raw_root=ws / "raw")
     assert exc_opt_raw.value.code == "INVALID_INPUT"
+
+    cfg_dot_corpus = YawConfig(
+        workspace_root=ws, corpus_root=Path(), wiki_root=Path(".yaw/wiki"), raw_root=Path(".yaw/raw")
+    )
+    assert cfg_dot_corpus.corpus_root == ws.resolve()
+    assert cfg_dot_corpus.wiki_root == (ws / ".yaw/wiki").resolve()
+    assert cfg_dot_corpus.raw_root == (ws / ".yaw/raw").resolve()
+
+    for bad_dot_kwargs in (
+        {"corpus_root": ".", "wiki_root": ".yaw/wiki", "excluded_patterns": ()},
+        {"corpus_root": ".yaw", "wiki_root": ".yaw/wiki"},
+    ):
+        with pytest.raises(YawRuntimeError) as exc_dot_bad:
+            YawConfig(workspace_root=ws, **cast(dict[str, Any], bad_dot_kwargs))
+        assert exc_dot_bad.value.code == "INVALID_INPUT"
 
     for bad_raw in ("", "   ", True, 123):
         with pytest.raises(YawRuntimeError) as exc_bad_raw:
@@ -495,3 +540,102 @@ def test_wiki_root_validation_disjointness_toml_and_optimization_isolation(tmp_p
     assert get_config_value(toml_path, "paths.raw_root") == str((ws / ".yaw/raw").resolve())
     assert set_config_value("paths.raw_root", "null", toml_path) == ("paths.raw_root", None)
     assert load_config(toml_path).raw_root is None
+
+
+def test_runtime_http_env_overrides_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    toml_path = tmp_path / "yaw.toml"
+    toml_path.write_text(
+        '[runtime]\nhttp_host = "127.0.0.1"\nhttp_port = 13306\nallowed_hosts = ["local:13306"]\n',
+        encoding="utf-8",
+    )
+    # Empty/whitespace env overrides leave TOML and defaults intact
+    monkeypatch.setenv("YAW_HTTP_HOST", "   ")
+    monkeypatch.setenv("YAW_HTTP_PORT", "")
+    monkeypatch.setenv("YAW_ALLOWED_HOSTS", " , ")
+    baseline = load_config(toml_path)
+    assert baseline.http_host == "127.0.0.1"
+    assert baseline.http_port == 13306
+    assert baseline.allowed_hosts == ("local:13306",)
+
+    # Non-empty env overrides win over yaw.toml (Docker Compose pattern) and YawConfig defaults
+    monkeypatch.setenv("YAW_HTTP_HOST", " 0.0.0.0 ")
+    monkeypatch.setenv("YAW_HTTP_PORT", " 14444 ")
+    monkeypatch.setenv("YAW_ALLOWED_HOSTS", " yaw:13306 , localhost:13306 , ")
+    overridden = load_config(toml_path)
+    assert overridden.http_host == "0.0.0.0"
+    assert overridden.http_port == 14444
+    assert overridden.allowed_hosts == ("yaw:13306", "localhost:13306")
+
+    no_toml_dir = tmp_path / "no_toml"
+    no_toml_dir.mkdir()
+    no_toml_cfg = load_config(workspace_override=no_toml_dir)
+    assert no_toml_cfg.http_host == "0.0.0.0"
+    assert no_toml_cfg.http_port == 14444
+    assert no_toml_cfg.allowed_hosts == ("yaw:13306", "localhost:13306")
+
+    direct_cfg = YawConfig(workspace_root=tmp_path)
+    assert direct_cfg.http_host == "0.0.0.0"
+    assert direct_cfg.http_port == 14444
+    assert direct_cfg.allowed_hosts == ("yaw:13306", "localhost:13306")
+
+    explicit_cfg = YawConfig(workspace_root=tmp_path, http_host="127.0.0.1", http_port=15555, allowed_hosts=())
+    assert explicit_cfg.http_host == "127.0.0.1"
+    assert explicit_cfg.http_port == 15555
+    assert explicit_cfg.allowed_hosts == ()
+
+    for bad_port in ("0", "-1", "65536", "abc", "80.5", "true", "1_000"):
+        monkeypatch.setenv("YAW_HTTP_PORT", bad_port)
+        with pytest.raises(YawRuntimeError) as exc_toml:
+            load_config(toml_path)
+        assert exc_toml.value.code == "INVALID_INPUT"
+        with pytest.raises(YawRuntimeError) as exc_direct:
+            YawConfig(workspace_root=tmp_path)
+        assert exc_direct.value.code == "INVALID_INPUT"
+
+
+def test_runtime_and_inference_env_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    toml_path = tmp_path / "yaw.toml"
+    toml_path.write_text(
+        "[inference]\n"
+        'base_url = "http://127.0.0.1:8888/v1"\n'
+        'embedding_model = "toml-embed"\n'
+        'qa_model = "toml-qa"\n'
+        "[runtime]\n"
+        'auth_token = "toml-auth-token"\n',
+        encoding="utf-8",
+    )
+
+    # Whitespace-only values do not override TOML/defaults for non-empty env vars
+    monkeypatch.setenv("YAW_AUTH_TOKEN", "  ")
+    monkeypatch.setenv("YAW_BASE_URL", " ")
+    monkeypatch.setenv("YAW_EMBEDDING_MODEL", "\t")
+    monkeypatch.delenv("YAW_QA_MODEL", raising=False)
+    base_cfg = load_config(toml_path)
+    assert base_cfg.auth_token == "toml-auth-token"
+    assert base_cfg.base_url == "http://127.0.0.1:8888/v1"
+    assert base_cfg.embedding_model == "toml-embed"
+    assert base_cfg.qa_model == "toml-qa"
+
+    # Non-empty values override both load_config(toml_path) and YawConfig defaults
+    monkeypatch.setenv("YAW_AUTH_TOKEN", " env-secret-token ")
+    monkeypatch.setenv("YAW_BASE_URL", " http://inference:11434/v1 ")
+    monkeypatch.setenv("YAW_EMBEDDING_MODEL", " nomic-embed-text ")
+    monkeypatch.setenv("YAW_QA_MODEL", " qwen3:4b ")
+    overridden = load_config(toml_path)
+    assert overridden.auth_token == "env-secret-token"
+    assert overridden.base_url == "http://inference:11434/v1"
+    assert overridden.embedding_model == "nomic-embed-text"
+    assert overridden.qa_model == "qwen3:4b"
+
+    no_toml_dir = tmp_path / "no_toml_inf"
+    no_toml_dir.mkdir()
+    no_toml_cfg = load_config(workspace_override=no_toml_dir)
+    assert no_toml_cfg.auth_token == "env-secret-token"
+    assert no_toml_cfg.base_url == "http://inference:11434/v1"
+    assert no_toml_cfg.embedding_model == "nomic-embed-text"
+    assert no_toml_cfg.qa_model == "qwen3:4b"
+
+    # Explicit empty YAW_QA_MODEL enables Tier-0 container mode across TOML and default YawConfig
+    monkeypatch.setenv("YAW_QA_MODEL", "")
+    assert load_config(toml_path).qa_model == ""
+    assert YawConfig(workspace_root=tmp_path).qa_model == ""

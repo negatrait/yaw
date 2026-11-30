@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 async def _drain_qa_tasks(rt: YawRuntime, *, timeout: float = 5.0) -> None:
     current = asyncio.current_task()
     with rt.state_lock:
-        tasks = [t for t in rt.active_qa_tasks if not t.done() and t is not current]
+        tasks = [t for t in (*rt.active_qa_tasks, *rt.status_tasks) if not t.done() and t is not current]
     if not tasks:
         return
     _, pending = await asyncio.wait(tasks, timeout=timeout)

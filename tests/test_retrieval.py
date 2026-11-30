@@ -646,7 +646,7 @@ def _compute_exact_post(
     n_eff = int(np.sum(eligible))
     t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n_eff) + 1.0)))
     assert idx.diffusion_ops is not None
-    _, _, post, _, _, _, _ = retrieval_search._score_query_evidence(
+    _, _, post, _, _, _, _, _ = retrieval_search._score_query_evidence(
         idx, q_vec, query_text, conn, eligible, [], n_eff, t_path, idx.diffusion_ops
     )
     return post, eligible
@@ -2379,7 +2379,7 @@ def _pack_custom_cg_blob(
     cpmi_ind = cg.cpmi_indices if cpmi_indices_override is None else cpmi_indices_override
     meta_bytes = (
         json.dumps(
-            [list(cg.pmi_terms), sorted(cg.prop_nouns), list(cg.doc_titles)],
+            [list(cg.pmi_terms), sorted(cg.prop_nouns)],
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
@@ -2791,18 +2791,20 @@ def test_lexical_cjk_pmi_titles_vocab_pruning_and_edge_guards(tmp_path: Path) ->
         )
         assert retrieval_lexical.extract_title_references("   ", idx, ro, elig, idx.size, 4, 4, all_eligible=True) == []
 
-        assert retrieval_lexical.match_postings(ro, idx, elig, "") == (set(), False)
-        assert retrieval_lexical.match_postings(ro, idx, elig, '"commonword"', row_limit=1) == (set(), True)
+        out_empty, trunc_empty = retrieval_lexical.match_postings(ro, idx, elig, "")
+        assert out_empty.dtype == np.int32 and out_empty.size == 0 and trunc_empty is False
+        out_lim, trunc_lim = retrieval_lexical.match_postings(ro, idx, elig, '"commonword"', row_limit=1)
+        assert out_lim.dtype == np.int32 and out_lim.size == 0 and trunc_lim is True
         with pytest.raises(sqlite3.OperationalError):
             retrieval_lexical.match_postings(ro, idx, elig, '"unclosed')
 
-        p_cache: dict[tuple[str, bool, bool], set[int]] = {}
+        p_cache: dict[tuple[str, bool, bool], NDArray[np.int32]] = {}
         oversized: set[tuple[str, bool, bool]] = set()
         assert (
             retrieval_lexical.lookup_u61_postings(
                 ro, idx, elig, "", postings_cache=p_cache, oversized_keys=oversized, all_eligible=True
-            )
-            == set()
+            ).size
+            == 0
         )
         assert (
             retrieval_lexical.lookup_u61_postings(
@@ -2814,8 +2816,8 @@ def test_lexical_cjk_pmi_titles_vocab_pruning_and_edge_guards(tmp_path: Path) ->
                 row_limit=1,
                 oversized_keys=oversized,
                 all_eligible=True,
-            )
-            == set()
+            ).size
+            == 0
         )
         assert ("commonword", False, False) in oversized
         assert (
@@ -2828,8 +2830,8 @@ def test_lexical_cjk_pmi_titles_vocab_pruning_and_edge_guards(tmp_path: Path) ->
                 row_limit=1,
                 oversized_keys=oversized,
                 all_eligible=True,
-            )
-            == set()
+            ).size
+            == 0
         )
         single_vocab: dict[str, int] = {}
         retrieval_lexical.fetch_vocab_docs(ro, ["single_unseen_vocab_term"], single_vocab)
@@ -2964,10 +2966,28 @@ def test_search_validation_diffusion_rescore_and_neighbor_edges(tmp_path: Path) 
         )
         assert np.allclose(conv, np.array([0.5, 0.5], dtype=np.float32), atol=1e-5)
 
-        assert retrieval_diffusion.rerank_dpp_1bit(
-            idx, np.ones(idx.size, dtype=np.float32), [0, 1], top_k=1, n_eff=4
+        assert not hasattr(retrieval_diffusion, "rerank_dpp_1bit")
+        assert retrieval_diffusion.rerank_twospace_orth(
+            idx,
+            np.ones(idx.size, dtype=np.float32),
+            [0, 1],
+            q_hat=q1d,
+            v_pool=np.ones((2, idx.dim), dtype=np.float32),
+            top_k=1,
+            t_path=1.0,
         ) == [0]
-        assert retrieval_diffusion.rerank_dpp_1bit(idx, np.ones(idx.size, dtype=np.float32), [], top_k=2, n_eff=4) == []
+        assert (
+            retrieval_diffusion.rerank_twospace_orth(
+                idx,
+                np.ones(idx.size, dtype=np.float32),
+                [],
+                q_hat=q1d,
+                v_pool=np.zeros((0, idx.dim), dtype=np.float32),
+                top_k=2,
+                t_path=1.0,
+            )
+            == []
+        )
         assert split_chunk_sentences("This first sentence is long enough to keep. Tail.") == [
             "This first sentence is long enough to keep. Tail."
         ]
@@ -3256,3 +3276,807 @@ def test_raw_root_hydration_sha256_verification_and_search(tmp_path: Path) -> No
             cfg.corpus_root, "raw:session.md", 1, 2, expected_sha, raw_root=raw_dir
         )
         assert matched is False and actual_sha != expected_sha
+
+
+def test_rerank_twospace_orth_c6a_alpha2_corroboration_bridge_and_degeneracies() -> None:
+    assert not hasattr(retrieval_diffusion, "rerank_dpp_1bit")
+    assert "rerank_dpp_1bit" not in dir(retrieval_mod)
+
+    dim = 64
+    rot = retrieval_rabitq.build_rotator(dim)
+    e0 = np.zeros(dim, dtype=np.float32)
+    e0[0] = 1.0
+    e1 = np.zeros(dim, dtype=np.float32)
+    e1[1] = 1.0
+    e2 = np.zeros(dim, dtype=np.float32)
+    e2[2] = 1.0
+
+    # Case A: Orthogonal bridge (pool[2]=e1) beats exact duplicate (pool[1]=e0) even with lower post
+    v_bridge = np.stack([e0, e0, e1], axis=0)
+    codes_bridge, _ = retrieval_rabitq.pack_rabitq_soa(v_bridge, rot)
+    idx_bridge = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.array([10, 20, 30], dtype=np.int64),
+        path_idx=np.array([0, 1, 2], dtype=np.uint32),
+        distinct_paths=("a.md", "b.md", "c.md"),
+        dim=dim,
+        d_eff=16.0,
+        codes=codes_bridge,
+        ip_norm=np.ones(3, dtype=np.float32),
+        rotator=rot,
+    )
+    q_bridge = ((e0 + e1) / math.sqrt(2.0)).astype(np.float32)
+    post_bridge = np.array([0.55, 0.25, 0.20], dtype=np.float32)
+    sel_bridge = retrieval_diffusion.rerank_twospace_orth(
+        idx_bridge,
+        post_bridge,
+        [0, 1, 2],
+        q_hat=q_bridge,
+        v_pool=v_bridge,
+        top_k=2,
+        t_path=1.5,
+    )
+    assert sel_bridge == [0, 2]
+
+    # Case B: When alpha == 0 (q_hat already spanned by pool[0]=e0), corroborating candidate wins via d1b * I_cor
+    v_corr_1 = (0.8 * e0 + 0.6 * e2).astype(np.float32)
+    v_corr = np.stack([e0, v_corr_1, e1], axis=0)
+    # Give pool[1] a distinct 1-bit code from pool[0] so d1b_1 > 0
+    codes_corr, _ = retrieval_rabitq.pack_rabitq_soa(np.stack([e0, e2, e1], axis=0), rot)
+    idx_corr = replace(idx_bridge, codes=codes_corr, d_eff=16.0)
+    post_corr = np.array([0.60, 0.20, 0.20], dtype=np.float32)
+    sel_corr = retrieval_diffusion.rerank_twospace_orth(
+        idx_corr,
+        post_corr,
+        [0, 1, 2],
+        q_hat=e0,
+        v_pool=v_corr,
+        top_k=2,
+        t_path=1.5,
+    )
+    assert sel_corr == [0, 1]
+
+    # Case C: Degenerate N < 8, identical 1-bit codes, identical vectors, and tie-break by smallest chunk_id
+    v_dup = np.stack([e0, e0, e0], axis=0)
+    codes_dup, _ = retrieval_rabitq.pack_rabitq_soa(v_dup, rot)
+    idx_tie = replace(
+        idx_bridge,
+        chunk_ids=np.array([10, 30, 20], dtype=np.int64),
+        codes=codes_dup,
+        d_eff=2.0,
+    )
+    post_tie = np.array([0.34, 0.33, 0.33], dtype=np.float32)
+    sel_tie = retrieval_diffusion.rerank_twospace_orth(
+        idx_tie,
+        post_tie,
+        [0, 1, 2],
+        q_hat=e0,
+        v_pool=v_dup,
+        top_k=3,
+        t_path=1.0,
+    )
+    assert sel_tie == [0, 2, 1]
+    assert retrieval_diffusion.rerank_twospace_orth(
+        idx_tie, post_tie, [1], q_hat=e0, v_pool=v_dup[1:2], top_k=3, t_path=1.0
+    ) == [1]
+
+
+def test_sentence_rescore_plan_sqlite_free_finalize_cache_and_keff_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Single-sentence corpus -> Keff skips sentence splitting & HTTP identically
+    cfg_1s = make_test_config(tmp_path / "one_sent", chunk_size=400, chunk_overlap=0, min_chunk_size=10)
+    assert cfg_1s.corpus_root is not None and cfg_1s.db_path is not None
+    cfg_1s.corpus_root.mkdir(parents=True)
+    for k in range(4):
+        (cfg_1s.corpus_root / f"s_{k}.md").write_text(
+            f"# Single {k}\nSingle orbital calibration sentence entry {k}.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg_1s)
+    with contextlib.closing(open_readonly_db(cfg_1s.db_path)) as ro_1s:
+        idx_1s = build_retrieval_index(ro_1s)
+        q_1s = _EMBED_64(["orbital calibration"])[0]
+        http_calls: list[list[str]] = []
+        plan_or_res = prepare_search_rescore(
+            idx_1s, q_1s, query_text="orbital calibration", conn=ro_1s, top_k=4, corpus_root=cfg_1s.corpus_root
+        )
+        assert isinstance(plan_or_res, SearchResult)
+        res_with_embed = search_index(
+            idx_1s,
+            q_1s,
+            query_text="orbital calibration",
+            conn=ro_1s,
+            top_k=4,
+            embed_fn=lambda texts: (http_calls.append(list(texts)), _EMBED_64(texts))[1],
+            corpus_root=cfg_1s.corpus_root,
+        )
+        assert http_calls == []
+        assert res_with_embed.ranked == plan_or_res.ranked
+
+    # 2. Multi-sentence corpus -> SentenceRescorePlan carries cand_vecs, ptr_by_pos, hydrated_files;
+    #    finalize_search_rescore runs SQLite-free and populates bounded FIFO <f2> sent_vec_cache
+    cfg = make_test_config(tmp_path / "multi_sent", chunk_size=1200, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for k in range(5):
+        (cfg.corpus_root / f"m_{k}.md").write_text(
+            f"# Multi {k}\n\n"
+            f"First paragraph covers mechanical assembly line {k} inspection notes.\n\n"
+            f"Second paragraph covers orbital lattice manifold target proof {k}.\n\n"
+            f"Third paragraph closes unit {k} diagnostics cleanly.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        q_vec = _EMBED_64(["orbital lattice manifold target proof"])[0]
+        plan = prepare_search_rescore(
+            idx,
+            q_vec,
+            query_text="orbital lattice manifold",
+            conn=ro_conn,
+            top_k=4,
+            pool_k=10,
+            corpus_root=cfg.corpus_root,
+        )
+        assert isinstance(plan, SentenceRescorePlan)
+        assert plan.cand_vecs is not None
+        assert plan.cand_vecs.shape == (len(plan.cand), idx.dim)
+        assert plan.cand_vecs.dtype == np.float32
+        assert set(plan.sub).issubset(set(plan.ptr_by_pos.keys()))
+        assert len(plan.hydrated_files) > 0
+
+        # Close connection and forbid any file opens during finalize_search_rescore
+        ro_conn.close()
+        opened_in_finalize: list[str] = []
+        orig_open = builtins.open
+        monkeypatch.setattr(
+            builtins,
+            "open",
+            lambda f, *a, **kw: (opened_in_finalize.append(str(f)), orig_open(f, *a, **kw))[1],
+        )
+        sent_vecs = _EMBED_64(list(plan.formatted_sentences))
+        res_fin = finalize_search_rescore(idx, plan, sent_vecs)
+        monkeypatch.undo()
+        assert opened_in_finalize == []
+        assert len(res_fin.ranked) >= 1
+        assert len(idx.sent_vec_cache) > 0
+        for cached_mat in idx.sent_vec_cache.values():
+            assert cached_mat.dtype == np.float16 and cached_mat.shape[1] == idx.dim
+
+    # Re-open RO conn and verify second search hits sent_vec_cache with ZERO embed_fn HTTP calls
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        miss_batches: list[list[str]] = []
+        res_cached = search_index(
+            idx,
+            q_vec,
+            query_text="orbital lattice manifold",
+            conn=ro_conn,
+            top_k=4,
+            pool_k=10,
+            embed_fn=lambda texts: (miss_batches.append(list(texts)), _EMBED_64(texts))[1],
+            corpus_root=cfg.corpus_root,
+        )
+        assert miss_batches == []
+        assert [cid for cid, _ in res_cached.ranked] == [cid for cid, _ in res_fin.ranked]
+
+        # Rebuilding index auto-clears sent_vec_cache
+        idx_rebuilt = build_retrieval_index(ro_conn)
+        assert idx_rebuilt.sent_vec_cache == {}
+
+        # FIFO bound check on sent_vec_cache
+        for i in range(CACHE_MAX_ENTRIES + 20):
+            idx.sent_vec_cache[(i + 1, "h")] = np.zeros((2, idx.dim), dtype=np.float16)
+            retrieval_rescore.trim_fifo_cache(idx.sent_vec_cache)
+        assert len(idx.sent_vec_cache) == CACHE_MAX_ENTRIES
+
+        # Exact Hop-0 mass pruning: zero-a0 / rank-inert candidate in sub is pruned before HTTP
+        post_p = np.array([0.45, 0.45, 0.05, 0.05, 0.0], dtype=np.float32)[: idx.size]
+        a0_p = np.array([0.45, 0.45, 1e-25, 0.0, 0.0], dtype=np.float32)[: idx.size]
+        kept = retrieval_rescore.prune_inert_keff_candidates(
+            idx,
+            post=post_p,
+            a0=a0_p,
+            cand=list(range(idx.size)),
+            sub=[0, 1, 2],
+            i_chunk=np.ones(3, dtype=np.float64),
+            t_path=2.0,
+            k_win=2,
+        )
+        assert 2 not in kept
+
+
+def test_gate1_wiki_sources_citation_edges_forbids_loops_and_no_dup_doc_titles(tmp_path: Path) -> None:
+    from yaw.wiki import WikiCardSource, write_wiki_card
+
+    wiki_dir = tmp_path / ".yaw" / "wiki"
+    cfg = make_test_config(
+        tmp_path / "gate1",
+        wiki_root=wiki_dir,
+        chunk_size=300,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+
+    p_a = cfg.corpus_root / "primary_a.md"
+    p_b = cfg.corpus_root / "primary_b.py"
+    p_d = cfg.corpus_root / "decoy.md"
+    p_a.write_text("# Primary Alpha\nAlpha baseline physics line.\n", encoding="utf-8")
+    p_b.write_text("def compute_orbit(x):\n    return x * 2\n", encoding="utf-8")
+    p_d.write_text("# Decoy Doc\nUnrelated geology sample.\n", encoding="utf-8")
+
+    # Verified sources pointing to primary_a.md and primary_b.py (note primary_b.py has no H1 title!)
+    src_a = WikiCardSource(
+        "primary_a.md",
+        1,
+        2,
+        fingerprint_str("# Primary Alpha\nAlpha baseline physics line.").hex(),
+    )
+    src_b = WikiCardSource("primary_b.py", 1, 2, fingerprint_str("def compute_orbit(x):\n    return x * 2").hex())
+    write_wiki_card(
+        wiki_dir,
+        "card_a",
+        "Card Alpha",
+        "Bridge synthesis without naming primary_b.py in prose.",
+        sources=[src_a, src_b],
+    )
+    # card_b mentions Card Alpha in prose AND attempts a wiki-to-wiki source edge (must be strictly forbidden!)
+    card_a_text = (wiki_dir / "card_a.md").read_text(encoding="utf-8").splitlines()
+    write_wiki_card(
+        wiki_dir,
+        "card_b",
+        "Card Beta",
+        "References Card Alpha in prose.",
+        sources=[
+            WikiCardSource("wiki:card_a.md", 1, len(card_a_text), fingerprint_str("\n".join(card_a_text)).hex()),
+            src_a,
+        ],
+    )
+    # card_stale has drifted source_hash -> must NOT emit verified sources edge
+    write_wiki_card(
+        wiki_dir,
+        "card_stale",
+        "Card Stale",
+        "Drifted summary without prose title matches.",
+        sources=[WikiCardSource("primary_b.py", 1, 2, "0" * 64)],
+    )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        assert idx.citation_graph is not None
+        cg = idx.citation_graph
+        di_a = idx.distinct_paths.index("primary_a.md")
+        di_b = idx.distinct_paths.index("primary_b.py")
+        di_wa = idx.distinct_paths.index("wiki:card_a.md")
+        di_wb = idx.distinct_paths.index("wiki:card_b.md")
+        di_ws = idx.distinct_paths.index("wiki:card_stale.md")
+
+        def _targets_for_doc(doc_i: int) -> set[int]:
+            out: set[int] = set()
+            for u in cg.dc_indices[int(cg.dc_indptr[doc_i]) : int(cg.dc_indptr[doc_i + 1])].tolist():
+                out.update(cg.fx[int(cg.fi[u]) : int(cg.fi[u + 1])].tolist())
+            return out
+
+        assert {di_a, di_b}.issubset(_targets_for_doc(di_wa))
+        assert di_a in _targets_for_doc(di_wb)
+        assert di_wa not in _targets_for_doc(di_wb)
+        assert di_wb not in _targets_for_doc(di_wb)
+        assert di_b not in _targets_for_doc(di_ws)
+
+        # Verify graph_blob metadata omits duplicate doc_titles (2 elements: [pmi_terms, prop_nouns])
+        row = ro_conn.execute("SELECT doc_titles_blob, graph_blob FROM citation_graph WHERE id = 1").fetchone()
+        assert row is not None
+        assert retrieval_hydration.unpack_doc_titles_blob(bytes(row[0])) == idx.doc_titles
+        raw_g = zlib.decompress(bytes(row[1]))
+        hdr_sz = struct.calcsize(retrieval_graph._CITATION_GRAPH_HDR_FMT)
+        _, n, nd, n_fx, n_rx, n_pmi, n_pmi_idx, meta_len, *_ = struct.unpack(
+            retrieval_graph._CITATION_GRAPH_HDR_FMT, raw_g[:hdr_sz]
+        )
+        meta_json = json.loads(raw_g[len(raw_g) - meta_len :].decode("utf-8"))
+        assert isinstance(meta_json, list) and len(meta_json) == 2
+
+        # Strict 2-element [pmi_terms, prop_nouns] metadata unpacks cleanly;
+        # any legacy 3-element or mismatched metadata raises CONSISTENCY_ERROR
+        blob_2el = _pack_custom_cg_blob(cg)
+        cg_2el = retrieval_graph.unpack_citation_graph_blob(blob_2el, idx.path_idx, nd, doc_titles=cg.doc_titles)
+        assert cg_2el.pmi_terms == cg.pmi_terms and cg_2el.doc_titles == cg.doc_titles
+        for bad_meta in (
+            [list(cg.pmi_terms)],
+            [list(cg.pmi_terms), sorted(cg.prop_nouns), list(cg.doc_titles)],
+            [list(cg.pmi_terms) + ["extra"], sorted(cg.prop_nouns)],
+            [list(cg.pmi_terms), sorted(cg.prop_nouns), list(cg.doc_titles), ["extra_4th"]],
+        ):
+            bad_blob = _pack_custom_cg_blob(
+                cg,
+                meta_bytes_override=json.dumps(bad_meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            )
+            with pytest.raises(YawRuntimeError) as exc_bad_meta:
+                retrieval_graph.unpack_citation_graph_blob(bad_blob, idx.path_idx, nd, doc_titles=cg.doc_titles)
+            assert exc_bad_meta.value.code == "CONSISTENCY_ERROR"
+
+    # Corrupt doc_titles_blob raises CONSISTENCY_ERROR
+    bad_dt_db = tmp_path / "bad_dt.db"
+    bad_dt_db.write_bytes(cfg.db_path.read_bytes())
+    with contextlib.closing(sqlite3.connect(bad_dt_db)) as rw:
+        rw.execute("UPDATE citation_graph SET doc_titles_blob = ? WHERE id = 1", (zlib.compress(b"[1,2]"),))
+        rw.commit()
+    with contextlib.closing(open_readonly_db(bad_dt_db)) as ro_bad:
+        with pytest.raises(YawRuntimeError) as exc_bad_dt:
+            build_retrieval_index(ro_bad)
+        assert exc_bad_dt.value.code == "CONSISTENCY_ERROR"
+
+
+def test_posix_glob_py312_compat_and_expand_neighbors_max_df(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Verify lexical.py does not import PurePosixPath and matches POSIX full_match semantics
+    assert retrieval_lexical.__file__ is not None
+    lex_src = Path(retrieval_lexical.__file__).read_text(encoding="utf-8")
+    assert "PurePosixPath" not in lex_src
+
+    paths = ("a.md", "sub/a.md", "sub/x/a.md", "sub/x/y/b.py", "sub", "wiki:card.md")
+    idx_glob = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.arange(1, len(paths) + 1, dtype=np.int64),
+        path_idx=np.arange(len(paths), dtype=np.uint32),
+        distinct_paths=paths,
+    )
+    expected_by_pat = {
+        "*.md": [True, False, False, False, False, True],
+        "sub/*.md": [False, True, False, False, False, False],
+        "**/*.md": [True, True, True, False, False, True],
+        "sub/**/a.md": [False, True, True, False, False, False],
+        "sub/**": [False, True, True, True, False, False],
+        "**": [True, True, True, True, True, True],
+        "sub/?/*.md": [False, False, True, False, False, False],
+        "wiki:*": [False, False, False, False, False, True],
+        "a.[mM]d": [True, False, False, False, False, False],
+    }
+    for pat, exp in expected_by_pat.items():
+        got = retrieval_lexical.eligible_mask(idx_glob, path_glob=pat).tolist()
+        assert got == exp, f"Mismatch for pattern {pat!r}: {got} != {exp}"
+
+    # 2. Verify expand_citation_neighbors passes max_df_filter (pruning high-DF common terms)
+    cfg = make_test_config(tmp_path / "max_df", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for k in range(24):
+        extra = "rarequantumtoken" if k < 2 else f"filleraxis{k}"
+        (cfg.corpus_root / f"d_{k:02d}.md").write_text(
+            f"# Doc {k:02d}\ncommonubiquitousterm {extra} baseline record {k}.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        cid0 = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "d_00.md")
+        cid1 = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "d_01.md")
+        seen_max_df: list[int | None] = []
+        orig_ls = retrieval_search.lexical_search
+
+        def spy_lex(*args: Any, **kwargs: Any) -> list[tuple[int, float]]:
+            seen_max_df.append(kwargs.get("max_df_filter"))
+            return orig_ls(*args, **kwargs)
+
+        monkeypatch.setattr(retrieval_search, "lexical_search", spy_lex)
+        nbs = expand_citation_neighbors(idx, cid0, corpus_root=cfg.corpus_root, conn=ro_conn, top_k=5)
+        assert seen_max_df == [max(8, idx.size // 2)]
+        assert nbs[0][0] == cid1
+
+
+def test_kf1a_lex_uncov_rerank_and_keff_plan_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # (a) Uncovered RSJ nats boost rare uncovered terms at step >= 1 and cov |= lex_b[best] clears reward
+    dim = 64
+    rot = retrieval_rabitq.build_rotator(dim)
+    e0 = np.zeros(dim, dtype=np.float32)
+    e0[0] = 1.0
+    v_dup = np.stack([e0, e0, e0, e0], axis=0)
+    codes_dup, _ = retrieval_rabitq.pack_rabitq_soa(v_dup, rot)
+    idx_lex = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.array([10, 20, 30, 40], dtype=np.int64),
+        path_idx=np.array([0, 1, 2, 3], dtype=np.uint32),
+        distinct_paths=("a.md", "b.md", "c.md", "d.md"),
+        dim=dim,
+        d_eff=16.0,
+        codes=codes_dup,
+        ip_norm=np.ones(4, dtype=np.float32),
+        rotator=rot,
+    )
+    post_lex = np.array([0.40, 0.22, 0.19, 0.18], dtype=np.float32)
+    lex_mask = np.array(
+        [
+            [True, False],
+            [True, False],
+            [False, True],
+            [False, True],
+        ],
+        dtype=bool,
+    )
+    lex_weights = np.array([3.0, 2.5], dtype=np.float64)
+    sel_uncov = retrieval_diffusion.rerank_twospace_orth(
+        idx_lex,
+        post_lex,
+        [0, 1, 2, 3],
+        q_hat=e0,
+        v_pool=v_dup,
+        top_k=4,
+        t_path=1.0,
+        lex_mask=lex_mask,
+        lex_weights=lex_weights,
+    )
+    # Step 0 picks 0 (covers feat 0); step 1 boosts 2 via uncovered feat 1 over higher-post 1;
+    # step 2 sees feat 1 already covered by 2 so higher-post 1 beats 3.
+    assert sel_uncov == [0, 2, 1, 3]
+
+    # (c) Degenerate rerank_twospace_orth inputs remain deterministic and finite
+    sel_none = retrieval_diffusion.rerank_twospace_orth(
+        idx_lex, post_lex, [0, 1, 2, 3], q_hat=e0, v_pool=v_dup, top_k=4, t_path=1.0, lex_mask=None, lex_weights=None
+    )
+    sel_empty = retrieval_diffusion.rerank_twospace_orth(
+        idx_lex,
+        post_lex,
+        [0, 1, 2, 3],
+        q_hat=e0,
+        v_pool=v_dup,
+        top_k=4,
+        t_path=1.0,
+        lex_mask=np.zeros((4, 0), dtype=bool),
+        lex_weights=np.zeros(0, dtype=np.float64),
+    )
+    assert sel_none == [0, 1, 2, 3]
+    assert sel_empty == [0, 1, 2, 3]
+    assert retrieval_diffusion.rerank_twospace_orth(
+        idx_lex,
+        post_lex,
+        [0, 1],
+        q_hat=e0,
+        v_pool=v_dup[:2],
+        top_k=1,
+        t_path=1.0,
+        lex_mask=lex_mask[:2],
+        lex_weights=lex_weights,
+    ) == [0]
+    assert retrieval_diffusion.rerank_twospace_orth(
+        idx_lex,
+        post_lex,
+        [2],
+        q_hat=e0,
+        v_pool=v_dup[2:3],
+        top_k=3,
+        t_path=1.0,
+        lex_mask=lex_mask[2:3],
+        lex_weights=lex_weights,
+    ) == [2]
+
+    # Verify _extract_lexical_features preserves exact len(pt) for q_trefs while deduping sorted int32
+    feats = retrieval_search._extract_lexical_features(
+        10,
+        [("rare", np.array([1, 4], dtype=np.int32))],
+        [("title", (5, 2, 5), 1.0, 3)],
+    )
+    assert len(feats) == 2
+    assert feats[0][0].tolist() == [1, 4] and math.isclose(feats[0][1], math.log(11.0 / 2.5))
+    assert feats[1][0].dtype == np.int32 and feats[1][0].tolist() == [2, 5]
+    assert math.isclose(feats[1][1], math.log(11.0 / 3.5))
+    assert retrieval_search._restrict_lex_features([], feats) == ()
+    empty_m, empty_w = retrieval_search._build_lex_incidence([], feats)
+    assert empty_m.shape == (0, 0) and empty_w.shape == (0,)
+
+    # (b) prepare_search_rescore restricts SentenceRescorePlan.lex_features to cand with corpus RSJ weights,
+    #     and finalize_search_rescore applies them SQLite-free (and fast mode also passes lex_mask/weights)
+    cfg = make_test_config(tmp_path / "lex_plan", chunk_size=1200, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for k in range(10):
+        # Put rare term 'zyxbridge' in 2 high-scoring docs (0, 1) and 1 low-scoring doc (9) outside cand
+        rare = "zyxbridge " if k in (0, 1, 9) else f"filler{k} "
+        topic = "orbital lattice manifold target proof" if k < 6 else "basalt limestone sediment geology"
+        (cfg.corpus_root / f"doc_{k:02d}.md").write_text(
+            f"# Doc {k:02d}\n\n"
+            f"First paragraph covers {topic} module {k} calibration.\n\n"
+            f"Second paragraph records {rare}verification trace {k}.\n\n"
+            f"Third paragraph closes unit {k} diagnostics cleanly.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        q_vec = _EMBED_64(["orbital lattice manifold target proof"])[0]
+
+        # Empty query_text degenerate check
+        res_empty_q = search_index(idx, q_vec, query_text="", conn=ro_conn, top_k=3)
+        assert len(res_empty_q.ranked) == 3
+        assert all(math.isfinite(sc) for _, sc in res_empty_q.ranked)
+
+        # Spy on rerank_twospace_orth for fast/pre-Keff mode
+        fast_lex_calls: list[tuple[tuple[int, ...], list[float]]] = []
+        orig_rerank = retrieval_search.rerank_twospace_orth
+
+        def spy_rerank(*args: Any, **kwargs: Any) -> list[int]:
+            lm = kwargs.get("lex_mask")
+            lw = kwargs.get("lex_weights")
+            if lm is not None and lw is not None:
+                fast_lex_calls.append((lm.shape, lw.tolist()))
+            return orig_rerank(*args, **kwargs)
+
+        monkeypatch.setattr(retrieval_search, "rerank_twospace_orth", spy_rerank)
+        res_fast = search_index(idx, q_vec, query_text="orbital zyxbridge", conn=ro_conn, top_k=3, pool_k=4)
+        assert len(res_fast.ranked) == 4
+        assert len(fast_lex_calls) == 1 and len(fast_lex_calls[0][1]) >= 1
+
+        plan = prepare_search_rescore(
+            idx,
+            q_vec,
+            query_text="orbital zyxbridge",
+            conn=ro_conn,
+            top_k=3,
+            pool_k=4,
+            corpus_root=cfg.corpus_root,
+        )
+        assert isinstance(plan, SentenceRescorePlan)
+        assert len(plan.lex_features) >= 1
+        cand_set = set(plan.cand)
+        expected_zyx_w = math.log((float(plan.n_eff) + 1.0) / (3.0 + 0.5))
+        assert any(math.isclose(w, expected_zyx_w, rel_tol=1e-9) for _, w in plan.lex_features)
+        for pts, weight in plan.lex_features:
+            assert pts.dtype == np.int32
+            assert 0 < pts.size <= len(plan.cand)
+            assert set(pts.tolist()).issubset(cand_set)
+            assert math.isfinite(weight) and weight > 0.0
+
+        # Close SQLite connection before finalize_search_rescore and verify lex_mask/weights flow through
+        ro_conn.close()
+        fast_lex_calls.clear()
+        sent_vecs = _EMBED_64(list(plan.formatted_sentences))
+        res_fin = finalize_search_rescore(idx, plan, sent_vecs)
+        assert len(res_fin.ranked) == 4
+        assert all(math.isfinite(sc) for _, sc in res_fin.ranked)
+        assert len(fast_lex_calls) == 1 and len(fast_lex_calls[0][1]) >= 1
+
+
+def test_prepare_search_rescore_strict_vs_mid_reindex_deletion(tmp_path: Path) -> None:
+    cfg = make_test_config(tmp_path / "mid_reindex", chunk_size=1200, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for k in range(8):
+        (cfg.corpus_root / f"doc_{k:02d}.md").write_text(
+            f"# Doc {k:02d}\n\n"
+            f"First sentence explains orbital booster valve stage {k}.\n\n"
+            f"Second sentence verifies calibration telemetry record {k}.\n\n"
+            f"Third sentence summarizes pressure margin {k}.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        q_vec = _EMBED_64(["orbital booster valve calibration telemetry"])[0]
+        plan0 = prepare_search_rescore(
+            idx,
+            q_vec,
+            query_text="orbital booster valve",
+            conn=ro_conn,
+            top_k=3,
+            pool_k=4,
+            corpus_root=cfg.corpus_root,
+        )
+        assert isinstance(plan0, SentenceRescorePlan) and len(plan0.sub) >= 2
+        victim_pos = plan0.sub[0]
+        victim_cid = int(idx.chunk_ids[victim_pos])
+
+    # Simulate mid-reindex row deletion from SQLite chunks while caller holds pre-reindex RetrievalIndex.
+    with contextlib.closing(sqlite3.connect(cfg.db_path)) as rw_conn, rw_conn:
+        rw_conn.execute("DELETE FROM chunks WHERE chunk_id = ?", (victim_cid,))
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        with pytest.raises(YawRuntimeError) as exc_strict:
+            prepare_search_rescore(
+                idx,
+                q_vec,
+                query_text="orbital booster valve",
+                conn=ro_conn,
+                top_k=3,
+                pool_k=4,
+                corpus_root=cfg.corpus_root,
+                strict=True,
+            )
+        assert exc_strict.value.code == "CONSISTENCY_ERROR"
+
+        res_or_plan = prepare_search_rescore(
+            idx,
+            q_vec,
+            query_text="orbital booster valve",
+            conn=ro_conn,
+            top_k=3,
+            pool_k=4,
+            corpus_root=cfg.corpus_root,
+            strict=False,
+        )
+        if isinstance(res_or_plan, SentenceRescorePlan):
+            assert victim_pos not in res_or_plan.sub
+            sent_vecs = _EMBED_64(list(res_or_plan.formatted_sentences))
+            final_res = finalize_search_rescore(idx, res_or_plan, sent_vecs)
+        else:
+            final_res = res_or_plan
+        assert final_res.ranked
+        assert all(math.isfinite(sc) for _, sc in final_res.ranked)
+
+        full_res = search_index(
+            idx,
+            q_vec,
+            query_text="orbital booster valve",
+            conn=ro_conn,
+            top_k=3,
+            pool_k=4,
+            embed_fn=_EMBED_64,
+            corpus_root=cfg.corpus_root,
+            strict=False,
+        )
+        assert full_res.ranked
+        assert all(math.isfinite(sc) for _, sc in full_res.ranked)
+
+
+def test_citation_graph_emits_verified_relations_and_skips_drifted(tmp_path: Path) -> None:
+    cfg = make_test_config(
+        tmp_path / "wiki_rel_cg",
+        wiki_root=tmp_path / "wiki_rel_cg" / "wiki",
+        chunk_size=600,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    assert cfg.corpus_root is not None and cfg.wiki_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    cfg.wiki_root.mkdir(parents=True)
+
+    target_text = "# Primary Target\nPrimary Target defines the telemetry protocol.\n"
+    drifted_text = "# Drifted Target\nDrifted Target original line.\n"
+    (cfg.corpus_root / "target.md").write_text(target_text, encoding="utf-8")
+    (cfg.corpus_root / "drifted.md").write_text(drifted_text, encoding="utf-8")
+    (cfg.wiki_root / "other-card.md").write_text(
+        "---\nkind: note\nsources: []\n---\n\n# Other Card\nOther.\n", encoding="utf-8"
+    )
+    target_hash = fingerprint_str(target_text.rstrip("\n")).hex()
+
+    card_md = (
+        "---\n"
+        "kind: concept\n"
+        "stale: false\n"
+        "sources: []\n"
+        "relations:\n"
+        "  - relation: implements\n"
+        "    rel_path: target.md\n"
+        "    start_line: 1\n"
+        "    end_line: 2\n"
+        f"    source_hash: {target_hash}\n"
+        "  - relation: contradicts\n"
+        "    rel_path: drifted.md\n"
+        "    start_line: 1\n"
+        "    end_line: 2\n"
+        "    source_hash: deadbeef0000\n"
+        "  - relation: supersedes\n"
+        "    rel_path: wiki:other-card.md\n"
+        "    start_line: 1\n"
+        "    end_line: 2\n"
+        f"    source_hash: {target_hash}\n"
+        "---\n\n"
+        "# Relation Card\n\nSummarizes verified relation only.\n"
+    )
+    (cfg.wiki_root / "rel-card.md").write_text(card_md, encoding="utf-8")
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        assert idx.citation_graph is not None
+        cg = idx.citation_graph
+        card_pos = next(i for i in range(idx.size) if idx.rel_path_at(i) == "wiki:rel-card.md")
+        target_di = idx.distinct_paths.index("target.md")
+        drifted_di = idx.distinct_paths.index("drifted.md")
+        other_di = idx.distinct_paths.index("wiki:other-card.md")
+        out_docs = set(cg.fx[int(cg.fi[card_pos]) : int(cg.fi[card_pos + 1])].tolist())
+        assert target_di in out_docs
+        assert drifted_di not in out_docs
+        assert other_di not in out_docs
+
+
+def test_format_passages_text_parity_and_readonly_uri_escaping(tmp_path: Path) -> None:
+    from typing import cast
+
+    from yaw.retrieval import build_recall_payload, format_passages_text, format_recall_text
+
+    ptr = ChunkPointer(
+        chunk_id=42,
+        rel_path="alpha.md",
+        source_hash="h42",
+        start_line=1,
+        end_line=3,
+        title="Alpha Title",
+    )
+    hp = HydratedPassage(pointer=ptr, text="Body content.", score=0.875)
+    sr = SearchResult(
+        ranked=((42, 0.875),),
+        log_bf=1.5,
+        max_chunk_score=0.875,
+        top1_cosine=0.75,
+        d_eff=8.0,
+        n_candidates=1,
+        coverage=0.5,
+        next_candidates=((99, 0.25),),
+        links=(("cite", 42, 99, ""), ("pmi", 42, 99, "cryo")),
+    )
+    expected = format_recall_text(build_recall_payload([hp], search_result=sr, card_queued=True), include_title=True)
+    direct = format_passages_text([hp], search_result=sr, card_queued=True, include_title=True)
+    assert direct == expected
+
+    bad_sr = SearchResult(
+        ranked=((42, 0.875),),
+        log_bf=1.5,
+        max_chunk_score=0.875,
+        top1_cosine=0.75,
+        d_eff=8.0,
+        n_candidates=1,
+        coverage=0.5,
+        links=(cast(Any, ("bogus", 42, 99, "")),),
+    )
+    with pytest.raises(ValueError, match="Unsupported recall link kind"):
+        format_passages_text([hp], search_result=bad_sr)
+
+    special_dir = tmp_path / "dir with space #hash"
+    special_dir.mkdir(parents=True)
+    db_file = special_dir / "yaw #1.db"
+    c = sqlite3.connect(db_file)
+    c.execute("CREATE TABLE t(x INT)")
+    c.close()
+    with contextlib.closing(open_readonly_db(db_file)) as ro:
+        assert ro.execute("SELECT COUNT(*) FROM t").fetchone() == (0,)
+
+
+def test_rabitq_cosine_overshoot_clamped_before_beta_lut_and_preserves_citation_diffusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaw.retrieval.search as retrieval_search
+
+    cfg = make_test_config(tmp_path / "overshoot", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for i in range(6):
+        (cfg.corpus_root / f"d_{i}.md").write_text(
+            f"# Decoy Topic {i}\nUnrelated background decoy paragraph {i}.\n", encoding="utf-8"
+        )
+    (cfg.corpus_root / "bridge.md").write_text(
+        "# Bridge Entry\nSee TargetEntryDoc for exact details.\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "target.md").write_text(
+        "# TargetEntryDoc\nCanonical orthogonal payload zeta.\n", encoding="utf-8"
+    )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
+        pos_decoy = next(i for i in range(idx.size) if idx.rel_path_at(i) == "d_0.md")
+        pos_bridge = next(i for i in range(idx.size) if idx.rel_path_at(i) == "bridge.md")
+        pos_target = next(i for i in range(idx.size) if idx.rel_path_at(i) == "target.md")
+        cid_target = int(idx.chunk_ids[pos_target])
+
+        def _overshoot_cosines(cur_idx: Any, q_hat: Any) -> NDArray[np.float32]:
+            _ = q_hat
+            cos = np.zeros(cur_idx.size, dtype=np.float32)
+            cos[pos_decoy] = 1.05
+            cos[pos_bridge] = 0.85
+            return cos
+
+        monkeypatch.setattr(retrieval_search, "compute_all_query_cosines", _overshoot_cosines)
+        res = search_index(
+            idx,
+            topic_embed(["Bridge Entry query"], dim=idx.dim)[0],
+            query_text="Bridge Entry query",
+            conn=ro,
+            top_k=5,
+        )
+        ranked_cids = [cid for cid, _ in res.ranked]
+        assert cid_target in ranked_cids[:5], f"Expected cited target in top-5, got {ranked_cids[:5]}"

@@ -1698,3 +1698,365 @@ def test_status_reports_wiki_cards_and_compact_redacted_optimization(tmp_path: P
                     await _read_json_resource(client, "yaw://status")
 
     asyncio.run(_verify())
+
+
+def test_container_non_loopback_auth_gating_host_origin_and_bearer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastmcp.client.transports import StreamableHttpTransport
+
+    monkeypatch.delenv("YAW_AUTH_TOKEN", raising=False)
+
+    # 1. Missing either auth_token or allowed_hosts rejects non-loopback bind
+    for kwargs in (
+        {"http_host": "0.0.0.0", "auth_token": "tok-only"},
+        {"http_host": "0.0.0.0", "allowed_hosts": ("yaw:13306",)},
+        {"http_host": "::", "auth_token": "   ", "allowed_hosts": ("yaw:13306",)},
+        {"http_host": "0.0.0.0", "auth_token": "tok-ok", "allowed_hosts": ("*",)},
+        {"http_host": "0.0.0.0", "auth_token": "tok-ok", "allowed_hosts": ("http://yaw:13306",)},
+    ):
+        bad_cfg = _cfg(tmp_path / "bad_nlb", **kwargs)
+        with pytest.raises(YawRuntimeError) as exc_bad:
+            serve_http(bad_cfg)
+        assert exc_bad.value.code == "INVALID_INPUT"
+        with pytest.raises(YawRuntimeError) as exc_app:
+            create_mcp_app(cfg=bad_cfg)
+        assert exc_app.value.code == "INVALID_INPUT"
+
+    # 2. YAW_AUTH_TOKEN env fallback + allowed_hosts unlocks 0.0.0.0 and enforces Host/Origin/Bearer
+    monkeypatch.setenv("YAW_AUTH_TOKEN", "container-secret-token-42")
+    cfg = _cfg(
+        tmp_path / "nlb_ok",
+        http_host="0.0.0.0",
+        allowed_hosts=("yaw:13306", "localhost:13306"),
+        qa_model="",
+    )
+    assert cfg.corpus_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "apollo.md").write_text("# Apollo 11\nOrbital booster calibration valve.\n", encoding="utf-8")
+
+    async def _check_asgi_and_mcp() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
+            _, app = create_mcp_app(rt=rt, control_token="ctrl-nlb")
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://yaw:13306") as hc:
+                # /healthz & /status allow configured allowed_hosts and loopback without bearer
+                assert (await hc.get("/healthz", headers={"Host": "yaw:13306"})).status_code == 200
+                assert (await hc.get("/healthz", headers={"Host": "127.0.0.1:13306"})).status_code == 200
+                assert (
+                    await hc.get("/healthz", headers={"Host": "yaw:13306", "Origin": "http://yaw:13306"})
+                ).status_code == 200
+
+                # Unknown or mismatched Host/Origin -> 403 Forbidden
+                for bad_host in ("evil.example", "yaw:9999", "0.0.0.0:13306", "other:13306"):
+                    assert (await hc.get("/healthz", headers={"Host": bad_host})).status_code == 403
+                    assert (await hc.post("/mcp", headers={"Host": bad_host})).status_code == 403
+                assert (
+                    await hc.get("/healthz", headers={"Host": "yaw:13306", "Origin": "http://evil.example"})
+                ).status_code == 403
+
+                # /mcp requires constant-time Bearer token (401 on missing, wrong, malformed, duplicate)
+                init_body = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1.0"},
+                    },
+                }
+                for bad_auth_hdrs in (
+                    [("host", "yaw:13306")],
+                    [("host", "yaw:13306"), ("authorization", "Basic dXNlcjpwYXNz")],
+                    [("host", "yaw:13306"), ("authorization", "Bearer ")],
+                    [("host", "yaw:13306"), ("authorization", "Bearer wrong-token")],
+                    [
+                        ("host", "yaw:13306"),
+                        ("authorization", "Bearer container-secret-token-42"),
+                        ("authorization", "Bearer wrong"),
+                    ],
+                ):
+                    r_unauth = await hc.post("/mcp", headers=bad_auth_hdrs, json=init_body)
+                    assert r_unauth.status_code == 401
+                    assert r_unauth.headers.get("www-authenticate") == "Bearer"
+
+            # Full FastMCP StreamableHttpTransport over real TCP uvicorn bound on 0.0.0.0
+            srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=cfg.http_port, log_level="error"))
+            t_srv = threading.Thread(target=srv.run, daemon=True)
+            t_srv.start()
+            try:
+                deadline = time.monotonic() + 10.0
+                while not srv.started and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+                assert srv.started
+                transport = StreamableHttpTransport(
+                    url=f"http://localhost:{cfg.http_port}/mcp",
+                    headers={"Authorization": "Bearer container-secret-token-42"},
+                )
+                async with Client(transport) as client:
+                    res = await client.call_tool("recall", {"query": "Orbital booster", "top_k": 1, "fast": True})
+                    assert res.data["results"]
+                    assert res.data["results"][0]["source"]["title"] == "Apollo 11"
+            finally:
+                srv.should_exit = True
+                t_srv.join(timeout=5.0)
+
+    asyncio.run(_check_asgi_and_mcp())
+
+
+def test_fast_recall_tool_and_internal_heal_route(tmp_path: Path) -> None:
+    def chat_responder(_turn: int, _payload: dict[str, Any]) -> tuple[int, str | dict[str, Any]]:
+        return 200, tool_reply(
+            "Abstain",
+            [
+                {
+                    "name": "submit",
+                    "args": {
+                        "slug": "abstain",
+                        "pref_label": "Abstain",
+                        "alt_labels": "none",
+                        "related_titles": "none",
+                        "kind": "concept",
+                        "body": "ABSTAIN",
+                    },
+                }
+            ],
+        )
+
+    stub_srv, state = start_wire_replay_server(chat_responder=chat_responder)
+    try:
+        cfg = _cfg(
+            tmp_path / "heal_ws",
+            wiki_root=tmp_path / "heal_ws" / "wiki",
+            base_url=state["base_url"],
+            chunk_size=400,
+            chunk_overlap=0,
+            min_chunk_size=10,
+        )
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        cfg.wiki_root.mkdir(parents=True)
+        alpha = cfg.corpus_root / "alpha.md"
+        alpha.write_text(
+            "# Alpha Spec\nFirst sentence orbital booster valve.\nSecond sentence calibration stage telemetry.\n",
+            encoding="utf-8",
+        )
+        beta = cfg.corpus_root / "beta.md"
+        beta.write_text(
+            "# Beta Spec\nFirst sentence lunar descent stage.\nSecond sentence cryo valve pressure.\n",
+            encoding="utf-8",
+        )
+
+        async def _verify() -> None:
+            async with runtime_lifespan(
+                cfg,
+                live=True,
+                wait_for_ready=True,
+                embed_fn=topic_embed,
+                lm=create_lm(cfg),
+            ) as rt:
+                # Wrap rt.embed_fn to count calls cleanly during queries
+                call_counts = {"embed": 0}
+                orig_embed = rt.embed_fn
+
+                def counting_embed(texts: list[str]) -> np.ndarray:
+                    call_counts["embed"] += 1
+                    return orig_embed(texts)
+
+                rt.embed_fn = counting_embed
+                mcp, app = create_mcp_app(rt=rt, control_token="heal-tok")
+                auth = {"X-Yaw-Control-Token": "heal-tok"}
+
+                async with (
+                    Client(mcp) as client,
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:13306") as hc,
+                ):
+                    tools = {t.name: t for t in await client.list_tools()}
+                    recall_props = tools["recall"].input_schema.get("properties", {})
+                    assert "fast" in recall_props and str(recall_props["fast"].get("description", "")).strip()
+
+                    # fast=True skips sentence Keff embedding roundtrip (1 embed call for query only)
+                    call_counts["embed"] = 0
+                    fast_res = await client.call_tool("recall", {"query": "orbital booster", "top_k": 2, "fast": True})
+                    assert fast_res.data["results"]
+                    assert call_counts["embed"] == 1
+
+                    # /_internal/recall supports fast=True and validates fast is bool
+                    r_fast = await hc.post(
+                        "/_internal/recall", headers=auth, json={"query": "orbital booster", "fast": True}
+                    )
+                    assert r_fast.status_code == 200 and r_fast.json()["results"]
+                    assert (
+                        await hc.post("/_internal/recall", headers=auth, json={"query": "orbital", "fast": "yes"})
+                    ).status_code == 400
+
+                    # Write a wiki card citing alpha, then drift alpha on disk
+                    cid = int(fast_res.data["results"][0]["chunk_id"])
+                    await client.call_tool(
+                        "write",
+                        {
+                            "slug": "alpha-bridge",
+                            "title": "Alpha Bridge",
+                            "body": f"Links alpha [chunk_id={cid}].",
+                            "source_chunk_ids": [cid],
+                            "wait_for_sync": True,
+                        },
+                    )
+                    alpha.write_text(
+                        "# Alpha Spec\nUpdated orbital booster calibration valve on disk.\n",
+                        encoding="utf-8",
+                    )
+
+                    # /_internal/heal auth + input validation + bounded delegation to aheal_stale_wiki
+                    assert (await hc.post("/_internal/heal", json={})).status_code == 403
+                    for bad_heal in ({"max_cards": 0}, {"max_cards": True}, {"max_cards": None}):
+                        assert (await hc.post("/_internal/heal", headers=auth, json=bad_heal)).status_code == 400
+                    r_heal = await hc.post("/_internal/heal", headers=auth, json={"max_cards": 5})
+                    assert r_heal.status_code == 200
+                    heal_data = r_heal.json()
+                    assert heal_data["ok"] is False
+                    assert "alpha-bridge.md" in heal_data["stale_cards"]
+                    assert "alpha-bridge.md" in heal_data["queued"]
+
+        asyncio.run(_verify())
+    finally:
+        stub_srv.shutdown()
+        stub_srv.server_close()
+
+
+def test_mcp_write_relations_and_validation(tmp_path: Path) -> None:
+    from yaw.runtime import get_retrieval_index
+
+    cfg = _cfg(
+        tmp_path / "mcp_rel",
+        wiki_root=tmp_path / "mcp_rel" / "wiki",
+        raw_root=tmp_path / "mcp_rel" / "raw",
+        qa_model="",
+        chunk_size=400,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    assert cfg.corpus_root is not None and cfg.wiki_root is not None and cfg.raw_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    cfg.wiki_root.mkdir(parents=True)
+    cfg.raw_root.mkdir(parents=True)
+    (cfg.corpus_root / "spec.md").write_text(
+        "# Telemetry Spec\nTelemetry Spec defines 42 bar valve limits.\n",
+        encoding="utf-8",
+    )
+
+    async def _run() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
+            mcp, _ = create_mcp_app(rt=rt)
+            async with Client(mcp) as client:
+                rec = _assert_mcp_recall_tool_result(await client.call_tool("recall", {"query": "Telemetry Spec"}))
+                spec_cid = int(rec["results"][0]["chunk_id"])
+
+                # Valid primary-corpus relation on target='wiki' writes YAML relations and emits CitationGraph edge
+                w_res = (
+                    await client.call_tool(
+                        "write",
+                        {
+                            "slug": "impl-card",
+                            "title": "Implementation Card",
+                            "body": f"Implements [chunk_id={spec_cid}].",
+                            "source_chunk_ids": [spec_cid],
+                            "relations": [{"relation": "implements", "chunk_id": spec_cid}],
+                            "wait_for_sync": True,
+                        },
+                    )
+                ).data
+                assert w_res["synced"] is True
+                card_md = await _read_text_resource(client, "yaw://wiki/impl-card")
+                assert "relations:" in card_md and "relation: implements" in card_md and "rel_path: spec.md" in card_md
+
+                idx = get_retrieval_index(rt)
+                assert idx.citation_graph is not None
+                wiki_pos = next(i for i in range(idx.size) if idx.rel_path_at(i) == "wiki:impl-card.md")
+                spec_di = idx.distinct_paths.index("spec.md")
+                assert (
+                    spec_di
+                    in idx.citation_graph.fx[
+                        int(idx.citation_graph.fi[wiki_pos]) : int(idx.citation_graph.fi[wiki_pos + 1])
+                    ].tolist()
+                )
+
+                # Reject non-empty relations on target='raw'
+                with pytest.raises(ToolError) as exc_raw:
+                    await client.call_tool(
+                        "write",
+                        {
+                            "slug": "raw-rel",
+                            "title": "Raw Rel",
+                            "body": "Body.",
+                            "target": "raw",
+                            "relations": [{"relation": "implements", "chunk_id": spec_cid}],
+                        },
+                    )
+                assert str(exc_raw.value).startswith("[INVALID_INPUT]")
+
+                # Reject relations targeting a wiki: chunk_id
+                wiki_cid = int(idx.chunk_ids[wiki_pos])
+                with pytest.raises(ToolError) as exc_wiki_target:
+                    await client.call_tool(
+                        "write",
+                        {
+                            "slug": "bad-wiki-rel",
+                            "title": "Bad Wiki Rel",
+                            "body": "Body.",
+                            "relations": [{"relation": "supersedes", "chunk_id": wiki_cid}],
+                        },
+                    )
+                assert str(exc_wiki_target.value).startswith("[INVALID_INPUT]")
+
+                # Reject invalid relation type
+                with pytest.raises(ToolError) as exc_bad_type:
+                    await client.call_tool(
+                        "write",
+                        {
+                            "slug": "bad-type-rel",
+                            "title": "Bad Type Rel",
+                            "body": "Body.",
+                            "relations": [{"relation": "related_to", "chunk_id": spec_cid}],
+                        },
+                    )
+                assert str(exc_bad_type.value).startswith("[INVALID_INPUT]")
+
+    asyncio.run(_run())
+
+
+def test_root_mount_auth_exempts_operational_and_internal_routes(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path / "root_auth", http_path="/", auth_token="secret-mcp-tok", qa_model="")
+    assert cfg.corpus_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "doc.md").write_text("# Root Mount\nOperational route exemption check.\n", encoding="utf-8")
+
+    async def _run() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
+            _, app = create_mcp_app(rt=rt, http_path="/", control_token="ctrl-tok")
+            transport = httpx.ASGITransport(app=app)
+            async with (
+                app.lifespan(app),
+                httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:13306") as hc,
+            ):
+                assert (await hc.get("/healthz")).status_code == 200
+                assert (await hc.get("/readyz")).status_code == 200
+                assert (await hc.get("/status")).status_code == 200
+                r_int = await hc.post(
+                    "/_internal/recall",
+                    headers={"X-Yaw-Control-Token": "ctrl-tok"},
+                    json={"query": "Operational route"},
+                )
+                assert r_int.status_code == 200 and r_int.json()["results"]
+                assert (await hc.post("/", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})).status_code == 401
+                r_mcp = await hc.post(
+                    "/",
+                    headers={
+                        "Authorization": "Bearer secret-mcp-tok",
+                        "Accept": "application/json, text/event-stream",
+                    },
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                )
+                assert r_mcp.status_code != 401
+
+    asyncio.run(_run())

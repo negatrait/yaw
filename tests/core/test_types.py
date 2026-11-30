@@ -206,17 +206,32 @@ class TypesTests(unittest.TestCase):
         self.assertNotIn("my-raw-secret", masked)
 
         quoted_masked = redact_secrets(
-            '{"api_key": "custom-secret-123"} api_key="toml secret 456" '
-            'api_key = \'single-quoted-789\' OPENAI_API_KEY="env-secret-000" api_key_name="public"',
+            '{"api_key": "custom-secret-123", "auth_token": "tok-json-1"} api_key="toml secret 456" '
+            'api_key = \'single-quoted-789\' OPENAI_API_KEY="env-secret-000" YAW_AUTH_TOKEN="env-auth-111" '
+            'api_key_name="public" auth_token_name="public"',
             "",
         )
-        for leaked in ("custom-secret-123", "toml secret 456", "single-quoted-789", "env-secret-000"):
+        for leaked in (
+            "custom-secret-123",
+            "tok-json-1",
+            "toml secret 456",
+            "single-quoted-789",
+            "env-secret-000",
+            "env-auth-111",
+        ):
             self.assertNotIn(leaked, quoted_masked)
         self.assertIn('"api_key": [REDACTED]', quoted_masked)
+        self.assertIn('"auth_token": [REDACTED]', quoted_masked)
         self.assertIn("api_key=[REDACTED]", quoted_masked)
         self.assertIn("api_key = [REDACTED]", quoted_masked)
         self.assertIn("OPENAI_API_KEY=[REDACTED]", quoted_masked)
+        self.assertIn("YAW_AUTH_TOKEN=[REDACTED]", quoted_masked)
         self.assertIn('api_key_name="public"', quoted_masked)
+        self.assertIn('auth_token_name="public"', quoted_masked)
+        self.assertEqual(
+            redact_secrets("k=key123 a=key123_long", "key123", "key123_long"),
+            "k=[REDACTED] a=[REDACTED]",
+        )
 
         self.assertEqual(render_document_text("Doc", "Body"), "Doc\nBody")
         self.assertEqual(format_query_for_embedding("who?"), "task: question answering | query: who?")
@@ -496,6 +511,23 @@ class TypesTests(unittest.TestCase):
         self.assertEqual(resolve_h1_at(["Lead H1", "=======", "Body"], 0), ("Lead H1", 2))
         self.assertEqual(resolve_h1_at(["# Direct Title", "Body"], 0), ("Direct Title", 1))
         self.assertIsNone(resolve_h1_at(["# Direct Title"], 1))
+
+        # Passing frontmatter_end skips O(L^2) leading_frontmatter_end rescans
+        fm_doc = ["---", "k: v", "---", "# Real H1", "Body"]
+        self.assertIsNone(markdown_heading_level(fm_doc, 1, frontmatter_end=3))
+        self.assertEqual(markdown_heading_level(fm_doc, 4, frontmatter_end=3), 1)
+        self.assertEqual(resolve_h1_at(fm_doc, 3, frontmatter_end=3), ("Real H1", 4))
+
+        def _fail_lfe(*_args: Any, **_kwargs: Any) -> int:
+            raise AssertionError("rescan")
+
+        orig_lfe = core_types.leading_frontmatter_end
+        try:
+            cast(Any, core_types).leading_frontmatter_end = _fail_lfe
+            self.assertEqual(markdown_heading_level(fm_doc, 4, frontmatter_end=3), 1)
+            self.assertEqual(resolve_h1_at(fm_doc, 3, frontmatter_end=3), ("Real H1", 4))
+        finally:
+            core_types.leading_frontmatter_end = orig_lfe
 
         with self.assertRaises(YawRuntimeError) as exc_req_path:
             require_path(None, "corpus_root")

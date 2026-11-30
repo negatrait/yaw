@@ -18,10 +18,22 @@ import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
 
-from yaw.core import DASH_RE, YawRuntimeError, require_corpus_dir
+from yaw.core import (
+    DASH_RE,
+    YawRuntimeError,
+    is_wiki_rel_path,
+    leading_frontmatter_end,
+    require_corpus_dir,
+)
 
 from .db import norm_entity_text, snapshot_tx
-from .hydration import hydrate_doc_chunks_iter, is_markdown_path, pack_doc_titles_blob
+from .hydration import (
+    hydrate_doc_chunks_iter,
+    is_markdown_path,
+    pack_doc_titles_blob,
+    read_corpus_file_lines,
+    verify_source_fingerprint,
+)
 from .rabitq import (
     build_beta_nats_lut,
     compute_edge_ham_cos,
@@ -113,24 +125,34 @@ def build_title_index(
     doc_titles: Mapping[str, str],
     *,
     prop_nouns: Collection[str] | None = None,
+    dc_csr: tuple[NDArray[np.int32], NDArray[np.int32]] | None = None,
 ) -> dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]]:
     """Index title key sequences by leading token for longest-span title matching."""
-    keys_by_doc = [extract_title_keys(doc_titles.get(dp, ""), prop_nouns=prop_nouns) for dp in distinct_paths]
-    raw_by_first: dict[str, dict[tuple[str, ...], list[int]]] = {}
+    nd = len(distinct_paths)
+    dc_indptr, dc_indices = build_dc_csr(path_idx_arr, nd) if dc_csr is None else dc_csr
+    raw_by_first: dict[str, dict[tuple[str, ...], list[tuple[int, ...]]]] = {}
     max_len_by_first: dict[str, int] = {}
-    for pos, doc_i in enumerate(path_idx_arr.tolist()):
-        for tk in keys_by_doc[doc_i]:
+    for doc_i in range(nd):
+        if not (title := doc_titles.get(distinct_paths[doc_i], "")):
+            continue
+        tks = extract_title_keys(title, prop_nouns=prop_nouns)
+        s, e = int(dc_indptr[doc_i]), int(dc_indptr[doc_i + 1])
+        if not tks or s >= e:
+            continue
+        pos_tup = tuple(dc_indices[s:e].tolist())
+        for tk in tks:
             first = tk[0]
-            tbl = raw_by_first.setdefault(first, {})
-            lst = tbl.get(tk)
-            if lst is None:
-                tbl[tk] = [pos]
-            elif lst[-1] != pos:
-                lst.append(pos)
+            raw_by_first.setdefault(first, {}).setdefault(tk, []).append(pos_tup)
             if len(tk) > max_len_by_first.get(first, 0):
                 max_len_by_first[first] = len(tk)
     return {
-        first: (max_len_by_first[first], {tk: tuple(lst) for tk, lst in tbl.items()})
+        first: (
+            max_len_by_first[first],
+            {
+                tk: (chunks[0] if len(chunks) == 1 else tuple(sorted({p for c in chunks for p in c})))
+                for tk, chunks in tbl.items()
+            },
+        )
         for first, tbl in raw_by_first.items()
     }
 
@@ -389,6 +411,166 @@ def _collect_chunk_targets(
     return targets
 
 
+def _unquote_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        inner = s[1:-1]
+        return inner.replace("''", "'") if s[0] == "'" else inner.replace('\\"', '"').replace("\\\\", "\\")
+    if " #" in s:
+        s = s.split(" #", 1)[0].rstrip()
+    return s
+
+
+def _parse_yaml_kv(line: str) -> tuple[str, str] | None:
+    if ":" not in line:
+        return None
+    key, val = line.split(":", 1)
+    k = key.strip()
+    return (k, _unquote_yaml_scalar(val)) if k else None
+
+
+def _finalize_source_item(cur: dict[str, str]) -> tuple[str, int, int, str] | None:
+    rel = cur.get("rel_path", "").replace("\\", "/").strip()
+    sl_s, el_s, sh = cur.get("start_line", ""), cur.get("end_line", ""), cur.get("source_hash", "")
+    if not rel or not sh or not sl_s.isdigit() or not el_s.isdigit():
+        return None
+    sl, el = int(sl_s), int(el_s)
+    return (rel, sl, el, sh) if 1 <= sl <= el else None
+
+
+def _flush_source_item(cur: dict[str, str], out: list[tuple[str, int, int, str]]) -> dict[str, str]:
+    if cur and (item := _finalize_source_item(cur)) is not None:
+        out.append(item)
+    return {}
+
+
+def _consume_source_line(
+    stripped: str,
+    indent: int,
+    src_indent: int,
+    cur: dict[str, str],
+    out: list[tuple[str, int, int, str]],
+) -> tuple[int, dict[str, str]]:
+    if stripped.startswith("-"):
+        cur = _flush_source_item(cur, out)
+        rest = stripped[1:].strip()
+        if rest.startswith("{") and rest.endswith("}"):
+            for part in rest[1:-1].split(","):
+                if (kv := _parse_yaml_kv(part)) is not None:
+                    cur[kv[0]] = kv[1]
+            cur = _flush_source_item(cur, out)
+        elif (kv := _parse_yaml_kv(rest)) is not None:
+            cur[kv[0]] = kv[1]
+        return indent, cur
+    if indent > src_indent and (kv := _parse_yaml_kv(stripped)) is not None:
+        cur[kv[0]] = kv[1]
+    return src_indent, cur
+
+
+def _parse_wiki_frontmatter_sources(lines: Sequence[str]) -> tuple[tuple[str, int, int, str], ...]:
+    fm_end = leading_frontmatter_end(lines)
+    if fm_end <= 2:
+        return ()
+    first_idx = next((i for i in range(fm_end) if lines[i].strip() == "---"), -1)
+    if first_idx < 0 or first_idx + 1 >= fm_end - 1:
+        return ()
+    in_sources = False
+    src_indent = -1
+    cur: dict[str, str] = {}
+    out: list[tuple[str, int, int, str]] = []
+    for raw_ln in lines[first_idx + 1 : fm_end - 1]:
+        stripped = raw_ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+        if indent == 0 and not stripped.startswith("-"):
+            cur = _flush_source_item(cur, out)
+            kv = _parse_yaml_kv(stripped)
+            if kv is None:
+                in_sources = False
+                continue
+            if kv[0] == "stale" and kv[1].lower() in ("true", "yes"):
+                return ()
+            in_sources = kv[0] in ("sources", "relations") and kv[1] != "[]"
+            src_indent = -1
+        elif in_sources:
+            src_indent, cur = _consume_source_line(stripped, indent, src_indent, cur, out)
+    _flush_source_item(cur, out)
+    return tuple(out)
+
+
+def _verified_wiki_source_docs(
+    lines: Sequence[str],
+    doc_pos: int,
+    path_to_doc: Mapping[str, int],
+    wiki_doc_indices: Collection[int],
+    c_root: Path,
+    w_root: Path | None,
+    r_root: Path | None,
+    verify_file_cache: dict[str, tuple[Path, str, list[str]] | None],
+    verify_path_cache: dict[tuple[Path, str], Path],
+) -> set[int]:
+    targets: set[int] = set()
+    for src_rel, sl, el, sh in _parse_wiki_frontmatter_sources(lines):
+        if is_wiki_rel_path(src_rel):
+            continue
+        if (di := path_to_doc.get(src_rel)) is None or di == doc_pos or di in wiki_doc_indices:
+            continue
+        ok, _ = verify_source_fingerprint(
+            c_root,
+            src_rel,
+            sl,
+            el,
+            sh,
+            wiki_root=w_root,
+            raw_root=r_root,
+            file_cache=verify_file_cache,
+            path_cache=verify_path_cache,
+        )
+        if ok:
+            targets.add(di)
+    return targets
+
+
+def _collect_wiki_only_edges(
+    cols: ChunkColumns,
+    dc_indptr: NDArray[np.int32],
+    dc_indices: NDArray[np.int32],
+    wiki_doc_indices: Collection[int],
+    path_to_doc: Mapping[str, int],
+    c_root: Path,
+    w_root: Path | None,
+    r_root: Path | None,
+    verify_file_cache: dict[str, tuple[Path, str, list[str]] | None],
+    verify_path_cache: dict[tuple[Path, str], Path],
+    fwd_u: list[int],
+    fwd_d: list[int],
+) -> None:
+    for doc_pos in sorted(wiki_doc_indices):
+        rel = cols.distinct_paths[doc_pos]
+        s, e = int(dc_indptr[doc_pos]), int(dc_indptr[doc_pos + 1])
+        if s >= e:
+            continue
+        lines = read_corpus_file_lines(rel, c_root, wiki_root=w_root, raw_root=r_root, path_cache=verify_path_cache)
+        if lines is None:
+            raise YawRuntimeError("CONSISTENCY_ERROR", f"Missing corpus source file: {rel}")
+        wiki_srcs = _verified_wiki_source_docs(
+            lines,
+            doc_pos,
+            path_to_doc,
+            wiki_doc_indices,
+            c_root,
+            w_root,
+            r_root,
+            verify_file_cache,
+            verify_path_cache,
+        )
+        for u in dc_indices[s:e].tolist():
+            for di in wiki_srcs:
+                fwd_u.append(u)
+                fwd_d.append(di)
+
+
 def _build_citation_csr_streaming(
     conn: sqlite3.Connection,
     cols: ChunkColumns,
@@ -403,24 +585,78 @@ def _build_citation_csr_streaming(
 ) -> tuple[NDArray[np.int32], NDArray[np.int32], NDArray[np.int32], NDArray[np.int32]]:
     n = int(cols.chunk_ids.size)
     nd = len(cols.distinct_paths)
-    tbfw_clean = build_title_index(cols.path_idx, cols.distinct_paths, doc_titles_norm, prop_nouns=prop_nouns)
+    tbfw_clean = build_title_index(
+        cols.path_idx,
+        cols.distinct_paths,
+        doc_titles_norm,
+        prop_nouns=prop_nouns,
+        dc_csr=(dc_indptr, dc_indices),
+    )
     tk_to_docs = {
         tk: tuple(sorted({int(cols.path_idx[p]) for p in pos_tup}))
         for _, sub_tbl in tbfw_clean.values()
         for tk, pos_tup in sub_tbl.items()
         if len(pos_tup) <= db
     }
+    wiki_doc_indices = {i for i, dp in enumerate(cols.distinct_paths) if is_wiki_rel_path(dp)}
+    path_to_doc = {dp: i for i, dp in enumerate(cols.distinct_paths)}
+    verify_file_cache: dict[str, tuple[Path, str, list[str]] | None] = {}
+    verify_path_cache: dict[tuple[Path, str], Path] = {}
+    wiki_targets_by_doc: dict[int, set[int]] = {}
+
+    def _on_doc_lines(doc_pos: int, _rel: str, lines: Sequence[str]) -> None:
+        if doc_pos in wiki_doc_indices:
+            wiki_targets_by_doc[doc_pos] = _verified_wiki_source_docs(
+                lines,
+                doc_pos,
+                path_to_doc,
+                wiki_doc_indices,
+                c_root,
+                w_root,
+                r_root,
+                verify_file_cache,
+                verify_path_cache,
+            )
 
     fwd_u: list[int] = []
     fwd_d: list[int] = []
     if tk_to_docs:
         for doc_pos, _rel, _title, chunk_texts in hydrate_doc_chunks_iter(
-            conn, cols, dc_indptr, dc_indices, c_root, wiki_root=w_root, raw_root=r_root
+            conn,
+            cols,
+            dc_indptr,
+            dc_indices,
+            c_root,
+            wiki_root=w_root,
+            raw_root=r_root,
+            on_doc_lines=_on_doc_lines if wiki_doc_indices else None,
         ):
+            wiki_srcs = wiki_targets_by_doc.get(doc_pos)
+            is_wiki_doc = doc_pos in wiki_doc_indices
             for u, raw_chunk in chunk_texts:
-                for di in _collect_chunk_targets(raw_chunk, doc_pos, tbfw_clean, tk_to_docs):
+                targets = _collect_chunk_targets(raw_chunk, doc_pos, tbfw_clean, tk_to_docs)
+                if is_wiki_doc:
+                    if wiki_srcs is not None:
+                        targets.update(wiki_srcs)
+                    targets.difference_update(wiki_doc_indices)
+                for di in targets:
                     fwd_u.append(u)
                     fwd_d.append(di)
+    elif wiki_doc_indices:
+        _collect_wiki_only_edges(
+            cols,
+            dc_indptr,
+            dc_indices,
+            wiki_doc_indices,
+            path_to_doc,
+            c_root,
+            w_root,
+            r_root,
+            verify_file_cache,
+            verify_path_cache,
+            fwd_u,
+            fwd_d,
+        )
 
     if not fwd_u:
         empty = np.zeros(0, dtype=np.int32)
@@ -607,7 +843,7 @@ def pack_citation_graph_blob(cg: CitationGraph) -> bytes:
     n = int(cg.fi.size) - 1
     nd = int(cg.ri.size) - 1
     meta_bytes = json.dumps(
-        [list(cg.pmi_terms), sorted(cg.prop_nouns), list(cg.doc_titles)],
+        [list(cg.pmi_terms), sorted(cg.prop_nouns)],
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -683,31 +919,35 @@ def _validate_cg_csr_arrays(
             raise YawRuntimeError("CONSISTENCY_ERROR", msg)
 
 
-def _parse_cg_metadata(
-    meta_bytes: bytes, n_pmi: int, nd: int
-) -> tuple[tuple[str, ...], frozenset[str], tuple[str, ...]]:
+def _parse_cg_metadata(meta_bytes: bytes, n_pmi: int) -> tuple[tuple[str, ...], frozenset[str]]:
     try:
         meta = json.loads(meta_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise YawRuntimeError("CONSISTENCY_ERROR", f"Corrupt citation_graph metadata JSON: {exc}") from exc
     if (
         not isinstance(meta, list)
-        or len(meta) != 3
+        or len(meta) != 2
         or not isinstance(meta[0], list)
         or not isinstance(meta[1], list)
-        or not isinstance(meta[2], list)
         or len(meta[0]) != n_pmi
-        or len(meta[2]) != nd
     ):
         raise YawRuntimeError("CONSISTENCY_ERROR", "Corrupt citation_graph metadata structure.")
-    return tuple(str(x) for x in meta[0]), frozenset(str(x) for x in meta[1]), tuple(str(x) for x in meta[2])
+    return tuple(str(x) for x in meta[0]), frozenset(str(x) for x in meta[1])
 
 
-def unpack_citation_graph_blob(blob: bytes, path_idx: NDArray[np.uint32], nd_expected: int) -> CitationGraph:
+def unpack_citation_graph_blob(
+    blob: bytes,
+    path_idx: NDArray[np.uint32],
+    nd_expected: int,
+    *,
+    doc_titles: tuple[str, ...] | None = None,
+) -> CitationGraph:
     """Decompress and strictly validate a YCG1 CitationGraph binary blob."""
     raw, off, n, nd, n_fx, n_rx, n_pmi, n_pmi_idx = _decompress_and_parse_cg_header(
         blob, int(path_idx.size), nd_expected
     )
+    if doc_titles is not None and len(doc_titles) != nd:
+        raise YawRuntimeError("CONSISTENCY_ERROR", "doc_titles length mismatch against citation_graph nd.")
     counts = (n + 1, n_fx, nd + 1, n_rx, n_pmi + 1, n_pmi_idx, n + 1, n_pmi_idx)
     decoded: list[NDArray[np.int32]] = []
     for cnt in counts:
@@ -715,7 +955,7 @@ def unpack_citation_graph_blob(blob: bytes, path_idx: NDArray[np.uint32], nd_exp
         off += cnt * 4
     arrays = tuple(decoded)
     _validate_cg_csr_arrays(arrays, n, nd, n_fx, n_rx, n_pmi, n_pmi_idx)
-    pmi_terms, prop_nouns, doc_titles = _parse_cg_metadata(raw[off:], n_pmi, nd)
+    pmi_terms, prop_nouns = _parse_cg_metadata(raw[off:], n_pmi)
     dc_indptr, dc_indices = build_dc_csr(path_idx, nd)
     fi, fx, ri, rx, pmi_indptr, pmi_indices, cpmi_indptr, cpmi_indices = arrays
     return CitationGraph(
@@ -731,7 +971,7 @@ def unpack_citation_graph_blob(blob: bytes, path_idx: NDArray[np.uint32], nd_exp
         cpmi_indices=cpmi_indices,
         pmi_terms=pmi_terms,
         prop_nouns=prop_nouns,
-        doc_titles=doc_titles,
+        doc_titles=("",) * nd if doc_titles is None else doc_titles,
     )
 
 
@@ -785,6 +1025,63 @@ def compute_index_artifacts(
     )
 
 
+def _resolve_citation_edge_weights(
+    cg: CitationGraph,
+    u_all: NDArray[np.int32],
+    pidx: NDArray[np.int32],
+    el: NDArray[np.bool_],
+    el_idx: NDArray[np.int32],
+    doc_sz: NDArray[np.float32],
+    codes: NDArray[np.uint8],
+    dim: int,
+    nd: int,
+    base_ops: DiffusionOperators | None,
+) -> tuple[
+    NDArray[np.int32],
+    NDArray[np.int32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+]:
+    full_doc_sz = (cg.dc_indptr[1:] - cg.dc_indptr[:-1]).astype(np.float32, copy=False)
+    if (
+        base_ops is not None
+        and base_ops.edge_f_rows is not None
+        and base_ops.edge_f_cols is not None
+        and base_ops.edge_c_ud is not None
+        and base_ops.edge_inv_s_ud is not None
+        and bool(np.all((doc_sz == 0.0) | (doc_sz == full_doc_sz)))
+    ):
+        f_keep = el[base_ops.edge_f_rows] & (doc_sz[base_ops.edge_f_cols] > 0.0)
+        return (
+            base_ops.edge_f_rows[f_keep],
+            base_ops.edge_f_cols[f_keep],
+            base_ops.edge_c_ud[f_keep],
+            base_ops.edge_inv_s_ud[f_keep],
+        )
+
+    f_rows_all = np.repeat(u_all, cg.fi[1:] - cg.fi[:-1]).astype(np.int32, copy=False)
+    f_cols_all = cg.fx.astype(np.int32, copy=False)
+    f_keep = el[f_rows_all] & (doc_sz[f_cols_all] > 0.0)
+    f_rows = f_rows_all[f_keep]
+    f_cols = f_cols_all[f_keep]
+    if f_rows.size == 0:
+        empty_i = np.zeros(0, dtype=np.int32)
+        empty_f = np.zeros(0, dtype=np.float32)
+        return empty_i, empty_i, empty_f, empty_f
+    if f_rows.size > 1:
+        if bool(np.any((f_rows[:-1] == f_rows[1:]) & (f_cols[:-1] > f_cols[1:]))):
+            lex_order = np.lexsort((f_cols, f_rows))
+            f_rows = f_rows[lex_order]
+            f_cols = f_cols[lex_order]
+        if bool(np.any((f_rows[:-1] == f_rows[1:]) & (f_cols[:-1] == f_cols[1:]))):
+            raise YawRuntimeError("CONSISTENCY_ERROR", "Duplicate (f_rows, f_cols) edge in citation_graph.")
+    doc_codes = pack_doc_1bit_codes(codes, dim, el_idx, pidx, nd)
+    c_ud_raw = compute_edge_ham_cos(codes, doc_codes, f_rows, f_cols, dim)
+    edge_c_ud = np.clip(c_ud_raw, -TANGENT_RHO_CLIP, TANGENT_RHO_CLIP).astype(np.float32)
+    edge_inv_s_ud = (1.0 / np.sqrt(np.maximum(1e-6, 1.0 - edge_c_ud.astype(np.float64) ** 2))).astype(np.float32)
+    return f_rows, f_cols, edge_c_ud, edge_inv_s_ud
+
+
 def _build_citation_edge_buffers(
     cg: CitationGraph,
     u_all: NDArray[np.int32],
@@ -794,6 +1091,7 @@ def _build_citation_edge_buffers(
     codes: NDArray[np.uint8],
     dim: int,
     d_eff: float,
+    base_ops: DiffusionOperators | None = None,
 ) -> tuple[
     sp.csr_array | None,
     sp.csr_array | None,
@@ -821,11 +1119,9 @@ def _build_citation_edge_buffers(
         return None, None, has_fwd, has_rev, None, None, None, None, None, None, None, None, None, None, 0.0, 0.0, 0
 
     doc_sz = np.bincount(pidx[el_idx], minlength=nd).astype(np.float32)
-    f_rows_all = np.repeat(u_all, cg.fi[1:] - cg.fi[:-1]).astype(np.int32, copy=False)
-    f_cols_all = cg.fx.astype(np.int32, copy=False)
-    f_keep = el[f_rows_all] & (doc_sz[f_cols_all] > 0.0)
-    f_rows = f_rows_all[f_keep]
-    f_cols = f_cols_all[f_keep]
+    f_rows, f_cols, edge_c_ud, edge_inv_s_ud = _resolve_citation_edge_weights(
+        cg, u_all, pidx, el, el_idx, doc_sz, codes, dim, nd, base_ops
+    )
     if f_rows.size == 0:
         return None, None, has_fwd, has_rev, None, None, None, None, None, None, None, None, None, None, 0.0, 0.0, 0
 
@@ -836,24 +1132,25 @@ def _build_citation_edge_buffers(
     )
     out_deg = np.bincount(f_rows, minlength=n)
     has_fwd = (out_deg > 0).astype(np.float32)
-    if f_rows.size > 1:
-        if bool(np.any((f_rows[:-1] == f_rows[1:]) & (f_cols[:-1] > f_cols[1:]))):
-            lex_order = np.lexsort((f_cols, f_rows))
-            f_rows = f_rows[lex_order]
-            f_cols = f_cols[lex_order]
-        if bool(np.any((f_rows[:-1] == f_rows[1:]) & (f_cols[:-1] == f_cols[1:]))):
-            raise YawRuntimeError("CONSISTENCY_ERROR", "Duplicate (f_rows, f_cols) edge in citation_graph.")
-    doc_codes = pack_doc_1bit_codes(codes, dim, el_idx, pidx, nd)
-    c_ud_raw = compute_edge_ham_cos(codes, doc_codes, f_rows, f_cols, dim)
-    edge_c_ud = np.clip(c_ud_raw, -TANGENT_RHO_CLIP, TANGENT_RHO_CLIP).astype(np.float32)
-    edge_inv_s_ud = (1.0 / np.sqrt(np.maximum(1e-6, 1.0 - edge_c_ud.astype(np.float64) ** 2))).astype(np.float32)
     edge_fwd_indptr = _csr_indptr(out_deg, n)
     edge_t_order = np.lexsort((f_rows, f_cols)).astype(np.int32)
     in_deg_doc = np.bincount(f_cols, minlength=nd)
     edge_t_indptr = _csr_indptr(in_deg_doc, nd)
     edge_t_indices = f_rows[edge_t_order].astype(np.int32, copy=False)
     edge_beta_d_tan = max(2.0, float(d_eff) - 1.0)
-    edge_beta_lut, edge_beta_lut_diff, edge_beta_scale = build_beta_nats_lut(edge_beta_d_tan)
+    if (
+        base_ops is not None
+        and base_ops.edge_beta_lut is not None
+        and base_ops.edge_beta_lut_diff is not None
+        and abs(base_ops.edge_beta_d_tan - edge_beta_d_tan) <= 1e-9
+    ):
+        edge_beta_lut, edge_beta_lut_diff, edge_beta_scale = (
+            base_ops.edge_beta_lut,
+            base_ops.edge_beta_lut_diff,
+            base_ops.edge_beta_scale,
+        )
+    else:
+        edge_beta_lut, edge_beta_lut_diff, edge_beta_scale = build_beta_nats_lut(edge_beta_d_tan)
     d_id_t = sp.csr_array(
         (np.ones(el_idx.size, dtype=np.float32), (pidx[el_idx], el_idx)),
         shape=(nd, n),
@@ -883,7 +1180,6 @@ def _build_citation_edge_buffers(
 
 def _build_pmi_buffers(
     cg: CitationGraph,
-    u_all: NDArray[np.int32],
     el: NDArray[np.bool_],
     n: int,
     n_elig: int,
@@ -898,36 +1194,46 @@ def _build_pmi_buffers(
     n_pmi = len(cg.pmi_terms)
     if n == 0 or n_pmi == 0 or cg.cpmi_indices.size == 0 or n_elig == 0:
         return None, None, None, None, has_pmi
-    p_rows_all = np.repeat(u_all, cg.cpmi_indptr[1:] - cg.cpmi_indptr[:-1]).astype(np.int32, copy=False)
-    p_cols_all = cg.cpmi_indices.astype(np.int32, copy=False)
-    p_keep = el[p_rows_all]
-    p_rows = p_rows_all[p_keep]
-    p_cols = p_cols_all[p_keep]
-    if p_rows.size == 0:
-        return None, None, None, None, has_pmi
-    pmi_df = np.bincount(p_cols, minlength=n_pmi).astype(np.float32)
+    if n_elig == n:
+        b_ptr = cg.cpmi_indptr
+        b_idx = cg.cpmi_indices
+        t_deg = (cg.pmi_indptr[1:] - cg.pmi_indptr[:-1]).astype(np.int32, copy=False)
+        pmi_df = t_deg.astype(np.float32)
+        c2p_t_indptr = cg.pmi_indptr
+        c2p_t_indices = cg.pmi_indices
+    else:
+        deg = cg.cpmi_indptr[1:] - cg.cpmi_indptr[:-1]
+        b_ptr = _csr_indptr(np.where(el, deg, 0), n)
+        if b_ptr[-1] == 0:
+            return None, None, None, None, has_pmi
+        b_idx = cg.cpmi_indices[np.repeat(el, deg)]
+        c2p_t_indices = cg.pmi_indices[el[cg.pmi_indices]]
+        pmi_df = np.bincount(b_idx, minlength=n_pmi).astype(np.float32)
+        t_deg = pmi_df.astype(np.int32)
+        c2p_t_indptr = _csr_indptr(t_deg, n_pmi)
+
     pmi_idf = np.where(
         pmi_df > 0.0,
         np.log((float(n_elig) + 1.0) / (np.maximum(pmi_df, 1.0) + 0.5)),
         0.0,
     ).astype(np.float32)
-    b_pmi = sp.csr_array((pmi_idf[p_cols], (p_rows, p_cols)), shape=(n, n_pmi), dtype=np.float32)
-    pr_sum = b_pmi.sum(axis=1).astype(np.float32)
-    pc_sum = b_pmi.sum(axis=0).astype(np.float32)
-    r_inv = np.where(pr_sum > 0.0, 1.0 / np.maximum(pr_sum, 1e-12), 0.0)
-    c_inv = np.where(pc_sum > 0.0, 1.0 / np.maximum(pc_sum, 1e-12), 0.0)
-    b_data = b_pmi.data
-    b_idx = b_pmi.indices
-    b_ptr = b_pmi.indptr
-    c2p = sp.csr_array((b_data * np.repeat(r_inv, b_ptr[1:] - b_ptr[:-1]), b_idx, b_ptr), shape=(n, n_pmi), copy=False)
-    p2c = sp.csr_array((b_data * c_inv[b_idx], b_idx, b_ptr), shape=(n, n_pmi), copy=False)
-    self_pmi = (
-        sp.csr_array((c2p.data * p2c.data, b_idx, b_ptr), shape=(n, n_pmi), copy=False).sum(axis=1).astype(np.float32)
-    )
-    non_self_pmi = np.maximum(1.0 - self_pmi, 0.0).astype(np.float32)
+    b_data = pmi_idf[b_idx]
+    nz_rows = np.flatnonzero(b_ptr[1:] > b_ptr[:-1])
+    pr_sum = np.zeros(n, dtype=np.float32)
+    pr_sum[nz_rows] = np.add.reduceat(b_data, b_ptr[nz_rows])
+    pc_sum = pmi_df * pmi_idf
+    r_inv = np.where(pr_sum > 0.0, 1.0 / np.maximum(pr_sum, 1e-12), 0.0).astype(np.float32)
+    c_inv = np.where(pc_sum > 0.0, 1.0 / np.maximum(pc_sum, 1e-12), 0.0).astype(np.float32)
+    c2p_data = b_data * np.repeat(r_inv, b_ptr[1:] - b_ptr[:-1])
+    p2c_data = b_data * c_inv[b_idx]
+    self_pmi = np.zeros(n, dtype=np.float32)
+    self_pmi[nz_rows] = np.add.reduceat(c2p_data * p2c_data, b_ptr[nz_rows])
+    non_self_pmi = np.maximum(np.float32(1.0) - self_pmi, np.float32(0.0))
     has_pmi = (el & (non_self_pmi > 1e-6)).astype(np.float32)
     pmi_scale = np.where(has_pmi > 0.0, 1.0 / np.maximum(non_self_pmi, 1e-6), 0.0).astype(np.float32)
-    c2p_t = sp.csr_array(c2p.T.tocsr())
+    p2c = sp.csr_array((p2c_data, b_idx, b_ptr), shape=(n, n_pmi), copy=False)
+    c2p_t_data = (np.repeat(pmi_idf, t_deg) * r_inv[c2p_t_indices]).astype(np.float32, copy=False)
+    c2p_t = sp.csr_array((c2p_t_data, c2p_t_indices, c2p_t_indptr), shape=(n_pmi, n), copy=False)
     return p2c, c2p_t, self_pmi, pmi_scale, has_pmi
 
 
@@ -939,13 +1245,14 @@ def build_diffusion_operators(
     dim: int,
     d_eff: float,
     eligible: NDArray[np.bool_] | None = None,
+    base_ops: DiffusionOperators | None = None,
 ) -> DiffusionOperators:
     """Build static O(nnz) forward/transpose citation + non-self-loop PMI diffusion operators and Beta LUT."""
     n = int(path_idx.size)
     u_all = np.arange(n, dtype=np.int32)
     pidx = path_idx.astype(np.int32, copy=False)
     el = np.ones(n, dtype=bool) if eligible is None else np.asarray(eligible, dtype=bool).reshape(n)
-    el_idx = np.flatnonzero(el).astype(np.int32, copy=False)
+    el_idx = u_all if eligible is None else np.flatnonzero(el).astype(np.int32, copy=False)
     (
         d_own,
         d_id_t,
@@ -964,8 +1271,8 @@ def build_diffusion_operators(
         edge_beta_scale,
         edge_beta_d_tan,
         edge_nd,
-    ) = _build_citation_edge_buffers(cg, u_all, pidx, el, el_idx, codes, dim, d_eff)
-    p2c, c2p_t, self_pmi, pmi_scale, has_pmi = _build_pmi_buffers(cg, u_all, el, n, int(el_idx.size))
+    ) = _build_citation_edge_buffers(cg, u_all, pidx, el, el_idx, codes, dim, d_eff, base_ops=base_ops)
+    p2c, c2p_t, self_pmi, pmi_scale, has_pmi = _build_pmi_buffers(cg, el, n, int(el_idx.size))
     m_cnt = has_fwd + has_rev + has_pmi
     inv_m = np.where(el & (m_cnt > 0.0), 1.0 / np.maximum(m_cnt, 1.0), 0.0).astype(np.float32)
     return DiffusionOperators(

@@ -1392,7 +1392,7 @@ def test_optimize_dspy_4_stage_end_to_end_gate_g3_and_stage_modes(tmp_path: Path
         {
             "idx": "cb",
             "title": "Continuous Batching",
-            "text": "Iteration-level scheduling packs incoming decoder requests extra0 extra1.",
+            "text": "Iteration-level scheduling packs incoming decoder workloads extra0 extra1.",
         },
         *[
             {
@@ -1421,7 +1421,7 @@ def test_optimize_dspy_4_stage_end_to_end_gate_g3_and_stage_modes(tmp_path: Path
             "question": "uneven prompt lengths q0 q1 q2",
             "answer": "Iteration-level scheduling",
             "gold_docs": [
-                "Continuous Batching\nIteration-level scheduling packs incoming decoder requests extra0 extra1."
+                "Continuous Batching\nIteration-level scheduling packs incoming decoder workloads extra0 extra1."
             ],
         },
         {
@@ -1477,8 +1477,19 @@ def test_optimize_dspy_4_stage_end_to_end_gate_g3_and_stage_modes(tmp_path: Path
     def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any] | str]:
         msgs = payload.get("messages", [])
         tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
-        blob = json.dumps(msgs)
-        has_tool_obs = any(m.get("role") == "tool" for m in msgs)
+        cur_start = max(
+            (
+                i
+                for i, m in enumerate(msgs)
+                if m.get("role") == "user"
+                and any(k in str(m.get("content", "")) for k in ("[[ ## query ## ]]", "[[ ## question ## ]]"))
+            ),
+            default=0,
+        )
+        cur_msgs = msgs[cur_start:]
+        cur_user = str(msgs[cur_start].get("content", "")) if cur_msgs else ""
+        cur_blob = json.dumps(cur_msgs)
+        has_tool_obs = any(m.get("role") == "tool" for m in cur_msgs)
         if "list_examples" in tool_names:
             if not has_tool_obs:
                 return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
@@ -1487,8 +1498,8 @@ def test_optimize_dspy_4_stage_end_to_end_gate_g3_and_stage_modes(tmp_path: Path
                 [{"name": "submit", "args": {"improved_instruction": "Ground citations strictly with [chunk_id]."}}],
             )
         if "pref_label" in json.dumps(payload.get("tools", [])) or not tool_names:
-            cids = [int(c) for c in re.findall(r"\[chunk_id=(\d+)\]", blob)]
-            if "Mars launch frequency" in blob:
+            cids = [int(c) for c in re.findall(r"\[chunk_id=(\d+)\]", cur_user + cur_blob)]
+            if "Mars launch frequency" in cur_user:
                 card = {
                     "slug": "mars-abstain",
                     "pref_label": "Mars Launch",
@@ -1505,7 +1516,7 @@ def test_optimize_dspy_4_stage_end_to_end_gate_g3_and_stage_modes(tmp_path: Path
                     [{"name": "lexical_grep", "args": {"query": "extra0", "top_k": 2}}],
                 )
             else:
-                cb_match = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*cb\.md:", blob)
+                cb_match = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*cb\.md:", cur_blob)
                 cid = int(cb_match.group(1)) if cb_match else (cids[-1] if cids else 1)
                 card = {
                     "slug": "continuous-batching-uneven-prompts",
@@ -1523,13 +1534,13 @@ def test_optimize_dspy_4_stage_end_to_end_gate_g3_and_stage_modes(tmp_path: Path
                 return 200, json.dumps(card)
             return 200, "\n".join([*(f"[[ ## {k} ## ]]\n{v}" for k, v in card.items()), "[[ ## completed ## ]]"])
         if not has_tool_obs:
-            q = "Paged attention" if "fragmentation" in blob else "Continuous Batching"
+            q = "Paged attention" if "fragmentation" in cur_user else "Continuous Batching"
             return 200, tool_reply("Search", [{"name": "search_passages", "args": {"query": q, "top_k": 5}}])
-        cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
+        cids = re.findall(r"\[chunk_id=(\d+)\]", cur_blob)
         cite = f" [chunk_id={cids[0]}]" if cids else ""
-        if "Mars launch frequency" in blob:
+        if "Mars launch frequency" in cur_user:
             ans = ABSTAIN_REPLY
-        elif "fragmentation" in blob:
+        elif "fragmentation" in cur_user:
             ans = f"Paged attention{cite}"
         else:
             ans = f"Iteration-level scheduling{cite}"
@@ -1719,20 +1730,26 @@ def test_goal_c_wiki_card_never_inflates_corpus_recall_without_lifting_corpus_do
         msgs = payload.get("messages", [])
         tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
         blob = json.dumps(msgs)
+        tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
         has_tool_obs = any(m.get("role") == "tool" for m in msgs)
         if "list_examples" in tool_names:
             if not has_tool_obs:
                 return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
             return 200, tool_reply("Submit", [{"name": "submit", "args": {"improved_instruction": "Cite strictly."}}])
         if "pref_label" in json.dumps(payload.get("tools", [])) or not tool_names:
+            if tool_names and not has_tool_obs:
+                return 200, tool_reply(
+                    "Dig non-gold archive chunk",
+                    [{"name": "lexical_grep", "args": {"query": "Mineral", "top_k": 2}}],
+                )
             cids = [int(c) for c in re.findall(r"\[chunk_id=(\d+)\]", blob)]
-            pad_match = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*pad_\d+\.md:", blob)
-            cid = int(pad_match.group(1)) if pad_match else (cids[0] if cids else 1)
+            arch_match = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*arch_\d+\.md:", blob)
+            cid = int(arch_match.group(1)) if arch_match else (cids[0] if cids else 1)
             card = {
                 "slug": "uneven-prompts-no-lift",
-                "pref_label": "Uneven Prompt Lengths Card",
-                "alt_labels": "uneven prompt",
-                "related_titles": "none",
+                "pref_label": "Uneven Prompt Lengths Archive Card",
+                "alt_labels": "uneven prompt lengths, q0 q1 q2, mineral survey",
+                "related_titles": "Archive Log 0",
                 "kind": "concept",
                 "body": f"zqzq99xcalibrationlattice99 [chunk_id={cid}].",
             }
@@ -1951,6 +1968,7 @@ def test_react_gold_digger_scout_gepa_and_pass2_recall_lift(tmp_path: Path) -> N
         msgs = payload.get("messages", [])
         tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
         blob = json.dumps(msgs)
+        tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
         has_tool_obs = any(m.get("role") == "tool" for m in msgs)
         if "list_examples" in tool_names:
             if not has_tool_obs:
@@ -2407,5 +2425,788 @@ def test_corpus_recall_5_evaluates_five_primary_docs_when_wiki_ranks_first(tmp_p
                 assert warm_r5 == pytest.approx(1.0)
 
             await asyncio.to_thread(_check_sync)
+
+    asyncio.run(_run())
+
+
+def test_decoupled_reflection_lm_unstarved_scout_no_brevity_bias_and_bootstrapped_demos(tmp_path: Path) -> None:
+    """Gate 2: decoupled reflection_model/reflection_base_url, max_iters 8..12, no brevity bias, and demos."""
+    corpus = [
+        {
+            "idx": "slot_engine",
+            "title": "Slot Engine",
+            "text": "Iteration-level scheduler zqzqslotengine packs variable sequences.",
+        },
+        *[
+            {
+                "idx": f"pad_{i}",
+                "title": f"Static Padding {i}",
+                "text": (
+                    f"Static buffer {tag} allocation; see zqzqslotengine notes."
+                    if i == 0
+                    else f"Static buffer {tag} fixed slot padding {i}."
+                ),
+            }
+            for i, tag in enumerate(("alpha", "beta", "gamma", "delta", "epsilon", "zeta"))
+        ],
+    ]
+    questions = [
+        {
+            "question": "uneven prompt lengths q0 q1 q2",
+            "answer": "Iteration-level scheduler",
+            "gold_docs": ["Slot Engine\nIteration-level scheduler zqzqslotengine packs variable sequences."],
+        },
+        {
+            "question": "What is the secret Mars launch frequency?",
+            "answer": "Insufficient references in corpus",
+            "expected_doc_ids": [],
+        },
+    ]
+    cp, qp = tmp_path / "r_c.json", tmp_path / "r_q.json"
+    cp.write_text(json.dumps(corpus), encoding="utf-8")
+    qp.write_text(json.dumps(questions), encoding="utf-8")
+    bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "r_bundles")
+
+    topics = (
+        ("uneven", "static"),
+        ("prompt", "buffer"),
+        ("lengths", "fixed"),
+        ("q0",),
+        ("q1",),
+        ("q2",),
+        ("alpha",),
+        ("beta",),
+        ("gamma",),
+        ("delta",),
+        ("epsilon",),
+        ("zeta",),
+        ("iteration", "scheduler", "variable", "sequences", "slot", "engine"),
+    )
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=32, topics=topics, weight=1.0, noise_scale=0.0005)
+
+    student_models: list[str] = []
+    student_turn_budgets: list[str] = []
+    reflection_models: list[str] = []
+    reflection_prompts: list[str] = []
+    lock = threading.Lock()
+
+    def _student_responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any] | str]:
+        msgs = payload.get("messages", [])
+        cur_start = max(
+            (
+                i
+                for i, m in enumerate(msgs)
+                if m.get("role") == "user"
+                and any(k in str(m.get("content", "")) for k in ("[[ ## query ## ]]", "[[ ## question ## ]]"))
+            ),
+            default=0,
+        )
+        cur_msgs = msgs[cur_start:]
+        cur_user = str(msgs[cur_start].get("content", "")) if cur_msgs else ""
+        cur_blob = json.dumps(cur_msgs)
+        with lock:
+            student_models.append(str(payload.get("model", "")))
+            if m_tb := re.search(r"Turn \d+ of \d+", cur_blob):
+                student_turn_budgets.append(m_tb.group(0))
+        has_tool_obs = any(m.get("role") == "tool" for m in cur_msgs)
+        if "pref_label" in json.dumps(payload.get("tools", [])):
+            if "Mars launch frequency" in cur_user:
+                return 200, tool_reply(
+                    "Abstain",
+                    [
+                        {
+                            "name": "submit",
+                            "args": {
+                                "slug": "mars-abstain",
+                                "pref_label": "Mars",
+                                "alt_labels": "none",
+                                "related_titles": "none",
+                                "kind": "concept",
+                                "body": "ABSTAIN",
+                            },
+                        }
+                    ],
+                )
+            if not has_tool_obs:
+                return 200, tool_reply(
+                    "Dig gold chunk", [{"name": "lexical_grep", "args": {"query": "zqzqslotengine", "top_k": 2}}]
+                )
+            slot_match = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*slot_engine\.md:", cur_blob)
+            cid = int(slot_match.group(1)) if slot_match else 1
+            return 200, tool_reply(
+                "Submit bridge",
+                [
+                    {
+                        "name": "submit",
+                        "args": {
+                            "slug": "uneven-prompts-slot-engine",
+                            "pref_label": "Slot Engine for Uneven Prompt Lengths",
+                            "alt_labels": "uneven prompt lengths, q0 q1 q2, iteration scheduler",
+                            "related_titles": "Slot Engine",
+                            "kind": "concept",
+                            "body": f"Uneven prompt lengths route to the slot engine scheduler [chunk_id={cid}].",
+                        },
+                    }
+                ],
+            )
+        if not has_tool_obs:
+            return 200, tool_reply(
+                "Search", [{"name": "lexical_grep", "args": {"query": "zqzqslotengine", "top_k": 2}}]
+            )
+        cids = re.findall(r"\[chunk_id=(\d+)\]", cur_blob)
+        cite = f" [chunk_id={cids[0]}]" if cids else ""
+        return 200, tool_reply("Answer", [{"name": "submit", "args": {"answer": f"Iteration-level scheduler{cite}"}}])
+
+    def _reflection_responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        with lock:
+            reflection_models.append(str(payload.get("model", "")))
+            reflection_prompts.append(json.dumps(msgs))
+        has_tool_obs = any(m.get("role") == "tool" for m in msgs)
+        if not has_tool_obs:
+            return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
+        return 200, tool_reply(
+            "Propose",
+            [{"name": "submit", "args": {"improved_instruction": "Dig missed hops and bridge with SKOS."}}],
+        )
+
+    srv_stu, _ = start_wire_replay_server(chat_responder=_student_responder)
+    srv_ref, _ = start_wire_replay_server(chat_responder=_reflection_responder)
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        cfg = YawConfig(
+            workspace_root=ws,
+            base_url=f"http://127.0.0.1:{srv_stu.server_port}/v1",
+            qa_model="student-slm-4b",
+            reflection_model="frontier-reflector",
+            reflection_base_url=f"http://127.0.0.1:{srv_ref.server_port}/v1",
+            chunk_size=500,
+            chunk_overlap=0,
+            min_chunk_size=10,
+            react_max_iters=3,
+        )
+        # Unconstrained proposer prompt removes brevity bias
+        propose_default = make_react_instruction_proposer(create_lm(cfg, temperature=1.0), max_chars=None, max_iters=6)
+        assert propose_default is not None
+
+        audit = optimize_dspy(
+            cfg,
+            datasets=str(bundle.root),
+            threads=1,
+            max_metric_calls=2,
+            max_queries=2,
+            query_offset=0,
+            fresh=True,
+            stage="scout",
+            embed_fn=_embed,
+        )
+    finally:
+        srv_stu.shutdown()
+        srv_stu.server_close()
+        srv_ref.shutdown()
+        srv_ref.server_close()
+
+    assert student_models and all(m == "student-slm-4b" for m in student_models)
+    assert reflection_models and all(m == "frontier-reflector" for m in reflection_models)
+    # Scout turn budget granted >= 8 and <= 12
+    assert student_turn_budgets
+    budget_max = max(int(tb.split(" of ")[1]) for tb in student_turn_budgets)
+    assert 8 <= budget_max <= 12
+    # ProposeInstruction removes brevity bias when unconstrained
+    assert reflection_prompts and all("be concise" not in p.lower() for p in reflection_prompts)
+    # Bootstrapped few-shot demos persisted in compiled scout JSON
+    scout_payload = json.loads(Path(audit["scout_program_path"]).read_text(encoding="utf-8"))
+    assert len(scout_payload["react"]["demos"]) >= 1
+
+    # Fallback when reflection_model / reflection_base_url are empty uses qa_model / base_url
+    srv_fb, st_fb = start_wire_replay_server(
+        chat_responder=lambda t, p: (
+            _reflection_responder(t, p)
+            if any(tl["function"]["name"] == "list_examples" for tl in p.get("tools", []))
+            else _student_responder(t, p)
+        )
+    )
+    try:
+        ws_fb = tmp_path / "ws_fb"
+        ws_fb.mkdir()
+        cfg_fb = YawConfig(
+            workspace_root=ws_fb,
+            base_url=f"http://127.0.0.1:{srv_fb.server_port}/v1",
+            qa_model="shared-slm",
+            reflection_model="",
+            reflection_base_url="",
+            chunk_size=500,
+            chunk_overlap=0,
+            min_chunk_size=10,
+            react_max_iters=3,
+        )
+        optimize_dspy(
+            cfg_fb,
+            datasets=str(bundle.root),
+            threads=1,
+            max_metric_calls=2,
+            max_queries=2,
+            query_offset=0,
+            fresh=True,
+            stage="scout",
+            embed_fn=_embed,
+        )
+    finally:
+        srv_fb.shutdown()
+        srv_fb.server_close()
+    assert st_fb["chat_requests"]
+    assert all(req["model"] == "shared-slm" for req in st_fb["chat_requests"])
+
+
+def test_pass2_overlay_metric_rewards_bridge_and_penalizes_eviction_and_bloat(tmp_path: Path) -> None:
+    """Gate 2: Pass-1 -> Pass-2 overlay Recall@N + EM + F1 rewards bridge lift and penalizes eviction/bloat."""
+    import contextlib
+
+    from tests.wire_replay import make_test_config
+    from yaw.optimize import evaluate_scout_pass2_delta
+    from yaw.pipeline import close_pipeline, start_pipeline, update_pipeline_once
+    from yaw.retrieval import build_retrieval_index, open_readonly_db
+
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir(parents=True)
+    # 4 strong rank-1..4 docs for "quantum lattice", 1 rank-5 gold doc, and 1 weak rank-6+ distractor
+    for i in range(4):
+        (corpus_dir / f"top_{i}.md").write_text(
+            f"# Quantum Lattice Node {i}\nquantum lattice quantum lattice node {i}.\n",
+            encoding="utf-8",
+        )
+    gold5_text = "# Gold Rank Five\nquantum lattice calibration zqzqgold5 answer is 42 Hz.\n"
+    (corpus_dir / "gold_rank5.md").write_text(gold5_text, encoding="utf-8")
+    (corpus_dir / "dist_low.md").write_text(
+        "# Weak Distractor\nunrelated warehouse zqzqdistlow ledger.\n",
+        encoding="utf-8",
+    )
+    (corpus_dir / "bridge_target.md").write_text(
+        "# Bridge Target\nzqzqhiddenhop telemetry frequency is 99 MHz.\n",
+        encoding="utf-8",
+    )
+
+    topics = (
+        ("quantum", "lattice"),
+        ("calibration", "zqzqgold5"),
+        ("unrelated", "warehouse", "zqzqdistlow"),
+        ("zqzqhiddenhop", "telemetry", "99", "mhz"),
+    )
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=24, topics=topics, weight=2.0, noise_scale=0.001)
+
+    cfg = make_test_config(tmp_path, chunk_size=500, chunk_overlap=0, min_chunk_size=10)
+    session = start_pipeline(cfg, embed_fn=_embed, live=False)
+    try:
+        update_pipeline_once(session)
+    finally:
+        close_pipeline(session)
+
+    def _qa_responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        blob = json.dumps(msgs)
+        has_tool_obs = any(m.get("role") == "tool" for m in msgs)
+        if not has_tool_obs:
+            return 200, tool_reply(
+                "Search", [{"name": "search_passages", "args": {"query": "quantum lattice", "top_k": 5}}]
+            )
+        if "zqzqhiddenhop" in blob and (m := re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*bridge_target\.md:", blob)):
+            return 200, tool_reply(
+                "Answer", [{"name": "submit", "args": {"answer": f"99 MHz [chunk_id={m.group(1)}]"}}]
+            )
+        cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
+        cite = f" [chunk_id={cids[0]}]" if cids else ""
+        return 200, tool_reply("Answer", [{"name": "submit", "args": {"answer": f"42 Hz{cite}"}}])
+
+    srv, _ = start_wire_replay_server(chat_responder=_qa_responder)
+    try:
+        qa_lm = create_lm(
+            YawConfig(workspace_root=tmp_path, base_url=f"http://127.0.0.1:{srv.server_port}/v1"), temperature=1.0
+        )
+        assert cfg.db_path is not None and cfg.corpus_root is not None
+        with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
+            index = build_retrieval_index(
+                conn, expected_embedding_model=cfg.embedding_model, expected_task_mode=cfg.embedding_task_mode
+            )
+            pos_by_rel = {index.rel_path_at(i): int(index.chunk_ids[i]) for i in range(index.size)}
+            gold5_cid = pos_by_rel["gold_rank5.md"]
+            dist_cid = pos_by_rel["dist_low.md"]
+            bridge_cid = pos_by_rel["bridge_target.md"]
+            top0_cid = pos_by_rel["top_0.md"]
+
+            # 1. Eviction case: query hits top_0..top_3 + gold_rank5; card boosts dist_low into top-5
+            evict_gold = dspy.Example(
+                query="quantum lattice",
+                passages=(
+                    f"[chunk_id={top0_cid}] (top_0.md:1-2) score=0.5:\n...\n\n"
+                    f"[chunk_id={dist_cid}] (dist_low.md:1-2) score=0.1:\nWeak Distractor"
+                ),
+                existing_slugs="none",
+                source_titles={top0_cid: "Quantum Lattice Node 0", dist_cid: "Weak Distractor"},
+                fresh_ids=[top0_cid, dist_cid],
+                gold_chunk_ids=[gold5_cid],
+                full_gold_chunk_ids=[gold5_cid],
+                gold_doc_chunk_groups=[[gold5_cid]],
+                gold_source_titles={gold5_cid: "Gold Rank Five"},
+                gold_docs=[gold5_text],
+                gold_answers=["42 Hz"],
+                should_abstain=False,
+                chunk_size=1000,
+            )
+            evict_pred = dspy.Prediction(
+                slug="evict-distractor-hub",
+                pref_label="Quantum Lattice Quantum Lattice Node",
+                alt_labels="quantum lattice",
+                related_titles="Weak Distractor",
+                kind="concept",
+                body=f"Quantum lattice quantum lattice Weak Distractor summary [chunk_id={dist_cid}].",
+            )
+            evict_res = scout_gepa_metric(
+                evict_gold,
+                evict_pred,
+                index=index,
+                conn=conn,
+                embed_fn=_embed,
+                corpus_root=cfg.corpus_root,
+                embedding_model=cfg.embedding_model,
+                task_mode=cfg.embedding_task_mode,
+                qa_lm=qa_lm,
+            )
+            assert evict_res.score == pytest.approx(0.0)
+            assert "evict" in evict_res.feedback.lower() or "zero" in evict_res.feedback.lower()
+
+            # 2. Bridge-lifting case: Pass-1 misses bridge_target; card lifts it into top-5 & QA EM/F1
+            bridge_text = (corpus_dir / "bridge_target.md").read_text(encoding="utf-8")
+            lift_gold = dspy.Example(
+                query="quantum lattice",
+                passages=(
+                    f"[chunk_id={top0_cid}] (top_0.md:1-2) score=0.5:\n...\n\n"
+                    f"[chunk_id={bridge_cid}] (bridge_target.md:1-2) score=0.1:\n{bridge_text}"
+                ),
+                existing_slugs="none",
+                source_titles={top0_cid: "Quantum Lattice Node 0", bridge_cid: "Bridge Target"},
+                fresh_ids=[top0_cid, bridge_cid],
+                gold_chunk_ids=[bridge_cid],
+                full_gold_chunk_ids=[bridge_cid],
+                gold_doc_chunk_groups=[[bridge_cid]],
+                gold_source_titles={bridge_cid: "Bridge Target"},
+                gold_docs=[bridge_text],
+                gold_answers=["99 MHz"],
+                should_abstain=False,
+                chunk_size=1000,
+            )
+            lift_pred = dspy.Prediction(
+                slug="quantum-lattice-bridge-target",
+                pref_label="Quantum Lattice Telemetry Bridge",
+                alt_labels="quantum lattice, zqzqhiddenhop, telemetry, 99 MHz",
+                related_titles="Bridge Target",
+                kind="synthesis",
+                body=f"Quantum lattice maps to zqzqhiddenhop telemetry at 99 MHz [chunk_id={bridge_cid}].",
+            )
+            delta_rep = evaluate_scout_pass2_delta(
+                conn,
+                index,
+                cfg.corpus_root,
+                _embed,
+                query="quantum lattice",
+                gold_docs=[bridge_text],
+                gold_answers=["99 MHz"],
+                slug="quantum-lattice-bridge-target",
+                pref_label="Quantum Lattice Telemetry Bridge",
+                rendered_body=(
+                    f"Quantum lattice maps to zqzqhiddenhop telemetry at 99 MHz [chunk_id={bridge_cid}].\n\n"
+                    "**Aliases (`skos:altLabel`):** quantum lattice, zqzqhiddenhop, telemetry, 99 MHz\n"
+                    "**Related (`skos:related`):** Bridge Target"
+                ),
+                kind="synthesis",
+                cited_ids=(bridge_cid,),
+                embedding_model=cfg.embedding_model,
+                task_mode=cfg.embedding_task_mode,
+                qa_lm=qa_lm,
+            )
+            assert delta_rep.p1_recalls["Recall@5"] == pytest.approx(0.0)
+            assert delta_rep.p2_recalls["Recall@5"] == pytest.approx(1.0)
+            assert delta_rep.evicted_top5 == 0
+            assert not delta_rep.zero_lift_bloat
+            assert delta_rep.p1_em == pytest.approx(0.0)
+            assert delta_rep.p2_em == pytest.approx(1.0)
+
+            lift_res = scout_gepa_metric(
+                lift_gold,
+                lift_pred,
+                index=index,
+                conn=conn,
+                embed_fn=_embed,
+                corpus_root=cfg.corpus_root,
+                embedding_model=cfg.embedding_model,
+                task_mode=cfg.embedding_task_mode,
+                qa_lm=qa_lm,
+            )
+            assert lift_res.score > 0.7
+
+            # 3. Zero-lift bloat case: misses bridge_target, cites unrelated dist_low with zero Pass-2 lift
+            bloat_pred = dspy.Prediction(
+                slug="quantum-lattice-bloat",
+                pref_label="Weak Distractor",
+                alt_labels="unrelated warehouse",
+                related_titles="Weak Distractor",
+                kind="concept",
+                body=f"Warehouse ledger note [chunk_id={dist_cid}].",
+            )
+            bloat_res = scout_gepa_metric(
+                lift_gold,
+                bloat_pred,
+                index=index,
+                conn=conn,
+                embed_fn=_embed,
+                corpus_root=cfg.corpus_root,
+                embedding_model=cfg.embedding_model,
+                task_mode=cfg.embedding_task_mode,
+                qa_lm=qa_lm,
+            )
+            assert bloat_res.score == pytest.approx(0.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_single_pass_precompute_corpus_gold_chunks_across_train_and_val(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate 3: optimize_dspy scans & normalizes corpus files once across train + val."""
+    corpus = [
+        {"idx": "d1", "title": "Doc One", "text": "Alpha thruster zqzqone packs fuel."},
+        {"idx": "d2", "title": "Doc Two", "text": "Beta valve zqzqtwo regulates pressure."},
+        {"idx": "d3", "title": "Doc Three", "text": "Gamma coil zqzqthree stabilizes arc."},
+    ]
+    questions = [
+        {
+            "question": "unrelated query one",
+            "answer": "Alpha",
+            "gold_docs": ["Doc One\nAlpha thruster zqzqone packs fuel."],
+        },
+        {
+            "question": "unrelated query two",
+            "answer": "Beta",
+            "gold_docs": ["Doc Two\nBeta valve zqzqtwo regulates pressure."],
+        },
+        {
+            "question": "unrelated query three",
+            "answer": "Gamma",
+            "gold_docs": ["Doc Three\nGamma coil zqzqthree stabilizes arc."],
+        },
+    ]
+    cp, qp = tmp_path / "sp_c.json", tmp_path / "sp_q.json"
+    cp.write_text(json.dumps(corpus), encoding="utf-8")
+    qp.write_text(json.dumps(questions), encoding="utf-8")
+    bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "sp_bundles")
+
+    topics = (("unrelated", "query"), ("alpha", "zqzqone"), ("beta", "zqzqtwo"), ("gamma", "zqzqthree"))
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=16, topics=topics, weight=2.0, noise_scale=0.001)
+
+    precompute_calls = 0
+    orig_precompute = yaw.optimize._precompute_corpus_gold_chunks
+
+    def _spy_precompute(rt, unique_golds):
+        nonlocal precompute_calls
+        precompute_calls += 1
+        return orig_precompute(rt, unique_golds)
+
+    monkeypatch.setattr(yaw.optimize, "_precompute_corpus_gold_chunks", _spy_precompute)
+
+    def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
+        has_tool_obs = any(m.get("role") == "tool" for m in msgs)
+        if "list_examples" in tool_names:
+            if not has_tool_obs:
+                return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
+            return 200, tool_reply("Submit", [{"name": "submit", "args": {"improved_instruction": "Cite gold."}}])
+        if "pref_label" in json.dumps(payload.get("tools", [])):
+            cids = re.findall(r"\[chunk_id=(\d+)\]", json.dumps(msgs))
+            cid = cids[0] if cids else "1"
+            return 200, tool_reply(
+                "Submit",
+                [
+                    {
+                        "name": "submit",
+                        "args": {
+                            "slug": f"sp-card-{cid}",
+                            "pref_label": "Doc One",
+                            "alt_labels": "unrelated query",
+                            "related_titles": "Doc One",
+                            "kind": "concept",
+                            "body": f"Note [chunk_id={cid}].",
+                        },
+                    }
+                ],
+            )
+        if not has_tool_obs:
+            return 200, tool_reply("Search", [{"name": "search_passages", "args": {"query": "Alpha", "top_k": 2}}])
+        cids = re.findall(r"\[chunk_id=(\d+)\]", json.dumps(msgs))
+        return 200, tool_reply("Answer", [{"name": "submit", "args": {"answer": f"Alpha [chunk_id={cids[0]}]"}}])
+
+    srv, _ = start_wire_replay_server(chat_responder=_responder)
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        cfg = YawConfig(
+            workspace_root=ws,
+            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            chunk_size=500,
+            chunk_overlap=0,
+            min_chunk_size=10,
+            react_max_iters=3,
+        )
+        audit = optimize_dspy(
+            cfg,
+            datasets=str(bundle.root),
+            threads=1,
+            max_metric_calls=2,
+            max_queries=3,
+            query_offset=0,
+            fresh=True,
+            stage="scout",
+            embed_fn=_embed,
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert audit["scout_train_size"] >= 1 and audit["scout_val_size"] >= 1
+    assert precompute_calls == 1
+
+
+def test_scout_gepa_metric_reuses_thread_local_readonly_sqlite_connections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate 3: _make_scout_gepa_metric reuses per-thread ?mode=ro WAL connections and closes cleanly."""
+    import asyncio
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    import yaw.retrieval as yret
+    import yaw.runtime as yrt
+    from yaw.optimize import _make_scout_gepa_metric
+
+    corpus = [{"idx": "d1", "title": "Apollo", "text": "Neil Armstrong commanded Apollo 11."}]
+    cp, qp = tmp_path / "tl_c.json", tmp_path / "tl_q.json"
+    cp.write_text(json.dumps(corpus), encoding="utf-8")
+    qp.write_text(
+        json.dumps(
+            [
+                {
+                    "question": "Who commanded Apollo 11?",
+                    "answer": "Neil Armstrong",
+                    "gold_docs": ["Apollo\nNeil Armstrong commanded Apollo 11."],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "tl_bundles")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = YawConfig(
+        workspace_root=ws,
+        corpus_root=bundle.documents_root,
+        chunk_size=500,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    topics = (("apollo", "armstrong"),)
+
+    opened_conns: list[tuple[int, Any]] = []
+    open_lock = threading.Lock()
+    orig_open = yret.open_readonly_db
+
+    def _spy_open(db_path):
+        conn = orig_open(db_path)
+        with open_lock:
+            opened_conns.append((threading.get_ident(), conn))
+        return conn
+
+    monkeypatch.setattr(yret, "open_readonly_db", _spy_open)
+
+    async def _run() -> None:
+        async with yrt.runtime_lifespan(
+            cfg,
+            live=False,
+            wait_for_ready=True,
+            ready_timeout=None,
+            embed_fn=lambda t: topic_embed(t, dim=16, topics=topics, weight=2.0, noise_scale=0.005),
+        ) as rt:
+            metric = _make_scout_gepa_metric(rt)
+            idx = yrt.get_retrieval_index(rt)
+            cid = int(idx.chunk_ids[0])
+            ex = dspy.Example(
+                query="Who commanded Apollo 11?",
+                passages=f"[chunk_id={cid}] (d1.md:1-2) score=0.5:\nApollo\nNeil Armstrong commanded Apollo 11.",
+                existing_slugs="none",
+                source_titles={cid: "Apollo"},
+                fresh_ids=[cid],
+                gold_chunk_ids=[cid],
+                full_gold_chunk_ids=[cid],
+                gold_doc_chunk_groups=[[cid]],
+                gold_source_titles={cid: "Apollo"},
+                gold_docs=["Apollo\nNeil Armstrong commanded Apollo 11."],
+                gold_answers=["Neil Armstrong"],
+                should_abstain=False,
+                chunk_size=500,
+            )
+            pred = dspy.Prediction(
+                slug="apollo-bridge",
+                pref_label="Apollo",
+                alt_labels="Neil Armstrong, Apollo 11",
+                related_titles="Apollo",
+                kind="concept",
+                body=f"Neil Armstrong commanded Apollo 11 [chunk_id={cid}].",
+            )
+
+            def _worker_eval() -> list[float]:
+                return [metric(ex, pred).score for _ in range(4)]
+
+            def _exercise() -> None:
+                opened_conns.clear()
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(_worker_eval)
+                    f2 = pool.submit(_worker_eval)
+                    assert len(f1.result()) == 4
+                    assert len(f2.result()) == 4
+                # 8 metric evaluations across 2 threads opened at most 1 connection per worker thread
+                assert 1 <= len(opened_conns) <= 2
+                # Teardown closes every tracked connection
+                close_fn = getattr(metric, "close", None)
+                assert callable(close_fn)
+                close_fn()
+                for _, c in opened_conns:
+                    with pytest.raises(sqlite3.ProgrammingError):
+                        c.execute("SELECT 1")
+
+            await asyncio.to_thread(_exercise)
+
+    asyncio.run(_run())
+
+
+def test_make_scout_gepa_metric_caches_qa_artifact_and_bypasses_lock_for_dspy_embedder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import contextlib
+    import threading
+
+    import yaw.qa as yqa
+    import yaw.retrieval as yret
+    import yaw.runtime as yrt
+    from yaw.optimize import _make_scout_gepa_metric
+    from yaw.pipeline import DspyBatchEmbedder
+
+    ws = tmp_path / "ws_cache"
+    ws.mkdir()
+    corpus = ws / "corpus"
+    corpus.mkdir()
+    (corpus / "doc.md").write_text("# Apollo\nNeil Armstrong commanded Apollo 11.\n", encoding="utf-8")
+    qa_prog = ws / "qa.json"
+    qa_prog.write_text(json.dumps({"react": {"signature": {"instructions": "TEST_INST"}}}), encoding="utf-8")
+
+    cfg = YawConfig(
+        workspace_root=ws,
+        corpus_root=corpus,
+        compiled_program_path=qa_prog,
+        chunk_size=500,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    read_calls = 0
+    orig_load_state = yqa.load_qa_artifact_state
+
+    def _spy_load_state(path: Path | None) -> dict[str, Any] | None:
+        nonlocal read_calls
+        read_calls += 1
+        return orig_load_state(path)
+
+    monkeypatch.setattr(yqa, "load_qa_artifact_state", _spy_load_state)
+
+    async def _run() -> None:
+        async with yrt.runtime_lifespan(
+            cfg,
+            live=False,
+            wait_for_ready=True,
+            ready_timeout=None,
+            embed_fn=lambda t: topic_embed(t, dim=16, topics=(("apollo", "armstrong"),), weight=2.0, noise_scale=0.005),
+        ) as rt:
+            metric = _make_scout_gepa_metric(rt, qa_artifact_path=qa_prog)
+            assert read_calls == 1
+            getattr(metric, "close", lambda: None)()
+
+            # Verify DspyBatchEmbedder bypasses embed_lock (concurrent calls do not serialize)
+            batch_embedder = DspyBatchEmbedder(cfg)
+            entered = threading.Barrier(2, timeout=2.0)
+            orig_call = DspyBatchEmbedder.__call__
+
+            def _concurrent_call(self: DspyBatchEmbedder, texts: list[str]) -> NDArray[np.float32]:
+                _ = self
+                entered.wait()
+                return topic_embed(texts, dim=16, topics=(("apollo", "armstrong"),), weight=2.0, noise_scale=0.005)
+
+            monkeypatch.setattr(DspyBatchEmbedder, "__call__", _concurrent_call)
+            _ = orig_call
+            rt.embed_fn = batch_embedder
+            rt.embed_uses_async = True
+            metric2 = _make_scout_gepa_metric(rt)
+            idx = yrt.get_retrieval_index(rt)
+            cid = int(idx.chunk_ids[0])
+            ex = dspy.Example(
+                query="Who commanded Apollo 11?",
+                passages=f"[chunk_id={cid}] (doc.md:1-2) score=0.5:\nApollo\nNeil Armstrong commanded Apollo 11.",
+                existing_slugs="none",
+                source_titles={cid: "Apollo"},
+                fresh_ids=[cid],
+                gold_chunk_ids=[cid],
+                full_gold_chunk_ids=[cid],
+                gold_doc_chunk_groups=[[cid]],
+                gold_source_titles={cid: "Apollo"},
+                gold_docs=["Apollo\nNeil Armstrong commanded Apollo 11."],
+                gold_answers=["Neil Armstrong"],
+                should_abstain=False,
+                chunk_size=500,
+            )
+            pred = dspy.Prediction(
+                slug="apollo-bridge",
+                pref_label="Apollo",
+                alt_labels="Neil Armstrong",
+                related_titles="Apollo",
+                kind="concept",
+                body=f"Neil Armstrong commanded Apollo 11 [chunk_id={cid}].",
+            )
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+
+                def _exec() -> tuple[float, float]:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        f1 = pool.submit(lambda: metric2(ex, pred).score)
+                        f2 = pool.submit(lambda: metric2(ex, pred).score)
+                        return f1.result(), f2.result()
+
+                s1, s2 = await asyncio.to_thread(_exec)
+                assert s1 >= 0.0 and s2 >= 0.0
+            finally:
+                getattr(metric2, "close", lambda: None)()
+
+            # Verify make_isolated_readonly_tools enforces chunk_id >= 1 and include_island=False on read_chunk
+            db_path = require_path(cfg.db_path, "db_path")
+            with contextlib.closing(yret.open_readonly_db(db_path)) as ro_conn:
+                _, _, _, read_fn = yrt.make_isolated_readonly_tools(
+                    ro_conn, idx, corpus, cfg.wiki_root, None, rt.embed_fn, cfg.embedding_task_mode
+                )
+                with pytest.raises(ValueError, match="positive integer"):
+                    read_fn(0)
+                assert f"[chunk_id={cid}]" in read_fn(cid)
 
     asyncio.run(_run())

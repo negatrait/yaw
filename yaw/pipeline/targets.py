@@ -139,7 +139,7 @@ class _FtsRowHandler(coco.TargetHandler[tuple[str, str], bytes]):
         self._conn_mgr = conn_mgr
         self._table_name = validate_identifier(table_name)
         self._delete_sql = f'DELETE FROM "{self._table_name}" WHERE rowid = ?'
-        self._insert_sql = f'INSERT INTO "{self._table_name}"(rowid, title, body) VALUES (?, ?, ?)'
+        self._insert_sql = f'INSERT OR REPLACE INTO "{self._table_name}"(rowid, title, body) VALUES (?, ?, ?)'
         self._sink = coco.TargetActionSink.from_fn(self._apply)
 
     def _apply(self, context_provider: coco.ContextProvider, actions: Sequence[_FtsRowAction], /) -> None:
@@ -148,12 +148,15 @@ class _FtsRowHandler(coco.TargetHandler[tuple[str, str], bytes]):
         deletes: list[tuple[int]] = []
         inserts: list[tuple[int, str, str]] = []
         for act in actions:
-            cid = act.chunk_id
-            deletes.append((cid,))
             if act.title is not None and act.body is not None:
-                inserts.append((cid, act.title, act.body))
+                inserts.append((act.chunk_id, act.title, act.body))
+            else:
+                deletes.append((act.chunk_id,))
+        if not deletes and not inserts:
+            return
         with self._conn_mgr.transaction() as conn:
-            conn.executemany(self._delete_sql, deletes)
+            if deletes:
+                conn.executemany(self._delete_sql, deletes)
             if inserts:
                 conn.executemany(self._insert_sql, inserts)
         _bump_sink_tracker(context_provider)
@@ -195,17 +198,18 @@ def _fts_row_handler_factory(context_provider: coco.ContextProvider, action: _Ft
 def _apply_fts_tables(context_provider: coco.ContextProvider, actions: Sequence[_FtsTableAction], /) -> None:
     by_db: dict[str, list[_FtsTableAction]] = {}
     for act in actions:
-        by_db.setdefault(act.key.db_key, []).append(act)
+        if act.action in ("delete", "replace") or (
+            not coco.is_non_existence(act.desired_mode) and act.action in ("insert", "upsert", "replace")
+        ):
+            by_db.setdefault(act.key.db_key, []).append(act)
     for db_key, db_actions in by_db.items():
         conn_mgr = context_provider.get(db_key, sqlite.ManagedConnection)
-        did_mutate = False
         with conn_mgr.transaction() as conn:
             for act in db_actions:
                 table = act.table_name
                 if act.action in ("delete", "replace"):
                     conn.execute('DROP TABLE IF EXISTS "chunk_vocab"')
                     conn.execute(f'DROP TABLE IF EXISTS "{table}"')
-                    did_mutate = True
                 if not coco.is_non_existence(act.desired_mode) and act.action in ("insert", "upsert", "replace"):
                     conn.execute(
                         f'CREATE VIRTUAL TABLE IF NOT EXISTS "{table}" '
@@ -213,9 +217,7 @@ def _apply_fts_tables(context_provider: coco.ContextProvider, actions: Sequence[
                         "tokenize='unicode61 remove_diacritics 1')"
                     )
                     conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS \"chunk_vocab\" USING fts5vocab({table}, 'row')")
-                    did_mutate = True
-        if did_mutate:
-            _bump_sink_tracker(context_provider)
+        _bump_sink_tracker(context_provider)
 
 
 _FTS_TABLE_SINK = coco.TargetActionSink.from_fn(

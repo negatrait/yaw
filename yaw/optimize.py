@@ -10,12 +10,15 @@ import math
 import os
 import re
 import shutil
+import sqlite3
+import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import yaw.core as yc
 import yaw.datasets as yds
@@ -25,8 +28,6 @@ import yaw.runtime as yrt
 import yaw.wiki as ywiki
 
 if TYPE_CHECKING:
-    import sqlite3
-
     import dspy
     import numpy as np
     from dspy.teleprompt.gepa.gepa_utils import DSPyTrace, ScoreWithFeedback
@@ -244,8 +245,6 @@ def _scout_graph_edge_and_targets(
 ) -> tuple[float, list[str]]:
     import numpy as np
 
-    from yaw.retrieval.graph import build_title_index, extract_title_keys, match_title_keys
-
     raw_lines: list[str] = []
     for gd in gold_docs or ():
         for ln in gd.splitlines():
@@ -257,30 +256,29 @@ def _scout_graph_edge_and_targets(
     prop_nouns = index.citation_graph.prop_nouns if index.citation_graph is not None else None
     seen: dict[str, str] = {}
     for raw in raw_lines:
-        if raw and (norm := yc.normalize_ast_heading(raw)) and extract_title_keys(norm, prop_nouns=prop_nouns):
+        if raw and (norm := yc.normalize_ast_heading(raw)) and yret.extract_title_keys(norm, prop_nouns=prop_nouns):
             seen.setdefault(norm.casefold(), norm)
     targets = list(seen.values())
     if not targets:
         return 1.0, targets
     paths = [f"g_{i}.md" for i in range(len(targets))]
-    tbl = build_title_index(
+    tbl = yret.build_title_index(
         np.arange(len(targets), dtype=np.uint32),
         paths,
         dict(zip(paths, targets, strict=True)),
         prop_nouns=prop_nouns,
     )
     has_rel = bool(related_part and related_part != "none")
-    matched = set(match_title_keys(f"{cited_body}\n{related_part if has_rel else ''}".casefold(), tbl))
+    matched = set(yret.match_title_keys(f"{cited_body}\n{related_part if has_rel else ''}".casefold(), tbl))
     return (
-        sum(1 for t in targets if not matched.isdisjoint(extract_title_keys(t, prop_nouns=prop_nouns))) / len(targets),
+        sum(1 for t in targets if not matched.isdisjoint(yret.extract_title_keys(t, prop_nouns=prop_nouns)))
+        / len(targets),
         targets,
     )
 
 
 def _u61_tokens(text: str) -> set[str]:
-    from yaw.retrieval.lexical import u61_vocab_key
-
-    return {u61_vocab_key(t) for t in _U61_TOK_RE.findall(yret.normalize_fts_unicode61(text))}
+    return {yret.u61_vocab_key(t) for t in _U61_TOK_RE.findall(yret.normalize_fts_unicode61(text))}
 
 
 def _compute_shannon_vocab_bridge(
@@ -294,9 +292,6 @@ def _compute_shannon_vocab_bridge(
     fresh_passages: Sequence[yc.HydratedPassage],
     gold_cids: Sequence[int],
 ) -> float:
-    from yaw.retrieval.lexical import fetch_vocab_docs
-    from yaw.retrieval.types import CACHE_LOCK
-
     q_toks = _u61_tokens(query)
     if gold_docs is not None and bool(gold_docs):
         gold_text = " ".join(gold_docs)
@@ -311,9 +306,9 @@ def _compute_shannon_vocab_bridge(
         return 1.0
     lbl_toks = _u61_tokens(f"{clean_pref} {' '.join(alt_labels)}")
     with yret.snapshot_tx(conn, require_fts=True):
-        fetch_vocab_docs(conn, sorted(targets), index.vocab_doc_cache)
+        yret.fetch_vocab_docs(conn, sorted(targets), index.vocab_doc_cache)
     n_docs = max(1, index.size)
-    with CACHE_LOCK:
+    with yret.CACHE_LOCK:
         target_bits = {
             t: math.log2(n_docs / df) for t in targets if 0 < (df := index.vocab_doc_cache.get(t, 0)) < n_docs
         }
@@ -338,9 +333,6 @@ def _get_query_capture_ref(
 ) -> tuple[NDArray[np.float32], NDArray[np.float64]]:
     import numpy as np
 
-    from yaw.retrieval.diffusion import compute_all_query_cosines, fetch_point_vectors, prepare_query_vector
-    from yaw.retrieval.rabitq import eval_pos_beta_nats_lut
-
     if query_cache is not None:
         if cache_lock is not None:
             with cache_lock:
@@ -351,7 +343,7 @@ def _get_query_capture_ref(
             return cached
 
     q_raw = np.asarray(embed_fn([yc.format_query_for_embedding(query, task_mode)]), dtype=np.float32).reshape(-1)
-    q_hat = prepare_query_vector(index, q_raw)
+    q_hat = yret.prepare_query_vector(index, q_raw)
     corpus_mask = np.array([not p.startswith(yc.WIKI_REL_PREFIX) for p in index.distinct_paths], dtype=bool)[
         index.path_idx
     ]
@@ -359,16 +351,16 @@ def _get_query_capture_ref(
     if corpus_pos.size == 0:
         topk_nats = np.zeros(0, dtype=np.float64)
     else:
-        all_cos = compute_all_query_cosines(index, q_hat)
+        all_cos = yret.compute_all_query_cosines(index, q_hat)
         m_cand = min(20, int(corpus_pos.size))
         cand_pos = corpus_pos[np.argsort(-all_cos[corpus_pos], kind="stable")[:m_cand]].tolist()
         vec_cache: dict[int, NDArray[np.float32]] = {}
         with yret.snapshot_tx(conn, require_fts=False):
-            fetch_point_vectors(conn, index, cand_pos, vec_cache)
+            yret.fetch_point_vectors(conn, index, cand_pos, vec_cache)
         v_mat = np.vstack([vec_cache[p] for p in cand_pos]).astype(np.float64, copy=False)
         exact_cos = np.clip(v_mat @ q_hat.astype(np.float64), 0.0, 1.0)
         topk_cos = np.sort(exact_cos)[::-1][: min(5, exact_cos.size)]
-        topk_nats = eval_pos_beta_nats_lut(
+        topk_nats = yret.eval_pos_beta_nats_lut(
             topk_cos, index.d_eff, index.sem_beta_lut, index.sem_beta_lut_diff, index.sem_beta_scale
         )
     ref = (q_hat, topk_nats)
@@ -395,14 +387,12 @@ def _compute_query_capture(
 ) -> float:
     import numpy as np
 
-    from yaw.retrieval.rabitq import eval_pos_beta_nats_lut, transform_vectors
-
     if index.size == 0:
         raise yc.YawRuntimeError("EMPTY_INDEX", "scout_gepa_metric requires a non-empty RetrievalIndex.")
     q_hat, topk_nats = _get_query_capture_ref(conn, index, embed_fn, query, task_mode, query_cache, cache_lock)
     c_raw = embed_fn([yc.format_doc_for_embedding(rendered_card_md, title=clean_pref, task_mode=task_mode)])
     c_unit = yret.normalize_embedding_batch(c_raw, expected_rows=1, expected_dim=index.dim, label="Scout card embedder")
-    c_hat = transform_vectors(c_unit, index.mean_vec)[0]
+    c_hat = yret.transform_vectors(c_unit, index.mean_vec)[0]
     card_cos = float(np.clip(np.dot(c_hat.astype(np.float64), q_hat.astype(np.float64)), -1.0, 1.0))
     if card_cos <= 0.0:
         return 0.0
@@ -410,7 +400,7 @@ def _compute_query_capture(
     if pos_topk.size == 0:
         return 1.0
     card_nats = float(
-        eval_pos_beta_nats_lut(
+        yret.eval_pos_beta_nats_lut(
             np.array([card_cos], dtype=np.float64),
             index.d_eff,
             index.sem_beta_lut,
@@ -504,6 +494,449 @@ def _scout_feedback_notes(
     return " ".join(notes)
 
 
+_PASS2_K_LIST = (1, 2, 5, 10, 20)
+
+
+@dataclass(frozen=True, slots=True)
+class Pass2DeltaReport:
+    """Measured Pass-1 vs. Pass-2 retrieval (Recall@1/2/5/10/20) and QA (EM/F1) deltas on an overlay index."""
+
+    p1_recalls: dict[str, float]
+    p2_recalls: dict[str, float]
+    delta_recalls: dict[str, float]
+    p1_em: float | None
+    p2_em: float | None
+    p1_f1: float | None
+    p2_f1: float | None
+    evicted_top5: int
+    zero_lift_bloat: bool
+
+
+def _make_isolated_qa_tools(
+    conn: sqlite3.Connection,
+    index: yret.RetrievalIndex,
+    corpus_root: Path,
+    wiki_root: Path | None,
+    raw_root: Path | None,
+    embed_fn: yc.EmbedFn,
+    task_mode: str,
+) -> list[dspy.Tool]:
+    import dspy
+
+    fns = yrt.make_isolated_readonly_tools(conn, index, corpus_root, wiki_root, raw_root, embed_fn, task_mode)
+    return [dspy.Tool(fn, arg_desc=desc) for fn, desc in zip(fns, yrt.RUNTIME_TOOL_ARG_DESCS, strict=True)]
+
+
+def _eval_isolated_qa(
+    conn: sqlite3.Connection,
+    index: yret.RetrievalIndex,
+    corpus_root: Path,
+    wiki_root: Path | None,
+    raw_root: Path | None,
+    embed_fn: yc.EmbedFn,
+    task_mode: str,
+    query: str,
+    gold_answers: Sequence[str],
+    qa_lm: Any,
+    qa_artifact_path: Path | None,
+    qa_max_iters: int,
+    qa_artifact_state: dict[str, Any] | None = None,
+) -> tuple[float, float]:
+    import dspy
+    from dspy.utils.exceptions import AdapterParseError, ContextWindowExceededError
+
+    tools = _make_isolated_qa_tools(conn, index, corpus_root, wiki_root, raw_root, embed_fn, task_mode)
+    agent = yqa.build_qa_agent(
+        tools, max_iters=qa_max_iters, artifact_path=None if qa_artifact_state is not None else qa_artifact_path
+    )
+    if qa_artifact_state is not None:
+        agent.load_state(qa_artifact_state)
+        agent.set_lm(None)
+    try:
+        with dspy.context(lm=qa_lm):
+            pred = agent(question=query)
+        raw_ans, _, _, _ = yqa.validate_qa_prediction(pred, index, require_citations=True)
+    except (AdapterParseError, ContextWindowExceededError, ValueError):
+        return 0.0, 0.0
+    except yc.YawRuntimeError as exc:
+        if exc.code == "MODEL_ERROR":
+            return 0.0, 0.0
+        raise
+    return yds.compute_qa_em_f1(yc.strip_inline_citations(raw_ans), gold_answers)
+
+
+def _copy_base_wiki_cards(base_wiki_root: Path | None, overlay_wiki: Path) -> None:
+    if base_wiki_root is None or not base_wiki_root.is_dir():
+        return
+    for src in ywiki.iter_wiki_card_paths(base_wiki_root):
+        rel = src.relative_to(base_wiki_root.resolve())
+        dst = overlay_wiki / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def _resolve_overlay_sources(
+    base_conn: sqlite3.Connection,
+    base_index: yret.RetrievalIndex,
+    cited_ids: Sequence[int],
+    corpus_root: Path,
+    base_wiki_root: Path | None,
+    raw_root: Path | None,
+) -> tuple[ywiki.WikiCardSource, ...]:
+    ranked = [(cid, 1.0) for cid in dict.fromkeys(int(c) for c in cited_ids) if base_index.pos_of(cid) is not None]
+    if not ranked:
+        return ()
+    raw = yret.hydrate_chunk_ids(
+        base_index, ranked, corpus_root, conn=base_conn, strict=False, wiki_root=base_wiki_root, raw_root=raw_root
+    )
+    sources: list[ywiki.WikiCardSource] = []
+    for hp in ywiki.verify_wiki_passages_freshness(raw, corpus_root, base_wiki_root, raw_root=raw_root):
+        p = hp.pointer
+        if (
+            not hp.stale_on_disk
+            and not yc.is_wiki_rel_path(p.rel_posix_path)
+            and not yc.is_raw_rel_path(p.rel_posix_path)
+        ):
+            sources.append(ywiki.WikiCardSource(p.rel_path, p.start_line, p.end_line, p.source_hash))
+    return tuple(sources)
+
+
+def _build_overlay_index(
+    base_conn: sqlite3.Connection,
+    base_index: yret.RetrievalIndex,
+    overlay_wiki: Path,
+    *,
+    corpus_root: Path,
+    base_wiki_root: Path | None,
+    raw_root: Path | None,
+    embed_fn: yc.EmbedFn,
+    embedding_model: str | None,
+    task_mode: str,
+    slug: str,
+    pref_label: str,
+    rendered_body: str,
+    kind: str,
+    cited_ids: Sequence[int],
+) -> tuple[sqlite3.Connection, yret.RetrievalIndex]:
+    _copy_base_wiki_cards(base_wiki_root, overlay_wiki)
+    sources = _resolve_overlay_sources(base_conn, base_index, cited_ids, corpus_root, base_wiki_root, raw_root)
+    clean_slug = ywiki.validate_wiki_slug(slug)
+    ywiki.write_wiki_card(overlay_wiki, clean_slug, pref_label, rendered_body, sources=sources, kind=kind)
+    card_text = ywiki.read_wiki_card(overlay_wiki, clean_slug)
+    lines = yc.split_lf_lines(card_text)
+    rel_path = yc.make_wiki_rel_path(f"{clean_slug}.md")
+    sl, el = 1, max(1, len(lines))
+    cs, ce = 0, len(card_text)
+    _, source_hash = yret.verify_source_fingerprint(
+        corpus_root, rel_path, sl, el, "", wiki_root=overlay_wiki, raw_root=raw_root
+    )
+    cid = yc.compute_chunk_int_id(rel_path, sl, el, cs, ce, source_hash)
+    emb_raw = embed_fn([yc.format_doc_for_embedding(card_text, title=pref_label, task_mode=task_mode)])
+    emb_unit = yret.normalize_embedding_batch(
+        emb_raw, expected_rows=1, expected_dim=base_index.dim, label="Overlay slip"
+    )[0]
+    emb_f16 = emb_unit.astype("<f2").tobytes()
+
+    overlay_conn = sqlite3.connect(":memory:")
+    try:
+        base_conn.backup(overlay_conn)
+        eff_model = embedding_model
+        if eff_model is None and (
+            r_row := overlay_conn.execute("SELECT embedding_model FROM rabitq_index WHERE id = 1").fetchone()
+        ):
+            eff_model = str(r_row[0])
+        for (old_id,) in overlay_conn.execute("SELECT chunk_id FROM chunks WHERE rel_path = ?", (rel_path,)).fetchall():
+            overlay_conn.execute("DELETE FROM chunk_fts WHERE rowid = ?", (old_id,))
+        overlay_conn.execute("DELETE FROM chunks WHERE rel_path = ?", (rel_path,))
+        overlay_conn.execute(
+            "INSERT INTO chunks (chunk_id, embedding_f16, rel_path, source_hash, start_line, end_line, "
+            "char_start, char_end, ast_island_start, ast_island_end, title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (cid, emb_f16, rel_path, source_hash, sl, el, cs, ce, 1, 1, pref_label),
+        )
+        overlay_conn.execute(
+            "INSERT OR REPLACE INTO chunk_fts(rowid, title, body) VALUES (?, ?, ?)",
+            (cid, yret.normalize_fts_unicode61(pref_label), yret.normalize_fts_unicode61(card_text)),
+        )
+        overlay_conn.commit()
+        artifacts = yret.compute_index_artifacts(overlay_conn, corpus_root, wiki_root=overlay_wiki, raw_root=raw_root)
+        overlay_conn.execute(
+            "INSERT OR REPLACE INTO rabitq_index (id, n_chunks, dim, embedding_model, task_mode, vec_sha256, "
+            "source_sha256, n_words, codes_blob, ip_norm_blob, mean_blob, d_eff_shannon) "
+            "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                artifacts.n_chunks,
+                artifacts.dim,
+                eff_model or "default",
+                task_mode,
+                artifacts.vec_sha256,
+                artifacts.source_sha256,
+                artifacts.n_words,
+                artifacts.codes_blob,
+                artifacts.ip_norm_blob,
+                artifacts.mean_blob,
+                artifacts.d_eff_shannon,
+            ),
+        )
+        overlay_conn.execute(
+            "INSERT OR REPLACE INTO citation_graph "
+            "(id, n_chunks, vec_sha256, source_sha256, doc_titles_blob, graph_blob) "
+            "VALUES (1, ?, ?, ?, ?, ?)",
+            (
+                artifacts.n_chunks,
+                artifacts.vec_sha256,
+                artifacts.source_sha256,
+                artifacts.doc_titles_blob,
+                artifacts.graph_blob,
+            ),
+        )
+        overlay_conn.commit()
+        overlay_index = yret.build_retrieval_index(
+            overlay_conn, expected_embedding_model=embedding_model, expected_task_mode=task_mode
+        )
+    except Exception:
+        overlay_conn.close()
+        raise
+    return overlay_conn, overlay_index
+
+
+def _eval_retrieval_top20(
+    conn: sqlite3.Connection,
+    index: yret.RetrievalIndex,
+    q_vec: NDArray[np.float32],
+    query: str,
+    gold_docs: Sequence[str] | None,
+    *,
+    embed_fn: yc.EmbedFn,
+    corpus_root: Path,
+    wiki_root: Path | None,
+    raw_root: Path | None,
+    task_mode: str,
+) -> tuple[dict[str, float], dict[str, int | None]]:
+    res = yret.search_index(
+        index,
+        q_vec,
+        query_text=query,
+        conn=conn,
+        top_k=20,
+        embed_fn=embed_fn,
+        corpus_root=corpus_root,
+        wiki_root=wiki_root,
+        raw_root=raw_root,
+        embedding_task_mode=task_mode,
+    )
+    raw = yret.hydrate_ranked_passages(
+        index, res.ranked, corpus_root, conn=conn, top_k=20, include_island=True, wiki_root=wiki_root, raw_root=raw_root
+    )
+    verified = ywiki.verify_wiki_passages_freshness(raw, corpus_root, wiki_root, raw_root=raw_root)
+    primary_texts = [
+        hp.text for hp in verified if not hp.stale_on_disk and not yc.is_wiki_rel_path(hp.pointer.rel_posix_path)
+    ]
+    if gold_docs is None or not gold_docs:
+        return {f"Recall@{k}": 0.0 for k in _PASS2_K_LIST}, {}
+    recalls = yds.score_retrieval_recalls([gold_docs], [primary_texts], k_list=_PASS2_K_LIST)[0]
+    ranks = {
+        g: next((i for i, txt in enumerate(primary_texts, 1) if yds.doc_matches_gold(txt, g)), None)
+        for g in dict.fromkeys(gold_docs)
+    }
+    return recalls, ranks
+
+
+def evaluate_scout_pass2_delta(
+    base_conn: sqlite3.Connection,
+    base_index: yret.RetrievalIndex,
+    corpus_root: Path,
+    embed_fn: yc.EmbedFn,
+    *,
+    query: str,
+    gold_docs: Sequence[str] | None,
+    gold_answers: Sequence[str],
+    slug: str,
+    pref_label: str,
+    rendered_body: str,
+    kind: str,
+    cited_ids: Sequence[int],
+    base_wiki_root: Path | None = None,
+    raw_root: Path | None = None,
+    embedding_model: str | None = None,
+    task_mode: str = "distinct-titled",
+    qa_lm: Any = None,
+    qa_artifact_path: Path | None = None,
+    qa_max_iters: int = 6,
+    qa_artifact_state: dict[str, Any] | None = None,
+    achievable_r5: float | None = None,
+    pass1_cache: dict[str, tuple[dict[str, float], dict[str, int | None], float | None, float | None]] | None = None,
+    cache_lock: threading.Lock | None = None,
+) -> Pass2DeltaReport:
+    """Insert a candidate wiki slip into an isolated overlay index and measure Pass-1 -> Pass-2 deltas."""
+    q_raw = embed_fn([yc.format_query_for_embedding(query, task_mode)])
+    q_vec = yret.normalize_embedding_batch(q_raw, expected_rows=1, expected_dim=base_index.dim, label="Pass-1 query")[0]
+
+    cached: tuple[dict[str, float], dict[str, int | None], float | None, float | None] | None = None
+    if pass1_cache is not None:
+        with cache_lock if cache_lock is not None else contextlib.nullcontext():
+            cached = pass1_cache.get(query)
+    if cached is not None:
+        p1_recalls, p1_ranks, p1_em, p1_f1 = cached
+    else:
+        p1_recalls, p1_ranks = _eval_retrieval_top20(
+            base_conn,
+            base_index,
+            q_vec,
+            query,
+            gold_docs,
+            embed_fn=embed_fn,
+            corpus_root=corpus_root,
+            wiki_root=base_wiki_root,
+            raw_root=raw_root,
+            task_mode=task_mode,
+        )
+        p1_em, p1_f1 = (
+            _eval_isolated_qa(
+                base_conn,
+                base_index,
+                corpus_root,
+                base_wiki_root,
+                raw_root,
+                embed_fn,
+                task_mode,
+                query,
+                gold_answers,
+                qa_lm,
+                qa_artifact_path,
+                qa_max_iters,
+                qa_artifact_state,
+            )
+            if qa_lm is not None and gold_answers
+            else (None, None)
+        )
+        if pass1_cache is not None:
+            with cache_lock if cache_lock is not None else contextlib.nullcontext():
+                pass1_cache.setdefault(query, (p1_recalls, p1_ranks, p1_em, p1_f1))
+
+    with tempfile.TemporaryDirectory() as td:
+        overlay_wiki = Path(td) / "wiki"
+        overlay_wiki.mkdir(parents=True, exist_ok=True)
+        overlay_conn, overlay_index = _build_overlay_index(
+            base_conn,
+            base_index,
+            overlay_wiki,
+            corpus_root=corpus_root,
+            base_wiki_root=base_wiki_root,
+            raw_root=raw_root,
+            embed_fn=embed_fn,
+            embedding_model=embedding_model,
+            task_mode=task_mode,
+            slug=slug,
+            pref_label=pref_label,
+            rendered_body=rendered_body,
+            kind=kind,
+            cited_ids=cited_ids,
+        )
+        try:
+            p2_recalls, p2_ranks = _eval_retrieval_top20(
+                overlay_conn,
+                overlay_index,
+                q_vec,
+                query,
+                gold_docs,
+                embed_fn=embed_fn,
+                corpus_root=corpus_root,
+                wiki_root=overlay_wiki,
+                raw_root=raw_root,
+                task_mode=task_mode,
+            )
+            p2_em, p2_f1 = (
+                _eval_isolated_qa(
+                    overlay_conn,
+                    overlay_index,
+                    corpus_root,
+                    overlay_wiki,
+                    raw_root,
+                    embed_fn,
+                    task_mode,
+                    query,
+                    gold_answers,
+                    qa_lm,
+                    qa_artifact_path,
+                    qa_max_iters,
+                    qa_artifact_state,
+                )
+                if qa_lm is not None and gold_answers
+                else (None, None)
+            )
+        finally:
+            overlay_conn.close()
+
+    delta_recalls = {k: p2_recalls[k] - p1_recalls[k] for k in p1_recalls}
+    evicted = sum(
+        1 for g, r1 in p1_ranks.items() if r1 is not None and r1 <= 5 and ((r2 := p2_ranks.get(g)) is None or r2 > 5)
+    )
+    ret_lift = any(delta_recalls[k] > 1e-9 for k in delta_recalls)
+    qa_lift = (p1_em is not None and p2_em is not None and p2_em > p1_em + 1e-9) or (
+        p1_f1 is not None and p2_f1 is not None and p2_f1 > p1_f1 + 1e-9
+    )
+    r5_ceil = 1.0 if achievable_r5 is None else achievable_r5
+    has_gap = (bool(gold_docs) and p1_recalls["Recall@5"] + 1e-9 < r5_ceil) or (
+        p1_f1 is not None and p1_f1 + 1e-9 < 1.0
+    )
+    return Pass2DeltaReport(
+        p1_recalls=p1_recalls,
+        p2_recalls=p2_recalls,
+        delta_recalls=delta_recalls,
+        p1_em=p1_em,
+        p2_em=p2_em,
+        p1_f1=p1_f1,
+        p2_f1=p2_f1,
+        evicted_top5=evicted,
+        zero_lift_bloat=has_gap and not ret_lift and not qa_lift,
+    )
+
+
+def _score_pass2_report(
+    proxy_mean: float,
+    size_ok: float,
+    slug_ok: float,
+    gold_f1: float,
+    has_gold_cids: bool,
+    rep: Pass2DeltaReport,
+    *,
+    has_gold_docs: bool,
+) -> tuple[float, str]:
+    d_r5 = rep.delta_recalls["Recall@5"]
+    summary = (
+        f"P1->P2 R@5={rep.p1_recalls['Recall@5']:.2f}->{rep.p2_recalls['Recall@5']:.2f} ({d_r5:+.2f}), "
+        f"R@20={rep.p2_recalls['Recall@20']:.2f}"
+    )
+    if rep.p1_f1 is not None and rep.p2_f1 is not None and rep.p1_em is not None and rep.p2_em is not None:
+        summary += f", EM={rep.p1_em:.2f}->{rep.p2_em:.2f}, F1={rep.p1_f1:.2f}->{rep.p2_f1:.2f}"
+    if rep.evicted_top5 > 0 or d_r5 < -1e-9:
+        return 0.0, f"{summary}. Evicted {rep.evicted_top5} gold doc(s) from top-5; preserve Pass-1 ranks."
+    qa_regressed = (
+        rep.p1_f1 is not None
+        and rep.p2_f1 is not None
+        and rep.p1_em is not None
+        and rep.p2_em is not None
+        and (rep.p2_f1 + 1e-9 < rep.p1_f1 or rep.p2_em + 1e-9 < rep.p1_em)
+        and d_r5 <= 1e-9
+    )
+    if qa_regressed:
+        return 0.0, f"{summary}. Pass-2 QA regressed without Recall@5 lift."
+    if rep.zero_lift_bloat:
+        return 0.0, f"{summary}. Zero-lift bloat; dig for missed gold hops or ABSTAIN."
+    if has_gold_cids and gold_f1 <= 0.0:
+        return 0.0, f"{summary}. Cited zero gold chunks."
+    r_mean = sum(rep.p2_recalls.values()) / len(rep.p2_recalls)
+    if rep.p2_em is not None and rep.p2_f1 is not None:
+        qa_mean = 0.5 * (rep.p2_em + rep.p2_f1)
+        e2e = 0.5 * r_mean + 0.5 * qa_mean if has_gold_docs else qa_mean
+    elif has_gold_docs:
+        e2e = r_mean
+    else:
+        return min(1.0, max(0.0, proxy_mean * size_ok * slug_ok)), summary
+    blended = (0.75 * e2e + 0.25 * proxy_mean) * size_ok * slug_ok
+    return min(1.0, max(0.0, blended)), summary
+
+
 def scout_gepa_metric(
     gold: dspy.Example,
     pred: dspy.Prediction,
@@ -517,8 +950,17 @@ def scout_gepa_metric(
     task_mode: str = "distinct-titled",
     query_cache: dict[str, tuple[NDArray[np.float32], NDArray[np.float64]]] | None = None,
     cache_lock: threading.Lock | None = None,
+    corpus_root: Path | None = None,
+    wiki_root: Path | None = None,
+    raw_root: Path | None = None,
+    embedding_model: str | None = None,
+    qa_lm: Any = None,
+    qa_artifact_path: Path | None = None,
+    qa_max_iters: int = 6,
+    qa_artifact_state: dict[str, Any] | None = None,
+    pass1_cache: dict[str, tuple[dict[str, float], dict[str, int | None], float | None, float | None]] | None = None,
 ) -> ScoreWithFeedback:
-    """5-argument GEPA metric scoring SKOS cards via full-corpus Gold-Chunk Set F1, RetrievalIndex, and fts5vocab."""
+    """5-argument GEPA metric scoring SKOS cards via static bridge quality and Pass-1->Pass-2 overlay deltas."""
     _ = (trace, pred_name, pred_trace)
     term_reason = getattr(pred, "termination_reason", None)
     if term_reason not in (None, "submit", "forced_submit"):
@@ -536,16 +978,29 @@ def scout_gepa_metric(
     fresh_passages, gold_cids, gold_doc_groups, source_titles = _build_scout_eval_inputs(gold, gold_docs, gold_answers)
     eval_fresh, eval_titles = _merge_scout_observed_passages(pred, fresh_passages, source_titles, index)
     max_bytes = int(getattr(gold, "chunk_size", 1000) or 1000)
+    raw_top5 = _int_seq(getattr(gold, "pass1_top5_ids", None))
+    enforce_novelty = (
+        raw_top5
+        if raw_top5 is not None
+        and (
+            any(c not in set(raw_top5) for c in gold_cids)
+            or (gold_doc_groups is not None and len(gold_doc_groups) >= 2)
+        )
+        else None
+    )
     evaluated, reason = ywiki.evaluate_scout_prediction(
         pred,
         eval_fresh,
         source_titles=eval_titles,
         auto_attach_related=False,
         max_body_bytes=None,
+        pass1_top5_ids=enforce_novelty,
+        index=index,
     )
     if evaluated is None:
         abstain_msg = (
-            "Do not abstain when grounded evidence exists in corpus; use tools to dig and cite [chunk_id=<int>]."
+            "Do not abstain or repeat Pass-1 top-5 without bridging; cite >=1 chunk outside top-5 "
+            "or bridge >=2 unconnected docs via tools."
         )
         return _score_feedback(0.0, abstain_msg if reason == "abstain" else reason)
 
@@ -554,7 +1009,7 @@ def scout_gepa_metric(
             "CONSISTENCY_ERROR", "scout_gepa_metric requires loaded RetrievalIndex, SQLite conn, and embed_fn."
         )
 
-    clean_slug, clean_pref, rendered_body, _kind, _cited_ids = evaluated
+    clean_slug, clean_pref, rendered_body, clean_kind, cited_ids = evaluated
     existing = {s.casefold() for s in ywiki.parse_csv_items(getattr(gold, "existing_slugs", ""))}
     slug_ok = 1.0 if clean_slug.casefold() not in existing else 0.0
     cited_body, _, tail = rendered_body.partition("\n\n**Aliases (`skos:altLabel`):**")
@@ -603,19 +1058,98 @@ def scout_gepa_metric(
         slug_ok=slug_ok,
         clean_slug=clean_slug,
     )
+    if corpus_root is not None and slug_ok > 0.0 and (bool(gold_docs) or qa_lm is not None):
+        achievable = (
+            min(1.0, len(gold_doc_groups) / max(1, len(dict.fromkeys(gold_docs))))
+            if gold_docs is not None and bool(gold_docs) and gold_doc_groups is not None and bool(gold_doc_groups)
+            else None
+        )
+        rep = evaluate_scout_pass2_delta(
+            conn,
+            index,
+            corpus_root,
+            embed_fn,
+            query=query_str,
+            gold_docs=gold_docs,
+            gold_answers=gold_answers,
+            slug=clean_slug,
+            pref_label=clean_pref,
+            rendered_body=rendered_body,
+            kind=clean_kind,
+            cited_ids=cited_ids,
+            base_wiki_root=wiki_root,
+            raw_root=raw_root,
+            embedding_model=embedding_model,
+            task_mode=task_mode,
+            qa_lm=qa_lm,
+            qa_artifact_path=qa_artifact_path,
+            qa_max_iters=qa_max_iters,
+            qa_artifact_state=qa_artifact_state,
+            achievable_r5=achievable,
+            pass1_cache=pass1_cache,
+            cache_lock=cache_lock,
+        )
+        size_ok = min(1.0, max_bytes / max(1, card_bytes))
+        proxy_mean = (query_capture + graph_hit + gold_f1 + vocab_bridge) / 4.0
+        score, pass2_note = _score_pass2_report(
+            proxy_mean, size_ok, slug_ok, gold_f1, bool(gold_cids), rep, has_gold_docs=bool(gold_docs)
+        )
+        feedback = f"{pass2_note} {feedback}"
     return _score_feedback(score, feedback)
 
 
-def _make_scout_gepa_metric(rt: yrt.YawRuntime) -> Callable[..., ScoreWithFeedback]:
+def _make_ro_conn_pool(db_path: Path) -> tuple[Callable[[], sqlite3.Connection], Callable[[], None]]:
+    local_state = threading.local()
+    guard = threading.Lock()
+    opened: list[sqlite3.Connection] = []
+
+    def _get_conn() -> sqlite3.Connection:
+        cached = getattr(local_state, "conn", None)
+        if isinstance(cached, sqlite3.Connection):
+            return cached
+        conn = yret.open_readonly_db(db_path)
+        local_state.conn = conn
+        with guard:
+            opened.append(conn)
+        return conn
+
+    def _close_all() -> None:
+        with guard:
+            conns = list(opened)
+            opened.clear()
+        for conn in conns:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+
+    return _get_conn, _close_all
+
+
+def _make_scout_gepa_metric(
+    rt: yrt.YawRuntime,
+    *,
+    qa_lm: Any = None,
+    qa_artifact_path: Path | None = None,
+    qa_max_iters: int = 6,
+) -> Callable[..., ScoreWithFeedback]:
     index = yrt.get_retrieval_index(rt)
     db_path = yc.require_path(rt.config.db_path, "db_path")
+    corpus_root = rt.config.corpus_root
+    wiki_root = rt.config.wiki_root
+    raw_root = yrt.resolve_raw_root(rt.config)
     embed_fn = rt.embed_fn
+    embedding_model = rt.config.embedding_model
     task_mode = rt.config.embedding_task_mode
     embed_lock = threading.Lock()
+    use_unlocked_embed = rt.embed_uses_async or yrt.is_async_embedder(embed_fn)
+    qa_artifact_state = yqa.load_qa_artifact_state(qa_artifact_path)
     cache_lock = threading.Lock()
     query_cache: dict[str, tuple[NDArray[np.float32], NDArray[np.float64]]] = {}
+    pass1_cache: dict[str, tuple[dict[str, float], dict[str, int | None], float | None, float | None]] = {}
+    get_conn, close_all = _make_ro_conn_pool(db_path)
 
     def _locked_embed(texts: list[str]) -> Any:
+        if use_unlocked_embed:
+            return embed_fn(texts)
         with embed_lock:
             return embed_fn(texts)
 
@@ -626,21 +1160,31 @@ def _make_scout_gepa_metric(rt: yrt.YawRuntime) -> Callable[..., ScoreWithFeedba
         pred_name: str | None = None,
         pred_trace: DSPyTrace | None = None,
     ) -> ScoreWithFeedback:
-        with contextlib.closing(yret.open_readonly_db(db_path)) as conn:
-            return scout_gepa_metric(
-                gold,
-                pred,
-                trace,
-                pred_name,
-                pred_trace,
-                index=index,
-                conn=conn,
-                embed_fn=_locked_embed,
-                task_mode=task_mode,
-                query_cache=query_cache,
-                cache_lock=cache_lock,
-            )
+        return scout_gepa_metric(
+            gold,
+            pred,
+            trace,
+            pred_name,
+            pred_trace,
+            index=index,
+            conn=get_conn(),
+            embed_fn=_locked_embed,
+            task_mode=task_mode,
+            query_cache=query_cache,
+            cache_lock=cache_lock,
+            corpus_root=corpus_root,
+            wiki_root=wiki_root,
+            raw_root=raw_root,
+            embedding_model=embedding_model,
+            qa_lm=qa_lm,
+            qa_artifact_path=qa_artifact_path,
+            qa_max_iters=qa_max_iters,
+            qa_artifact_state=qa_artifact_state,
+            pass1_cache=pass1_cache,
+        )
 
+    cast(Any, _metric).close = close_all
+    weakref.finalize(_metric, close_all)
     return _metric
 
 
@@ -654,8 +1198,12 @@ def _propose_instruction_cls() -> type[Any]:
         component_name: str = dspy.InputField(desc="Name of the DSPy predictor component being updated.")
         current_instruction: str = dspy.InputField(desc="Current system instruction for the target predictor.")
         num_examples: int = dspy.InputField(desc="Number of reflective trace examples available via tools.")
-        length_guidance: str = dspy.InputField(desc="Maximum length or conciseness guidance for the instruction.")
-        improved_instruction: str = dspy.OutputField(desc="Improved concise instruction addressing failure modes.")
+        length_guidance: str = dspy.InputField(
+            desc="Optional hard character limit, or guidance when instruction length is unconstrained."
+        )
+        improved_instruction: str = dspy.OutputField(
+            desc="Improved instruction thoroughly addressing failure modes, edge cases, and domain rules."
+        )
 
     return ProposeInstruction
 
@@ -750,7 +1298,7 @@ def make_react_instruction_proposer(
     guide = (
         f"Must be at most {max_chars} characters."
         if max_chars is not None
-        else "No hard character limit; be concise and clear."
+        else "No hard character limit; include all necessary rules, edge cases, and multi-hop tool strategies."
     )
 
     def propose(
@@ -975,14 +1523,20 @@ def _payload_to_passages(payload: Mapping[str, Any]) -> tuple[list[yc.HydratedPa
     return passages, next_cands
 
 
-def _collect_split_scout_examples(
-    rt: yrt.YawRuntime, examples: Sequence[dspy.Example], *, chunk_size: int
-) -> tuple[list[dspy.Example], float | None]:
-    import dspy
-
-    candidates: list[tuple[dspy.Example, list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]] = []
-    fallback_candidates: list[tuple[dspy.Example, list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]] = []
+def _scan_split_scout_candidates(
+    rt: yrt.YawRuntime, examples: Sequence[dspy.Example]
+) -> tuple[
+    list[tuple[dspy.Example, list[yc.HydratedPassage], list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]],
+    float | None,
+]:
+    candidates: list[
+        tuple[dspy.Example, list[yc.HydratedPassage], list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]
+    ] = []
+    fallback_candidates: list[
+        tuple[dspy.Example, list[yc.HydratedPassage], list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]
+    ] = []
     r5_scores: list[float] = []
+    index = yrt.get_retrieval_index(rt)
     for ex in examples:
         payload = yrt.call_on_loop(rt, yrt.arecall_payload(rt, str(ex.question), top_k=20, allow_scout=False))
         gold_docs, gold_answers = getattr(ex, "gold_docs", None), getattr(ex, "gold_answers", ()) or ()
@@ -991,32 +1545,54 @@ def _collect_split_scout_examples(
         should_abstain = _is_refusal_gold(gold_docs, gold_answers)
         if not should_abstain and not gold_docs:
             continue
-        passages, next_cands = _payload_to_passages(payload)
-        passages = passages[:5]
+        all_passages, next_cands = _payload_to_passages(payload)
+        top5 = all_passages[:5]
+        tail_passages = all_passages[5:20]
         sr: yret.SearchResult | None = None
-        if passages or "log_bf" in payload:
-            ranked = tuple([(hp.pointer.chunk_id, hp.score) for hp in passages])
+        if all_passages or "log_bf" in payload:
+            ranked = tuple((hp.pointer.chunk_id, hp.score) for hp in all_passages[:20])
             lbf, cov = float(payload.get("log_bf", float("nan"))), float(payload.get("coverage", 0.0))
-            max_sc = max([hp.score for hp in passages], default=0.0)
-            sr = yret.SearchResult(ranked, lbf, max_sc, 0.0, 0.0, len(passages), cov, next_candidates=next_cands)
+            max_sc = max([hp.score for hp in all_passages[:20]], default=0.0)
+            sr = yret.SearchResult(ranked, lbf, max_sc, 0.0, 0.0, len(ranked), cov, next_candidates=next_cands)
         if should_abstain or (r5 is not None and r5 < 1.0):
-            candidates.append((ex, passages, next_cands, should_abstain))
-        elif ywiki.should_queue_scout(sr, passages):
-            fallback_candidates.append((ex, passages, next_cands, should_abstain))
+            candidates.append((ex, top5, tail_passages, next_cands, should_abstain))
+        elif ywiki.should_queue_scout(sr, top5, query=str(ex.question), index=index):
+            fallback_candidates.append((ex, top5, tail_passages, next_cands, should_abstain))
+    active = candidates if candidates else fallback_candidates
+    return active, (sum(r5_scores) / len(r5_scores) if r5_scores else None)
 
-    active_candidates = candidates if candidates else fallback_candidates
-    unique_golds: dict[str, None] = {}
-    for ex, _, _, should_abstain in active_candidates:
-        if not should_abstain:
-            for g in getattr(ex, "gold_docs", None) or ():
-                unique_golds.setdefault(g, None)
 
-    by_gold, all_titles = _precompute_corpus_gold_chunks(rt, list(unique_golds))
+def _assemble_scout_examples(
+    rt: yrt.YawRuntime,
+    active_candidates: Sequence[
+        tuple[dspy.Example, list[yc.HydratedPassage], list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]
+    ],
+    precomputed_golds: tuple[dict[str, list[int]], dict[int, str]],
+    *,
+    chunk_size: int,
+) -> list[dspy.Example]:
+    import dspy
+
+    by_gold, all_titles = precomputed_golds
+    index = yrt.get_retrieval_index(rt)
     collected: list[dspy.Example] = []
-    for ex, passages, next_cands, should_abstain in active_candidates:
-        fresh, slugs, src_titles = yrt.prepare_scout_context(rt, passages, next_cands)
+    for ex, top5, tail_passages, next_cands, should_abstain in active_candidates:
+        fresh, slugs, src_titles = yrt.prepare_scout_context(rt, top5, next_cands)
         if not fresh:
             continue
+        fresh_id_set = {hp.pointer.chunk_id for hp in fresh}
+        fresh_tail = [
+            hp for hp in tail_passages if hp.pointer.chunk_id not in fresh_id_set and ywiki.is_fresh_passage(hp)
+        ]
+        merged_titles = dict(src_titles)
+        for hp in fresh_tail:
+            cid = hp.pointer.chunk_id
+            if (
+                cid not in merged_titles
+                and (pos := index.pos_of(cid)) is not None
+                and (t := index.doc_titles.get(index.rel_path_at(pos), ""))
+            ):
+                merged_titles[cid] = t
         gold_docs = getattr(ex, "gold_docs", None)
         gold_answers = getattr(ex, "gold_answers", ()) or ()
         if should_abstain:
@@ -1030,12 +1606,14 @@ def _collect_split_scout_examples(
             if not full_gcids:
                 continue
         gold_titles = {cid: all_titles[cid] for cid in full_gcids if cid in all_titles}
+        all_fresh = [*fresh, *fresh_tail]
         ex_out = dspy.Example(
             query=str(ex.question),
-            passages=ywiki.format_scout_passages(fresh, source_titles=src_titles),
+            passages=ywiki.format_scout_passages(fresh, source_titles=merged_titles, tail_passages=fresh_tail),
             existing_slugs=", ".join(slugs) if slugs else "none",
-            source_titles=src_titles,
-            fresh_ids=[hp.pointer.chunk_id for hp in fresh],
+            source_titles=merged_titles,
+            fresh_ids=[hp.pointer.chunk_id for hp in all_fresh],
+            pass1_top5_ids=[hp.pointer.chunk_id for hp in top5],
             gold_chunk_ids=full_gcids,
             full_gold_chunk_ids=full_gcids,
             gold_doc_chunk_groups=gold_doc_chunk_groups,
@@ -1046,7 +1624,25 @@ def _collect_split_scout_examples(
             chunk_size=chunk_size,
         ).with_inputs("query", "passages", "existing_slugs")
         collected.append(ex_out)
-    return collected, (sum(r5_scores) / len(r5_scores) if r5_scores else None)
+    return collected
+
+
+def _collect_split_scout_examples(
+    rt: yrt.YawRuntime,
+    examples: Sequence[dspy.Example],
+    *,
+    chunk_size: int,
+    precomputed_golds: tuple[dict[str, list[int]], dict[int, str]] | None = None,
+) -> tuple[list[dspy.Example], float | None]:
+    active, avg_r5 = _scan_split_scout_candidates(rt, examples)
+    if precomputed_golds is None:
+        unique_golds: dict[str, None] = {}
+        for ex, _, _, _, should_abstain in active:
+            if not should_abstain:
+                for g in getattr(ex, "gold_docs", None) or ():
+                    unique_golds.setdefault(g, None)
+        precomputed_golds = _precompute_corpus_gold_chunks(rt, list(unique_golds))
+    return _assemble_scout_examples(rt, active, precomputed_golds, chunk_size=chunk_size), avg_r5
 
 
 def _warm_trainset_wiki(rt: yrt.YawRuntime, trainset: Sequence[dspy.Example], scout_prog_path: Path) -> float | None:
@@ -1112,6 +1708,56 @@ def _write_json(path: Path, data: Mapping[str, Any]) -> None:
     yc.write_text_atomic(path, json.dumps(data, indent=2) + "\n")
 
 
+def _create_reflection_lm(cfg: yc.YawConfig) -> Any:
+    r_model = cfg.reflection_model.strip() or cfg.qa_model
+    r_base_url = cfg.reflection_base_url.strip() or cfg.base_url
+    return ywiki.create_lm(replace(cfg, qa_model=r_model, base_url=r_base_url), temperature=1.0)
+
+
+def _select_scout_demo_pool(trainset: Sequence[dspy.Example], limit: int = 12) -> list[dspy.Example]:
+    bridges = [ex for ex in trainset if not getattr(ex, "should_abstain", False)]
+    abstains = [ex for ex in trainset if getattr(ex, "should_abstain", False)]
+    pool: list[dspy.Example] = []
+    idx_b = idx_a = 0
+    while len(pool) < limit and (idx_b < len(bridges) or idx_a < len(abstains)):
+        if idx_b < len(bridges):
+            pool.append(bridges[idx_b])
+            idx_b += 1
+        if len(pool) < limit and idx_a < len(abstains):
+            pool.append(abstains[idx_a])
+            idx_a += 1
+    return pool
+
+
+def _bootstrap_scout_demos(
+    student: dspy.ReAct,
+    trainset: Sequence[dspy.Example],
+    metric: Callable[..., ScoreWithFeedback],
+    s_lm: Any,
+    *,
+    max_bootstrapped_demos: int = 4,
+) -> dspy.ReAct:
+    import dspy
+
+    pool = _select_scout_demo_pool(trainset, limit=max_bootstrapped_demos * 3)
+    if not pool:
+        return student
+
+    def _demo_metric(gold: dspy.Example, pred: dspy.Prediction, trace: Any = None) -> float:
+        return float(metric(gold, pred, trace).score)
+
+    teleprompter = dspy.BootstrapFewShot(
+        metric=_demo_metric,
+        metric_threshold=0.5,
+        max_bootstrapped_demos=max_bootstrapped_demos,
+        max_labeled_demos=0,
+    )
+    with dspy.context(lm=s_lm):
+        compiled = teleprompter.compile(student, trainset=pool)
+    assert isinstance(compiled, dspy.ReAct)
+    return compiled
+
+
 def _execute_4_stage_pipeline(
     rt: yrt.YawRuntime,
     stage: Literal["all", "scout", "qa"],
@@ -1127,19 +1773,43 @@ def _execute_4_stage_pipeline(
     scout_train, scout_val, pass1_r5, pass2_r5 = [], [], None, None
     best_scout, scout_n, scout_scores = None, 0, []
     if stage in ("all", "scout"):
-        scout_train, pass1_r5 = _collect_split_scout_examples(rt, trainset, chunk_size=run_cfg.chunk_size)
-        scout_val, _ = _collect_split_scout_examples(rt, valset, chunk_size=run_cfg.chunk_size)
+        tr_cands, pass1_r5 = _scan_split_scout_candidates(rt, trainset)
+        va_cands, _ = _scan_split_scout_candidates(rt, valset)
+        unique_golds: dict[str, None] = {}
+        for ex, _, _, _, should_abstain in (*tr_cands, *va_cands):
+            if not should_abstain:
+                for g in getattr(ex, "gold_docs", None) or ():
+                    unique_golds.setdefault(g, None)
+        precomputed = _precompute_corpus_gold_chunks(rt, list(unique_golds))
+        scout_train = _assemble_scout_examples(rt, tr_cands, precomputed, chunk_size=run_cfg.chunk_size)
+        scout_val = _assemble_scout_examples(rt, va_cands, precomputed, chunk_size=run_cfg.chunk_size)
         if scout_train:
             scout_tools = yqa.make_qa_tools(rt, allow_scout=False, include_title=True)
-            best_scout, scout_n, scout_scores = _run_gepa_compile(
-                ywiki.build_scout_predictor(tools=scout_tools, max_iters=4),
-                scout_train,
-                scout_val or None,
-                _make_scout_gepa_metric(rt),
-                opts,
-                scout_prog_path,
-                telem_dir / "scout",
+            scout_metric = _make_scout_gepa_metric(
+                rt,
+                qa_lm=opts.s_lm,
+                qa_artifact_path=yrt.resolve_program_path(run_cfg),
+                qa_max_iters=run_cfg.react_max_iters,
             )
+            try:
+                bootstrapped_scout = _bootstrap_scout_demos(
+                    ywiki.build_scout_predictor(tools=scout_tools, max_iters=ywiki.SCOUT_MAX_ITERS),
+                    scout_train,
+                    scout_metric,
+                    opts.s_lm,
+                )
+                best_scout, scout_n, scout_scores = _run_gepa_compile(
+                    bootstrapped_scout,
+                    scout_train,
+                    scout_val or None,
+                    scout_metric,
+                    opts,
+                    scout_prog_path,
+                    telem_dir / "scout",
+                )
+            finally:
+                if callable(close_fn := getattr(scout_metric, "close", None)):
+                    close_fn()
     if stage == "all" and rt.scout_queue is not None:
         pass2_r5 = _warm_trainset_wiki(rt, trainset, scout_prog_path)
     best_qa, qa_n, qa_scores = 0.0, 0, []
@@ -1262,7 +1932,7 @@ def optimize_dspy(
             eff_wiki_root.mkdir(parents=True, exist_ok=True)
             telem_dir.mkdir(parents=True, exist_ok=True)
             s_lm = student_lm or ywiki.create_lm(opt_cfg, temperature=1.0)
-            r_lm = reflection_lm or ywiki.create_lm(opt_cfg, temperature=1.0)
+            r_lm = reflection_lm or _create_reflection_lm(opt_cfg)
             proposer = instruction_proposer or make_react_instruction_proposer(r_lm, max_iters=opt_cfg.react_max_iters)
             gepa_opts = _GepaOpts(s_lm, r_lm, proposer, eff_threads, auto, eff_calls, opt_cfg.optimize_auto)
             run_cfg = replace(
@@ -1296,7 +1966,7 @@ def optimize_dspy(
             _write_json(status_path, {"state": "interrupted", "pid": None})
             raise
         except Exception as exc:
-            err = yc.redact_secrets(f"{type(exc).__name__}: {exc}", opt_cfg.api_key)
+            err = yc.redact_secrets(f"{type(exc).__name__}: {exc}", opt_cfg.api_key, opt_cfg.auth_token)
             _write_json(status_path, {"state": "failed", "pid": None, "error": err})
             raise
     finally:

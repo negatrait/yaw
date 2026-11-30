@@ -19,6 +19,65 @@ from yaw.core import DASH_RE, YawRuntimeError, is_strict_int
 
 from .types import CJK_RUN_RE, POSS_RE, ChunkColumns, empty_chunk_columns
 
+_REQUIRED_INDEX_TABLES: frozenset[str] = frozenset(
+    {"chunks", "chunk_fts", "chunk_vocab", "rabitq_index", "citation_graph"}
+)
+
+
+def inspect_sqlite_health(db_path: Path | str | None) -> dict[str, Any]:
+    """Inspect SQLite FTS5 availability and WAL/5-table schema integrity without mutating state."""
+    target = Path(db_path).resolve() if db_path is not None else None
+    if target is None or not target.is_file():
+        mem = sqlite3.connect(":memory:")
+        try:
+            mem.execute("CREATE VIRTUAL TABLE _t USING fts5(x)")
+        finally:
+            mem.close()
+        return {
+            "exists": False,
+            "ok": True,
+            "initialized": False,
+            "journal_mode": None,
+            "tables": (),
+            "missing_tables": (),
+            "chunk_count": 0,
+            "dim": None,
+            "integrity_ok": True,
+            "error": None,
+        }
+    conn = open_readonly_db(target)
+    try:
+        jm_row = conn.execute("PRAGMA journal_mode").fetchone()
+        jm = str(jm_row[0]).lower() if jm_row and jm_row[0] is not None else ""
+        tbls = tuple(
+            sorted(str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"))
+        )
+        tbl_set = set(tbls)
+        missing = tuple(sorted(_REQUIRED_INDEX_TABLES - tbl_set))
+        chunk_count = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]) if "chunks" in tbl_set else 0
+        if "chunk_vocab" in tbl_set:
+            conn.execute("SELECT COUNT(*) FROM chunk_vocab").fetchone()
+        row = (
+            conn.execute("SELECT LENGTH(embedding_f16) FROM chunks LIMIT 1").fetchone() if "chunks" in tbl_set else None
+        )
+        dim = int(row[0]) // 2 if row and row[0] else None
+        integ_row = conn.execute("PRAGMA quick_check(1)").fetchone()
+        integrity_ok = bool(integ_row and str(integ_row[0]).lower() == "ok")
+        return {
+            "exists": True,
+            "ok": jm == "wal" and not missing and integrity_ok,
+            "initialized": True,
+            "journal_mode": jm,
+            "tables": tbls,
+            "missing_tables": missing,
+            "chunk_count": chunk_count,
+            "dim": dim,
+            "integrity_ok": integrity_ok,
+            "error": None,
+        }
+    finally:
+        conn.close()
+
 
 def iter_sql_in_batches[T](items: Sequence[T], batch_size: int = 500) -> Iterator[tuple[Sequence[T], str]]:
     """Yield `(slice, '?,?,...')` placeholder pairs respecting SQLite parameter limits."""
@@ -82,7 +141,7 @@ def open_readonly_db(db_path: Path | str) -> sqlite3.Connection:
     if not target.is_file():
         raise YawRuntimeError("INDEX_NOT_READY", f"SQLite database does not exist: {target}")
     conn = sqlite3.connect(
-        f"file:{target.as_posix()}?mode=ro",
+        target.as_uri() + "?mode=ro",
         uri=True,
         check_same_thread=False,
         isolation_level=None,

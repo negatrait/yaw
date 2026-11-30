@@ -80,7 +80,7 @@ def get_llm_server_metrics(base_url: str, api_key: str) -> dict[str, Any]:
     try:
         with urllib.request.urlopen(req, timeout=1.0) as resp:
             text = resp.read().decode("utf-8", errors="replace")
-    except OSError, http.client.HTTPException:
+    except (OSError, http.client.HTTPException):
         return {"server_up": False}
     gauges: dict[str, float] = {}
     for line in text.splitlines():
@@ -104,7 +104,7 @@ def get_pipeline_resource_metrics() -> dict[str, Any]:
                 if tok in name or tok in cmd:
                     rss += int(proc.memory_info().rss)
                     break
-        except psutil.Error, OSError:
+        except (psutil.Error, OSError):
             continue
     gpu = _nvidia_smi("memory.used,memory.total")
     vram_used, vram_tot = gpu[:2] if len(gpu) >= 2 else (None, None)
@@ -124,7 +124,7 @@ def is_file_locked(path: Path) -> bool:
     lock = filelock.FileLock(str(path), timeout=0)
     try:
         lock.acquire(timeout=0)
-    except filelock.Timeout, OSError:
+    except (filelock.Timeout, OSError):
         return True
     lock.release()
     return False

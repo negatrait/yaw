@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal, TypeIs
+from typing import Any, Literal, TypeGuard
 
 type EmbedFn = Callable[[list[str]], Any]
 
@@ -33,7 +33,7 @@ class YawRuntimeError(RuntimeError):
         self.detail: str = message
 
 
-def is_strict_int(val: object, *, min_value: int | None = None, max_value: int | None = None) -> TypeIs[int]:
+def is_strict_int(val: object, *, min_value: int | None = None, max_value: int | None = None) -> TypeGuard[int]:
     """Return True when `val` is a strict non-bool integer within optional inclusive bounds."""
     if isinstance(val, bool) or not isinstance(val, int):
         return False
@@ -78,17 +78,18 @@ _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b")
 _URL_USERINFO_RE = re.compile(r"(https?://)([^:/@\s]+):([^@/\s]+)@")
 _API_KEY_KV_RE = re.compile(
-    r"(?i)([\"']?(?:\b|_)api_key\b[\"']?\s*[=:]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',;{}\[\]]+)"
+    r"(?i)([\"']?(?:\b|_)(?:api_key|auth_token)\b[\"']?\s*[=:]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',;{}\[\]]+)"
 )
 
 
-def redact_secrets(text: str, api_key: str = "") -> str:
-    """Mask configured API keys, Bearer tokens, OpenAI keys, and URL credentials."""
+def redact_secrets(text: str, api_key: str = "", auth_token: str = "") -> str:
+    """Mask configured API keys, auth tokens, Bearer tokens, OpenAI keys, and URL credentials."""
     if not text:
         return text
     cleaned = text
-    if api_key and len(api_key) >= 4:
-        cleaned = cleaned.replace(api_key, "[REDACTED]")
+    for secret in sorted((api_key, auth_token), key=len, reverse=True):
+        if secret and len(secret) >= 4:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
     cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
     cleaned = _SK_RE.sub("[REDACTED]", cleaned)
     cleaned = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", cleaned)
@@ -218,14 +219,15 @@ def _is_paragraph_interrupter(raw_line: str) -> bool:
     return len(no_ws) >= 3 and len(set(no_ws)) == 1 and no_ws[0] in ("-", "*", "_")
 
 
-def markdown_heading_level(lines: Sequence[str], frame_line: int) -> int | None:
+def markdown_heading_level(lines: Sequence[str], frame_line: int, *, frontmatter_end: int | None = None) -> int | None:
     """Return CommonMark ATX (1..6) or Setext (1..2) heading level for 1-indexed `frame_line`, or None."""
     if frame_line < 1 or frame_line > len(lines):
         return None
     raw = lines[frame_line - 1]
     if not raw.strip() or (stripped := _strip_commonmark_indent(raw)) is None:
         return None
-    if stripped.startswith(("```", "~~~", ">")) or frame_line <= leading_frontmatter_end(lines):
+    fm_end = leading_frontmatter_end(lines) if frontmatter_end is None else frontmatter_end
+    if stripped.startswith(("```", "~~~", ">")) or frame_line <= fm_end:
         return None
     if lvl := _atx_level(stripped):
         return lvl
@@ -247,9 +249,9 @@ def markdown_heading_level(lines: Sequence[str], frame_line: int) -> int | None:
     return None
 
 
-def resolve_h1_at(lines: Sequence[str], idx: int) -> tuple[str, int] | None:
+def resolve_h1_at(lines: Sequence[str], idx: int, *, frontmatter_end: int | None = None) -> tuple[str, int] | None:
     """Resolve an ATX `#` or Setext `=` H1 heading at 0-based `idx`, returning `(title, next_line_idx)`."""
-    if markdown_heading_level(lines, idx + 1) != 1:
+    if markdown_heading_level(lines, idx + 1, frontmatter_end=frontmatter_end) != 1:
         return None
     if lines[idx].lstrip(" ").startswith("#"):
         title = normalize_ast_heading(lines[idx])

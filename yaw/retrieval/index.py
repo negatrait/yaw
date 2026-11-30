@@ -13,6 +13,7 @@ from yaw.core import YawRuntimeError
 
 from .db import compute_db_fingerprints_and_mean, snapshot_tx
 from .graph import build_diffusion_operators, build_title_index, unpack_citation_graph_blob
+from .hydration import unpack_doc_titles_blob
 from .rabitq import build_beta_nats_lut, build_rotator
 from .types import ChunkColumns, RetrievalIndex, empty_retrieval_index
 
@@ -44,8 +45,7 @@ def _fetch_index_rows(
         if r_row is None:
             raise YawRuntimeError("INDEX_NOT_READY", "Missing persisted row id=1 in rabitq_index.")
         g_row = conn.execute(
-            "SELECT n_chunks, vec_sha256, source_sha256, length(doc_titles_blob), graph_blob "
-            "FROM citation_graph WHERE id = 1"
+            "SELECT n_chunks, vec_sha256, source_sha256, doc_titles_blob, graph_blob FROM citation_graph WHERE id = 1"
         ).fetchone()
         if g_row is None:
             raise YawRuntimeError("INDEX_NOT_READY", "Missing persisted row id=1 in citation_graph.")
@@ -118,12 +118,21 @@ def build_retrieval_index(
     g_n, g_vsha, g_ssha = g_row[:3]
     if (int(g_n), str(g_vsha), str(g_ssha)) != (n, vec_sha, src_sha):
         raise YawRuntimeError("INDEX_NOT_READY", "Stale citation_graph fingerprint against chunks table.")
-    if int(g_row[3]) <= 0:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Empty doc_titles_blob in citation_graph.")
-
-    cg = unpack_citation_graph_blob(bytes(g_row[4]), cols.path_idx, len(cols.distinct_paths))
-    doc_titles = {dp: dt for dp, dt in zip(cols.distinct_paths, cg.doc_titles, strict=True) if dt}
-    title_idx = build_title_index(cols.path_idx, cols.distinct_paths, doc_titles, prop_nouns=cg.prop_nouns)
+    doc_titles = unpack_doc_titles_blob(bytes(g_row[3] or b""))
+    doc_titles_tup = tuple(doc_titles.get(dp, "") for dp in cols.distinct_paths)
+    cg = unpack_citation_graph_blob(
+        bytes(g_row[4]),
+        cols.path_idx,
+        len(cols.distinct_paths),
+        doc_titles=doc_titles_tup,
+    )
+    title_idx = build_title_index(
+        cols.path_idx,
+        cols.distinct_paths,
+        doc_titles,
+        prop_nouns=cg.prop_nouns,
+        dc_csr=(cg.dc_indptr, cg.dc_indices),
+    )
     diffusion_ops = build_diffusion_operators(cg, cols.path_idx, codes=codes, dim=dim, d_eff=d_eff)
     sem_beta_lut, sem_beta_lut_diff, sem_beta_scale = build_beta_nats_lut(d_eff)
 

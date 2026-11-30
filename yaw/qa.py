@@ -118,6 +118,19 @@ def collect_tool_history(pred: Any) -> tuple[list[str], int, dict[int, tuple[flo
     return obs_blocks, tool_calls, seen
 
 
+def load_qa_artifact_state(artifact_path: Path | None) -> dict[str, Any] | None:
+    """Read and validate a compiled QA DSPy JSON artifact payload from disk."""
+    return yw.read_validated_dspy_artifact(
+        artifact_path,
+        label="compiled QA program",
+        schema_ok=lambda payload: "react" in payload and "generate_action" not in payload,
+        schema_error=(
+            f"Compiled QA program at {artifact_path} has incompatible predictor schema "
+            "(expected 'react' without 'generate_action')."
+        ),
+    )
+
+
 def build_qa_agent(
     tools: Sequence[dspy.Tool | Callable[..., Any]], *, max_iters: int = 6, artifact_path: Path | None = None
 ) -> dspy.ReAct:
@@ -128,18 +141,39 @@ def build_qa_agent(
         raise YawRuntimeError("INVALID_INPUT", "max_iters must be >= 1.")
     qa_sig = globals().get("QASignature") or __getattr__("QASignature")
     agent = dspy.ReAct(qa_sig, tools=list(tools), max_iters=max_iters)
-    yw.load_validated_dspy_artifact(
-        agent,
-        artifact_path,
-        label="compiled QA program",
-        schema_ok=lambda p: "react" in p and "generate_action" not in p,
-        schema_error=(
-            f"Compiled QA program at {artifact_path} has incompatible predictor schema "
-            "(expected 'react' without 'generate_action')."
-        ),
-    )
+    if (payload := load_qa_artifact_state(artifact_path)) is not None:
+        agent.load_state(payload)
+        agent.set_lm(None)
     agent.react.update_config(tool_choice="required")
     return agent
+
+
+def validate_qa_prediction(
+    pred: Any,
+    index: RetrievalIndex,
+    *,
+    require_citations: bool = False,
+) -> tuple[str, list[int], dict[int, tuple[float, int]], int]:
+    """Validate ReAct termination, non-empty answer, and grounded inline chunk citations."""
+    termination_reason = getattr(pred, "termination_reason", None)
+    if termination_reason is not None and termination_reason not in ("submit", "forced_submit"):
+        raise YawRuntimeError(
+            "MODEL_ERROR",
+            f"QA agent terminated without submit (termination_reason={termination_reason!r}).",
+        )
+    raw_ans: object = _field(pred, "answer")
+    if not isinstance(raw_ans, str) or not raw_ans.strip():
+        raise YawRuntimeError("MODEL_ERROR", "QA agent produced an empty answer.")
+    answer: str = raw_ans.strip()
+    history_msgs = _field(_field(pred, "history"), "messages") or ()
+    _, _, seen_scores = collect_tool_history(pred)
+    inline_ids = extract_inline_chunk_ids(answer)
+    if require_citations and not inline_ids:
+        raise YawRuntimeError("MODEL_ERROR", "QA answer must cite at least one [chunk_id=<int>].")
+    for cid in inline_ids:
+        if cid not in seen_scores or index.pos_of(cid) is None:
+            raise YawRuntimeError("MODEL_ERROR", f"Answer cites ungrounded chunk_id={cid}.")
+    return answer, inline_ids, seen_scores, len(history_msgs)
 
 
 def ask_question(
@@ -166,24 +200,8 @@ def ask_question(
         pred = agent(question=q)
     except (AdapterParseError, ContextWindowExceededError, ValueError) as exc:
         raise YawRuntimeError("MODEL_ERROR", f"QA model returned an invalid tool response: {exc}") from exc
-    termination_reason = getattr(pred, "termination_reason", None)
-    if termination_reason is not None and termination_reason not in ("submit", "forced_submit"):
-        raise YawRuntimeError(
-            "MODEL_ERROR",
-            f"QA agent terminated without submit (termination_reason={termination_reason!r}).",
-        )
-    raw_ans = _field(pred, "answer")
-    if not isinstance(raw_ans, str) or not raw_ans.strip():
-        raise YawRuntimeError("MODEL_ERROR", "QA agent produced an empty answer.")
-    answer = raw_ans.strip()
-
-    history_msgs = _field(_field(pred, "history"), "messages") or ()
-    _, _, seen_scores = collect_tool_history(pred)
     index = index_snapshot if index_snapshot is not None else yrt.get_retrieval_index(rt)
-    inline_ids = extract_inline_chunk_ids(answer)
-    for cid in inline_ids:
-        if cid not in seen_scores or index.pos_of(cid) is None:
-            raise YawRuntimeError("MODEL_ERROR", f"Answer cites ungrounded chunk_id={cid}.")
+    answer, inline_ids, seen_scores, turns = validate_qa_prediction(pred, index)
     abstained = strip_inline_citations(answer).rstrip(" .!").casefold().startswith(ABSTAIN_REPLY.casefold())
     if abstained:
         answer = ABSTAIN_REPLY
@@ -221,8 +239,42 @@ def ask_question(
         answer=answer,
         citations=tuple([hp.pointer.span_label for hp in citations]),
         passages=citations,
-        turns=len(history_msgs),
+        turns=turns,
     )
+
+
+def _get_or_build_qa_agent(
+    rt: YawRuntime, resolved_artifact: Path | None, allow_scout: bool, *, explicit_artifact: bool = False
+) -> dspy.ReAct:
+    stat_sig: tuple[int, int] | None = None
+    if resolved_artifact is not None:
+        try:
+            st = resolved_artifact.stat()
+        except FileNotFoundError as exc:
+            if explicit_artifact:
+                raise YawRuntimeError(
+                    "CONSISTENCY_ERROR", f"Compiled QA program does not exist: {resolved_artifact}."
+                ) from exc
+            resolved_artifact = None
+        except OSError as exc:
+            raise YawRuntimeError(
+                "CONSISTENCY_ERROR", f"Failed to inspect compiled QA program {resolved_artifact}: {exc}"
+            ) from exc
+        else:
+            stat_sig = (int(st.st_mtime_ns), int(st.st_size))
+    cache_key = (
+        allow_scout,
+        rt.config.react_max_iters,
+        str(resolved_artifact) if resolved_artifact is not None else None,
+        stat_sig,
+    )
+    with rt.state_lock:
+        if (cached := rt.qa_agents.get(cache_key)) is not None:
+            return cached
+    tools = make_qa_tools(rt, allow_scout=allow_scout, _admitted=True)
+    agent = build_qa_agent(tools, max_iters=rt.config.react_max_iters, artifact_path=resolved_artifact)
+    with rt.state_lock:
+        return rt.qa_agents.setdefault(cache_key, agent)
 
 
 async def aask_runtime(
@@ -242,11 +294,10 @@ async def aask_runtime(
         if yrt.get_retrieval_index(rt).size == 0:
             raise YawRuntimeError("EMPTY_INDEX", "Cannot answer question on an empty corpus index.")
         resolved_artifact = artifact_path if artifact_path is not None else yrt.resolve_program_path(rt.config)
-        tools = make_qa_tools(rt, allow_scout=allow_scout, _admitted=True)
-        agent = build_qa_agent(tools, max_iters=rt.config.react_max_iters, artifact_path=resolved_artifact)
+        agent = _get_or_build_qa_agent(rt, resolved_artifact, allow_scout, explicit_artifact=artifact_path is not None)
 
         def _run_sync() -> QAResult:
-            with dspy.context(lm=rt.lm):
+            with yrt.scoped_tool_session(), dspy.context(lm=rt.lm):
                 return ask_question(q, rt=rt, agent=agent)
 
         return await asyncio.to_thread(_run_sync)

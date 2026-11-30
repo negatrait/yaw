@@ -8,8 +8,10 @@ import json
 import math
 import os
 import secrets
+import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,8 +33,6 @@ from yaw.core import (
 )
 
 if TYPE_CHECKING:
-    import sqlite3
-
     import dspy
     import filelock
 
@@ -50,7 +50,8 @@ RUNTIME_TOOL_ARG_DESCS: tuple[dict[str, str], ...] = (
     {"chunk_id": _CHUNK_DESC},
 )
 
-ScoutQueueItem = tuple[str, tuple[HydratedPassage, ...], tuple[tuple[int, float], ...], int]
+
+ScoutQueueItem = tuple[str, tuple[HydratedPassage, ...], tuple[tuple[int, float], ...], int, str | None]
 
 
 def _default_retrieval_index() -> RetrievalIndex:
@@ -92,12 +93,24 @@ class YawRuntime:
     ) = None
     scout_task: asyncio.Task[None] | None = None
     scout_seen_queries: set[str] = field(default_factory=set)
+    nav_seen_harvests: set[tuple[str, frozenset[int]]] = field(default_factory=set)
     scout_seen_gen: int = 0
     scout_written_rels: set[str] = field(default_factory=set)
+    scout_dspy_tools: tuple[Any, ...] = ()
+    scout_active_predictor: dspy.ReAct | None = None
+    scout_predictor_source: dspy.ReAct | None = None
     active_qa_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
-    ro_conn: sqlite3.Connection | None = None
-    ro_db_path: Path | None = None
-    ro_conn_lock: threading.RLock = field(default_factory=threading.RLock)
+    qa_agents: dict[tuple[Any, ...], dspy.ReAct] = field(default_factory=dict)
+    status_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    nav_recent_recalls: dict[
+        str,
+        deque[tuple[str, tuple[int, ...], tuple[HydratedPassage, ...], tuple[tuple[int, float], ...], int]],
+    ] = field(default_factory=dict)
+    nav_harvested: deque[tuple[str, tuple[int, ...], tuple[int, ...]]] = field(default_factory=lambda: deque(maxlen=64))
+    ro_local: threading.local = field(default_factory=threading.local)
+    ro_conns: set[sqlite3.Connection] = field(default_factory=set)
+    ro_conn_lock: threading.Lock = field(default_factory=threading.Lock)
+    ro_conn_epoch: int = 0
     resolved_paths: tuple[Path, Path, Path | None] | None = None
 
 
@@ -144,9 +157,28 @@ def acquire_daemon_control(cfg: YawConfig) -> Generator[tuple[filelock.FileLock,
             file_lock.release()
 
 
+def _available_cpu_count() -> int:
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if callable(sched_getaffinity):
+        try:
+            aff = sched_getaffinity(0)
+            if isinstance(aff, (set, frozenset, list, tuple)):
+                return max(1, len(aff))
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
+def is_async_embedder(embed_fn: EmbedFn) -> bool:
+    """Return True when `embed_fn` is a thread-safe `DspyBatchEmbedder` managing its own concurrency."""
+    from yaw.pipeline import DspyBatchEmbedder
+
+    return isinstance(embed_fn, DspyBatchEmbedder)
+
+
 def sync_embed_concurrency_limit(embed_max_in_flight: int) -> int:
     """Clamp sync embed_fn thread offload concurrency to leave >= 4 default-executor workers free."""
-    default_pool_cap = min(32, (os.process_cpu_count() or 1) + 4)
+    default_pool_cap = min(32, _available_cpu_count() + 4)
     return max(1, min(int(embed_max_in_flight), default_pool_cap - 4))
 
 
@@ -216,9 +248,12 @@ def reload_scout_predictor(rt: YawRuntime, artifact_path: Path | None = None) ->
         if rt.scout_tool_factory is not None
         else ()
     )
-    predictor = yw.build_scout_predictor(tools=tools, artifact_path=target)
+    predictor = yw.build_scout_predictor(tools=tools, max_iters=yw.SCOUT_MAX_ITERS, artifact_path=target)
     with rt.state_lock:
         rt.scout_predictor = predictor
+        rt.scout_dspy_tools = tools
+        rt.scout_active_predictor = predictor
+        rt.scout_predictor_source = predictor
     return predictor
 
 
@@ -246,27 +281,41 @@ def resolve_rt_paths(rt: YawRuntime) -> tuple[Path, Path, Path | None]:
 
 
 def close_ro_conn(rt: YawRuntime) -> None:
-    """Close and clear the cached read-only SQLite connection if open."""
+    """Close and clear all tracked thread-local read-only SQLite connections."""
     with rt.ro_conn_lock:
-        if rt.ro_conn is not None:
-            import sqlite3
-
-            with contextlib.suppress(sqlite3.Error):
-                rt.ro_conn.close()
-            rt.ro_conn = None
-            rt.ro_db_path = None
+        rt.ro_conn_epoch += 1
+        conns = tuple(rt.ro_conns)
+        rt.ro_conns.clear()
+    rt.ro_local.conn_entry = None
+    for conn in conns:
+        with contextlib.suppress(sqlite3.Error):
+            conn.close()
 
 
 def get_ro_conn(rt: YawRuntime, db_path: Path) -> sqlite3.Connection:
-    """Return the cached read-only SQLite connection for `db_path`, reopening if changed."""
+    """Return a thread-local read-only SQLite connection for `db_path`, reopening if changed."""
+    raw_entry: object = getattr(rt.ro_local, "conn_entry", None)
+    if (
+        isinstance(raw_entry, tuple)
+        and len(raw_entry) == 3
+        and isinstance(raw_entry[0], sqlite3.Connection)
+        and raw_entry[1] == db_path
+        and raw_entry[2] == rt.ro_conn_epoch
+    ):
+        return raw_entry[0]
+    if isinstance(raw_entry, tuple) and raw_entry and isinstance(raw_entry[0], sqlite3.Connection):
+        old_conn = raw_entry[0]
+        with rt.ro_conn_lock:
+            rt.ro_conns.discard(old_conn)
+        with contextlib.suppress(sqlite3.Error):
+            old_conn.close()
+        rt.ro_local.conn_entry = None
+    conn = yr.open_readonly_db(db_path)
     with rt.ro_conn_lock:
-        if rt.ro_conn is not None and rt.ro_db_path == db_path:
-            return rt.ro_conn
-        close_ro_conn(rt)
-        conn = yr.open_readonly_db(db_path)
-        rt.ro_conn = conn
-        rt.ro_db_path = db_path
-        return conn
+        epoch = rt.ro_conn_epoch
+        rt.ro_conns.add(conn)
+    rt.ro_local.conn_entry = (conn, db_path, epoch)
+    return conn
 
 
 def notify_reconcile_waiters(rt: YawRuntime | None) -> None:
@@ -278,7 +327,7 @@ def notify_reconcile_waiters(rt: YawRuntime | None) -> None:
 
 def record_runtime_error(rt: YawRuntime, exc: BaseException) -> None:
     """Record a redacted runtime error and transition lifecycle to `'error'` when active."""
-    msg = redact_secrets(f"{type(exc).__name__}: {exc}", rt.config.api_key)
+    msg = redact_secrets(f"{type(exc).__name__}: {exc}", rt.config.api_key, rt.config.auth_token)
     with rt.state_lock:
         rt.last_error = msg
         if rt.lifecycle not in ("stopping", "stopped"):
@@ -328,7 +377,9 @@ def sync_pipeline_error(rt: YawRuntime) -> tuple[str, str | None]:
     """Propagate any pipeline failure into runtime state and return `(lifecycle, last_error)`."""
     pipe_err = rt.pipeline.error
     err_msg = (
-        redact_secrets(f"{type(pipe_err).__name__}: {pipe_err}", rt.config.api_key) if pipe_err is not None else None
+        redact_secrets(f"{type(pipe_err).__name__}: {pipe_err}", rt.config.api_key, rt.config.auth_token)
+        if pipe_err is not None
+        else None
     )
     with rt.state_lock:
         if err_msg is not None:
@@ -339,13 +390,35 @@ def sync_pipeline_error(rt: YawRuntime) -> tuple[str, str | None]:
         return rt.lifecycle, rt.last_error
 
 
+def _discard_status_task(rt: YawRuntime, task: asyncio.Task[Any]) -> None:
+    with rt.state_lock:
+        rt.status_tasks.discard(task)
+    if not task.cancelled():
+        _ = task.exception()
+
+
+def persist_status_off_loop(rt: YawRuntime) -> None:
+    """Persist status.json in a worker thread when called on a running event loop, else synchronously."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and loop.is_running():
+        task = loop.create_task(asyncio.to_thread(get_status, rt))
+        with rt.state_lock:
+            rt.status_tasks.add(task)
+        task.add_done_callback(lambda t: _discard_status_task(rt, t))
+        return
+    get_status(rt)
+
+
 def ensure_ready(rt: YawRuntime) -> None:
     """Ensure the runtime is active and ready, raising `SHUTTING_DOWN` or `NOT_READY` otherwise."""
     lc, _ = sync_pipeline_error(rt)
     if rt.stop_event.is_set() or lc in ("stopping", "stopped"):
         raise YawRuntimeError("SHUTTING_DOWN", "Daemon runtime is stopping or stopped.")
     if lc == "error":
-        get_status(rt)
+        persist_status_off_loop(rt)
     if lc != "ready":
         raise YawRuntimeError("NOT_READY", f"Daemon runtime is not ready (lifecycle={lc}).")
 
@@ -419,6 +492,30 @@ async def admit_runtime_read(
         yield get_retrieval_index(rt), db_path, corpus_root, wiki_root
 
 
+@contextlib.contextmanager
+def admit_sync_read(
+    rt: YawRuntime, op_name: str, *, _admitted: bool = False
+) -> Generator[tuple[RetrievalIndex, Path, Path, Path | None]]:
+    """Verify readiness synchronously, admit query capacity, and yield `(index, db_path, corpus_root, wiki_root)`."""
+    ensure_ready(rt)
+    db_path, corpus_root, wiki_root = resolve_rt_paths(rt)
+    if _admitted:
+        yield get_retrieval_index(rt), db_path, corpus_root, wiki_root
+        return
+    with rt.state_lock:
+        if rt.active_queries >= rt.config.queue_maxsize:
+            raise YawRuntimeError("BUSY", f"Runtime query capacity ({rt.config.queue_maxsize}) saturated.")
+        rt.active_queries += 1
+        rt.active_op = op_name
+    try:
+        yield get_retrieval_index(rt), db_path, corpus_root, wiki_root
+    finally:
+        with rt.state_lock:
+            rt.active_queries = max(0, rt.active_queries - 1)
+            if rt.active_queries == 0:
+                rt.active_op = None
+
+
 @contextlib.asynccontextmanager
 async def admit_qa_run(rt: YawRuntime) -> AsyncGenerator[None]:
     """Admit a QA episode under upfront query+LM semaphores and track the active asyncio Task."""
@@ -439,6 +536,11 @@ async def admit_qa_run(rt: YawRuntime) -> AsyncGenerator[None]:
                 rt.active_qa_tasks.discard(task)
 
 
+def inspect_sqlite_health(db_path: Path | str | None) -> dict[str, Any]:
+    """Read-only SQLite WAL and schema health probe delegated to L1."""
+    return yr.inspect_sqlite_health(db_path)
+
+
 def read_db_chunk_count(db_path: Path) -> int:
     """Return indexed chunk count from a read-only SQLite DB, or 0 if uninitialized."""
     if not db_path.is_file():
@@ -456,7 +558,11 @@ def snapshot_status(rt: YawRuntime) -> DaemonStatus:
     lc, raw_err = sync_pipeline_error(rt)
     with rt.state_lock:
         queue_depth, active_op, last_sync_at = rt.active_queries, rt.active_op, rt.last_sync_at
-    redacted_err = redact_secrets(raw_err, rt.config.api_key) if raw_err is not None and raw_err != "" else None
+    redacted_err = (
+        redact_secrets(raw_err, rt.config.api_key, rt.config.auth_token)
+        if raw_err is not None and raw_err != ""
+        else None
+    )
     if redacted_err is not None:
         sync_state = "error"
     elif lc == "starting":

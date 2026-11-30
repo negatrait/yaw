@@ -301,7 +301,7 @@ def _read_validated_json_body(handler: BaseHTTPRequestHandler, *, validate_reque
     raw = handler.rfile.read(length)
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except UnicodeDecodeError, json.JSONDecodeError:
+    except (UnicodeDecodeError, json.JSONDecodeError):
         _send_json(handler, 400, render_error_response(400, "Invalid JSON in request body"))
         return None
     if not isinstance(payload, dict):

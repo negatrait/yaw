@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -11,6 +12,8 @@ from typing import Any, Literal
 import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
+
+from yaw.core import ChunkPointer
 
 CACHE_LOCK = threading.Lock()
 CACHE_MAX_ENTRIES = 4_096
@@ -140,6 +143,7 @@ class RetrievalIndex:
     sem_beta_scale: float = 0.0
     vocab_doc_cache: dict[str, int] = field(default_factory=dict)
     resolved_path_cache: dict[tuple[Path, str], Path] = field(default_factory=dict)
+    sent_vec_cache: dict[tuple[int, str], NDArray[np.float16]] = field(default_factory=dict)
 
     @property
     def size(self) -> int:
@@ -205,6 +209,11 @@ class SentenceRescorePlan:
     n_eff: int
     t_path: float
     log_bf: float
+    cand_vecs: NDArray[np.float32] | None = None
+    ptr_by_pos: Mapping[int, ChunkPointer] = field(default_factory=dict)
+    hydrated_files: dict[str, tuple[Path, str, list[str]] | None] = field(default_factory=dict)
+    cached_sent_vecs: Mapping[int, NDArray[np.float16]] = field(default_factory=dict)
+    lex_features: tuple[tuple[NDArray[np.int32], float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

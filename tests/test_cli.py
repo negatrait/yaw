@@ -497,7 +497,7 @@ def _wait_cli_daemon_ready(port: int) -> None:
         try:
             if _readyz_get(port) == 200:
                 return
-        except OSError, urllib.error.URLError:
+        except (OSError, urllib.error.URLError):
             pass
         time.sleep(0.05)
     pytest.fail(f"Daemon on port {port} did not become ready")
@@ -1587,7 +1587,8 @@ def test_cli_lint_empty_clean_and_stale_drift(tmp_path: Path, capsys: pytest.Cap
 
         with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
             idx = build_retrieval_index(conn, expected_embedding_model=cfg.embedding_model)
-            ptr = fetch_chunk_pointers(conn, idx, [0])[0]
+            alpha_pos = next(p for p in range(idx.size) if idx.rel_path_at(p) == "alpha.md")
+            ptr = fetch_chunk_pointers(conn, idx, [alpha_pos])[alpha_pos]
         write_wiki_card(
             cfg.wiki_root,
             slug="alpha-note",
@@ -1620,3 +1621,451 @@ def test_cli_version_flag_outputs_package_version(capsys: pytest.CaptureFixture[
 
     assert main(["--version"]) == 0
     assert capsys.readouterr().out.strip() == "yaw 0.9.0"
+
+
+def test_cli_init_autodetect_and_no_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import yaw.cli as cli_mod
+    from yaw.cli import main
+
+    # 1. Offline fallback (no local endpoints, no OPENAI_API_KEY)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("YAW_API_KEY", raising=False)
+    monkeypatch.setattr(cli_mod, "_DEFAULT_OLLAMA_URL", f"http://127.0.0.1:{free_port()}")
+    monkeypatch.setattr(cli_mod, "_DEFAULT_LLAMACPP_URL", f"http://127.0.0.1:{free_port()}")
+
+    ws_none = tmp_path / "ws_none"
+    ws_none.mkdir()
+    toml_none = ws_none / "yaw.toml"
+    assert main(["init", "--config", str(toml_none), "--json"]) == 0
+    out_none = json.loads(capsys.readouterr().out)
+    assert out_none["detected"] == "none"
+    assert (ws_none / "corpus").is_dir()
+    assert (ws_none / ".yaw" / "raw").is_dir()
+    assert (ws_none / ".yaw" / "wiki").is_dir()
+    assert load_config(toml_none).base_url.endswith(":8888/v1") or load_config(toml_none).base_url.endswith("/v1")
+
+    # Existing yaw.toml is not clobbered unless --force
+    toml_none.write_text("# sentinel\n[runtime]\nhttp_port = 13399\n", encoding="utf-8")
+    assert main(["init", "--config", str(toml_none), "--json"]) == 1
+    assert "[INVALID_INPUT]" in json.loads(capsys.readouterr().err)["error"]
+    assert "# sentinel" in toml_none.read_text(encoding="utf-8")
+
+    assert main(["init", "--force", "--config", str(toml_none), "--json"]) == 0
+    out_forced = json.loads(capsys.readouterr().out)
+    assert out_forced["overwritten"] is True
+    assert load_config(toml_none).http_port == 13306
+
+    # Dogfooding workspace root (`--corpus .`) works and invalid `--corpus` mutates nothing on disk
+    ws_dot = tmp_path / "ws_dot"
+    ws_dot.mkdir()
+    toml_dot = ws_dot / "yaw.toml"
+    assert main(["init", "--config", str(toml_dot), "--corpus", ".", "--json"]) == 0
+    out_dot = json.loads(capsys.readouterr().out)
+    assert Path(out_dot["corpus_root"]) == ws_dot.resolve()
+    assert Path(out_dot["wiki_root"]) == (ws_dot / ".yaw" / "wiki").resolve()
+    assert Path(out_dot["raw_root"]) == (ws_dot / ".yaw" / "raw").resolve()
+    assert load_config(toml_dot).corpus_root == ws_dot.resolve()
+
+    ws_bad = tmp_path / "ws_bad"
+    ws_bad.mkdir()
+    toml_bad = ws_bad / "yaw.toml"
+    assert main(["init", "--config", str(toml_bad), "--corpus", ".yaw", "--json"]) == 1
+    assert "[INVALID_INPUT]" in json.loads(capsys.readouterr().err)["error"]
+    assert not toml_bad.exists() and not (ws_bad / ".yaw").exists()
+
+    # 2. OPENAI_API_KEY detection never writes the secret into yaw.toml
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-init-secret-999999")
+    ws_openai = tmp_path / "ws_openai"
+    ws_openai.mkdir()
+    toml_openai = ws_openai / "yaw.toml"
+    assert main(["init", "--config", str(toml_openai), "--json"]) == 0
+    out_openai = json.loads(capsys.readouterr().out)
+    assert out_openai["detected"] == "openai"
+    assert out_openai["base_url"] == "https://api.openai.com/v1"
+    assert "sk-init-secret-999999" not in toml_openai.read_text(encoding="utf-8")
+
+    # 3. Reachable Ollama /api/tags detection
+    class _OllamaHandler(BaseHTTPRequestHandler):
+        @override
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+        def do_GET(self) -> None:
+            body = json.dumps({"models": [{"name": "nomic-embed-text"}, {"name": "qwen3:4b"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    ol_srv = ThreadingHTTPServer(("127.0.0.1", 0), _OllamaHandler)
+    threading.Thread(target=ol_srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(cli_mod, "_DEFAULT_OLLAMA_URL", f"http://127.0.0.1:{ol_srv.server_port}")
+        ws_ol = tmp_path / "ws_ol"
+        ws_ol.mkdir()
+        toml_ol = ws_ol / "yaw.toml"
+        assert main(["init", "--config", str(toml_ol), "--json"]) == 0
+        out_ol = json.loads(capsys.readouterr().out)
+        assert out_ol["detected"] == "ollama"
+        assert out_ol["embedding_model"] == "nomic-embed-text"
+        assert out_ol["qa_model"] == "qwen3:4b"
+    finally:
+        ol_srv.shutdown()
+        ol_srv.server_close()
+
+
+def test_cli_doctor_checks_all_surfaces(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import asyncio
+
+    import uvicorn
+
+    from yaw.cli import main
+
+    # 1. Offline failure reports all 5 named checks with ok=False and exit 1
+    offline_toml = _write_toml(tmp_path / "offline", port=free_port(), http_port=free_port())
+    assert main(["doctor", "--config", str(offline_toml), "--json"]) == 1
+    doc_fail = json.loads(capsys.readouterr().out)
+    assert doc_fail["ok"] is False
+    assert [c["name"] for c in doc_fail["checks"]] == ["inference", "embeddings", "sqlite", "daemon", "mcp"]
+    assert not doc_fail["checks"][0]["ok"]
+    assert not doc_fail["checks"][3]["ok"]
+
+    # 2. Live inference + WAL SQLite + live daemon + MCP initialize -> exit 0
+    srv, _ = start_wire_replay_server()
+    try:
+        ws = tmp_path / "live_doc"
+        ws.mkdir()
+        toml_live = _write_toml(ws, port=srv.server_port)
+        cfg = load_config(toml_live)
+        assert cfg.corpus_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        (cfg.corpus_root / "apollo.md").write_text("# Apollo 11\nOrbital booster valve.\n", encoding="utf-8")
+
+        with acquire_daemon_control(cfg) as (file_lock, token):
+            loop_ready = threading.Event()
+            stop_box: dict[str, Any] = {}
+
+            def _serve() -> None:
+                async def _run() -> None:
+                    async with runtime_lifespan(
+                        cfg,
+                        live=False,
+                        wait_for_ready=True,
+                        embed_fn=DspyBatchEmbedder(cfg),
+                        lm=None,
+                        file_lock=file_lock,
+                    ) as rt:
+                        _, app = create_mcp_app(rt=rt, control_token=token)
+                        uv_srv = uvicorn.Server(
+                            uvicorn.Config(app, host="127.0.0.1", port=cfg.http_port, log_level="error", lifespan="on")
+                        )
+                        stop_box["srv"] = uv_srv
+                        loop_ready.set()
+                        await uv_srv.serve()
+
+                asyncio.run(_run())
+
+            t_http = threading.Thread(target=_serve, daemon=True)
+            t_http.start()
+            try:
+                assert loop_ready.wait(timeout=10.0)
+                _wait_cli_daemon_ready(cfg.http_port)
+                assert main(["doctor", "--config", str(toml_live), "--json"]) == 0
+                doc_ok = json.loads(capsys.readouterr().out)
+                assert doc_ok["ok"] is True
+                by_name = {c["name"]: c for c in doc_ok["checks"]}
+                assert all(c["ok"] for c in by_name.values())
+                assert by_name["embeddings"]["dim"] == 16
+                assert by_name["sqlite"]["journal_mode"] == "wal"
+                assert by_name["mcp"]["http_status"] == 200
+            finally:
+                if "srv" in stop_box:
+                    stop_box["srv"].should_exit = True
+                t_http.join(timeout=10.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cli_hooks_install_targets_dry_run_and_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import yaw.cli as cli_mod
+    from yaw.cli import main
+
+    toml_path = _write_toml(tmp_path / "ws", port=free_port(), http_port=14444)
+    hook_cmd = "yaw hooks run"
+
+    for target in ("claude-code", "cursor", "codex", "opencode", "generic"):
+        dry_out = tmp_path / "dry" / f"{target}.json"
+        assert (
+            main(
+                [
+                    "hooks",
+                    "install",
+                    "--target",
+                    target,
+                    "--output",
+                    str(dry_out),
+                    "--dry-run",
+                    "--config",
+                    str(toml_path),
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        dry_payload = json.loads(capsys.readouterr().out)
+        assert dry_payload["dry_run"] is True and dry_payload["written"] is False
+        assert dry_payload["hook_command"] == hook_cmd
+        assert not dry_out.exists()
+        assert hook_cmd in json.dumps(dry_payload["manifest"])
+
+        real_out = tmp_path / "out" / f"{target}.json"
+        assert (
+            main(
+                [
+                    "hooks",
+                    "install",
+                    "--target",
+                    target,
+                    "--output",
+                    str(real_out),
+                    "--config",
+                    str(toml_path),
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        real_payload = json.loads(capsys.readouterr().out)
+        assert real_payload["written"] is True and real_out.is_file()
+        assert real_payload["hook_command"] == hook_cmd
+        assert hook_cmd in real_out.read_text(encoding="utf-8")
+
+    # Default output under workspace_root preserves existing keys in .claude/settings.json
+    claude_settings = tmp_path / "ws" / ".claude" / "settings.json"
+    claude_settings.parent.mkdir(parents=True, exist_ok=True)
+    claude_settings.write_text(json.dumps({"permissions": {"allow": ["Read"]}}), encoding="utf-8")
+    assert main(["hooks", "install", "--target", "claude-code", "--config", str(toml_path)]) == 0
+    _ = capsys.readouterr()
+    merged = json.loads(claude_settings.read_text(encoding="utf-8"))
+    assert merged["permissions"] == {"allow": ["Read"]}
+    assert "UserPromptSubmit" in merged["hooks"]
+
+    # Raw auth_token (without Bearer prefix) is redacted in status payloads and startup failure details
+    raw_auth = "raw-cli-auth-token-987654"
+    auth_cfg = YawConfig(workspace_root=tmp_path / "auth_ws", api_key="cli-api-secret-111", auth_token=raw_auth)
+    status_res = cli_mod._redact_status_payload(
+        {"lifecycle": "error", "last_error": f"Failed using {raw_auth} and {auth_cfg.api_key}"},
+        auth_cfg.api_key,
+        auth_cfg.auth_token,
+    )
+    assert status_res["last_error"] is not None
+    assert raw_auth not in status_res["last_error"]
+    assert auth_cfg.api_key not in status_res["last_error"]
+
+    stderr_log = tmp_path / "startup.stderr.log"
+    stderr_log.write_text(f"Startup crashed near {raw_auth}", encoding="utf-8")
+    startup_detail = cli_mod._startup_failure_detail(
+        auth_cfg, stderr_log, RuntimeError(f"probe failed with {raw_auth}")
+    )
+    assert raw_auth not in startup_detail
+    assert "[REDACTED]" in startup_detail
+
+
+def test_cli_lint_heal_and_ingest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import asyncio
+    import importlib.util
+
+    import uvicorn
+
+    from yaw.cli import main
+    from yaw.wiki import create_lm
+
+    def _chat_resp(_turn: int, _payload: dict[str, Any]) -> tuple[int, str | dict[str, Any]]:
+        return 200, tool_reply(
+            "Abstain",
+            [
+                {
+                    "name": "submit",
+                    "args": {
+                        "slug": "abstain",
+                        "pref_label": "Abstain",
+                        "alt_labels": "none",
+                        "related_titles": "none",
+                        "kind": "concept",
+                        "body": "ABSTAIN",
+                    },
+                }
+            ],
+        )
+
+    srv, _ = start_wire_replay_server(chat_responder=_chat_resp)
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        toml_path = _write_toml(
+            ws, port=srv.server_port, wiki_root=".yaw/wiki", chunk_size=400, chunk_overlap=0, min_chunk_size=10
+        )
+        set_res = main(["config", "set", "paths.raw_root", ".yaw/raw", "--config", str(toml_path)])
+        assert set_res == 0
+        _ = capsys.readouterr()
+        cfg = load_config(toml_path)
+        assert (
+            cfg.corpus_root is not None
+            and cfg.wiki_root is not None
+            and cfg.raw_root is not None
+            and cfg.db_path is not None
+        )
+        cfg.corpus_root.mkdir(parents=True)
+        cfg.wiki_root.mkdir(parents=True)
+        cfg.raw_root.mkdir(parents=True)
+
+        # 1. yaw ingest: Markdown, HTML, HTTP URL, and PDF guard
+        src_md = tmp_path / "article.md"
+        src_md.write_text("# Orbital Notes\nCryo valve pressure stays nominal.\n", encoding="utf-8")
+        assert main(["ingest", str(src_md), "--config", str(toml_path), "--json"]) == 0
+        md_res = json.loads(capsys.readouterr().out)
+        assert md_res["watched"] is True
+        md_target = Path(md_res["path"])
+        assert md_target.parent == cfg.raw_root and md_target.name == "article.md"
+        md_text = md_target.read_text(encoding="utf-8")
+        assert "> Source:" in md_text and "> SHA-256:" in md_text and "Cryo valve pressure" in md_text
+
+        src_html = tmp_path / "spec.html"
+        src_html.write_text(
+            "<html><head><title>Valve &amp; Spec</title><style>body{color:red}</style></head>"
+            "<body><h1>Heading One</h1><p>First &amp; second paragraph.</p>"
+            "<script>alert('ignore')</script><ul><li>Item A</li></ul></body></html>",
+            encoding="utf-8",
+        )
+        assert main(["ingest", str(src_html), "--slug", "custom-spec", "--config", str(toml_path), "--json"]) == 0
+        html_res = json.loads(capsys.readouterr().out)
+        html_text = Path(html_res["path"]).read_text(encoding="utf-8")
+        assert html_res["title"] == "Valve & Spec"
+        assert "First & second paragraph." in html_text
+        assert "alert('ignore')" not in html_text and "color:red" not in html_text
+
+        class _DocHandler(BaseHTTPRequestHandler):
+            @override
+            def log_message(self, format: str, *args: Any) -> None:
+                _ = (format, args)
+
+            def do_GET(self) -> None:
+                raw = b"<html><title>Remote Doc</title><body><p>Remote booster telemetry.</p></body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        doc_srv = ThreadingHTTPServer(("127.0.0.1", 0), _DocHandler)
+        threading.Thread(target=doc_srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{doc_srv.server_port}/notes/booster.html"
+            assert main(["ingest", url, "--config", str(toml_path), "--json"]) == 0
+            url_res = json.loads(capsys.readouterr().out)
+            url_text = Path(url_res["path"]).read_text(encoding="utf-8")
+            assert f"> Source: {url}" in url_text and "Remote booster telemetry." in url_text
+        finally:
+            doc_srv.shutdown()
+            doc_srv.server_close()
+
+        src_pdf = tmp_path / "manual.pdf"
+        src_pdf.write_bytes(b"%PDF-1.4\n")
+        orig_find_spec = importlib.util.find_spec
+
+        def _no_pypdf(name: str, package: str | None = None) -> Any:
+            if name == "pypdf":
+                return None
+            return orig_find_spec(name, package)
+
+        monkeypatch.setattr(importlib.util, "find_spec", _no_pypdf)
+        assert main(["ingest", str(src_pdf), "--config", str(toml_path), "--json"]) == 1
+        assert "[INVALID_INPUT]" in json.loads(capsys.readouterr().err)["error"]
+        monkeypatch.undo()
+
+        # 2. yaw lint --heal requires daemon when stopped and delegates to /_internal/heal when running
+        alpha = cfg.corpus_root / "alpha.md"
+        alpha.write_text("# Alpha Spec\nOrbital booster calibration note.\n", encoding="utf-8")
+        _index_corpus(cfg)
+        with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
+            idx = build_retrieval_index(conn, expected_embedding_model=cfg.embedding_model)
+            alpha_pos = next(p for p in range(idx.size) if idx.rel_path_at(p) == "alpha.md")
+            ptr = fetch_chunk_pointers(conn, idx, [alpha_pos])[alpha_pos]
+        write_wiki_card(
+            cfg.wiki_root,
+            slug="alpha-note",
+            title="Alpha Note",
+            body="Summary citing alpha.md.",
+            sources=(
+                WikiCardSource(
+                    rel_path=ptr.rel_path, start_line=ptr.start_line, end_line=ptr.end_line, source_hash=ptr.source_hash
+                ),
+            ),
+        )
+        alpha.write_text("# Alpha Spec\nDrifted on disk.\n", encoding="utf-8")
+
+        assert main(["lint", "--heal", "--config", str(toml_path), "--json"]) == 1
+        assert "[NOT_READY]" in json.loads(capsys.readouterr().err)["error"]
+
+        with acquire_daemon_control(cfg) as (file_lock, token):
+            loop_ready = threading.Event()
+            stop_box: dict[str, Any] = {}
+
+            def _serve() -> None:
+                async def _run() -> None:
+                    async with runtime_lifespan(
+                        cfg,
+                        live=True,
+                        wait_for_ready=True,
+                        embed_fn=DspyBatchEmbedder(cfg),
+                        lm=create_lm(cfg),
+                        file_lock=file_lock,
+                    ) as rt:
+                        _, app = create_mcp_app(rt=rt, control_token=token)
+                        uv_srv = uvicorn.Server(
+                            uvicorn.Config(app, host="127.0.0.1", port=cfg.http_port, log_level="error", lifespan="on")
+                        )
+                        stop_box["srv"] = uv_srv
+                        loop_ready.set()
+                        await uv_srv.serve()
+
+                asyncio.run(_run())
+
+            t_http = threading.Thread(target=_serve, daemon=True)
+            t_http.start()
+            try:
+                assert loop_ready.wait(timeout=10.0)
+                _wait_cli_daemon_ready(cfg.http_port)
+                assert main(["lint", "--heal", "--max-cards", "2", "--config", str(toml_path), "--json"]) == 0
+                heal_out = json.loads(capsys.readouterr().out)
+                assert "alpha-note.md" in heal_out["stale_cards"]
+                assert "alpha-note.md" in heal_out["queued"]
+            finally:
+                if "srv" in stop_box:
+                    stop_box["srv"].should_exit = True
+                t_http.join(timeout=10.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cli_ingest_warns_when_raw_root_unset(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from yaw.cli import main
+
+    ws = tmp_path / "ws_no_raw"
+    ws.mkdir()
+    toml_path = _write_toml(ws, port=19999)
+    src = tmp_path / "note.md"
+    src.write_text("# Unwatched Note\nPlain text.\n", encoding="utf-8")
+    assert main(["ingest", str(src), "--config", str(toml_path)]) == 0
+    out_txt = capsys.readouterr().out
+    assert "Warning: paths.raw_root is not configured" in out_txt
+    assert main(["ingest", str(src), "--config", str(toml_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["watched"] is False

@@ -848,11 +848,21 @@ def test_benchmark_passes2_wire_replay_skos_lift_and_sequential_teardown(
     from tests.wire_replay import topic_embed
 
     g2_topics: tuple[tuple[str, ...], ...] = (
-        ("prompt", "lengths", "requests", "variable"),
+        ("prompt", "lengths", "variable"),
         ("continuous", "batching", "iteration", "scheduling"),
         ("unrelated", "archive", "telemetry", "mineral"),
         ("static", "padding", "uneven", "buffer"),
+        ("alpha",),
+        ("beta",),
+        ("gamma",),
+        ("delta",),
+        ("epsilon",),
+        ("zeta",),
+        ("eta",),
+        ("theta",),
+        ("iota",),
     )
+    extra_topics = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota")
 
     def _g2_embed(text: str) -> NDArray[np.float32]:
         return topic_embed([text], dim=64, topics=g2_topics, weight=3.0, noise_scale=0.0002)[0]
@@ -920,9 +930,17 @@ def test_benchmark_passes2_wire_replay_skos_lift_and_sequential_teardown(
                 {
                     "idx": f"distractor_{i}",
                     "title": f"Static Padding Notes {i}",
-                    "text": f"Uneven buffer padding wastes static slot capacity {i}.",
+                    "text": f"Uneven {extra_topics[i]} buffer padding wastes static slot capacity {i}.",
                 }
-                for i in range(9)
+                for i in range(5)
+            ],
+            *[
+                {
+                    "idx": f"distractor_{i}",
+                    "title": f"Archive Record {i}",
+                    "text": f"Unrelated {extra_topics[i]} archive log {i}.",
+                }
+                for i in range(5, 9)
             ],
             {
                 "idx": "distractor_9",

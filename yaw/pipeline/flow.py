@@ -22,6 +22,7 @@ from yaw.core import (
     compute_chunk_int_id,
     format_doc_for_embedding,
     inclusive_end_line,
+    leading_frontmatter_end,
     markdown_heading_level,
     normalize_ast_heading,
     normalize_lf,
@@ -78,9 +79,14 @@ def _resolve_chunk_anchor(
     sl: int,
     *,
     is_markdown: bool,
+    frontmatter_end: int | None = None,
 ) -> tuple[int, str] | None:
     if is_markdown:
-        headings = [(ln, lvl) for ln in frames if (lvl := markdown_heading_level(lines, ln)) is not None]
+        headings = [
+            (ln, lvl)
+            for ln in frames
+            if (lvl := markdown_heading_level(lines, ln, frontmatter_end=frontmatter_end)) is not None
+        ]
         if not headings:
             return None
         use_sub = len(headings) >= 2 and headings[0][1] == 1 and headings[0][0] < sl
@@ -105,9 +111,18 @@ def _query_frame_lines(source: CodeSource, span: tuple[TextPosition, TextPositio
     ]
 
 
-def _has_inner_frame(lines: Sequence[str], frames: Sequence[int], sl: int, *, is_markdown: bool) -> bool:
+def _has_inner_frame(
+    lines: Sequence[str],
+    frames: Sequence[int],
+    sl: int,
+    *,
+    is_markdown: bool,
+    frontmatter_end: int | None = None,
+) -> bool:
     if is_markdown:
-        return any(ln >= sl and markdown_heading_level(lines, ln) is not None for ln in frames)
+        return any(
+            ln >= sl and markdown_heading_level(lines, ln, frontmatter_end=frontmatter_end) is not None for ln in frames
+        )
     return any(f >= sl for f in frames)
 
 
@@ -117,14 +132,16 @@ def _probe_markdown_candidates(
     source: CodeSource,
     non_empty: Sequence[int],
     sl: int,
+    *,
+    frontmatter_end: int | None = None,
 ) -> list[int] | None:
     for pos in range(len(non_empty) - 1):
-        if markdown_heading_level(lines, non_empty[pos]) is None:
+        if markdown_heading_level(lines, non_empty[pos], frontmatter_end=frontmatter_end) is None:
             continue
         if (span := line_spans[non_empty[pos + 1] - 1]) is None:
             continue
         fl = _query_frame_lines(source, span)
-        if _has_inner_frame(lines, fl, sl, is_markdown=True):
+        if _has_inner_frame(lines, fl, sl, is_markdown=True, frontmatter_end=frontmatter_end):
             return fl
     return None
 
@@ -167,6 +184,7 @@ def _probe_opening_frames(
     sl: int,
     *,
     is_markdown: bool,
+    frontmatter_end: int | None = None,
 ) -> list[int]:
     if not non_empty:
         return []
@@ -174,20 +192,23 @@ def _probe_opening_frames(
         ln0, ln1 = non_empty[0], non_empty[1]
         raw0, raw1 = lines[ln0 - 1], lines[ln1 - 1]
         try_second = (
-            (markdown_heading_level(lines, ln0) is not None)
+            (markdown_heading_level(lines, ln0, frontmatter_end=frontmatter_end) is not None)
             if is_markdown
             else ((len(raw1) - len(raw1.lstrip())) > (len(raw0) - len(raw0.lstrip())))
         )
         if try_second:
             fl1 = _query_frame_lines(source, span1)
-            if _has_inner_frame(lines, fl1, sl, is_markdown=is_markdown):
+            if _has_inner_frame(lines, fl1, sl, is_markdown=is_markdown, frontmatter_end=frontmatter_end):
                 return fl1
     span0 = line_spans[non_empty[0] - 1]
     first_frames = _query_frame_lines(source, span0) if span0 is not None else []
-    if _has_inner_frame(lines, first_frames, sl, is_markdown=is_markdown):
+    if _has_inner_frame(lines, first_frames, sl, is_markdown=is_markdown, frontmatter_end=frontmatter_end):
         return first_frames
     if is_markdown:
-        return _probe_markdown_candidates(lines, line_spans, source, non_empty, sl) or first_frames
+        return (
+            _probe_markdown_candidates(lines, line_spans, source, non_empty, sl, frontmatter_end=frontmatter_end)
+            or first_frames
+        )
     return _probe_code_candidates(lines, line_spans, source, non_empty, sl) or first_frames
 
 
@@ -199,26 +220,29 @@ def _probe_chunk_anchor(
     el: int,
     *,
     is_markdown: bool,
+    frontmatter_end: int | None = None,
 ) -> tuple[int, str] | None:
     non_empty = [ln for ln in range(sl, el + 1) if line_spans[ln - 1] is not None]
-    picked = _probe_opening_frames(lines, line_spans, source, non_empty, sl, is_markdown=is_markdown)
-    has_inner = _has_inner_frame(lines, picked, sl, is_markdown=is_markdown)
+    picked = _probe_opening_frames(
+        lines, line_spans, source, non_empty, sl, is_markdown=is_markdown, frontmatter_end=frontmatter_end
+    )
+    has_inner = _has_inner_frame(lines, picked, sl, is_markdown=is_markdown, frontmatter_end=frontmatter_end)
     if not has_inner:
         nxt_ln = next((ln for ln in range(el + 1, len(lines) + 1) if line_spans[ln - 1] is not None), None)
         if nxt_ln is not None and (nxt_span := line_spans[nxt_ln - 1]) is not None:
             bounded = [f for f in _query_frame_lines(source, nxt_span) if f <= el]
-            if _has_inner_frame(lines, bounded, sl, is_markdown=is_markdown):
+            if _has_inner_frame(lines, bounded, sl, is_markdown=is_markdown, frontmatter_end=frontmatter_end):
                 picked = bounded
                 has_inner = True
     if (
         is_markdown
         and not has_inner
         and len(non_empty) == 1
-        and markdown_heading_level(lines, non_empty[0]) is not None
+        and markdown_heading_level(lines, non_empty[0], frontmatter_end=frontmatter_end) is not None
         and (title := normalize_ast_heading(lines[non_empty[0] - 1]))
     ):
         return non_empty[0], title
-    return _resolve_chunk_anchor(lines, picked, sl, is_markdown=is_markdown)
+    return _resolve_chunk_anchor(lines, picked, sl, is_markdown=is_markdown, frontmatter_end=frontmatter_end)
 
 
 def _emit_bounded_island(
@@ -317,7 +341,11 @@ def chunk_file_content(
     if language is not None:
         line_spans = _compute_line_positions(lines)
         is_md = language == "markdown"
-        anchors = [_probe_chunk_anchor(lines, line_spans, source, sl, el, is_markdown=is_md) for sl, el, *_ in kept]
+        fm_end = leading_frontmatter_end(lines) if is_md else 0
+        anchors = [
+            _probe_chunk_anchor(lines, line_spans, source, sl, el, is_markdown=is_md, frontmatter_end=fm_end)
+            for sl, el, *_ in kept
+        ]
     else:
         anchors = [None] * len(kept)
 

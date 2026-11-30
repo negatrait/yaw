@@ -37,20 +37,28 @@ from yaw.retrieval import (
     verify_source_fingerprint,
 )
 from yaw.wiki import (
+    WikiCard,
+    WikiCardRelation,
     WikiCardSource,
     build_scout_predictor,
     create_lm,
+    evaluate_scout_prediction,
+    find_stale_card_sources,
     format_scout_passages,
     is_fresh_passage,
     is_ignored_wiki_rel,
     lint_wiki,
     list_wiki_cards,
+    load_compiled_scout,
     parse_wiki_card,
+    passes_scout_novelty_gate,
     read_wiki_card,
     render_wiki_card,
     should_queue_scout,
     synthesize_scout_card,
+    validate_wiki_card,
     validate_wiki_slug,
+    verify_wiki_passages_freshness,
     write_raw_note,
     write_wiki_card,
 )
@@ -707,6 +715,9 @@ def test_wiki_card_synced_returns_false_during_chunk_id_reload_race(tmp_path: Pa
 
 def test_wiki_module_dir_and_unknown_attr() -> None:
     exported = dir(yaw_wiki)
+    assert "SCOUT_MAX_ITERS" in exported
+    assert yaw_wiki.SCOUT_MAX_ITERS == 10
+    assert yaw_wiki.build_scout_predictor(use_bundled=False).max_iters == yaw_wiki.SCOUT_MAX_ITERS
     assert "lint_wiki" in exported
     assert "synthesize_scout_card" in exported
     assert "evaluate_scout_prediction" in exported
@@ -1359,21 +1370,33 @@ def test_uncompiled_runtime_scout_preserves_gold_digger_tools_and_instructions(t
     wiki_dir = tmp_path / "wiki"
     corpus_dir.mkdir(parents=True)
     wiki_dir.mkdir(parents=True)
+    extra_topics = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota")
     (corpus_dir / "bridge.md").write_text("# Helium Cryostat\nCryostat feed zqzquncompiled99.\n", encoding="utf-8")
-    for i in range(9):
-        (corpus_dir / f"bg_{i}.md").write_text(f"# Ledger {i}\nUnrelated warehouse manifest {i}.\n", encoding="utf-8")
+    for i in range(6):
+        (corpus_dir / f"bg_{i}.md").write_text(
+            f"# Ledger {i}\nTelemetry {extra_topics[i]} manifest {i}.\n", encoding="utf-8"
+        )
+    for i in range(6, 9):
+        (corpus_dir / f"bg_{i}.md").write_text(
+            f"# Ledger {i}\nUnrelated {extra_topics[i]} manifest {i}.\n", encoding="utf-8"
+        )
 
-    topics = (("helium", "cryostat"), ("warehouse", "manifest"))
+    topics: tuple[tuple[str, ...], ...] = (
+        ("quantum", "xenon", "telemetry"),
+        ("helium", "cryostat"),
+        *((t,) for t in extra_topics),
+    )
     captured_reqs: list[dict[str, Any]] = []
 
     def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         captured_reqs.append(payload)
         msgs = payload.get("messages", [])
-        if not any(m.get("role") == "tool" for m in msgs):
+        tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+        if not tool_msgs:
             return 200, tool_reply(
                 "Grep", [{"name": "lexical_grep", "args": {"query": "zqzquncompiled99", "top_k": 2}}]
             )
-        cids = re.findall(r"\[chunk_id=(\d+)\]", str(msgs))
+        cids = re.findall(r"\[chunk_id=(\d+)\]", str(tool_msgs))
         cid = int(cids[0]) if cids else 1
         return 200, tool_reply(
             "Submit",
@@ -1382,11 +1405,14 @@ def test_uncompiled_runtime_scout_preserves_gold_digger_tools_and_instructions(t
                     "name": "submit",
                     "args": {
                         "slug": "uncompiled-gold-digger-card",
-                        "pref_label": "Helium Cryostat",
-                        "alt_labels": "cryostat feed, zqzquncompiled99",
+                        "pref_label": "Quantum Xenon Telemetry Bridge",
+                        "alt_labels": "quantum xenon telemetry, cryostat feed, zqzquncompiled99",
                         "related_titles": "Helium Cryostat",
                         "kind": "concept",
-                        "body": f"Helium cryostat feed zqzquncompiled99 [chunk_id={cid}].",
+                        "body": (
+                            "Quantum xenon telemetry depends on Helium Cryostat feed "
+                            f"zqzquncompiled99 [chunk_id={cid}]."
+                        ),
                     },
                 }
             ],
@@ -1428,3 +1454,500 @@ def test_uncompiled_runtime_scout_preserves_gold_digger_tools_and_instructions(t
     for tool_name in ("search_passages", "lexical_grep", "expand_neighbors", "read_chunk"):
         assert tool_name in prompt_blob
     assert (wiki_dir / "uncompiled-gold-digger-card.md").is_file()
+
+
+def test_lint_per_run_file_cache_and_deferred_resolve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+
+    shared_lines = [
+        "# Shared Telemetry Spec",
+        "Primary bus voltage is 28.0 Volts.",
+        "Secondary bus voltage is 12.0 Volts.",
+        "Emergency cutoff threshold is 35.0 Volts.",
+    ]
+    shared_path = corpus_dir / "shared.md"
+    shared_path.write_text("\n".join(shared_lines) + "\n", encoding="utf-8")
+    h2 = fingerprint_str(shared_lines[1]).hex()
+    h3 = fingerprint_str(shared_lines[2]).hex()
+    h4 = fingerprint_str(shared_lines[3]).hex()
+
+    for idx, (ln, h) in enumerate(((2, h2), (3, h3), (4, h4)), start=1):
+        write_wiki_card(
+            wiki_dir,
+            f"card-{idx}",
+            f"Card {idx}",
+            f"Cites shared line {ln}.",
+            sources=[WikiCardSource("shared.md", ln, ln, h)],
+            relations=[WikiCardRelation("implements", "shared.md", 2, 2, h2)],
+        )
+
+    shared_reads = 0
+    orig_open = Path.open
+
+    def _counting_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal shared_reads
+        if self.name == "shared.md":
+            shared_reads += 1
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _counting_open)
+
+    cfg = make_test_config(tmp_path, wiki_root=wiki_dir)
+    report = lint_wiki(cfg)
+    assert report.ok is True
+    assert report.cards_checked == 3
+    assert shared_reads == 1
+
+    # Reusing file_cache across direct find_stale_card_sources calls incurs 0 extra disk reads
+    file_cache: dict[str, tuple[Path, str, list[str]] | None] = {}
+    card1 = parse_wiki_card(wiki_dir / "card-1.md", wiki_dir)
+    shared_reads = 0
+    assert find_stale_card_sources(card1, corpus_dir, wiki_dir, file_cache=file_cache) == []
+    assert shared_reads == 1
+    cached_entry = file_cache["shared.md"]
+    assert cached_entry is not None and cached_entry[2] == shared_lines
+    card2 = parse_wiki_card(wiki_dir / "card-2.md", wiki_dir)
+    assert find_stale_card_sources(card2, corpus_dir, wiki_dir, file_cache=file_cache) == []
+    assert shared_reads == 1
+
+    # Deferred Path.resolve() in verify_wiki_passages_freshness when no fresh wiki: passage is present
+    resolve_calls = 0
+    orig_resolve = Path.resolve
+
+    def _counting_resolve(self: Path, strict: bool = False) -> Path:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _counting_resolve)
+
+    corpus_hp = HydratedPassage(ChunkPointer(1, "shared.md", h2, 2, 2, title="Shared"), shared_lines[1], 1.0)
+    already_stale_wiki = HydratedPassage(
+        ChunkPointer(2, "wiki:card-1.md", "w1", 1, 5, title="Card 1"), "", 0.8, stale_on_disk=True
+    )
+    assert verify_wiki_passages_freshness((corpus_hp,), corpus_dir, wiki_dir) == (corpus_hp,)
+    assert resolve_calls == 0
+    assert verify_wiki_passages_freshness((corpus_hp, already_stale_wiki), corpus_dir, wiki_dir) == (
+        corpus_hp,
+        already_stale_wiki,
+    )
+    assert resolve_calls == 0
+
+    # When fresh wiki: passages ARE present, resolve() runs and shared file_cache reads shared.md once
+    fresh_wiki_1 = HydratedPassage(ChunkPointer(3, "wiki:card-1.md", "w1", 1, 5, title="Card 1"), "Body 1", 0.9)
+    fresh_wiki_2 = HydratedPassage(ChunkPointer(4, "wiki:card-2.md", "w2", 1, 5, title="Card 2"), "Body 2", 0.85)
+    shared_reads = 0
+    verified = verify_wiki_passages_freshness((corpus_hp, fresh_wiki_1, fresh_wiki_2), corpus_dir, wiki_dir)
+    assert resolve_calls > 0
+    assert shared_reads == 1
+    assert all(not hp.stale_on_disk for hp in verified)
+
+
+def test_typed_provenance_locked_relations_and_wiki_to_wiki_rejection(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+
+    spec_txt = "# Spec\nBus runs at 28V nominal."
+    v1_txt = "# Legacy Spec\nBus ran at 24V nominal."
+    errata_txt = "# Errata\nVoltage spike tolerance is 32V."
+    (corpus_dir / "spec.md").write_text(spec_txt + "\n", encoding="utf-8")
+    (corpus_dir / "v1.md").write_text(v1_txt + "\n", encoding="utf-8")
+    errata_file = corpus_dir / "errata.md"
+    errata_file.write_text(errata_txt + "\n", encoding="utf-8")
+
+    spec_h = fingerprint_str("Bus runs at 28V nominal.").hex()
+    v1_h = fingerprint_str("Bus ran at 24V nominal.").hex()
+    errata_h = fingerprint_str("Voltage spike tolerance is 32V.").hex()
+
+    # Backward-clean YAML when relations omitted
+    plain_path, _ = write_wiki_card(
+        wiki_dir,
+        "plain-card",
+        "Plain Card",
+        "No relations.",
+        sources=[WikiCardSource("spec.md", 2, 2, spec_h)],
+    )
+    plain_raw = plain_path.read_text(encoding="utf-8")
+    plain_meta = yaml.safe_load(plain_raw[4 : plain_raw.index("\n---\n", 4)])
+    assert "relations" not in plain_meta
+    assert parse_wiki_card(plain_path, wiki_dir).relations == ()
+
+    rels = (
+        WikiCardRelation("implements", "spec.md", 2, 2, spec_h),
+        WikiCardRelation("supersedes", "v1.md", 2, 2, v1_h),
+        WikiCardRelation("contradicts", "errata.md", 2, 2, errata_h),
+    )
+    card_path, wrote1 = write_wiki_card(
+        wiki_dir,
+        "typed-card",
+        "Typed Card",
+        "Cross-document provenance-locked card.",
+        sources=[WikiCardSource("spec.md", 2, 2, spec_h)],
+        relations=rels,
+    )
+    assert wrote1 is True
+    _, wrote2 = write_wiki_card(
+        wiki_dir,
+        "typed-card",
+        "Typed Card",
+        "Cross-document provenance-locked card.",
+        sources=[WikiCardSource("spec.md", 2, 2, spec_h)],
+        relations=rels,
+    )
+    assert wrote2 is False
+
+    parsed = parse_wiki_card(card_path, wiki_dir)
+    assert parsed.relations == rels
+    assert validate_wiki_card(parsed, corpus_dir, wiki_dir) == parsed
+    cfg = make_test_config(tmp_path, wiki_root=wiki_dir)
+    assert lint_wiki(cfg).ok is True
+
+    listed = {item["slug"]: item for item in list_wiki_cards(wiki_dir)}
+    assert "relations" not in listed["plain-card"]
+    assert len(listed["typed-card"]["relations"]) == 3
+
+    # Reject wiki:-to-wiki:, raw:, traversal, invalid relation type, and empty source_hash
+    for bad_rel, err_re in (
+        (WikiCardRelation("supersedes", "wiki:other.md", 1, 1, spec_h), "wiki:"),
+        (WikiCardRelation("implements", "raw:note.md", 1, 1, spec_h), "raw:"),
+        (WikiCardRelation("contradicts", "../escape.md", 1, 1, spec_h), "relative primary"),
+        (WikiCardRelation("mentions", "spec.md", 1, 1, spec_h), "invalid 'relation'"),
+        (WikiCardRelation("implements", "spec.md", 1, 1, ""), "source_hash"),
+    ):
+        with pytest.raises(ValueError, match=err_re):
+            render_wiki_card("Bad", "Body", relations=[bad_rel])
+        with pytest.raises(ValueError, match=err_re):
+            write_wiki_card(wiki_dir, "bad-rel", "Bad", "Body", relations=[bad_rel])
+        with pytest.raises(ValueError, match=err_re):
+            validate_wiki_card(
+                WikiCard("bad-rel", "bad-rel.md", "Bad", "Body", (), relations=(bad_rel,)),
+            )
+
+    wiki_target_yaml = wiki_dir / "yaml-wiki-rel.md"
+    wiki_target_yaml.write_text(
+        "---\nkind: note\nstale: false\nsources: []\n"
+        f"relations:\n  - relation: supersedes\n    rel_path: wiki:plain-card.md\n"
+        f"    start_line: 1\n    end_line: 1\n    source_hash: {spec_h}\n---\n\n# Bad\n\nBody.\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="wiki:"):
+        parse_wiki_card(wiki_target_yaml, wiki_dir)
+    wiki_target_yaml.unlink()
+
+    # find_stale_card_sources also rejects manual wiki: relation on an unparsed WikiCard
+    manual_wiki_rel = WikiCard(
+        "manual",
+        "manual.md",
+        "Manual",
+        "Body",
+        (),
+        relations=(WikiCardRelation("supersedes", "wiki:plain-card.md", 1, 1, spec_h),),
+    )
+    assert find_stale_card_sources(manual_wiki_rel, corpus_dir, wiki_dir)
+
+    # Same-size preserved-mtime edit on relation target triggers drift across lint & validate_wiki_card
+    orig_stat = errata_file.stat()
+    new_errata = "Voltage spike tolerance is 48V."
+    assert len(new_errata) == len("Voltage spike tolerance is 32V.")
+    errata_file.write_text(f"# Errata\n{new_errata}\n", encoding="utf-8")
+    os.utime(errata_file, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+
+    stale_items = find_stale_card_sources(parsed, corpus_dir, wiki_dir)
+    assert len(stale_items) == 1 and stale_items[0][0] == rels[2]
+    assert "contradicts" in stale_items[0][1]
+    with pytest.raises(YawRuntimeError) as exc_drift:
+        validate_wiki_card(parsed, corpus_dir, wiki_dir)
+    assert exc_drift.value.code == "CONSISTENCY_ERROR"
+
+    drift_report = lint_wiki(cfg)
+    assert drift_report.ok is False
+    assert drift_report.stale_cards == ("typed-card.md",)
+    assert any(i.code == "STALE_SOURCE" and "contradicts" in i.detail for i in drift_report.issues)
+
+    hp_typed = HydratedPassage(ChunkPointer(99, "wiki:typed-card.md", "wh", 1, 6, title="Typed Card"), "Body", 0.9)
+    verified_drift = verify_wiki_passages_freshness((hp_typed,), corpus_dir, wiki_dir)
+    assert verified_drift[0].stale_on_disk is True and verified_drift[0].text == ""
+
+
+def test_scout_rank_6_20_previews_and_novelty_admission_gate(tmp_path: Path) -> None:
+    # 1. format_scout_passages compact previews for ranks 1-5 and ranks 6-20
+    top5 = [
+        HydratedPassage(
+            ChunkPointer(i, f"top_{i}.md", f"h{i}", 1, 2, title=f"Top {i}"),
+            f"Top {i} " + ("x" * 400),
+            1.0 - i * 0.05,
+        )
+        for i in range(1, 6)
+    ]
+    tail = [
+        HydratedPassage(
+            ChunkPointer(i, f"tail_{i}.md", f"h{i}", 1, 2, title=f"Tail {i}"),
+            f"Tail {i} " + ("y" * 300),
+            0.5 - i * 0.01,
+        )
+        for i in range(6, 9)
+    ]
+    titles = {hp.pointer.chunk_id: hp.pointer.title for hp in (*top5, *tail)}
+    rendered = format_scout_passages(top5, source_titles=titles, tail_passages=tail)
+    assert "Ranks 1-5:" in rendered
+    assert "Ranks 6-20:" in rendered
+    assert "[chunk_id=1]" in rendered and "[chunk_id=8]" in rendered
+    assert "..." in rendered
+    assert len(rendered) < sum(len(hp.text) for hp in (*top5, *tail))
+
+    # 2. Real SQLite + CitationGraph novelty admission gate
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+
+    # doc_a mentions Beta Relay -> connected to doc_b; doc_c & doc_d are unconnected
+    (corpus_dir / "doc_a.md").write_text("# Alpha Hub\nAlpha Hub routes power through Beta Relay.\n", encoding="utf-8")
+    (corpus_dir / "doc_b.md").write_text("# Beta Relay\nBeta Relay stabilizes secondary current.\n", encoding="utf-8")
+    (corpus_dir / "doc_c.md").write_text("# Gamma Valve\nGamma Valve seals xenon manifold.\n", encoding="utf-8")
+    (corpus_dir / "doc_d.md").write_text("# Delta Sensor\nDelta Sensor logs cryogenic drift.\n", encoding="utf-8")
+    write_wiki_card(wiki_dir, "existing", "Existing Wiki", "Existing wiki card note.")
+
+    cfg = make_test_config(tmp_path, wiki_root=wiki_dir, chunk_size=400, chunk_overlap=0, min_chunk_size=10)
+    session = start_pipeline(cfg, embed_fn=_topic_embed, live=False)
+    try:
+        update_pipeline_once(session)
+    finally:
+        close_pipeline(session)
+
+    assert cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
+        idx = build_retrieval_index(
+            conn, expected_embedding_model=cfg.embedding_model, expected_task_mode=cfg.embedding_task_mode
+        )
+        cid_by_rel = {idx.rel_path_at(p): int(idx.chunk_ids[p]) for p in range(idx.size)}
+        cid_a = cid_by_rel["doc_a.md"]
+        cid_b = cid_by_rel["doc_b.md"]
+        cid_c = cid_by_rel["doc_c.md"]
+        cid_d = cid_by_rel["doc_d.md"]
+        cid_w = cid_by_rel["wiki:existing.md"]
+
+        pass1_top5_ids = (cid_a, cid_b, cid_c)
+
+        # Redundant top-5 single-doc recap -> reject / ABSTAIN
+        assert passes_scout_novelty_gate((cid_a,), pass1_top5_ids, index=idx) is False
+        # Redundant top-5 connected pair (doc_a -> doc_b already in CitationGraph) -> reject / ABSTAIN
+        assert passes_scout_novelty_gate((cid_a, cid_b), pass1_top5_ids, index=idx) is False
+        # Citing only a wiki: chunk outside top-5 does NOT count as a primary chunk -> reject / ABSTAIN
+        assert passes_scout_novelty_gate((cid_w,), pass1_top5_ids, index=idx) is False
+        # Citing >= 1 primary chunk outside Pass-1 top-5 (rank 6..20 doc_d) -> PASS
+        assert passes_scout_novelty_gate((cid_d,), pass1_top5_ids, index=idx) is True
+        # Bridging >= 2 unconnected primary docs in CitationGraph (doc_a + doc_c) -> PASS
+        assert passes_scout_novelty_gate((cid_a, cid_c), pass1_top5_ids, index=idx) is True
+
+        hp_a = HydratedPassage(ChunkPointer(cid_a, "doc_a.md", "", 1, 2, title="Alpha Hub"), "Alpha Hub", 0.9)
+        hp_b = HydratedPassage(ChunkPointer(cid_b, "doc_b.md", "", 1, 2, title="Beta Relay"), "Beta Relay", 0.8)
+        hp_c = HydratedPassage(ChunkPointer(cid_c, "doc_c.md", "", 1, 2, title="Gamma Valve"), "Gamma Valve", 0.7)
+        hp_d = HydratedPassage(ChunkPointer(cid_d, "doc_d.md", "", 1, 2, title="Delta Sensor"), "Delta Sensor", 0.4)
+        src_titles = {cid_a: "Alpha Hub", cid_b: "Beta Relay", cid_c: "Gamma Valve", cid_d: "Delta Sensor"}
+
+        recap_pred = dspy.Prediction(
+            slug="redundant-recap",
+            pref_label="Redundant Recap",
+            alt_labels="none",
+            related_titles="Alpha Hub, Beta Relay",
+            kind="synthesis",
+            body=f"Alpha [chunk_id={cid_a}] connects to Beta [chunk_id={cid_b}].",
+        )
+        assert evaluate_scout_prediction(
+            recap_pred,
+            (hp_a, hp_b, hp_c),
+            tail_passages=(hp_d,),
+            source_titles=src_titles,
+            pass1_top5_ids=pass1_top5_ids,
+            index=idx,
+        ) == (None, "abstain")
+
+        tail_pred = dspy.Prediction(
+            slug="tail-discovery",
+            pref_label="Tail Discovery",
+            alt_labels="cryogenic drift",
+            related_titles="Alpha Hub, Delta Sensor",
+            kind="synthesis",
+            body=f"Alpha [chunk_id={cid_a}] pairs with Delta [chunk_id={cid_d}].",
+        )
+        tail_res, tail_reason = evaluate_scout_prediction(
+            tail_pred,
+            (hp_a, hp_b, hp_c),
+            tail_passages=(hp_d,),
+            source_titles=src_titles,
+            pass1_top5_ids=pass1_top5_ids,
+            index=idx,
+        )
+        assert tail_reason == "ok" and tail_res is not None and tail_res[4] == (cid_a, cid_d)
+
+        bridge_pred = dspy.Prediction(
+            slug="unconnected-bridge",
+            pref_label="Alpha Gamma Bridge",
+            alt_labels="xenon seal",
+            related_titles="Alpha Hub, Gamma Valve",
+            kind="synthesis",
+            body=f"Alpha [chunk_id={cid_a}] bridges Gamma [chunk_id={cid_c}].",
+        )
+        bridge_res, bridge_reason = evaluate_scout_prediction(
+            bridge_pred,
+            (hp_a, hp_b, hp_c),
+            source_titles=src_titles,
+            pass1_top5_ids=pass1_top5_ids,
+            index=idx,
+        )
+        assert bridge_reason == "ok" and bridge_res is not None and bridge_res[4] == (cid_a, cid_c)
+
+        # End-to-end synthesize_scout_card with tail_passages + pass1_top5_ids
+        replies = iter(
+            [
+                {
+                    "slug": "redundant-recap",
+                    "pref_label": "Redundant Recap",
+                    "alt_labels": "none",
+                    "related_titles": "Alpha Hub, Beta Relay",
+                    "kind": "synthesis",
+                    "body": f"Alpha [chunk_id={cid_a}] and Beta [chunk_id={cid_b}].",
+                },
+                {
+                    "slug": "rank6-bridge",
+                    "pref_label": "Rank 6 Bridge",
+                    "alt_labels": "cryogenic sensor",
+                    "related_titles": "Delta Sensor",
+                    "kind": "concept",
+                    "body": f"Delta Sensor logs drift [chunk_id={cid_d}].",
+                },
+            ]
+        )
+
+        def _scout_responder(_turn: int, _payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            return 200, tool_reply("Submit", [{"name": "submit", "args": next(replies)}])
+
+        with _wire_server(chat_responder=_scout_responder) as (_srv, state):
+            lm_cfg = make_test_config(tmp_path, base_url=state["base_url"], qa_model="openai/mock-scout")
+            lm = create_lm(lm_cfg)
+            assert (
+                synthesize_scout_card(
+                    "Alpha Beta?",
+                    (hp_a, hp_b, hp_c),
+                    lm,
+                    tail_passages=(hp_d,),
+                    source_titles=src_titles,
+                    pass1_top5_ids=pass1_top5_ids,
+                    index=idx,
+                )
+                is None
+            )
+            accepted = synthesize_scout_card(
+                "Delta drift?",
+                (hp_a, hp_b, hp_c),
+                lm,
+                tail_passages=(hp_d,),
+                source_titles=src_titles,
+                pass1_top5_ids=pass1_top5_ids,
+                index=idx,
+            )
+            assert accepted is not None and accepted[0] == "rank6-bridge" and accepted[4] == (cid_d,)
+            assert "Ranks 6-20:" in json.dumps(state["chat_requests"][1])
+
+
+def test_compiled_scout_bundled_vs_local_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.resources
+
+    pkg_dir = tmp_path / "bundled_yaw"
+    pkg_dir.mkdir(parents=True)
+    bundled_path = pkg_dir / "compiled_scout.json"
+    local_path = tmp_path / ".yaw" / "compiled_scout.json"
+    local_path.parent.mkdir(parents=True)
+
+    p_bundled = build_scout_predictor(use_bundled=False)
+    assert p_bundled.react.signature is not None
+    p_bundled.react.signature = p_bundled.react.signature.with_instructions("BUNDLED_SCOUT_INSTR")
+    p_bundled.save(str(bundled_path))
+
+    p_local = build_scout_predictor(use_bundled=False)
+    assert p_local.react.signature is not None
+    p_local.react.signature = p_local.react.signature.with_instructions("LOCAL_SCOUT_INSTR")
+    p_local.save(str(local_path))
+
+    orig_files = importlib.resources.files
+
+    def _mock_files(package: str) -> Any:
+        return pkg_dir if package == "yaw" else orig_files(package)
+
+    monkeypatch.setattr(importlib.resources, "files", _mock_files)
+
+    # Missing local override -> loads bundled default weights
+    missing_local = tmp_path / ".yaw" / "missing_scout.json"
+    target_pred = build_scout_predictor(use_bundled=False)
+    assert load_compiled_scout(target_pred, missing_local) == "bundled"
+    assert target_pred.react.signature is not None
+    assert target_pred.react.signature.instructions == "BUNDLED_SCOUT_INSTR"
+    assert target_pred.get_lm() is None
+
+    pred_from_bundled = build_scout_predictor(artifact_path=missing_local)
+    assert pred_from_bundled.react.signature is not None
+    assert pred_from_bundled.react.signature.instructions == "BUNDLED_SCOUT_INSTR"
+
+    # Present local .yaw/compiled_scout.json -> takes automatic precedence over bundled
+    assert load_compiled_scout(target_pred, local_path) == "local"
+    assert target_pred.react.signature.instructions == "LOCAL_SCOUT_INSTR"
+    pred_from_local = build_scout_predictor(artifact_path=local_path)
+    assert pred_from_local.react.signature is not None
+    assert pred_from_local.react.signature.instructions == "LOCAL_SCOUT_INSTR"
+
+    # use_bundled=False ignores bundled weights when local is missing
+    uncompiled = build_scout_predictor(artifact_path=missing_local, use_bundled=False)
+    assert load_compiled_scout(uncompiled, missing_local, use_bundled=False) is None
+    assert uncompiled.react.signature is not None
+    assert uncompiled.react.signature.instructions not in ("BUNDLED_SCOUT_INSTR", "LOCAL_SCOUT_INSTR")
+
+
+def test_should_queue_scout_normalizes_diacritics_in_facet_deficit() -> None:
+    from yaw.retrieval import RetrievalIndex, SearchResult, empty_retrieval_index
+
+    base = empty_retrieval_index()
+    idx = RetrievalIndex(
+        chunk_ids=np.arange(1, 21, dtype=np.int64),
+        path_idx=np.arange(20, dtype=np.uint32),
+        distinct_paths=tuple(f"doc_{i}.md" for i in range(20)),
+        start_line=np.ones(20, dtype=np.int32),
+        end_line=np.ones(20, dtype=np.int32),
+        char_start=np.zeros(20, dtype=np.int32),
+        char_end=np.ones(20, dtype=np.int32),
+        ast_island_start=np.ones(20, dtype=np.int32),
+        ast_island_end=np.ones(20, dtype=np.int32),
+        dim=base.dim,
+        mean_vec=base.mean_vec,
+        d_eff=16.0,
+        codes=base.codes,
+        ip_norm=base.ip_norm,
+        rotator=base.rotator,
+        doc_titles=base.doc_titles,
+        title_by_first_word=base.title_by_first_word,
+        citation_graph=base.citation_graph,
+        diffusion_ops=base.diffusion_ops,
+        vocab_doc_cache={"cafe": 2, "naivete": 2, "telemetry": 10},
+    )
+    sr = SearchResult(
+        ranked=((1, 1.0),),
+        log_bf=4.0,
+        max_chunk_score=1.0,
+        top1_cosine=0.9,
+        d_eff=16.0,
+        n_candidates=1,
+        coverage=1.0,
+    )
+    hp = HydratedPassage(ChunkPointer(1, "doc_0.md", "h0", 1, 1, title="Doc 0"), "Telemetry baseline only.", 1.0)
+    # Missing folded 'cafe' / 'naivete' -> triggers facet deficit against vocab_doc_cache
+    assert should_queue_scout(sr, (hp,), query="Café naïve telemetry", index=idx) is True
+    # Covered diacritic/ascii tokens satisfy facet check
+    hp_cov = HydratedPassage(
+        ChunkPointer(1, "doc_0.md", "h0", 1, 1, title="Doc 0"), "Cafe naivete telemetry covered.", 1.0
+    )
+    assert should_queue_scout(sr, (hp_cov,), query="Café naïveté telemetry", index=idx) is False
