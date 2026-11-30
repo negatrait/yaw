@@ -6,7 +6,7 @@
 | Rules | [FOUNDATIONAL.md](../FOUNDATIONAL.md), [AGENTS.md](../AGENTS.md) |
 | Peers | [architecture.md](architecture.md), [mcp-and-wiki.md](mcp-and-wiki.md), [benchmarks.md](benchmarks.md) |
 
-YAW's core retrieval math, streaming SQLite/FTS5 store, CocoIndex `1.2.0` ingestion, dual `raw/` + `wiki/` roots, fail-open MCP hooks, and `dspy.ReAct` Gold Digger Scout are in place. Before tagging a general-purpose `1.0.0` release aimed at broad engineering adoption, the remaining software-engineering release gates below must be closed; longer-horizon kernel and RL research follows post-`1.0.0`.
+YAW's core retrieval math, streaming SQLite/FTS5 store, CocoIndex `1.2.0` ingestion, dual `raw/` + `wiki/` roots, fail-open MCP hooks, and `dspy.ReAct` Gold Digger Scout are in place. Before tagging a general-purpose `1.0.0` release aimed at broad engineering adoption, the remaining software-engineering release gates below must be closed; longer-horizon kernel and DSPy optimization research follows post-`1.0.0`.
 
 ### Release Track
 - **`0.9.0` (current milestone):** Verified core engine (`yaw/retrieval/`, CocoIndex `1.2.0` streaming store, dual `.yaw/raw` + `.yaw/wiki` roots, unified `4 + 4` MCP `write(target="wiki"|"raw")`, fail-open JSON-RPC hooks, and baseline GEPA Gold Digger Scout + 5-rung/7-dataset benchmarks).
@@ -118,9 +118,10 @@ Swarm red-teaming established that the following persistent-memory additions add
 - Pure Python/NumPy hits a `~237–251 ms` GIL wall at `N = 2,083,651, D = 768`.
 - Next performance gear: evaluate a zero-sidecar SIMD 4-bit nibble FastScan (`vpshufb`) or C extension over the existing SQLite `codes_blob` to push `2M+` dense scoring under `< 20 ms`, followed by full `512k`-doc / `5,755`-query Enterprise RAG Benchmark verification.
 
-### 11. Gold Digger RL / GRPO & Sleep-Time Graph Consolidation
-- Off-thread async `dspy.ReAct` Gold Digger scouting (`search_passages`, `expand_neighbors`, `lexical_grep`, `read_chunk`, `SHA-256` provenance verification) is implemented in `0.9.0`.
-- Post-`1.0.0` research focuses on verifiable-reward RL / GRPO fine-tuning over the exact counterfactual `ΔRecall@5 / KB` and `ABSTAIN` accuracy objective, plus deterministic offline "sleep-time" consolidation that mines structural graph blind spots (high-PMI entity pairs lacking direct citation edges) so wiki cards lift cold, unseen queries as well.
+### 11. Harness-Driven DSPy Optimization & Sleep-Time Graph Consolidation
+- Off-thread async `dspy.ReAct` Gold Digger scouting (`search_passages`, `expand_neighbors`, `lexical_grep`, `read_chunk`, `SHA-256` provenance verification) is implemented cleanly on top of DSPy optimizers (`dspy.GEPA` + bootstrapped few-shot examples) without requiring weight updates.
+- Because local RL/GRPO fine-tuning exceeds an `8 GiB` VRAM laptop GPU budget, post-`1.0.0` Scout and QA adaptation stays strictly within DSPy prompt/example optimization (`dspy.GEPA` and sibling DSPy teleprompters), hooking the coding-agent harness itself up as an external instruction proposer over failure traces, counterfactual `ΔRecall@5 / KB`, and `ABSTAIN` diagnostics.
+- Pair this with deterministic offline "sleep-time" graph consolidation mining structural blind spots (high-PMI entity pairs lacking direct citation edges) so wiki cards lift cold, unseen queries as well.
 
 ### 12. Residual-FSM Pursuit Kernels & Residual-Steered `Keff`
 - `rerank_twospace_orth` (`C6a_ALPHA2 + KF1a_LEX_UNCOV`) already tracks the minimal two-part residual state $(Q_t,\; \text{cov}_t)$ — Double-Gram-Schmidt orthogonal basis $Q_t$ plus covered query `fts5vocab` RSJ bitmask $\text{cov}_t$.
