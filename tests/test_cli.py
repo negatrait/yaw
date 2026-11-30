@@ -1619,4 +1619,4 @@ def test_cli_version_flag_outputs_package_version(capsys: pytest.CaptureFixture[
     from yaw.cli import main
 
     assert main(["--version"]) == 0
-    assert capsys.readouterr().out.strip() == "yaw 1.0.0"
+    assert capsys.readouterr().out.strip() == "yaw 0.9.0"

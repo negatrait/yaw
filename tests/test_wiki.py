@@ -19,7 +19,7 @@ from cocoindex.connectorkits.fingerprint import fingerprint_str
 from numpy.typing import NDArray
 
 import yaw.wiki as yaw_wiki
-from tests.wire_replay import make_test_config, start_wire_replay_server, topic_embed
+from tests.wire_replay import make_test_config, start_wire_replay_server, tool_reply, topic_embed
 from yaw.core import (
     ChunkPointer,
     HydratedPassage,
@@ -40,6 +40,7 @@ from yaw.wiki import (
     WikiCardSource,
     build_scout_predictor,
     create_lm,
+    format_scout_passages,
     is_fresh_passage,
     is_ignored_wiki_rel,
     lint_wiki,
@@ -50,6 +51,7 @@ from yaw.wiki import (
     should_queue_scout,
     synthesize_scout_card,
     validate_wiki_slug,
+    write_raw_note,
     write_wiki_card,
 )
 
@@ -373,6 +375,7 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
     assert should_queue_scout(SearchResult(((101, 1.2),), -1.0, 1.2, 0.5, 8.0, 1), ()) is False
     assert should_queue_scout(SearchResult(((101, 1.2),), -math.inf, 1.2, 0.5, 8.0, 1), [hp]) is True
     assert should_queue_scout(SearchResult(((101, 1.2),), 0.0, 1.2, 0.5, 8.0, 1), [hp]) is True
+    assert should_queue_scout(SearchResult(((101, 1.2),), 0.3, 1.2, 0.7, 8.0, 1, coverage=0.9), [hp]) is True
     assert (
         should_queue_scout(
             SearchResult(((101, 1.2),), 2.5, 1.2, 0.7, 8.0, 2, coverage=0.3, next_candidates=((102, 0.9),)),
@@ -380,10 +383,31 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
         )
         is True
     )
+    # Non-competitive tail (next_candidates << top_mean) with strong log_bf & cosine must NOT trigger scout
+    assert (
+        should_queue_scout(
+            SearchResult(((101, 1.2),), 2.5, 1.2, 0.7, 8.0, 2, coverage=0.3, next_candidates=((102, 0.05),)),
+            [hp],
+        )
+        is False
+    )
     assert (
         should_queue_scout(
             SearchResult(((101, 1.2),), 2.5, 1.2, 0.7, 8.0, 2, coverage=0.8, next_candidates=((102, 0.9),)),
             [hp],
+        )
+        is False
+    )
+    # Fresh wiki: card already in passages suppresses redundant scout even when coverage < 0.5
+    fresh_wiki_hp = HydratedPassage(
+        pointer=ChunkPointer(201, "wiki:rover-bridge.md", "wh1", 1, 4, title="Rover Bridge"),
+        text="Fresh wiki bridge.",
+        score=1.2,
+    )
+    assert (
+        should_queue_scout(
+            SearchResult(((201, 1.2),), 0.1, 1.2, 0.2, 8.0, 2, coverage=0.2, next_candidates=((102, 0.9),)),
+            [fresh_wiki_hp, hp],
         )
         is False
     )
@@ -428,37 +452,22 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
                 "alt_labels": "rover alias",
                 "related_titles": "Hallucinated Doc Title",
                 "kind": "   ",
-                "body": "Grounded summary.",
+                "body": "Grounded summary [chunk_id=101].",
+            },
+            {
+                "slug": "uncited-omit-slug",
+                "pref_label": "Uncited Omission",
+                "alt_labels": "rover alias",
+                "related_titles": "Alpha",
+                "kind": "concept",
+                "body": "Summary omitting inline chunk citation.",
             },
         ]
     )
 
-    def _format_reply(fields: dict[str, str], req_payload: dict[str, Any]) -> str:
-        resp_fmt = req_payload.get("response_format")
-        if isinstance(resp_fmt, dict) and resp_fmt.get("type") == "json_object":
-            return json.dumps(fields)
-        sys_prompt = "\n".join(str(m.get("content", "")) for m in req_payload.get("messages", []))
-        if "<slug>" in sys_prompt:
-            return (
-                f"<slug>{fields['slug']}</slug>\n"
-                f"<pref_label>{fields['pref_label']}</pref_label>\n"
-                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
-                f"<related_titles>{fields['related_titles']}</related_titles>\n"
-                f"<kind>{fields['kind']}</kind>\n"
-                f"<body>{fields['body']}</body>\n"
-            )
-        return (
-            f"[[ ## slug ## ]]\n{fields['slug']}\n"
-            f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
-            f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
-            f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
-            f"[[ ## kind ## ]]\n{fields['kind']}\n"
-            f"[[ ## body ## ]]\n{fields['body']}\n"
-            "[[ ## completed ## ]]\n"
-        )
-
-    def _chat_responder(_turn: int, req_payload: dict[str, Any]) -> tuple[int, str]:
-        return 200, _format_reply(next(card_replies), req_payload)
+    def _chat_responder(_turn: int, _req_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        fields = next(card_replies)
+        return 200, tool_reply("Submit scout card", [{"name": "submit", "args": fields}])
 
     with _wire_server(chat_responder=_chat_responder) as (_srv, state):
         cfg = make_test_config(tmp_path, base_url=state["base_url"], qa_model="openai/mock-scout")
@@ -490,19 +499,22 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
         assert auto_attached[1] == "Blank Kind"
         assert auto_attached[3] == "concept"
         assert auto_attached[4] == (101,)
-        assert "Grounded summary. [chunk_id=101]" in auto_attached[2]
+        assert "Grounded summary [chunk_id=101]." in auto_attached[2]
         assert "**Aliases (`skos:altLabel`):** rover alias" in auto_attached[2]
         assert "**Related (`skos:related`):** Alpha" in auto_attached[2]
         assert "Hallucinated Doc Title" not in auto_attached[2]
+        # Omitted [chunk_id] is rejected (never fabricated)
+        assert synthesize_scout_card("Uncited?", [hp], lm, source_titles={101: "Alpha"}) is None
 
-    # build_scout_predictor validates schema and clears embedded LM via .set_lm(None)
+    # build_scout_predictor constructs bare dspy.ReAct, validates schema, and clears LM via .set_lm(None)
     fresh_pred = build_scout_predictor(artifact_path=tmp_path / "missing_scout.json")
-    assert isinstance(fresh_pred, dspy.Predict)
+    assert isinstance(fresh_pred, dspy.ReAct)
+    assert list(fresh_pred.tools.keys()) == ["submit"]
     fresh_pred.set_lm(dspy.LM("openai/obsolete-scout", api_base="http://127.0.0.1:1/v1"))
     saved_scout = tmp_path / "compiled_scout.json"
     fresh_pred.save(str(saved_scout))
     loaded_pred = build_scout_predictor(artifact_path=saved_scout)
-    assert loaded_pred.lm is None
+    assert loaded_pred.get_lm() is None
 
     bad_json = tmp_path / "bad_scout.json"
     bad_json.write_text("{not json", encoding="utf-8")
@@ -511,7 +523,7 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
     assert exc_bad_json.value.code == "INVALID_INPUT"
 
     bad_schema = tmp_path / "bad_scout_schema.json"
-    bad_schema.write_text(json.dumps({"react": {}}), encoding="utf-8")
+    bad_schema.write_text(json.dumps({"signature": {}}), encoding="utf-8")
     with pytest.raises(YawRuntimeError) as exc_bad_schema:
         build_scout_predictor(artifact_path=bad_schema)
     assert exc_bad_schema.value.code == "INVALID_INPUT"
@@ -530,7 +542,7 @@ def test_scout_rejects_all_stale_and_filters_mixed_passages(tmp_path: Path) -> N
     assert should_queue_scout(weak_sr, [stale_hp, empty_hp]) is False
     assert should_queue_scout(weak_sr, [stale_hp, fresh_hp]) is True
 
-    def _mixed_responder(_turn: int, req_payload: dict[str, Any]) -> tuple[int, str]:
+    def _mixed_responder(_turn: int, _req_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         fields = {
             "slug": "fresh-only-card",
             "pref_label": "Fresh Only Card",
@@ -539,26 +551,7 @@ def test_scout_rejects_all_stale_and_filters_mixed_passages(tmp_path: Path) -> N
             "kind": "concept",
             "body": "Fresh rover synthesis [chunk_id=103].",
         }
-        if isinstance(req_payload.get("response_format"), dict):
-            return 200, json.dumps(fields)
-        if "<slug>" in "\n".join(str(m.get("content", "")) for m in req_payload.get("messages", [])):
-            return 200, (
-                f"<slug>{fields['slug']}</slug>\n"
-                f"<pref_label>{fields['pref_label']}</pref_label>\n"
-                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
-                f"<related_titles>{fields['related_titles']}</related_titles>\n"
-                f"<kind>{fields['kind']}</kind>\n"
-                f"<body>{fields['body']}</body>\n"
-            )
-        return 200, (
-            f"[[ ## slug ## ]]\n{fields['slug']}\n"
-            f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
-            f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
-            f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
-            f"[[ ## kind ## ]]\n{fields['kind']}\n"
-            f"[[ ## body ## ]]\n{fields['body']}\n"
-            "[[ ## completed ## ]]"
-        )
+        return 200, tool_reply("Submit fresh card", [{"name": "submit", "args": fields}])
 
     with _wire_server(chat_responder=_mixed_responder) as (_srv, state):
         cfg = make_test_config(tmp_path, base_url=state["base_url"], qa_model="openai/m")
@@ -756,6 +749,107 @@ def test_parse_csv_items_and_evaluate_scout_prediction_ssot() -> None:
         title_pred, [hp], source_titles={101: "Alpha"}, max_body_bytes=20
     )
     assert over_res is None and "UTF-8 bytes" in over_reason
+
+    uncited_pred = dspy.Prediction(
+        slug="uncited-note",
+        pref_label="Uncited Note",
+        alt_labels="alpha",
+        related_titles="Alpha",
+        kind="concept",
+        body="Summary missing inline chunk citation.",
+    )
+    strict_uncited, uncited_reason = yaw_wiki.evaluate_scout_prediction(
+        uncited_pred, [hp], source_titles={101: "Alpha"}
+    )
+    assert strict_uncited is None and "[chunk_id=<int>]" in uncited_reason
+
+    # Diacritic & punctuation slug normalization via _sanitize_scout_slug while keeping traversal strict
+    diacritic_pred = dspy.Prediction(
+        slug="Raghnall Mac Ruaidhrí",
+        pref_label="Raghnall Mac Ruaidhrí",
+        alt_labels="Raghnall",
+        related_titles="Alpha",
+        kind="concept",
+        body="Normalized slug card [chunk_id=101].",
+    )
+    dia_res, dia_reason = yaw_wiki.evaluate_scout_prediction(diacritic_pred, [hp], source_titles={101: "Alpha"})
+    assert dia_reason == "ok" and dia_res is not None
+    assert dia_res[0] == "raghnall-mac-ruaidhri"
+
+    nested_dia_pred = dspy.Prediction(
+        slug="Clan_Notes/Café Crème!",
+        pref_label="Café Crème",
+        alt_labels="none",
+        related_titles="Alpha",
+        kind="concept",
+        body="Nested diacritic slug [chunk_id=101].",
+    )
+    nested_res, nested_reason = yaw_wiki.evaluate_scout_prediction(nested_dia_pred, [hp], source_titles={101: "Alpha"})
+    assert nested_reason == "ok" and nested_res is not None
+    assert nested_res[0] == "clan-notes/cafe-creme"
+
+    for bad_slug in ("../escape", "sub/../escape", ".hidden", "draft.tmp", "C:drive"):
+        bad_pred = dspy.Prediction(
+            slug=bad_slug,
+            pref_label="Bad Slug",
+            alt_labels="none",
+            related_titles="Alpha",
+            kind="concept",
+            body="Grounded [chunk_id=101].",
+        )
+        res_bad, _ = yaw_wiki.evaluate_scout_prediction(bad_pred, [hp], source_titles={101: "Alpha"})
+        assert res_bad is None
+
+
+def test_should_queue_scout_real_sqlite_fts5_selectivity(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+
+    (corpus_dir / "target.md").write_text(
+        "# Obsidian Telemetry\nObsidian telemetry beacon transmits calibrated xenon pressure readings.\n",
+        encoding="utf-8",
+    )
+    for i in range(10):
+        (corpus_dir / f"bg_{i}.md").write_text(
+            f"# Archive Ledger {i}\nUnrelated warehouse mineral manifest record {i}.\n",
+            encoding="utf-8",
+        )
+
+    topics = (
+        ("obsidian", "telemetry", "beacon", "calibrated", "xenon", "pressure"),
+        ("warehouse", "mineral", "manifest"),
+    )
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=32, topics=topics, weight=2.0, noise_scale=0.01)
+
+    cfg = make_test_config(tmp_path, wiki_root=wiki_dir, chunk_size=400, chunk_overlap=0, min_chunk_size=10)
+    session = start_pipeline(cfg, embed_fn=_embed, live=False)
+    try:
+        update_pipeline_once(session)
+    finally:
+        close_pipeline(session)
+
+    assert cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
+        idx = build_retrieval_index(
+            conn, expected_embedding_model=cfg.embedding_model, expected_task_mode=cfg.embedding_task_mode
+        )
+        # Strong direct lexical + semantic match: must NOT queue scout even on 11-doc corpus
+        strong_q = "obsidian telemetry beacon calibrated xenon"
+        strong_vec = _embed([format_query_for_embedding(strong_q, cfg.embedding_task_mode)])[0]
+        strong_sr = search_index(idx, strong_vec, query_text=strong_q, conn=conn, top_k=3)
+        strong_ps = hydrate_ranked_passages(idx, strong_sr.ranked, corpus_dir, conn=conn, wiki_root=wiki_dir, top_k=3)
+        assert should_queue_scout(strong_sr, strong_ps) is False
+
+        # Vocabulary-gap / unrelated query: weak certainty -> MUST queue scout
+        weak_q = "galactic thruster valve"
+        weak_vec = _embed([format_query_for_embedding(weak_q, cfg.embedding_task_mode)])[0]
+        weak_sr = search_index(idx, weak_vec, query_text=weak_q, conn=conn, top_k=3)
+        weak_ps = hydrate_ranked_passages(idx, weak_sr.ranked, corpus_dir, conn=conn, wiki_root=wiki_dir, top_k=3)
+        assert should_queue_scout(weak_sr, weak_ps) is True
 
 
 @pytest.mark.parametrize(
@@ -985,29 +1079,8 @@ def test_lazy_read_time_wiki_freshness_and_scout_citation_grounding(tmp_path: Pa
         ]
     )
 
-    def _responder(_turn: int, req_payload: dict[str, Any]) -> tuple[int, str]:
-        fields = next(card_payloads)
-        if isinstance(req_payload.get("response_format"), dict):
-            return 200, json.dumps(fields)
-        sys_prompt = "\n".join(str(m.get("content", "")) for m in req_payload.get("messages", []))
-        if "<slug>" in sys_prompt:
-            return 200, (
-                f"<slug>{fields['slug']}</slug>\n"
-                f"<pref_label>{fields['pref_label']}</pref_label>\n"
-                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
-                f"<related_titles>{fields['related_titles']}</related_titles>\n"
-                f"<kind>{fields['kind']}</kind>\n"
-                f"<body>{fields['body']}</body>\n"
-            )
-        return 200, (
-            f"[[ ## slug ## ]]\n{fields['slug']}\n"
-            f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
-            f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
-            f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
-            f"[[ ## kind ## ]]\n{fields['kind']}\n"
-            f"[[ ## body ## ]]\n{fields['body']}\n"
-            "[[ ## completed ## ]]"
-        )
+    def _responder(_turn: int, _req_payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return 200, tool_reply("Submit card", [{"name": "submit", "args": next(card_payloads)}])
 
     fresh_10 = HydratedPassage(
         pointer=ChunkPointer(10, "extra.md", src_hash, 1, 2, title="Extra"),
@@ -1034,3 +1107,324 @@ def test_lazy_read_time_wiki_freshness_and_scout_citation_grounding(tmp_path: Pa
         assert "Extra" not in card[2]
         assert "stale-card" in json.dumps(state["chat_requests"][0])
         assert synthesize_scout_card("Bad?", [verified[2], fresh_10], lm, source_titles={3: "Source"}) is None
+
+
+def test_format_scout_passages_includes_titles_and_keeps_header_contract() -> None:
+    from yaw.qa import PASSAGE_HEAD_RE
+    from yaw.retrieval import build_recall_payload, format_recall_text
+
+    hp_a = HydratedPassage(ChunkPointer(11, "a.md", "h1", 2, 5, title="AlphaDoc"), "Body alpha.", 0.9)
+    hp_b = HydratedPassage(ChunkPointer(12, "b.md", "h2", 3, 6, title="BetaDoc"), "Body beta.", 0.8)
+    assert format_scout_passages([hp_a, hp_b]) == format_recall_text(build_recall_payload([hp_a, hp_b]))
+
+    rendered = format_scout_passages([hp_a, hp_b], source_titles={11: "# Alpha H1", 12: ""})
+    lines = rendered.splitlines()
+    assert PASSAGE_HEAD_RE.match(lines[0]) is not None
+    assert lines[1] == "Title: Alpha H1"
+    assert lines[2] == "Body alpha."
+    assert any(PASSAGE_HEAD_RE.match(ln) for ln in lines[3:])
+    assert "Title: \n" not in rendered
+
+
+def test_write_raw_note_and_wiki_citing_raw_staleness_lint(tmp_path: Path) -> None:
+    from yaw.wiki import find_stale_card_sources, verify_wiki_passages_freshness
+
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / ".yaw" / "wiki"
+    raw_dir = tmp_path / ".yaw" / "raw"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+
+    # write_raw_note validates inputs, redacts secrets, writes minimal YAML (kind + ingested_at), and deduplicates
+    note_path, wrote1 = write_raw_note(
+        raw_dir,
+        "sessions/day-01.md",
+        "Session Log sk-abc123456",
+        "# Session Log sk-abc123456\n\nObserved Bearer secret_tok_99 on basalt bus.\n",
+        kind="session",
+    )
+    assert wrote1 is True
+    assert note_path == (raw_dir / "sessions" / "day-01.md").resolve()
+    raw_text = note_path.read_text(encoding="utf-8")
+    assert "sk-abc123456" not in raw_text and "secret_tok_99" not in raw_text
+    assert "[REDACTED]" in raw_text
+    assert "\n# Session Log [REDACTED]\n" in raw_text
+    fm_end = raw_text.index("\n---\n", 4)
+    meta = yaml.safe_load(raw_text[4:fm_end])
+    assert set(meta.keys()) == {"kind", "ingested_at"}
+    assert meta["kind"] == "session"
+    assert isinstance(meta["ingested_at"], str) and meta["ingested_at"].endswith("Z")
+
+    _, wrote2 = write_raw_note(
+        raw_dir,
+        "sessions/day-01",
+        "Session Log sk-abc123456",
+        "Observed Bearer secret_tok_99 on basalt bus.",
+        kind="session",
+    )
+    assert wrote2 is False
+
+    # Plain non-frontmatter raw note is overwritten cleanly (ValueError), whereas invalid UTF-8 fails fast
+    plain_path = raw_dir / "sessions" / "plain.md"
+    plain_path.write_text("# Old Plain\n\nLegacy note.\n", encoding="utf-8")
+    _, wrote_plain = write_raw_note(raw_dir, "sessions/plain", "New Plain", "Updated body.")
+    assert wrote_plain is True
+    bad_utf8_path = raw_dir / "sessions" / "corrupt.md"
+    bad_utf8_path.write_bytes(b"\xff\xfe# Corrupt")
+    with pytest.raises(YawRuntimeError) as exc_bad_utf8:
+        write_raw_note(raw_dir, "sessions/corrupt", "Corrupt", "Should fail fast.")
+    assert exc_bad_utf8.value.code == "CONSISTENCY_ERROR"
+
+    for bad_slug, bad_title, bad_body, bad_kind in (
+        ("../escape", "Title", "Body", "note"),
+        ("ok", "   ", "Body", "note"),
+        ("ok", "Title", "   ", "note"),
+        ("ok", "Title", "# Title\n", "note"),
+        ("ok", "Title", "Body", "  "),
+    ):
+        with pytest.raises(ValueError):
+            write_raw_note(raw_dir, bad_slug, bad_title, bad_body, kind=bad_kind)
+
+    # Wiki card citing raw: source passes lint_wiki & verify_wiki_passages_freshness
+    raw_lines = raw_text.splitlines()
+    h1_line_idx = next(i for i, ln in enumerate(raw_lines, 1) if ln.startswith("# "))
+    raw_slice = "\n".join(raw_lines[h1_line_idx - 1 :])
+    raw_sha = fingerprint_str(raw_slice).hex()
+    write_wiki_card(
+        wiki_dir,
+        "basalt-summary",
+        "Basalt Summary",
+        "Grounded in raw session note.",
+        sources=[
+            WikiCardSource(
+                rel_path="raw:sessions/day-01.md",
+                start_line=h1_line_idx,
+                end_line=len(raw_lines),
+                source_hash=raw_sha,
+            )
+        ],
+    )
+    cfg = make_test_config(tmp_path, wiki_root=wiki_dir, raw_root=raw_dir)
+    rep_ok = lint_wiki(cfg)
+    assert rep_ok.ok is True and rep_ok.cards_checked == 1 and rep_ok.stale_cards == ()
+
+    card_obj = parse_wiki_card(wiki_dir / "basalt-summary.md", wiki_dir)
+    assert find_stale_card_sources(card_obj, corpus_dir, wiki_dir, raw_root=raw_dir) == []
+    hp = HydratedPassage(ChunkPointer(1, "wiki:basalt-summary.md", "w1", 1, 6, title="Basalt Summary"), "Body.", 0.9)
+    assert verify_wiki_passages_freshness((hp,), corpus_dir, wiki_dir, raw_root=raw_dir)[0].stale_on_disk is False
+
+    # Omitting raw_root when wiki card cites raw: flags STALE_SOURCE instead of passing silently
+    rep_no_raw = lint_wiki(make_test_config(tmp_path, wiki_root=wiki_dir, raw_root=None))
+    assert rep_no_raw.ok is False and rep_no_raw.stale_cards == ("basalt-summary.md",)
+
+    # Mutating raw note on disk triggers stale_on_disk=True and lint failure
+    note_path.write_text("# Session Log [REDACTED]\n\nMutated raw note.\n", encoding="utf-8")
+    rep_stale = lint_wiki(cfg)
+    assert rep_stale.ok is False and rep_stale.stale_cards == ("basalt-summary.md",)
+    verified_stale = verify_wiki_passages_freshness((hp,), corpus_dir, wiki_dir, raw_root=raw_dir)[0]
+    assert verified_stale.stale_on_disk is True and verified_stale.text == ""
+
+
+def test_react_gold_digger_scout_digs_missed_hop_via_tools_on_real_sqlite(tmp_path: Path) -> None:
+    from yaw.retrieval import build_recall_payload, format_recall_text, lexical_search
+
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+
+    (corpus_dir / "bridge_hop.md").write_text(
+        "# Helium Cryostat\nHelium Cryostat anchors the secondary valve to Superconducting Coil B.\n",
+        encoding="utf-8",
+    )
+    (corpus_dir / "gold_hop.md").write_text(
+        "# Superconducting Coil B\nSuperconducting Coil B operates at 4.2 Kelvin using niobium-titanium.\n",
+        encoding="utf-8",
+    )
+    for i in range(6):
+        (corpus_dir / f"noise_{i}.md").write_text(
+            f"# Noise {i}\nUnrelated warehouse ledger entry {i}.\n",
+            encoding="utf-8",
+        )
+
+    topics = (("cryostat", "helium"), ("coil", "niobium", "kelvin"), ("warehouse", "ledger"))
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=24, topics=topics, weight=2.0, noise_scale=0.01)
+
+    cfg = make_test_config(tmp_path, wiki_root=wiki_dir, chunk_size=400, chunk_overlap=0, min_chunk_size=10)
+    session = start_pipeline(cfg, embed_fn=_embed, live=False)
+    try:
+        update_pipeline_once(session)
+    finally:
+        close_pipeline(session)
+
+    assert cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
+        idx = build_retrieval_index(
+            conn, expected_embedding_model=cfg.embedding_model, expected_task_mode=cfg.embedding_task_mode
+        )
+        bridge_pos = next(i for i in range(idx.size) if idx.rel_path_at(i) == "bridge_hop.md")
+        gold_pos = next(i for i in range(idx.size) if idx.rel_path_at(i) == "gold_hop.md")
+        bridge_cid = int(idx.chunk_ids[bridge_pos])
+        gold_cid = int(idx.chunk_ids[gold_pos])
+        initial_hp = hydrate_ranked_passages(
+            idx, [(bridge_cid, 0.5)], corpus_dir, conn=conn, wiki_root=wiki_dir, top_k=1
+        )[0]
+
+        def lexical_grep(query: str, top_k: int = 5) -> str:
+            """Run zero-embedder FTS5 lexical grep over indexed passages."""
+            hits = lexical_search(idx, query, conn, top_k=top_k)
+            ps = hydrate_ranked_passages(idx, hits, corpus_dir, conn=conn, wiki_root=wiki_dir, top_k=top_k)
+            return format_recall_text(build_recall_payload(ps))
+
+        def expand_neighbors(chunk_id: int, top_k: int = 4) -> str:
+            """Expand citation and semantic neighbors for chunk_id."""
+            hits = expand_citation_neighbors(
+                idx, chunk_id, corpus_root=corpus_dir, wiki_root=wiki_dir, conn=conn, top_k=top_k
+            )
+            ps = hydrate_ranked_passages(idx, hits, corpus_dir, conn=conn, wiki_root=wiki_dir, top_k=top_k)
+            return format_recall_text(build_recall_payload(ps))
+
+        def _resolve_chunks(cids: Any) -> tuple[tuple[HydratedPassage, ...], dict[int, str]]:
+            ps = hydrate_ranked_passages(
+                idx, [(int(c), 1.0) for c in cids], corpus_dir, conn=conn, wiki_root=wiki_dir, top_k=len(cids)
+            )
+            titles = {hp.pointer.chunk_id: idx.doc_titles.get(hp.pointer.rel_posix_path, "") for hp in ps}
+            return ps, {k: v for k, v in titles.items() if v}
+
+        def _gold_digger_responder(turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            assert payload.get("tool_choice") == "required"
+            if turn_idx == 0:
+                return 200, tool_reply(
+                    "Dig missed coil hop",
+                    [{"name": "lexical_grep", "args": {"query": "niobium-titanium", "top_k": 3}}],
+                )
+            if turn_idx == 1:
+                return 200, tool_reply(
+                    "Verify neighbors from initial chunk",
+                    [{"name": "expand_neighbors", "args": {"chunk_id": bridge_cid, "top_k": 3}}],
+                )
+            return 200, tool_reply(
+                "Submit multi-hop bridge card",
+                [
+                    {
+                        "name": "submit",
+                        "args": {
+                            "slug": "cryostat-coil-bridge",
+                            "pref_label": "Cryostat Coil Bridge",
+                            "alt_labels": "niobium-titanium coil, helium cryostat temperature",
+                            "related_titles": "Helium Cryostat, Superconducting Coil B",
+                            "kind": "synthesis",
+                            "body": (
+                                f"Helium Cryostat links [chunk_id={bridge_cid}] to Superconducting Coil B "
+                                f"at 4.2 K [chunk_id={gold_cid}]."
+                            ),
+                        },
+                    }
+                ],
+            )
+
+        with _wire_server(chat_responder=_gold_digger_responder) as (_srv, state):
+            lm_cfg = make_test_config(tmp_path, base_url=state["base_url"], qa_model="openai/mock-digger")
+            lm = create_lm(lm_cfg)
+            tools = [dspy.Tool(lexical_grep), dspy.Tool(expand_neighbors)]
+            card = synthesize_scout_card(
+                "What temperature does the cryostat coil use?",
+                [initial_hp],
+                lm,
+                tools=tools,
+                max_iters=4,
+                source_titles={bridge_cid: "Helium Cryostat"},
+                resolve_chunk_fn=_resolve_chunks,
+            )
+            assert card is not None
+            slug, title, body, kind, cited_ids = card
+            assert slug == "cryostat-coil-bridge"
+            assert title == "Cryostat Coil Bridge"
+            assert kind == "synthesis"
+            assert cited_ids == (bridge_cid, gold_cid)
+            assert "**Related (`skos:related`):** Helium Cryostat, Superconducting Coil B" in body
+            assert len(state["chat_requests"]) == 3
+
+
+def test_uncompiled_runtime_scout_preserves_gold_digger_tools_and_instructions(tmp_path: Path) -> None:
+    """Uncompiled YawRuntime keeps all 4 Gold Digger tools in BOTH `payload['tools']` and system instructions."""
+    import asyncio
+    import re
+
+    import yaw.runtime as yrt
+
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+    (corpus_dir / "bridge.md").write_text("# Helium Cryostat\nCryostat feed zqzquncompiled99.\n", encoding="utf-8")
+    for i in range(9):
+        (corpus_dir / f"bg_{i}.md").write_text(f"# Ledger {i}\nUnrelated warehouse manifest {i}.\n", encoding="utf-8")
+
+    topics = (("helium", "cryostat"), ("warehouse", "manifest"))
+    captured_reqs: list[dict[str, Any]] = []
+
+    def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        captured_reqs.append(payload)
+        msgs = payload.get("messages", [])
+        if not any(m.get("role") == "tool" for m in msgs):
+            return 200, tool_reply(
+                "Grep", [{"name": "lexical_grep", "args": {"query": "zqzquncompiled99", "top_k": 2}}]
+            )
+        cids = re.findall(r"\[chunk_id=(\d+)\]", str(msgs))
+        cid = int(cids[0]) if cids else 1
+        return 200, tool_reply(
+            "Submit",
+            [
+                {
+                    "name": "submit",
+                    "args": {
+                        "slug": "uncompiled-gold-digger-card",
+                        "pref_label": "Helium Cryostat",
+                        "alt_labels": "cryostat feed, zqzquncompiled99",
+                        "related_titles": "Helium Cryostat",
+                        "kind": "concept",
+                        "body": f"Helium cryostat feed zqzquncompiled99 [chunk_id={cid}].",
+                    },
+                }
+            ],
+        )
+
+    with _wire_server(chat_responder=_responder) as (_srv, state):
+        cfg = make_test_config(
+            tmp_path,
+            wiki_root=wiki_dir,
+            base_url=state["base_url"],
+            qa_model="openai/mock-uncompiled",
+            chunk_size=400,
+            chunk_overlap=0,
+            min_chunk_size=10,
+        )
+        assert yrt.resolve_scout_path(cfg) is None
+
+        async def _run() -> None:
+            async with yrt.runtime_lifespan(
+                cfg,
+                live=True,
+                wait_for_ready=True,
+                ready_timeout=30.0,
+                embed_fn=lambda t: topic_embed(t, dim=32, topics=topics, weight=2.0, noise_scale=0.01),
+            ) as rt:
+                assert rt.scout_predictor is None
+                # Also guard against callers setting an uncompiled no-tool dspy.ReAct predictor.
+                rt.scout_predictor = yaw_wiki.build_scout_predictor()
+                payload = await yrt.arecall_payload(rt, "quantum xenon telemetry", top_k=2, allow_scout=True)
+                assert payload["card_queued"] is True
+                assert await yrt.wait_for_scout_idle(rt, timeout=15.0) is True
+
+        asyncio.run(_run())
+
+    assert len(captured_reqs) == 2
+    tool_names = {t["function"]["name"] for t in captured_reqs[0].get("tools", [])}
+    assert {"search_passages", "lexical_grep", "expand_neighbors", "read_chunk", "submit"} <= tool_names
+    prompt_blob = "\n".join(str(m.get("content", "")) for m in captured_reqs[0].get("messages", []))
+    for tool_name in ("search_passages", "lexical_grep", "expand_neighbors", "read_chunk"):
+        assert tool_name in prompt_blob
+    assert (wiki_dir / "uncompiled-gold-digger-card.md").is_file()

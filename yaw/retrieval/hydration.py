@@ -21,6 +21,7 @@ from yaw.core import (
     HydratedPassage,
     YawRuntimeError,
     advance_markdown_fence,
+    is_raw_rel_path,
     is_strict_int,
     is_wiki_rel_path,
     leading_frontmatter_end,
@@ -29,6 +30,7 @@ from yaw.core import (
     resolve_corpus_path,
     resolve_h1_at,
     split_lf_lines,
+    strip_raw_rel_path,
     strip_wiki_rel_path,
 )
 
@@ -224,6 +226,7 @@ def _resolve_cached_path(
     path_cache: dict[tuple[Path, str], Path] | None,
     *,
     wiki_root: Path | str | None = None,
+    raw_root: Path | str | None = None,
 ) -> Path:
     if is_wiki_rel_path(rel_posix_path):
         if wiki_root is None:
@@ -232,6 +235,13 @@ def _resolve_cached_path(
                 f"Cannot resolve wiki path {rel_posix_path!r} when wiki_root is not configured.",
             )
         base_root, rel = wiki_root, strip_wiki_rel_path(rel_posix_path)
+    elif is_raw_rel_path(rel_posix_path):
+        if raw_root is None:
+            raise YawRuntimeError(
+                "CONSISTENCY_ERROR",
+                f"Cannot resolve raw path {rel_posix_path!r} when raw_root is not configured.",
+            )
+        base_root, rel = raw_root, strip_raw_rel_path(rel_posix_path)
     else:
         base_root, rel = corpus_root, rel_posix_path
     p_key = (base_root, rel_posix_path) if path_cache is not None and isinstance(base_root, Path) else None
@@ -326,6 +336,7 @@ def hydrate_passage(
     file_cache: _FileCache | None = None,
     path_cache: dict[tuple[Path, str], Path] | None = None,
     wiki_root: Path | None = None,
+    raw_root: Path | None = None,
 ) -> HydratedPassage:
     """Hydrate one verified slice from disk, enforcing line bounds and fingerprint freshness."""
     limit = _validate_max_chars(max_chars)
@@ -337,7 +348,7 @@ def hydrate_passage(
     if file_cache is not None and rel in file_cache:
         loaded = file_cache[rel]
     else:
-        target = _resolve_cached_path(corpus_root, rel, path_cache, wiki_root=wiki_root)
+        target = _resolve_cached_path(corpus_root, rel, path_cache, wiki_root=wiki_root, raw_root=raw_root)
         text_opt = _read_text_lf(target)
         loaded = None if text_opt is None else (target, text_opt, split_lf_lines(text_opt))
         if file_cache is not None:
@@ -389,13 +400,14 @@ def verify_source_fingerprint(
     expected_hash: str,
     *,
     wiki_root: Path | str | None = None,
+    raw_root: Path | str | None = None,
 ) -> tuple[bool, str]:
     """Verify the CocoIndex fingerprint_str hex digest for a 1-indexed source line range on disk."""
     if not is_strict_int(start_line, min_value=1):
         raise ValueError(f"start_line must be an int >= 1, got {start_line!r}")
     if not is_strict_int(end_line, min_value=start_line):
         raise ValueError(f"end_line must be an int >= start_line, got {end_line!r}")
-    target = _resolve_cached_path(corpus_root, rel_path, None, wiki_root=wiki_root)
+    target = _resolve_cached_path(corpus_root, rel_path, None, wiki_root=wiki_root, raw_root=raw_root)
     text = _read_text_lf(target, max_line=end_line)
     if text is None or not text:
         return False, ""
@@ -453,6 +465,7 @@ def _hydrate_entries(
     full_span: bool = False,
     strict: bool = False,
     wiki_root: Path | None = None,
+    raw_root: Path | None = None,
 ) -> tuple[HydratedPassage, ...]:
     file_cache: _FileCache = {}
     out: list[HydratedPassage] = []
@@ -472,6 +485,7 @@ def _hydrate_entries(
                 file_cache=file_cache,
                 path_cache=idx.resolved_path_cache,
                 wiki_root=wiki_root,
+                raw_root=raw_root,
             )
         )
     return tuple(out)
@@ -488,6 +502,7 @@ def hydrate_ranked_passages(
     include_island: bool = True,
     full_span: bool = False,
     wiki_root: Path | None = None,
+    raw_root: Path | None = None,
 ) -> tuple[HydratedPassage, ...]:
     """Apply MaxP span/island deduplication and hydrate up to `top_k` passages from disk."""
     if conn is None:
@@ -507,6 +522,7 @@ def hydrate_ranked_passages(
         include_island=include_island,
         full_span=full_span,
         wiki_root=wiki_root,
+        raw_root=raw_root,
     )
 
 
@@ -519,6 +535,7 @@ def hydrate_chunk_ids(
     include_island: bool = False,
     strict: bool = False,
     wiki_root: Path | None = None,
+    raw_root: Path | None = None,
 ) -> tuple[HydratedPassage, ...]:
     """Hydrate specific `chunk_id`s from disk in requested order without MaxP span deduplication."""
     if not ranked:
@@ -541,6 +558,7 @@ def hydrate_chunk_ids(
         include_island=include_island,
         strict=strict,
         wiki_root=wiki_root,
+        raw_root=raw_root,
     )
 
 
@@ -581,6 +599,7 @@ def _flush_doc_batch(
     w_root: Path | None,
     title_targets: set[int],
     path_cache: dict[tuple[Path, str], Path] | None = None,
+    r_root: Path | None = None,
 ) -> Iterator[tuple[int, str, str, list[tuple[int, str]]]]:
     if not pending_docs:
         return
@@ -600,6 +619,7 @@ def _flush_doc_batch(
                     file_cache=local_cache,
                     path_cache=path_cache,
                     wiki_root=w_root,
+                    raw_root=r_root,
                 ).text,
             )
             for pos in pos_list
@@ -619,12 +639,14 @@ def hydrate_doc_chunks_iter(
     *,
     extract_titles_for: Collection[int] = (),
     wiki_root: Path | None = None,
+    raw_root: Path | None = None,
 ) -> Iterator[tuple[int, str, str, list[tuple[int, str]]]]:
     """Stream raw chunk texts and optional H1 titles using 500-chunk SQLite batches and 1 file in RAM."""
     if cols.chunk_ids.size == 0:
         return
     c_root = corpus_root.resolve()
     w_root = None if wiki_root is None else wiki_root.resolve()
+    r_root = None if raw_root is None else raw_root.resolve()
     path_cache: dict[tuple[Path, str], Path] = {}
     title_targets = set(extract_titles_for)
     pending_docs: list[tuple[int, str, list[int]]] = []
@@ -637,8 +659,8 @@ def hydrate_doc_chunks_iter(
         pending_docs.append((doc_pos, rel, pos_list))
         pending_chunks += e - s
         if pending_chunks >= 500:
-            yield from _flush_doc_batch(conn, cols, pending_docs, c_root, w_root, title_targets, path_cache)
+            yield from _flush_doc_batch(conn, cols, pending_docs, c_root, w_root, title_targets, path_cache, r_root)
             pending_docs.clear()
             pending_chunks = 0
     if pending_docs:
-        yield from _flush_doc_batch(conn, cols, pending_docs, c_root, w_root, title_targets, path_cache)
+        yield from _flush_doc_batch(conn, cols, pending_docs, c_root, w_root, title_targets, path_cache, r_root)

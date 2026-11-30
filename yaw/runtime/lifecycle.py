@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import yaw.wiki as yw
 from yaw.core import EmbedFn, YawConfig, YawRuntimeError, configure_logging
 
+from .queries import make_runtime_tools
 from .scout import run_scout_worker
 from .state import (
     ScoutQueueItem,
@@ -22,6 +23,7 @@ from .state import (
     notify_reconcile_waiters,
     record_runtime_error,
     reload_retrieval_index,
+    reload_scout_predictor,
     resolve_scout_path,
     sync_pipeline_error,
     validate_optional_timeout,
@@ -77,6 +79,15 @@ async def _finalize_lifespan_state(
         active_lock.release()
 
 
+def _resolve_initial_lm_and_scout(
+    cfg: YawConfig, lm: dspy.LM | None, *, live: bool, enable_scout: bool | None
+) -> tuple[dspy.LM | None, asyncio.Queue[ScoutQueueItem] | None, dspy.ReAct | None]:
+    active_lm: dspy.LM | None = lm if lm is not None else (yw.create_lm(cfg) if cfg.qa_model.strip() else None)
+    if not (live and cfg.wiki_root is not None and active_lm is not None and enable_scout is not False):
+        return active_lm, None, None
+    return active_lm, asyncio.Queue(maxsize=max(64, cfg.queue_maxsize * 4)), None
+
+
 @contextlib.asynccontextmanager
 async def runtime_lifespan(
     cfg: YawConfig,
@@ -123,17 +134,9 @@ async def runtime_lifespan(
         if cfg.log_path is not None:
             configure_logging(cfg.log_path)
         active_embed = embed_fn or DspyBatchEmbedder(cfg)
-        if lm is not None:
-            active_lm: dspy.LM | None = lm
-        elif cfg.qa_model.strip():
-            active_lm = yw.create_lm(cfg)
-        else:
-            active_lm = None
-        scout_queue: asyncio.Queue[ScoutQueueItem] | None = None
-        scout_predictor: dspy.Predict | None = None
-        if live and cfg.wiki_root is not None and active_lm is not None and enable_scout is not False:
-            scout_queue = asyncio.Queue(maxsize=16)
-            scout_predictor = yw.build_scout_predictor(artifact_path=resolve_scout_path(cfg))
+        active_lm, scout_queue, scout_predictor = _resolve_initial_lm_and_scout(
+            cfg, lm, live=live, enable_scout=enable_scout
+        )
         async with open_pipeline_lifespan(
             cfg, embed_fn=active_embed, live=live, on_reconciled=_on_reconciled, on_error=_on_error
         ) as pipeline:
@@ -148,9 +151,12 @@ async def runtime_lifespan(
                 embed_uses_async=isinstance(active_embed, DspyBatchEmbedder),
                 scout_queue=scout_queue,
                 scout_predictor=scout_predictor,
+                scout_tool_factory=make_runtime_tools,
             )
             ensure_async_primitives(rt)
             rt_box["rt"] = rt
+            if scout_queue is not None and resolve_scout_path(cfg) is not None:
+                reload_scout_predictor(rt)
             if not live and rt.lifecycle == "starting":
                 await asyncio.to_thread(reload_retrieval_index, rt)
                 mark_ready(rt)

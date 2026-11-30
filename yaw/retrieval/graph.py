@@ -399,6 +399,7 @@ def _build_citation_csr_streaming(
     doc_titles_norm: Mapping[str, str],
     prop_nouns: frozenset[str],
     db: int,
+    r_root: Path | None = None,
 ) -> tuple[NDArray[np.int32], NDArray[np.int32], NDArray[np.int32], NDArray[np.int32]]:
     n = int(cols.chunk_ids.size)
     nd = len(cols.distinct_paths)
@@ -414,7 +415,7 @@ def _build_citation_csr_streaming(
     fwd_d: list[int] = []
     if tk_to_docs:
         for doc_pos, _rel, _title, chunk_texts in hydrate_doc_chunks_iter(
-            conn, cols, dc_indptr, dc_indices, c_root, wiki_root=w_root
+            conn, cols, dc_indptr, dc_indices, c_root, wiki_root=w_root, raw_root=r_root
         ):
             for u, raw_chunk in chunk_texts:
                 for di in _collect_chunk_targets(raw_chunk, doc_pos, tbfw_clean, tk_to_docs):
@@ -476,6 +477,7 @@ def _stream_pass1_chunks(
     buckets: list[bytearray],
     writers: list[BinaryIO | None],
     doc_titles_list: list[str],
+    r_root: Path | None = None,
 ) -> tuple[list[str], list[int], list[int], list[int]]:
     token_to_id: dict[str, int] = {}
     id_to_token: list[str] = []
@@ -490,7 +492,7 @@ def _stream_pass1_chunks(
             buf_bytes -= _spill_radix_bucket(k, buckets, writers, bucket_paths, stack)
 
         for doc_pos, _rel, doc_title, chunk_texts in hydrate_doc_chunks_iter(
-            conn, cols, dc_indptr, dc_indices, c_root, extract_titles_for=md_targets, wiki_root=w_root
+            conn, cols, dc_indptr, dc_indices, c_root, extract_titles_for=md_targets, wiki_root=w_root, raw_root=r_root
         ):
             if doc_title:
                 doc_titles_list[doc_pos] = DASH_RE.sub("-", doc_title)
@@ -515,6 +517,7 @@ def _run_pmi_pass1(
     md_targets: Collection[int],
     n: int,
     db: int,
+    r_root: Path | None = None,
 ) -> tuple[frozenset[str], tuple[str, ...], list[tuple[int, str, NDArray[np.int32]]]]:
     nd = len(cols.distinct_paths)
     doc_titles_list = [""] * nd
@@ -536,6 +539,7 @@ def _run_pmi_pass1(
             buckets,
             writers,
             doc_titles_list,
+            r_root,
         )
         prop_nouns = frozenset(id_to_token[wid] for wid in range(len(id_to_token)) if 2 * cap_cnt[wid] > tot_cnt[wid])
         del tot_cnt, cap_cnt
@@ -559,10 +563,12 @@ def build_citation_graph(
     corpus_root: Path | str,
     *,
     wiki_root: Path | str | None = None,
+    raw_root: Path | str | None = None,
 ) -> CitationGraph:
     """Stream chunks one file at a time and build CSR title-reference and 64-way radix PMI graphs."""
     c_root = require_corpus_dir(corpus_root)
     w_root = require_corpus_dir(wiki_root) if wiki_root is not None else None
+    r_root = require_corpus_dir(raw_root) if raw_root is not None else None
     n = int(cols.chunk_ids.size)
     nd = len(cols.distinct_paths)
     dc_indptr, dc_indices = build_dc_csr(cols.path_idx, nd)
@@ -571,13 +577,13 @@ def build_citation_graph(
 
     with snapshot_tx(conn, require_fts=False):
         prop_nouns, doc_titles_tup, surviving = _run_pmi_pass1(
-            conn, cols, dc_indptr, dc_indices, c_root, w_root, md_targets, n, db
+            conn, cols, dc_indptr, dc_indices, c_root, w_root, md_targets, n, db, r_root
         )
         pmi_indptr, pmi_indices, cpmi_indptr, cpmi_indices, pmi_terms = _finalize_pmi_csr(surviving, n)
         del surviving
         doc_titles_norm = {dp: dt for dp, dt in zip(cols.distinct_paths, doc_titles_tup, strict=True) if dt}
         fi, fx, ri, rx = _build_citation_csr_streaming(
-            conn, cols, dc_indptr, dc_indices, c_root, w_root, doc_titles_norm, prop_nouns, db
+            conn, cols, dc_indptr, dc_indices, c_root, w_root, doc_titles_norm, prop_nouns, db, r_root
         )
     return CitationGraph(
         fi=fi,
@@ -734,12 +740,14 @@ def compute_index_artifacts(
     corpus_root: Path | str,
     *,
     wiki_root: Path | str | None = None,
+    raw_root: Path | str | None = None,
     batch_size: int = 16_384,
     pass1: tuple[int, int, str, str, NDArray[np.float32]] | None = None,
 ) -> IndexArtifacts:
     """Stream RaBitQ packing and 64-way radix CitationGraph materialization under bounded RAM."""
     c_root = require_corpus_dir(corpus_root)
     w_root = require_corpus_dir(wiki_root) if wiki_root is not None else None
+    r_root = require_corpus_dir(raw_root) if raw_root is not None else None
     with snapshot_tx(conn, require_fts=False):
         n, dim, vec_sha, src_sha, cols, mean_vec, codes, ip_norm, d_shannon = compute_rabitq_streaming(
             conn, batch_size=batch_size, pass1=pass1
@@ -758,7 +766,7 @@ def compute_index_artifacts(
             "rabitq_index.mean_blob", np.ascontiguousarray(mean_vec, dtype="<f4").tobytes()
         )
         del codes, ip_norm, mean_vec
-        cg = build_citation_graph(conn, cols, c_root, wiki_root=w_root)
+        cg = build_citation_graph(conn, cols, c_root, wiki_root=w_root, raw_root=r_root)
     doc_titles_map = {dp: dt for dp, dt in zip(cols.distinct_paths, cg.doc_titles, strict=True) if dt}
     doc_titles_blob = validate_sqlite_blob_size("citation_graph.doc_titles_blob", pack_doc_titles_blob(doc_titles_map))
     graph_blob = pack_citation_graph_blob(cg)

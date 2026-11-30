@@ -10,7 +10,7 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import AsyncGenerator, Coroutine, Generator
+from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -40,6 +40,15 @@ if TYPE_CHECKING:
     from yaw.retrieval import RetrievalIndex
 
 MAX_RECALL_TOP_K = 20
+
+_QUERY_DESC = {"query": "Non-empty search query.", "top_k": f"Max passages to return (1..{MAX_RECALL_TOP_K})."}
+_CHUNK_DESC = "Positive chunk ID from a [chunk_id=<int>] header, next:, or links:."
+RUNTIME_TOOL_ARG_DESCS: tuple[dict[str, str], ...] = (
+    _QUERY_DESC,
+    _QUERY_DESC,
+    {"chunk_id": _CHUNK_DESC, "top_k": _QUERY_DESC["top_k"]},
+    {"chunk_id": _CHUNK_DESC},
+)
 
 ScoutQueueItem = tuple[str, tuple[HydratedPassage, ...], tuple[tuple[int, float], ...], int]
 
@@ -77,7 +86,10 @@ class YawRuntime:
     active_op: str | None = None
     reconcile_waiters: set[asyncio.Event] = field(default_factory=set)
     scout_queue: asyncio.Queue[ScoutQueueItem] | None = None
-    scout_predictor: dspy.Predict | None = None
+    scout_predictor: dspy.ReAct | None = None
+    scout_tool_factory: (
+        Callable[..., tuple[Callable[..., str], Callable[..., str], Callable[..., str], Callable[..., str]]] | None
+    ) = None
     scout_task: asyncio.Task[None] | None = None
     scout_seen_queries: set[str] = field(default_factory=set)
     scout_seen_gen: int = 0
@@ -187,10 +199,24 @@ def resolve_scout_path(cfg: YawConfig) -> Path | None:
     return path if path.is_file() else None
 
 
-def reload_scout_predictor(rt: YawRuntime, artifact_path: Path | None = None) -> dspy.Predict:
+def reload_scout_predictor(rt: YawRuntime, artifact_path: Path | None = None) -> dspy.ReAct:
     """Load or reload `rt.scout_predictor` from `artifact_path` (or `cfg.compiled_scout_path`)."""
+    import dspy
+
     target = artifact_path if artifact_path is not None else resolve_scout_path(rt.config)
-    predictor = yw.build_scout_predictor(artifact_path=target)
+    tools = (
+        tuple(
+            dspy.Tool(fn, arg_desc=desc)
+            for fn, desc in zip(
+                rt.scout_tool_factory(rt, allow_scout=False, include_title=True),
+                RUNTIME_TOOL_ARG_DESCS,
+                strict=True,
+            )
+        )
+        if rt.scout_tool_factory is not None
+        else ()
+    )
+    predictor = yw.build_scout_predictor(tools=tools, artifact_path=target)
     with rt.state_lock:
         rt.scout_predictor = predictor
     return predictor
@@ -199,6 +225,11 @@ def reload_scout_predictor(rt: YawRuntime, artifact_path: Path | None = None) ->
 def resolve_wiki_root(cfg: YawConfig) -> Path | None:
     """Return the resolved `wiki_root` path when configured."""
     return Path(cfg.wiki_root).resolve() if cfg.wiki_root is not None else None
+
+
+def resolve_raw_root(cfg: YawConfig) -> Path | None:
+    """Return the resolved `raw_root` path when configured."""
+    return Path(cfg.raw_root).resolve() if cfg.raw_root is not None else None
 
 
 def resolve_rt_paths(rt: YawRuntime) -> tuple[Path, Path, Path | None]:

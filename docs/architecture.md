@@ -35,7 +35,7 @@ CocoIndex `sqlite.mount_table_target` + custom `_FtsTableHandler` + `reconcile_i
 
 ## 3. Declarative Ingestion & `< 2 GiB` Streaming Build
 
-- **Dual-Root Live Watch (`yaw/pipeline/flow.py`):** `localfs.walk_dir(..., live=live)` watches `corpus_root` and optional `wiki_root` (`wiki_root = "wiki"` enabled in checked-in [yaw.toml](../yaw.toml); programmatic `YawConfig.wiki_root` defaults to `None`), mapping wiki cards onto collision-safe `wiki:` prefixes with dir+subtree pruning (`DEFAULT_EXCLUDED_PATTERNS`) and content-addressed `.yaw/coco_lmdb` memoization. Ingestion (`PipelineEmbedder`) and async query paths share `DspyBatchEmbedder.acall` natively.
+- **Three-Root Live Watch (`yaw/pipeline/flow.py`):** `localfs.walk_dir(..., live=live)` watches `corpus_root`, optional `wiki_root` (`wiki:`), and optional `raw_root` (`raw:`) (`wiki_root = ".yaw/wiki"` and `raw_root = ".yaw/raw"` enabled in checked-in [yaw.toml](../yaw.toml); programmatic `YawConfig.wiki_root` and `YawConfig.raw_root` default to `None`), mapping wiki cards and raw notes onto collision-safe `wiki:` and `raw:` prefixes with dir+subtree pruning (`DEFAULT_EXCLUDED_PATTERNS`) and content-addressed `.yaw/coco_lmdb` memoization. Ingestion (`PipelineEmbedder`) and async query paths share `DspyBatchEmbedder.acall` natively.
 - **Native AST Chunking:** CocoIndex `CodeSource` + `RecursiveSplitter` + `render_match` resolve `(ast_island_start, ast_island_end)` and walk-up enclosing declarations/headings, formatting embeddings with `"title: <ast-title> | text: ..."` (configured by `embedding_task_mode`).
 - **Bounded-Memory Reconciliation (`yaw/pipeline/targets.py`):**
   - Clean no-op checks verify table schemas, `COUNT(*)`, metadata, and streaming hashes with zero `ChunkColumns` allocation.

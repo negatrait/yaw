@@ -718,7 +718,7 @@ def run_yaw_benchmark(
         lock_path=index_dir / "yaw.db.lock",
     )
     compiled_path = Path(compiled_program) if compiled_program is not None and bool(compiled_program) else None
-    scout_timeout = max(60.0, 15.0 * max(1, len(queries)))
+    scout_timeout: float | None = None
     pass_history: list[dict[str, Any]] = []
 
     async def _run_passes() -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, int], float]:
@@ -747,7 +747,7 @@ def run_yaw_benchmark(
                     active_embed=active_embed,
                     include_qa=include_qa,
                     compiled_path=compiled_path,
-                    allow_scout=eff_enable_scout,
+                    allow_scout=(eff_enable_scout and pass_idx < passes),
                     resume_path=_resolve_resume_path(resume_dir, dataset, pass_idx, passes),
                 )
                 ret_lists, dpr_lists = _collect_records_recall(pass_records, gold_docs is not None)
@@ -820,6 +820,7 @@ def main(
     config = replace(
         base_cfg,
         wiki_root=wiki_root,
+        raw_root=None,
         embedding_model=embedding_model if embedding_model is not None else base_cfg.embedding_model,
         qa_model=qa_model if qa_model is not None else base_cfg.qa_model,
         embedding_task_mode=embedding_task_mode if embedding_task_mode is not None else base_cfg.embedding_task_mode,

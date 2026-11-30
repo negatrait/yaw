@@ -9,6 +9,7 @@ import threading
 from array import array
 from collections.abc import Generator, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -26,18 +27,53 @@ def iter_sql_in_batches[T](items: Sequence[T], batch_size: int = 500) -> Iterato
         yield batch, ",".join("?" * len(batch))
 
 
-_CONN_LOCKS_GUARD = threading.Lock()
-_CONN_LOCKS: dict[int, threading.RLock] = {}
+@dataclass(slots=True)
+class _ConnSnapshotState:
+    lock: threading.RLock
+    holders: int = 0
+    depth: int = 0
+    fts_verified: bool = False
 
 
-def _get_conn_lock(conn: sqlite3.Connection) -> threading.RLock:
+class _LockedConnection(sqlite3.Connection):
+    """Read-only SQLite connection carrying its own snapshot lock and FTS check state."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._snapshot_state = _ConnSnapshotState(lock=threading.RLock())
+
+    @contextmanager
+    def snapshot_state(self) -> Generator[_ConnSnapshotState]:
+        """Acquire this connection's reentrant snapshot lock and yield its state."""
+        with self._snapshot_state.lock:
+            yield self._snapshot_state
+
+
+_FALLBACK_GUARD = threading.Lock()
+_FALLBACK_STATES: dict[int, _ConnSnapshotState] = {}
+
+
+@contextmanager
+def _acquire_snapshot_state(conn: sqlite3.Connection) -> Generator[_ConnSnapshotState]:
+    if isinstance(conn, _LockedConnection):
+        with conn.snapshot_state() as state:
+            yield state
+        return
     cid = id(conn)
-    with _CONN_LOCKS_GUARD:
-        lock = _CONN_LOCKS.get(cid)
-        if lock is None:
-            lock = threading.RLock()
-            _CONN_LOCKS[cid] = lock
-        return lock
+    with _FALLBACK_GUARD:
+        state = _FALLBACK_STATES.get(cid)
+        if state is None:
+            state = _ConnSnapshotState(lock=threading.RLock())
+            _FALLBACK_STATES[cid] = state
+        state.holders += 1
+    try:
+        with state.lock:
+            yield state
+    finally:
+        with _FALLBACK_GUARD:
+            state.holders -= 1
+            if state.holders == 0:
+                _FALLBACK_STATES.pop(cid, None)
 
 
 def open_readonly_db(db_path: Path | str) -> sqlite3.Connection:
@@ -45,7 +81,13 @@ def open_readonly_db(db_path: Path | str) -> sqlite3.Connection:
     target = Path(db_path).resolve()
     if not target.is_file():
         raise YawRuntimeError("INDEX_NOT_READY", f"SQLite database does not exist: {target}")
-    conn = sqlite3.connect(f"file:{target.as_posix()}?mode=ro", uri=True, check_same_thread=False, isolation_level=None)
+    conn = sqlite3.connect(
+        f"file:{target.as_posix()}?mode=ro",
+        uri=True,
+        check_same_thread=False,
+        isolation_level=None,
+        factory=_LockedConnection,
+    )
     try:
         for pragma in ("busy_timeout=30000", "cache_size=-65536", "temp_store=MEMORY", "query_only=ON"):
             conn.execute(f"PRAGMA {pragma}")
@@ -58,24 +100,25 @@ def open_readonly_db(db_path: Path | str) -> sqlite3.Connection:
 @contextmanager
 def snapshot_tx(conn: sqlite3.Connection, *, require_fts: bool = True) -> Generator[None]:
     """Acquire connection lock and wrap queries in an isolated SQLite read snapshot."""
-    with _get_conn_lock(conn):
-        if require_fts:
-            present = {
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM main.sqlite_master WHERE type='table' AND name IN ('chunk_fts', 'chunk_vocab')"
-                ).fetchall()
-            }
-            if "chunk_fts" not in present:
-                raise YawRuntimeError("CONSISTENCY_ERROR", "Missing chunk_fts table in SQLite index.")
-            if "chunk_vocab" not in present:
-                raise YawRuntimeError("CONSISTENCY_ERROR", "Missing chunk_vocab table in SQLite index.")
+    with _acquire_snapshot_state(conn) as state:
         started_txn = not conn.in_transaction
         if started_txn:
             conn.execute("BEGIN")
+        state.depth += 1
         try:
+            if require_fts and not state.fts_verified:
+                sql = "SELECT name FROM main.sqlite_master WHERE type='table' AND name IN ('chunk_fts', 'chunk_vocab')"
+                present = {r[0] for r in conn.execute(sql).fetchall()}
+                if "chunk_fts" not in present:
+                    raise YawRuntimeError("CONSISTENCY_ERROR", "Missing chunk_fts table in SQLite index.")
+                if "chunk_vocab" not in present:
+                    raise YawRuntimeError("CONSISTENCY_ERROR", "Missing chunk_vocab table in SQLite index.")
+                state.fts_verified = True
             yield
         finally:
+            state.depth -= 1
+            if state.depth == 0:
+                state.fts_verified = False
             if started_txn:
                 conn.execute("ROLLBACK")
 

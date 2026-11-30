@@ -674,6 +674,7 @@ class ArchitectureTests(unittest.TestCase):
         import yaw.wiki as wiki
         from yaw.core import (
             EMBEDDING_TASK_MODES,
+            RAW_REL_PREFIX,
             WIKI_REL_PREFIX,
             ChunkPointer,
             DaemonStatus,
@@ -690,10 +691,12 @@ class ArchitectureTests(unittest.TestCase):
             get_config_value,
             get_logger,
             inclusive_end_line,
+            is_raw_rel_path,
             is_strict_int,
             is_wiki_rel_path,
             leading_frontmatter_end,
             load_config,
+            make_raw_rel_path,
             make_wiki_rel_path,
             normalize_lf,
             parse_dataset_list,
@@ -709,6 +712,7 @@ class ArchitectureTests(unittest.TestCase):
             set_config_value,
             strip_host_brackets,
             strip_inline_citations,
+            strip_raw_rel_path,
             strip_wiki_rel_path,
             write_text_atomic,
             write_via_temp_atomic,
@@ -739,10 +743,12 @@ class ArchitectureTests(unittest.TestCase):
             synthesize_scout_card,
             validate_wiki_slug,
             verify_wiki_passages_freshness,
+            write_raw_note,
             write_wiki_card,
         )
 
         self.assertEqual(WIKI_REL_PREFIX, "wiki:")
+        self.assertEqual(RAW_REL_PREFIX, "raw:")
         self.assertIsInstance(EMBEDDING_TASK_MODES, frozenset)
         for cls in (
             ChunkPointer,
@@ -769,10 +775,12 @@ class ArchitectureTests(unittest.TestCase):
             get_config_value,
             get_logger,
             inclusive_end_line,
+            is_raw_rel_path,
             is_strict_int,
             is_wiki_rel_path,
             leading_frontmatter_end,
             load_config,
+            make_raw_rel_path,
             make_wiki_rel_path,
             normalize_lf,
             parse_dataset_list,
@@ -788,6 +796,7 @@ class ArchitectureTests(unittest.TestCase):
             set_config_value,
             strip_host_brackets,
             strip_inline_citations,
+            strip_raw_rel_path,
             strip_wiki_rel_path,
             write_text_atomic,
             write_via_temp_atomic,
@@ -809,6 +818,7 @@ class ArchitectureTests(unittest.TestCase):
             synthesize_scout_card,
             validate_wiki_slug,
             verify_wiki_passages_freshness,
+            write_raw_note,
             write_wiki_card,
             hydrate_chunk_ids,
             normalize_embedding_batch,

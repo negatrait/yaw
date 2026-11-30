@@ -143,12 +143,12 @@ def test_mcp_server_containment_bind_validation_and_tool_inventory(tmp_path: Pat
             async with Client(mcp) as client:
                 tools = await client.list_tools()
                 by_name = {t.name: t for t in tools}
-                assert set(by_name) == {"recall", "expand_neighbors", "read_chunk", "write_wiki"}
+                assert set(by_name) == {"recall", "expand_neighbors", "read_chunk", "write"}
                 for name, ro_hint in (
                     ("recall", True),
                     ("expand_neighbors", True),
                     ("read_chunk", True),
-                    ("write_wiki", False),
+                    ("write", False),
                 ):
                     ann = by_name[name].annotations
                     assert ann is not None
@@ -156,10 +156,13 @@ def test_mcp_server_containment_bind_validation_and_tool_inventory(tmp_path: Pat
                     assert ann.destructive_hint is False
                     assert ann.idempotent_hint is True
                     assert ann.open_world_hint is False
+                for name in ("recall", "expand_neighbors", "read_chunk", "write"):
+                    props = by_name[name].input_schema.get("properties", {})
+                    assert props and all(str(spec.get("description", "")).strip() for spec in props.values())
                 assert "query" in by_name["recall"].input_schema.get("properties", {})
                 assert "chunk_id" in by_name["expand_neighbors"].input_schema.get("properties", {})
                 assert "chunk_id" in by_name["read_chunk"].input_schema.get("properties", {})
-                assert {"slug", "title", "body"} <= set(by_name["write_wiki"].input_schema.get("properties", {}))
+                assert {"slug", "title", "body", "target"} <= set(by_name["write"].input_schema.get("properties", {}))
 
                 resources = {str(r.uri): r for r in await client.list_resources()}
                 assert set(resources) == {"yaw://status", "yaw://wiki"}
@@ -176,12 +179,13 @@ def test_mcp_server_containment_bind_validation_and_tool_inventory(tmp_path: Pat
                     "recall",
                     "expand_neighbors",
                     "read_chunk",
-                    "write_wiki",
+                    "write",
                     "yaw://status",
                     "yaw://wiki",
                     "yaw://wiki/{slug*}",
                     "yaw://chunk/{chunk_id}",
                     "card_queued",
+                    "scout: queued",
                     "stale",
                     "yaw qa",
                 ):
@@ -458,6 +462,7 @@ async def _assert_mcp_happy_tools_and_resources(client: Client[Any], secret_key:
 
     st = await _read_json_resource(client, "yaw://status")
     assert st["lifecycle"] == "ready" and st["num_chunks"] >= 7
+    assert st["wiki_cards"] == 0 and "optimization" not in st
     assert secret_key not in json.dumps(st)
     chunk_res = await _read_json_resource(client, f"yaw://chunk/{alpha_cid}")
     assert chunk_res["results"][0]["chunk_id"] == alpha_cid
@@ -487,12 +492,14 @@ async def _assert_mcp_bad_inputs(client: Client[Any]) -> None:
         ("read_chunk", {"chunk_id": 0}),
         ("read_chunk", {"chunk_id": -1}),
         ("read_chunk", {"chunk_id": "1"}),
-        ("write_wiki", {"slug": "", "title": "T", "body": "B"}),
-        ("write_wiki", {"slug": "ok", "title": "", "body": "B"}),
-        ("write_wiki", {"slug": "ok", "title": "T", "body": ""}),
-        ("write_wiki", {"slug": "ok", "title": "T", "body": "B", "source_chunk_ids": [0]}),
-        ("write_wiki", {"slug": "ok", "title": "T", "body": "B", "source_chunk_ids": [-1]}),
-        ("write_wiki", {"slug": "ok", "title": "T", "body": "B", "source_chunk_ids": [True]}),
+        ("write", {"slug": "", "title": "T", "body": "B"}),
+        ("write", {"slug": "ok", "title": "", "body": "B"}),
+        ("write", {"slug": "ok", "title": "T", "body": ""}),
+        ("write", {"slug": "ok", "title": "T", "body": "B", "kind": ""}),
+        ("write", {"slug": "ok", "title": "T", "body": "B", "target": "other"}),
+        ("write", {"slug": "ok", "title": "T", "body": "B", "source_chunk_ids": [0]}),
+        ("write", {"slug": "ok", "title": "T", "body": "B", "source_chunk_ids": [-1]}),
+        ("write", {"slug": "ok", "title": "T", "body": "B", "source_chunk_ids": [True]}),
     )
     for tool_name, bad_args in bad_calls:
         with pytest.raises(ToolError):
@@ -502,8 +509,9 @@ async def _assert_mcp_bad_inputs(client: Client[Any]) -> None:
         ("recall", {"query": "   "}),
         ("expand_neighbors", {"chunk_id": 999999}),
         ("read_chunk", {"chunk_id": 999999}),
-        ("write_wiki", {"slug": "../escape", "title": "T", "body": "B"}),
-        ("write_wiki", {"slug": "ok-slug", "title": "   ", "body": "B"}),
+        ("write", {"slug": "../escape", "title": "T", "body": "B"}),
+        ("write", {"slug": "ok-slug", "title": "   ", "body": "B"}),
+        ("write", {"slug": "raw-src", "title": "T", "body": "B", "target": "raw", "source_chunk_ids": [1]}),
     )
     for tool_name, ws_args in ws_calls:
         with pytest.raises(ToolError) as exc_ws:
@@ -535,7 +543,7 @@ async def _assert_mcp_not_ready_and_busy(client: Client[Any], rt: Any, gate_embe
             ("expand_neighbors", {"chunk_id": -1}),
             ("read_chunk", {"chunk_id": 0}),
             ("read_chunk", {"chunk_id": -1}),
-            ("write_wiki", {"slug": "card", "title": "Card", "body": "Body", "source_chunk_ids": [0]}),
+            ("write", {"slug": "card", "title": "Card", "body": "Body", "source_chunk_ids": [0]}),
         ):
             with pytest.raises(ToolError) as exc_bad_id:
                 await client.call_tool(tool_name, bad_args)
@@ -553,7 +561,7 @@ async def _assert_mcp_not_ready_and_busy(client: Client[Any], rt: Any, gate_embe
             ("recall", {"query": "valid"}),
             ("expand_neighbors", {"chunk_id": 1}),
             ("read_chunk", {"chunk_id": 1}),
-            ("write_wiki", {"slug": "not-ready", "title": "Title", "body": "Body."}),
+            ("write", {"slug": "not-ready", "title": "Title", "body": "Body."}),
         ):
             with pytest.raises(ToolError) as exc_nr:
                 await client.call_tool(tool_name, args)
@@ -592,7 +600,7 @@ async def _assert_mcp_staleness_and_shutdown(client: Client[Any], rt: Any, alpha
 
     with pytest.raises(ToolError) as exc_wiki_cons:
         await client.call_tool(
-            "write_wiki",
+            "write",
             {"slug": "stale-ref", "title": "Stale Ref", "body": "Body.", "source_chunk_ids": [alpha_cid]},
         )
     assert str(exc_wiki_cons.value).startswith("[CONSISTENCY_ERROR]")
@@ -603,7 +611,7 @@ async def _assert_mcp_staleness_and_shutdown(client: Client[Any], rt: Any, alpha
         ("recall", {"query": "after close"}),
         ("expand_neighbors", {"chunk_id": alpha_cid}),
         ("read_chunk", {"chunk_id": alpha_cid}),
-        ("write_wiki", {"slug": "after-close", "title": "Closed", "body": "Body."}),
+        ("write", {"slug": "after-close", "title": "Closed", "body": "Body."}),
     ):
         with pytest.raises(ToolError) as exc_sd:
             await client.call_tool(tool_name, args)
@@ -682,11 +690,19 @@ def test_four_tools_four_resources_staleness_and_mcp_error_codes(tmp_path: Path)
     asyncio.run(_empty_checks())
 
 
-def test_mcp_write_wiki_resources_expand_read_and_collision_safety(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path / "wiki_mcp", wiki_root=tmp_path / "wiki_mcp" / "wiki", qa_model="")
-    assert cfg.corpus_root is not None and cfg.wiki_root is not None
+def test_mcp_write_resources_expand_read_and_collision_safety(tmp_path: Path) -> None:
+    cfg = _cfg(
+        tmp_path / "wiki_mcp",
+        wiki_root=tmp_path / "wiki_mcp" / "wiki",
+        raw_root=tmp_path / "wiki_mcp" / "raw",
+        qa_model="",
+    )
+    assert cfg.corpus_root is not None and cfg.wiki_root is not None and cfg.raw_root is not None
+    wiki_root = cfg.wiki_root
+    raw_root = cfg.raw_root
     cfg.corpus_root.mkdir(parents=True)
-    cfg.wiki_root.mkdir(parents=True)
+    wiki_root.mkdir(parents=True)
+    raw_root.mkdir(parents=True)
     (cfg.corpus_root / "notes.md").write_text(
         "# Corpus Notes\nCorpus notes track helium thruster baseline calibration.\n",
         encoding="utf-8",
@@ -706,7 +722,7 @@ def test_mcp_write_wiki_resources_expand_read_and_collision_safety(tmp_path: Pat
                 )
                 write_res = (
                     await client.call_tool(
-                        "write_wiki",
+                        "write",
                         {
                             "slug": "notes",
                             "title": "Wiki Notes",
@@ -748,9 +764,34 @@ def test_mcp_write_wiki_resources_expand_read_and_collision_safety(tmp_path: Pat
                 )
                 assert any(r["source"]["rel_posix_path"] == "alpha.md" for r in neighbors["results"])
 
+                raw_res = (
+                    await client.call_tool(
+                        "write",
+                        {
+                            "slug": "sessions/conv-raw",
+                            "title": "Raw Session Note",
+                            "body": "Captured orbital cryo telemetry baseline.",
+                            "target": "raw",
+                            "kind": "session",
+                            "wait_for_sync": True,
+                        },
+                    )
+                ).data
+                assert raw_res["changed"] is True
+                assert raw_res["synced"] is True
+                assert raw_res["card_queued"] is False
+                assert raw_res["rel_path"] == "raw:sessions/conv-raw.md"
+                assert (raw_root / "sessions" / "conv-raw.md").is_file()
+                assert not (wiki_root / "sessions" / "conv-raw.md").exists()
+
+                raw_rec = _assert_mcp_recall_tool_result(
+                    await client.call_tool("recall", {"query": "orbital cryo telemetry baseline", "top_k": 5})
+                )
+                assert any(r["source"]["rel_posix_path"] == "raw:sessions/conv-raw.md" for r in raw_rec["results"])
+
                 nested_res = (
                     await client.call_tool(
-                        "write_wiki",
+                        "write",
                         {
                             "slug": "topic/rover-notes",
                             "title": "Rover Notes",
@@ -1189,7 +1230,7 @@ def test_live_post_ready_pipeline_failure_flips_readyz_503_and_not_ready_mcp(tmp
                     ("recall", {"query": "Apollo 11"}),
                     ("expand_neighbors", {"chunk_id": 1}),
                     ("read_chunk", {"chunk_id": 1}),
-                    ("write_wiki", {"slug": "post-err", "title": "Err", "body": "Body."}),
+                    ("write", {"slug": "post-err", "title": "Err", "body": "Body."}),
                 ):
                     with pytest.raises(ToolError) as exc_nr:
                         await client.call_tool(tool_name, args)
@@ -1479,7 +1520,7 @@ def test_internal_recall_and_qa_routes_auth_error_mapping_and_live_roundtrip(tmp
             async def _check_live() -> None:
                 async with Client(f"http://127.0.0.1:{live_port}/mcp") as client:
                     tools = {t.name for t in await client.list_tools()}
-                    assert tools == {"recall", "expand_neighbors", "read_chunk", "write_wiki"}
+                    assert tools == {"recall", "expand_neighbors", "read_chunk", "write"}
                     resources = {str(r.uri) for r in await client.list_resources()}
                     assert resources == {"yaw://status", "yaw://wiki"}
 
@@ -1551,3 +1592,109 @@ def test_internal_recall_and_qa_routes_auth_error_mapping_and_live_roundtrip(tmp
         gate_embed.set()
         stub_srv.shutdown()
         stub_srv.server_close()
+
+
+def test_status_reports_wiki_cards_and_compact_redacted_optimization(tmp_path: Path) -> None:
+    secret_key = "super-secret-opt-status-token"
+    cfg = _cfg(
+        tmp_path / "status_telemetry",
+        wiki_root=tmp_path / "status_telemetry" / "wiki",
+        raw_root=tmp_path / "status_telemetry" / "raw",
+        api_key=secret_key,
+        qa_model="",
+    )
+    assert cfg.corpus_root is not None and cfg.wiki_root is not None and cfg.raw_root is not None
+    wiki_root = cfg.wiki_root
+    raw_root = cfg.raw_root
+    cfg.corpus_root.mkdir(parents=True)
+    wiki_root.mkdir(parents=True)
+    raw_root.mkdir(parents=True)
+    (cfg.corpus_root / "alpha.md").write_text("# Apollo 11\nNeil Armstrong commanded Apollo 11.\n", encoding="utf-8")
+    opt_status_path = cfg.for_optimization().status_path
+    assert opt_status_path is not None
+
+    async def _verify() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
+            mcp, app = create_mcp_app(rt=rt)
+            async with (
+                Client(mcp) as client,
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:13306") as hc,
+            ):
+                st_init = await _read_json_resource(client, "yaw://status")
+                http_init = (await hc.get("/status")).json()
+                assert st_init["wiki_cards"] == 0 and http_init["wiki_cards"] == 0
+                assert st_init["raw_docs"] == 0 and http_init["raw_docs"] == 0
+                assert "optimization" not in st_init and "optimization" not in http_init
+
+                cid = int(
+                    (await client.call_tool("recall", {"query": "Apollo 11", "top_k": 1})).data["results"][0][
+                        "chunk_id"
+                    ]
+                )
+                await client.call_tool(
+                    "write",
+                    {
+                        "slug": "apollo-note",
+                        "title": "Apollo Note",
+                        "body": "Grounded summary citing Apollo 11.",
+                        "source_chunk_ids": [cid],
+                        "wait_for_sync": True,
+                    },
+                )
+                await client.call_tool(
+                    "write",
+                    {
+                        "slug": "apollo-raw",
+                        "title": "Apollo Raw Note",
+                        "body": "Unstructured raw session capture.",
+                        "target": "raw",
+                        "kind": "session",
+                        "wait_for_sync": True,
+                    },
+                )
+                st_wiki = await _read_json_resource(client, "yaw://status")
+                http_wiki = (await hc.get("/status")).json()
+                assert st_wiki["wiki_cards"] == 1 and http_wiki["wiki_cards"] == 1
+                assert st_wiki["raw_docs"] == 1 and http_wiki["raw_docs"] == 1
+
+                opt_status_path.parent.mkdir(parents=True, exist_ok=True)
+                opt_status_path.write_text(
+                    json.dumps(
+                        {
+                            "state": "failed",
+                            "pid": 4321,
+                            "stage": "scout",
+                            "best_scout_val_score": 0.42,
+                            "best_val_score": None,
+                            "trainset_pass1_r5": 0.75,
+                            "trainset_pass2_r5": None,
+                            "error": f"Auth failed with key={secret_key} Bearer tok_xyz",
+                            "extra_ignored": "drop-me",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                st_opt = await _read_json_resource(client, "yaw://status")
+                http_opt = (await hc.get("/status")).json()
+                for snap in (st_opt, http_opt):
+                    assert snap["optimization"] == {
+                        "state": "failed",
+                        "pid": 4321,
+                        "stage": "scout",
+                        "best_scout_val_score": 0.42,
+                        "trainset_pass1_r5": 0.75,
+                        "error": "Auth failed with key=[REDACTED] Bearer [REDACTED]",
+                    }
+                    assert secret_key not in json.dumps(snap)
+
+                # Oversized (>64 KiB) dspy_status.json is safely omitted; corrupt JSON fails fast
+                opt_status_path.write_text("x" * 65537, encoding="utf-8")
+                assert "optimization" not in await _read_json_resource(client, "yaw://status")
+                assert "optimization" not in (await hc.get("/status")).json()
+                opt_status_path.write_text("{corrupt", encoding="utf-8")
+                with pytest.raises(json.JSONDecodeError):
+                    await hc.get("/status")
+                with pytest.raises((ResourceError, MCPError)):
+                    await _read_json_resource(client, "yaw://status")
+
+    asyncio.run(_verify())

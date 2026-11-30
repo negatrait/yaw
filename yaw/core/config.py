@@ -37,7 +37,7 @@ _DEFAULT_RELATIVE_PATHS: dict[str, str] = {
     "compiled_program_path": ".yaw/compiled_program.json",
     "compiled_scout_path": ".yaw/compiled_scout.json",
 }
-_OPTIONAL_PATH_FIELDS: frozenset[str] = frozenset({"wiki_root"})
+_OPTIONAL_PATH_FIELDS: frozenset[str] = frozenset({"wiki_root", "raw_root"})
 _OPTIMIZATION_KEY_ALIASES: dict[str, str] = {
     "datasets": "optimize_datasets",
     "max_queries": "optimize_max_queries",
@@ -45,7 +45,7 @@ _OPTIMIZATION_KEY_ALIASES: dict[str, str] = {
     "auto": "optimize_auto",
 }
 _SECTION_FIELDS: dict[str, tuple[str, ...]] = {
-    "paths": (*_DEFAULT_RELATIVE_PATHS, "wiki_root"),
+    "paths": (*_DEFAULT_RELATIVE_PATHS, "wiki_root", "raw_root"),
     "ingestion": ("included_patterns", "excluded_patterns", "chunk_size")
     + ("chunk_overlap", "min_chunk_size", "embed_batch_size"),
     "inference": ("base_url", "api_key", "provider", "embedding_model", "embedding_task_mode")
@@ -152,14 +152,25 @@ def _require_path_arg(raw: Any, name: str) -> Path:
     return raw if isinstance(raw, Path) else Path(raw)
 
 
-def _resolve_optional_wiki_root(ws: Path, raw_wiki: Any, corpus_root: Path) -> Path | None:
-    if raw_wiki is None:
+def _resolve_optional_root(
+    ws: Path,
+    raw_val: Any,
+    field_name: str,
+    *,
+    disjoint_from: Sequence[tuple[str, Path | None]],
+) -> Path | None:
+    if raw_val is None:
         return None
-    val = _require_path_arg(raw_wiki, "wiki_root")
-    wiki = val.resolve() if val.is_absolute() else (ws / val).resolve()
-    if wiki == corpus_root or wiki.is_relative_to(corpus_root) or corpus_root.is_relative_to(wiki):
-        raise _invalid(f"Configuration field 'wiki_root' ({wiki}) must be disjoint from 'corpus_root' ({corpus_root})")
-    return wiki
+    val = _require_path_arg(raw_val, field_name)
+    resolved = val.resolve() if val.is_absolute() else (ws / val).resolve()
+    for other_name, other_path in disjoint_from:
+        if other_path is not None and (
+            resolved == other_path or resolved.is_relative_to(other_path) or other_path.is_relative_to(resolved)
+        ):
+            raise _invalid(
+                f"Configuration field {field_name!r} ({resolved}) must be disjoint from {other_name!r} ({other_path})"
+            )
+    return resolved
 
 
 def _validate_int_fields(cfg: YawConfig) -> None:
@@ -199,6 +210,7 @@ class YawConfig:
     workspace_root: Path = field(default_factory=Path.cwd)
     corpus_root: Path | None = None
     wiki_root: Path | None = None
+    raw_root: Path | None = None
     db_path: Path | None = None
     lock_path: Path | None = None
     state_dir: Path | None = None
@@ -256,7 +268,17 @@ class YawConfig:
                 resolved_p = _resolve_path(ws, raw, default_rel, field_name=attr, parents=parent_strs)
             object.__setattr__(self, attr, resolved_p)
         assert self.corpus_root is not None
-        object.__setattr__(self, "wiki_root", _resolve_optional_wiki_root(ws, self.wiki_root, self.corpus_root))
+        wiki_resolved = _resolve_optional_root(
+            ws, self.wiki_root, "wiki_root", disjoint_from=(("corpus_root", self.corpus_root),)
+        )
+        raw_resolved = _resolve_optional_root(
+            ws,
+            self.raw_root,
+            "raw_root",
+            disjoint_from=(("corpus_root", self.corpus_root), ("wiki_root", wiki_resolved)),
+        )
+        object.__setattr__(self, "wiki_root", wiki_resolved)
+        object.__setattr__(self, "raw_root", raw_resolved)
 
         _validate_int_fields(self)
         _validate_str_and_bounds(self)
@@ -273,12 +295,17 @@ class YawConfig:
             raise _invalid("YawConfig(): optimize_datasets must not be empty")
 
     def for_optimization(
-        self, db_override: Path | str | None = None, *, wiki_root: Path | str | None = None
+        self,
+        db_override: Path | str | None = None,
+        *,
+        wiki_root: Path | str | None = None,
+        raw_root: Path | str | None = None,
     ) -> YawConfig:
         """Derive an isolated configuration for DSPy prompt optimization."""
         base_dir = (Path(self.db_path) if self.db_path else Path(".yaw/yaw.db")).parent
         if db_override is None:
             opt_db = base_dir / "optimize_yaw.db"
+            tag = ""
             status_name, prog_name, scout_name = "dspy_status.json", "optimize_program.json", "optimize_scout.json"
         else:
             if not (raw_path := str(db_override).strip()):
@@ -289,14 +316,16 @@ class YawConfig:
             tag = f"_{suffix}" if suffix else ""
             status_name = f"optimize_status{tag}.json" if suffix else "dspy_status.json"
             prog_name, scout_name = f"optimize_program{tag}.json", f"optimize_scout{tag}.json"
+        state_sub = f"optimize_coco{tag}"
         return replace(
             self,
             corpus_root=self.workspace_root,
             wiki_root=wiki_root,
+            raw_root=raw_root,
             db_path=opt_db,
             lock_path=Path(f"{opt_db}.lock"),
             status_path=base_dir / status_name,
-            state_dir=base_dir / "coco_lmdb",
+            state_dir=base_dir / state_sub / "coco_lmdb",
             compiled_program_path=base_dir / prog_name,
             compiled_scout_path=base_dir / scout_name,
         )

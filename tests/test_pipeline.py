@@ -1286,6 +1286,7 @@ def test_live_pipeline_shutdown_joins_inflight_reconcile_before_closing_db(
         task_mode: str,
         corpus_root: Path | str,
         wiki_root: Path | str | None = None,
+        raw_root: Path | str | None = None,
     ) -> bool:
         nonlocal call_count
         call_count += 1
@@ -1300,6 +1301,7 @@ def test_live_pipeline_shutdown_joins_inflight_reconcile_before_closing_db(
                 task_mode=task_mode,
                 corpus_root=corpus_root,
                 wiki_root=wiki_root,
+                raw_root=raw_root,
             )
         except BaseException as exc:
             reconcile_errors.append(exc)
@@ -2431,3 +2433,121 @@ def test_session_watch_and_thread_error_helpers(tmp_path: Path) -> None:
             close_pipeline(sess_c)
 
     asyncio.run(_cancel_stop_handle())
+
+
+def test_reconcile_gates_fts_optimize_to_initial_large_delta_or_explicit(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path / "fts_opt_gate", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for i in range(6):
+        (cfg.corpus_root / f"seed_{i:02d}.md").write_text(
+            f"# Seed {i}\nBaseline orbital telemetry entry {i}.\n", encoding="utf-8"
+        )
+
+    sess = start_pipeline(cfg, embed_fn=lambda ts: _hash_embed(ts, dim=8), live=False)
+    sql_log: list[str] = []
+    try:
+        with sess.conn_mgr.readonly() as conn:
+            conn.set_trace_callback(sql_log.append)
+
+        # 1. Initial build optimizes FTS5 down to 1 segment
+        update_pipeline_once(sess)
+        assert any("VALUES('optimize')" in s for s in sql_log)
+
+        # 2. Small incremental add (+1 file) and in-place edit (delta=0) skip O(N) optimize
+        sql_log.clear()
+        (cfg.corpus_root / "inc_one.md").write_text("# Inc One\nIncremental lunar relay.\n", encoding="utf-8")
+        update_pipeline_once(sess)
+        assert not any("VALUES('optimize')" in s for s in sql_log)
+
+        (cfg.corpus_root / "inc_one.md").write_text("# Inc One\nUpdated lunar relay.\n", encoding="utf-8")
+        update_pipeline_once(sess)
+        assert not any("VALUES('optimize')" in s for s in sql_log)
+
+        with _open_ro(cfg.db_path) as ro:
+            assert ro.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'updated'").fetchall()
+            assert ro.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'incremental'").fetchall() == []
+            assert int(ro.execute("SELECT count(DISTINCT segid) FROM chunk_fts_idx").fetchone()[0]) >= 2
+
+        # 3. Explicit maintenance optimize_fts=True compacts segments even when chunks did not change
+        sql_log.clear()
+        assert (
+            reconcile_index_tables(
+                sess.conn_mgr,
+                embedding_model=cfg.embedding_model,
+                task_mode=cfg.embedding_task_mode,
+                corpus_root=cfg.corpus_root,
+                optimize_fts=True,
+            )
+            is True
+        )
+        assert any("VALUES('optimize')" in s for s in sql_log)
+        with _open_ro(cfg.db_path) as ro:
+            assert int(ro.execute("SELECT count(DISTINCT segid) FROM chunk_fts_idx").fetchone()[0]) == 1
+
+        # 4. Large batch delta (>= 64 chunks) triggers automatic FTS5 optimize
+        sql_log.clear()
+        for j in range(65):
+            (cfg.corpus_root / f"batch_{j:03d}.md").write_text(
+                f"# Batch {j}\nLarge batch delta calibration entry {j}.\n", encoding="utf-8"
+            )
+        update_pipeline_once(sess)
+        assert any("VALUES('optimize')" in s for s in sql_log)
+        with _open_ro(cfg.db_path) as ro:
+            assert int(ro.execute("SELECT count(DISTINCT segid) FROM chunk_fts_idx").fetchone()[0]) == 1
+    finally:
+        with sess.conn_mgr.readonly() as conn:
+            conn.set_trace_callback(None)
+        close_pipeline(sess)
+
+
+def test_raw_root_empty_corpus_indexing_and_memo_isolation(tmp_path: Path) -> None:
+    raw_dir = tmp_path / ".yaw" / "raw"
+    wiki_dir = tmp_path / ".yaw" / "wiki"
+    cfg = make_test_config(
+        tmp_path,
+        wiki_root=wiki_dir,
+        raw_root=raw_dir,
+        chunk_size=300,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "notes.md").write_text("# Raw Notes\nRaw telemetry capture on basalt relay.\n", encoding="utf-8")
+    (raw_dir / ".hidden.md").write_text("# Hidden\nMust be ignored.\n", encoding="utf-8")
+    (raw_dir / "draft.tmp.md").write_text("# Temp\nMust be ignored.\n", encoding="utf-8")
+
+    embed_calls: list[str] = []
+
+    def tracked_embed(texts: list[str]) -> NDArray[np.float32]:
+        embed_calls.extend(texts)
+        return _hash_embed(texts, dim=16)
+
+    # Empty corpus_root (0 corpus files, only raw_root) must index cleanly with zero errors
+    sess = start_pipeline(cfg, embed_fn=tracked_embed, live=False)
+    try:
+        update_pipeline_once(sess)
+        assert len(embed_calls) == 1
+        assert "Raw telemetry capture" in embed_calls[0]
+        embed_calls.clear()
+
+        with _open_ro(cfg.db_path) as conn:
+            rels = [str(r[0]) for r in conn.execute("SELECT rel_path FROM chunks ORDER BY rel_path").fetchall()]
+            assert rels == ["raw:notes.md"]
+            assert conn.execute("SELECT n_chunks FROM rabitq_index WHERE id = 1").fetchone()[0] == 1
+            assert conn.execute("SELECT n_chunks FROM citation_graph WHERE id = 1").fetchone()[0] == 1
+
+        # Adding colliding corpus_root/notes.md & wiki_root/notes.md must not re-embed unchanged raw:notes.md
+        (cfg.corpus_root / "notes.md").write_text("# Corpus Notes\nCorpus basalt reference.\n", encoding="utf-8")
+        (wiki_dir / "notes.md").write_text("# Wiki Notes\nWiki synthesis bridge.\n", encoding="utf-8")
+        update_pipeline_once(sess)
+        assert len(embed_calls) == 2
+        assert all("Raw telemetry capture" not in t for t in embed_calls)
+
+        with _open_ro(cfg.db_path) as conn:
+            rels = [str(r[0]) for r in conn.execute("SELECT rel_path FROM chunks ORDER BY rel_path").fetchall()]
+            assert rels == ["notes.md", "raw:notes.md", "wiki:notes.md"]
+    finally:
+        close_pipeline(sess)

@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 from yaw.core import YawConfig, YawRuntimeError, resolve_coco_state_root
 
 from .embedder import EMBEDDER, DspyBatchEmbedder, PipelineEmbedder
-from .flow import CORPUS_ROOT, SQLITE_DB, WIKI_ROOT, indexing_main
+from .flow import CORPUS_ROOT, RAW_ROOT, SQLITE_DB, WIKI_ROOT, indexing_main
 from .targets import SINK_TRACKER, SinkMutationTracker, open_managed_db, reconcile_index_tables
 
 WORKER_ERROR_TYPES: tuple[type[Exception], ...] = (
@@ -70,6 +70,7 @@ class PipelineSession:
     conn_mgr: sqlite.ManagedConnection
     live: bool
     wiki_root: Path | None = None
+    raw_root: Path | None = None
     env: coco.Environment | None = None
     app: coco.App[Any, Any] | None = None
     sink_tracker: SinkMutationTracker | None = None
@@ -142,6 +143,7 @@ def _build_coco_env_and_app(
     state_dir: Path,
     corpus_root: Path,
     wiki_root: Path | None,
+    raw_root: Path | None,
     conn_mgr: sqlite.ManagedConnection,
     embedder: PipelineEmbedder,
     cfg: YawConfig,
@@ -155,6 +157,8 @@ def _build_coco_env_and_app(
     ctx.provide(CORPUS_ROOT, corpus_root)
     if wiki_root is not None:
         ctx.provide(WIKI_ROOT, wiki_root)
+    if raw_root is not None:
+        ctx.provide(RAW_ROOT, raw_root)
     ctx.provide(SQLITE_DB, conn_mgr)
     ctx.provide(EMBEDDER, embedder)
     ctx.provide(SINK_TRACKER, tracker)
@@ -177,6 +181,7 @@ def _build_coco_env_and_app(
             cfg.embedding_task_mode,
             live,
             wiki_root is not None,
+            raw_root is not None,
         )
         success = True
         return env, app, tracker
@@ -201,6 +206,7 @@ def _reconcile_session(session: PipelineSession) -> bool:
         task_mode=session.task_mode,
         corpus_root=session.corpus_root,
         wiki_root=session.wiki_root,
+        raw_root=session.raw_root,
     )
 
 
@@ -399,6 +405,9 @@ def _init_session(
     wiki_root = Path(cfg.wiki_root).resolve() if cfg.wiki_root is not None else None
     if wiki_root is not None:
         wiki_root.mkdir(parents=True, exist_ok=True)
+    raw_root = Path(cfg.raw_root).resolve() if cfg.raw_root is not None else None
+    if raw_root is not None:
+        raw_root.mkdir(parents=True, exist_ok=True)
     state_dir = resolve_coco_state_root(cfg.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("COCOINDEX_BANNER", "false")
@@ -421,6 +430,7 @@ def _init_session(
         conn_mgr=open_managed_db(db_path),
         live=live,
         wiki_root=wiki_root,
+        raw_root=raw_root,
         ready_event=ready_event,
     )
 
@@ -458,6 +468,7 @@ async def open_pipeline_lifespan(
             state_dir=session.state_dir,
             corpus_root=session.corpus_root,
             wiki_root=session.wiki_root,
+            raw_root=session.raw_root,
             conn_mgr=session.conn_mgr,
             embedder=session.embedder,
             cfg=cfg,
@@ -539,6 +550,7 @@ async def _run_catchup_action(session: PipelineSession, *, drop: bool) -> None:
         state_dir=session.state_dir,
         corpus_root=session.corpus_root,
         wiki_root=session.wiki_root,
+        raw_root=session.raw_root,
         conn_mgr=session.conn_mgr,
         embedder=session.embedder,
         cfg=session.cfg,

@@ -132,7 +132,7 @@ def _format_links_line(raw_links: Sequence[Mapping[str, Any]]) -> str | None:
     return f"links: {', '.join(parts)}" if parts else None
 
 
-def format_recall_text(payload: Mapping[str, Any]) -> str:
+def format_recall_text(payload: Mapping[str, Any], *, include_title: bool = False) -> str:
     """Render a sparse recall payload as terse ASCII matching _PASSAGE_HEAD_RE."""
     results = payload.get("results") or ()
     if not results:
@@ -148,7 +148,15 @@ def format_recall_text(payload: Mapping[str, Any]) -> str:
     for item in results:
         src = item["source"]
         rel = str(src["rel_posix_path"])
-        body = f"[STALE ON DISK] {rel}" if item.get("stale") else str(item.get("text", ""))
+        stale = bool(item.get("stale"))
+        body = f"[STALE ON DISK] {rel}" if stale else str(item.get("text", ""))
+        if (
+            include_title
+            and not stale
+            and (title := str(src.get("title") or "").strip())
+            and not body.startswith(f"Title: {title}")
+        ):
+            body = f"Title: {title}\n{body}"
         blocks.append(
             f"[chunk_id={int(item['chunk_id'])}] ({rel}:{int(src['start_line'])}-{int(src['end_line'])}) "
             f"score={float(item['score']):.3f}:\n{body}"

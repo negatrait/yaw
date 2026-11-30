@@ -14,6 +14,7 @@ if TYPE_CHECKING:
         read_wiki_card,
         render_wiki_card,
         validate_wiki_slug,
+        write_raw_note,
         write_wiki_card,
     )
     from .lint import (
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
         build_scout_predictor,
         create_lm,
         evaluate_scout_prediction,
+        format_scout_passages,
         is_fresh_passage,
         load_validated_dspy_artifact,
         parse_csv_items,
@@ -46,6 +48,7 @@ _PUBLIC_API: dict[str, str] = {
     "create_lm": ".scout",
     "evaluate_scout_prediction": ".scout",
     "find_stale_card_sources": ".lint",
+    "format_scout_passages": ".scout",
     "is_fresh_passage": ".scout",
     "is_ignored_wiki_rel": ".cards",
     "is_wiki_card_stale_on_disk": ".lint",
@@ -61,6 +64,7 @@ _PUBLIC_API: dict[str, str] = {
     "synthesize_scout_card": ".scout",
     "validate_wiki_slug": ".cards",
     "verify_wiki_passages_freshness": ".lint",
+    "write_raw_note": ".cards",
     "write_wiki_card": ".cards",
 }
 
@@ -74,6 +78,7 @@ __all__ = [
     "create_lm",
     "evaluate_scout_prediction",
     "find_stale_card_sources",
+    "format_scout_passages",
     "is_fresh_passage",
     "is_ignored_wiki_rel",
     "is_wiki_card_stale_on_disk",
@@ -89,6 +94,7 @@ __all__ = [
     "synthesize_scout_card",
     "validate_wiki_slug",
     "verify_wiki_passages_freshness",
+    "write_raw_note",
     "write_wiki_card",
 ]
 

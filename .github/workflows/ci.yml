@@ -34,11 +34,23 @@ jobs:
       - name: Typecheck
         run: uv run --locked ty check
 
+      - name: Typecheck session hook
+        run: uv run --locked ty check .agents/plugins/yaw/hooks/yaw_session_hook.py
+
       - name: Lint
         run: uv run --locked ruff check
 
+      - name: Lint session hook
+        run: uv run --locked ruff check .agents/plugins/yaw/hooks/yaw_session_hook.py
+
       - name: Format check
         run: uv run --locked ruff format --check
+
+      - name: Format check session hook
+        run: uv run --locked ruff format --check .agents/plugins/yaw/hooks/yaw_session_hook.py
+
+      - name: Diff check
+        run: git diff --check
 
       - name: Test suite & coverage gate (>=95% yaw/)
         run: uv run --locked pytest -o addopts="" -n auto --cov=yaw --cov-report=term-missing:skip-covered --cov-fail-under=95
@@ -57,7 +69,7 @@ jobs:
           whl = next(pathlib.Path(r'$wdir').glob('*.whl'))
           with zipfile.ZipFile(whl) as zf:
               names = zf.namelist()
-              bad = [n for n in names if n.startswith(('docs/', 'tests/', 'scripts/'))]
+              bad = [n for n in names if n.startswith(('docs/', 'tests/', 'scripts/', '.agents/'))]
               assert not bad, f'Leaked repo dirs in wheel: {bad}'
               assert any(n.endswith('yaw/py.typed') for n in names)
               assert any(n.endswith('yaw/baselines.json') for n in names)

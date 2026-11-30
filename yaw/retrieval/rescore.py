@@ -68,15 +68,20 @@ def shannon_keff(post: NDArray[np.float32], cand: Sequence[int]) -> int:
     return min(len(cand), max(1, int(math.ceil(math.exp(h_p)))))
 
 
-def resolve_roots(corpus_root: Path | str, wiki_root: Path | str | None) -> tuple[Path, Path | None]:
-    """Resolve `corpus_root` and optional `wiki_root` to absolute `Path` instances."""
+def _resolve_opt_root(root: Path | str | None) -> Path | None:
+    if root is None:
+        return None
+    return root if isinstance(root, Path) and root.is_absolute() else Path(root).resolve()
+
+
+def resolve_roots(
+    corpus_root: Path | str,
+    wiki_root: Path | str | None,
+    raw_root: Path | str | None = None,
+) -> tuple[Path, Path | None, Path | None]:
+    """Resolve `corpus_root` and optional `wiki_root`/`raw_root` to absolute `Path` instances."""
     c_root = corpus_root if isinstance(corpus_root, Path) and corpus_root.is_absolute() else Path(corpus_root).resolve()
-    w_root = (
-        None
-        if wiki_root is None
-        else (wiki_root if isinstance(wiki_root, Path) and wiki_root.is_absolute() else Path(wiki_root).resolve())
-    )
-    return c_root, w_root
+    return c_root, _resolve_opt_root(wiki_root), _resolve_opt_root(raw_root)
 
 
 def hydrate_keff_sentences(
@@ -86,9 +91,10 @@ def hydrate_keff_sentences(
     corpus_root: Path | str,
     wiki_root: Path | str | None,
     embedding_task_mode: str,
+    raw_root: Path | str | None = None,
 ) -> tuple[tuple[int, ...], tuple[str, ...]]:
     """Hydrate and format sentence slices for Keff candidates from disk."""
-    c_root, w_root = resolve_roots(corpus_root, wiki_root)
+    c_root, w_root, r_root = resolve_roots(corpus_root, wiki_root, raw_root)
     file_cache: dict[str, tuple[Path, str, list[str]] | None] = {}
     formatted: list[str] = []
     offsets: list[int] = [0]
@@ -102,6 +108,7 @@ def hydrate_keff_sentences(
             file_cache=file_cache,
             path_cache=idx.resolved_path_cache,
             wiki_root=w_root,
+            raw_root=r_root,
         )
         if not hp.stale_on_disk and hp.text.strip():
             doc_title = idx.doc_titles.get(ptr.rel_posix_path, ptr.title)

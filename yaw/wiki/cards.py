@@ -18,6 +18,7 @@ from yaw.core import (
     normalize_ast_heading,
     normalize_lf,
     read_utf8_lf,
+    redact_secrets,
     resolve_corpus_path,
     resolve_h1_at,
     split_lf_lines,
@@ -256,6 +257,54 @@ def write_wiki_card(
     rendered = render_wiki_card(
         clean_title, norm_body, sources=norm_sources, stale=bool_stale, kind=clean_kind, updated_at=updated_at
     )
+    write_text_atomic(target, rendered, newline="\n")
+    return target, True
+
+
+def write_raw_note(
+    raw_root: Path | str,
+    slug: str,
+    title: str,
+    body: str,
+    *,
+    kind: str = "note",
+) -> tuple[Path, bool]:
+    """Write a minimal-frontmatter raw note atomically under `raw_root` with secret redaction."""
+    clean_slug = validate_wiki_slug(slug)
+    if not isinstance(title, str) or not (clean_title := normalize_ast_heading(redact_secrets(title))):
+        raise ValueError("Raw note title must be a non-empty string.")
+    if not isinstance(body, str):
+        raise TypeError("Raw note body must be a string.")
+    clean_kind = kind.strip()
+    if not clean_kind:
+        raise ValueError("Raw note kind must be a non-empty string.")
+    norm_body = _strip_matching_leading_h1(redact_secrets(body), clean_title)
+    if not norm_body:
+        raise ValueError("Raw note body must not be empty.")
+    root = (raw_root if isinstance(raw_root, Path) else Path(raw_root)).resolve()
+    rel_path = f"{clean_slug}.md"
+    target = resolve_corpus_path(root, rel_path, resolved_root=True)
+    if target.is_file():
+        try:
+            meta, md_body = _split_card_frontmatter(read_utf8_lf(target, label="raw note"), rel_path)
+            existing_kind = meta.get("kind", "note")
+            existing_title, existing_body = _extract_card_h1(md_body, rel_path)
+            if isinstance(existing_kind, str) and (existing_kind.strip(), existing_title, existing_body) == (
+                clean_kind,
+                clean_title,
+                norm_body,
+            ):
+                return target, False
+        except ValueError, yaml.YAMLError:
+            pass
+    ts = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    frontmatter = yaml.dump(
+        {"kind": clean_kind, "ingested_at": ts},
+        Dumper=_YAML_DUMPER,
+        sort_keys=False,
+        allow_unicode=True,
+    ).rstrip("\n")
+    rendered = f"---\n{frontmatter}\n---\n\n# {clean_title}\n\n{norm_body}\n"
     write_text_atomic(target, rendered, newline="\n")
     return target, True
 

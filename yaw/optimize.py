@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import json
+import math
 import os
 import re
 import shutil
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -22,8 +25,12 @@ import yaw.runtime as yrt
 import yaw.wiki as ywiki
 
 if TYPE_CHECKING:
+    import sqlite3
+
     import dspy
+    import numpy as np
     from dspy.teleprompt.gepa.gepa_utils import DSPyTrace, ScoreWithFeedback
+    from numpy.typing import NDArray
 
 
 def _score_feedback(score: float, feedback: str) -> ScoreWithFeedback:
@@ -33,7 +40,7 @@ def _score_feedback(score: float, feedback: str) -> ScoreWithFeedback:
 
 
 _VALID_STAGES: frozenset[str] = frozenset({"all", "scout", "qa"})
-_WORDS_RE = re.compile(r"[a-z0-9]+")
+_U61_TOK_RE = re.compile(r"[^\W_]+")
 _REFUSAL_MARKERS: tuple[str, ...] = (
     "insufficient references in corpus",
     "info not found",
@@ -42,6 +49,38 @@ _REFUSAL_MARKERS: tuple[str, ...] = (
     "not answerable",
     "cannot be answered",
 )
+
+
+def _is_refusal_gold(gold_docs: Sequence[str] | None, gold_answers: Sequence[str]) -> bool:
+    if gold_docs is None or len(gold_docs) != 0:
+        return False
+    ga_lows = [a.casefold() for a in gold_answers]
+    return any(m in a for a in ga_lows for m in _REFUSAL_MARKERS)
+
+
+def _extract_passage_blocks(text: str) -> list[tuple[int, str]]:
+    matches = list(yqa.PASSAGE_HEAD_RE.finditer(text))
+    blocks: list[tuple[int, str]] = []
+    for idx, m in enumerate(matches):
+        body = (
+            text[m.end() : (matches[idx + 1].start() if idx + 1 < len(matches) else len(text))]
+            .split("\nnext:", 1)[0]
+            .split("\nlinks:", 1)[0]
+            .split("\nscout:", 1)[0]
+            .strip()
+        )
+        blocks.append((int(m.group(1)), body))
+    return blocks
+
+
+def _split_observed_passages(obs_blocks: Sequence[str]) -> list[str]:
+    passages: list[str] = []
+    for blk in obs_blocks:
+        if blocks := _extract_passage_blocks(blk):
+            passages.extend(body for _, body in blocks if body)
+        elif stripped := blk.strip():
+            passages.append(stripped)
+    return passages
 
 
 def _extract_gold_strings(gold: dspy.Example) -> tuple[list[str] | None, list[str]]:
@@ -69,30 +108,55 @@ def qa_gepa_metric(
     pred_name: str | None = None,
     pred_trace: DSPyTrace | None = None,
 ) -> ScoreWithFeedback:
-    """5-argument GEPA metric returning ScoreWithFeedback with diagnostic grounding critique."""
+    """5-argument GEPA metric enforcing hard abstention/grounding gates and parameter-free utility."""
     _ = (trace, pred_name, pred_trace)
     raw_ans = str(getattr(pred, "answer", "") or "").strip()
     gold_docs, gold_answers = _extract_gold_strings(gold)
-    em, f1 = yds.compute_qa_em_f1(yc.strip_inline_citations(raw_ans), gold_answers)
     obs_blocks, tool_calls, seen_chunks = yqa.collect_tool_history(pred)
-    abstained = yqa.ABSTAIN_REPLY.lower() in raw_ans.lower()
     cites = yc.extract_inline_chunk_ids(raw_ans)
+    clean_ans = yc.strip_inline_citations(raw_ans)
+    abstained = clean_ans.rstrip(".").strip().casefold() == yqa.ABSTAIN_REPLY.casefold()
+
+    if _is_refusal_gold(gold_docs, gold_answers):
+        if abstained and not cites:
+            return _score_feedback(1.0, f"Correctly abstained with zero citations (tool_calls={tool_calls}).")
+        if abstained:
+            return _score_feedback(0.0, "Abstention must not include [chunk_id=<int>] citations.")
+        return _score_feedback(0.0, f"Corpus lacks evidence; output exact '{yqa.ABSTAIN_REPLY}' with zero citations.")
+
     if abstained:
-        cite_score = 1.0 if not cites else 0.5
-    else:
-        cite_score = (sum(c in seen_chunks for c in cites) / len(cites)) if cites else 0.0
+        return _score_feedback(
+            0.0, "Do not abstain on an answerable question; retrieve evidence and cite [chunk_id=<int>]."
+        )
+
+    em, f1 = yds.compute_qa_em_f1(clean_ans, gold_answers)
+    cite_score = (sum(c in seen_chunks for c in cites) / len(cites)) if cites else 0.0
+    if not cites or cite_score < 1.0:
+        return _score_feedback(
+            0.0,
+            f"F1={f1:.3f}, EM={em:.1f}, citation_grounding={cite_score:.2f}, tool_calls={tool_calls}. "
+            "Cite passages observed in non-error tool outputs using exact [chunk_id=<int>] markers.",
+        )
+
+    obs_passages = _split_observed_passages(obs_blocks)
     ev_recall: float | None = None
     if gold_docs is not None and bool(gold_docs):
-        k_ev = max(len(obs_blocks), 1)
-        ev_recall = yds.score_retrieval_recalls([gold_docs], [obs_blocks], k_list=(k_ev,))[0][f"Recall@{k_ev}"]
-        score = 0.55 * f1 + 0.15 * em + 0.15 * cite_score + 0.15 * ev_recall
+        unique_gold = list(dict.fromkeys(gold_docs))
+        k_ev = max(len(obs_passages), 1)
+        ev_recall = yds.score_retrieval_recalls([unique_gold], [obs_passages], k_list=(k_ev,))[0][f"Recall@{k_ev}"]
+        turn_eff = min(1.0, len(unique_gold) / max(1, tool_calls))
+        pass_eff = 1.0 / (1.0 + math.log(max(1.0, len(obs_passages) / max(1, len(unique_gold)))))
+        score = min(1.0, max(0.0, (f1 * ev_recall * turn_eff * pass_eff) ** 0.25))
     else:
-        score = 0.65 * f1 + 0.20 * em + 0.15 * cite_score
-    notes = [f"F1={f1:.3f}, EM={em:.1f}, citation_grounding={cite_score:.2f}, tool_calls={tool_calls}."]
+        turn_eff = 1.0 / (1.0 + math.log(max(1, tool_calls)))
+        score = min(1.0, max(0.0, (f1 * turn_eff) ** 0.5))
+
+    notes = [
+        f"F1={f1:.3f}, EM={em:.1f}, citation_grounding={cite_score:.2f}, "
+        f"passages={len(obs_passages)}, tool_calls={tool_calls}."
+    ]
     if f1 < 0.8 and gold_answers:
         notes.append(f"Expected concise answer matching {gold_answers[0]!r}, got {raw_ans!r}.")
-    if not abstained and cite_score < 1.0:
-        notes.append("Cite passages observed in tool outputs using their inline chunk IDs.")
     if ev_recall is not None and ev_recall < 1.0:
         notes.append(
             f"Evidence coverage={ev_recall:.2f}; issue follow-up `search_passages` or `expand_neighbors` calls."
@@ -105,36 +169,73 @@ def _int_seq(raw: object) -> list[int] | None:
 
 
 def _build_scout_eval_inputs(
-    gold: dspy.Example, gold_docs: Sequence[str] | None
-) -> tuple[list[yc.HydratedPassage], list[int], dict[int, str] | None]:
-    p_text = str(getattr(gold, "passages", "") or "")
-    matches = list(yqa.PASSAGE_HEAD_RE.finditer(p_text))
-    blocks: list[tuple[int, str]] = []
-    for idx, m in enumerate(matches):
-        body = (
-            p_text[m.end() : (matches[idx + 1].start() if idx + 1 < len(matches) else len(p_text))]
-            .split("\nnext:", 1)[0]
-            .split("\nlinks:", 1)[0]
-            .split("\nscout:", 1)[0]
-            .strip()
-        )
-        blocks.append((int(m.group(1)), body))
+    gold: dspy.Example, gold_docs: Sequence[str] | None, gold_answers: Sequence[str]
+) -> tuple[list[yc.HydratedPassage], list[int], list[list[int]] | None, dict[int, str] | None]:
+    blocks = _extract_passage_blocks(str(getattr(gold, "passages", "") or ""))
     bmap, gd = dict(blocks), gold_docs or ()
     f_ids = [c for c, _ in blocks] if (rf := _int_seq(getattr(gold, "fresh_ids", None))) is None else rf
+    rfg = _int_seq(getattr(gold, "full_gold_chunk_ids", None))
     rg = _int_seq(getattr(gold, "gold_chunk_ids", None))
-    gold_cids = [c for c, t in blocks if any(yds.doc_matches_gold(t, g) for g in gd)] if rg is None else rg
-    raw_st = getattr(gold, "source_titles", None)
-    st = {int(k): str(v) for k, v in raw_st.items()} if isinstance(raw_st, Mapping) else {}
+    if rfg is not None:
+        gold_cids = rfg
+    elif rg is not None:
+        gold_cids = rg
+    elif gd:
+        gold_cids = [c for c, t in blocks if any(yds.doc_matches_gold(t, g) for g in gd)]
+    else:
+        ans_lows = [a.strip().casefold() for a in gold_answers if a.strip()]
+        gold_cids = [c for c, t in blocks if any(a in t.casefold() for a in ans_lows)] if ans_lows else []
+    raw_groups = getattr(gold, "gold_doc_chunk_groups", None)
+    gold_doc_groups = (
+        [g for grp in raw_groups if (g := _int_seq(grp)) is not None and bool(g)]
+        if isinstance(raw_groups, Sequence) and not isinstance(raw_groups, (str, bytes))
+        else None
+    )
+    st: dict[int, str] = {}
+    for attr in ("source_titles", "gold_source_titles"):
+        raw_st = getattr(gold, attr, None)
+        if isinstance(raw_st, Mapping):
+            st.update({int(k): str(v) for k, v in raw_st.items()})
     fps = [
         yc.HydratedPassage(
             yc.ChunkPointer(c, f"c_{c}.md", "", 1, 1, title=st.get(c, "")), bmap.get(c) or f"chunk {c}", 1.0
         )
         for c in f_ids
     ]
-    return fps, gold_cids, (st or None)
+    return fps, gold_cids, (gold_doc_groups or None), (st or None)
+
+
+def _merge_scout_observed_passages(
+    pred: dspy.Prediction,
+    fresh_passages: Sequence[yc.HydratedPassage],
+    source_titles: Mapping[int, str] | None,
+    index: yret.RetrievalIndex | None,
+) -> tuple[list[yc.HydratedPassage], dict[int, str] | None]:
+    from yaw.wiki.scout import extract_observed_chunk_ids
+
+    merged = list(fresh_passages)
+    seen = {hp.pointer.chunk_id for hp in merged}
+    st: dict[int, str] = dict(source_titles) if source_titles is not None else {}
+    for cid in extract_observed_chunk_ids(pred):
+        if cid in seen:
+            continue
+        seen.add(cid)
+        rel = f"c_{cid}.md"
+        if index is not None:
+            pos = index.pos_of(cid)
+            if pos is None:
+                continue
+            rel = index.rel_path_at(pos)
+            if cid not in st and (title := index.doc_titles.get(rel, "")):
+                st[cid] = str(title)
+        merged.append(
+            yc.HydratedPassage(yc.ChunkPointer(cid, rel, "", 1, 1, title=st.get(cid, "")), f"chunk {cid}", 1.0)
+        )
+    return merged, (st or None)
 
 
 def _scout_graph_edge_and_targets(
+    index: yret.RetrievalIndex,
     gold_docs: Sequence[str] | None,
     source_titles: Mapping[int, str] | None,
     gold_chunk_ids: Sequence[int],
@@ -153,37 +254,254 @@ def _scout_graph_edge_and_targets(
                 break
     if source_titles is not None and bool(source_titles):
         raw_lines.extend(source_titles.get(cid, "") for cid in gold_chunk_ids)
+    prop_nouns = index.citation_graph.prop_nouns if index.citation_graph is not None else None
     seen: dict[str, str] = {}
     for raw in raw_lines:
-        if raw and (norm := yc.normalize_ast_heading(raw)) and extract_title_keys(norm):
+        if raw and (norm := yc.normalize_ast_heading(raw)) and extract_title_keys(norm, prop_nouns=prop_nouns):
             seen.setdefault(norm.casefold(), norm)
     targets = list(seen.values())
-    has_rel = bool(related_part and related_part != "none")
     if not targets:
-        if not bool(source_titles):
-            return 1.0, targets
-        return (1.0 if has_rel else 0.0), targets
+        return 1.0, targets
     paths = [f"g_{i}.md" for i in range(len(targets))]
-    tbl = build_title_index(np.arange(len(targets), dtype=np.uint32), paths, dict(zip(paths, targets, strict=True)))
+    tbl = build_title_index(
+        np.arange(len(targets), dtype=np.uint32),
+        paths,
+        dict(zip(paths, targets, strict=True)),
+        prop_nouns=prop_nouns,
+    )
+    has_rel = bool(related_part and related_part != "none")
     matched = set(match_title_keys(f"{cited_body}\n{related_part if has_rel else ''}".casefold(), tbl))
-    return sum(1 for t in targets if not matched.isdisjoint(extract_title_keys(t))) / len(targets), targets
+    return (
+        sum(1 for t in targets if not matched.isdisjoint(extract_title_keys(t, prop_nouns=prop_nouns))) / len(targets),
+        targets,
+    )
 
 
-def _vocab_tokens(text: str) -> set[str]:
-    return {t for t in _WORDS_RE.findall(text.casefold()) if len(t) >= 2}
+def _u61_tokens(text: str) -> set[str]:
+    from yaw.retrieval.lexical import u61_vocab_key
+
+    return {u61_vocab_key(t) for t in _U61_TOK_RE.findall(yret.normalize_fts_unicode61(text))}
 
 
-def _compute_vocab_bridge(
-    query: str, clean_pref: str, alt_labels: Sequence[str], gold_docs: Sequence[str] | None, gold_answers: Sequence[str]
+def _compute_shannon_vocab_bridge(
+    conn: sqlite3.Connection,
+    index: yret.RetrievalIndex,
+    query: str,
+    clean_pref: str,
+    alt_labels: Sequence[str],
+    gold_docs: Sequence[str] | None,
+    gold_answers: Sequence[str],
+    fresh_passages: Sequence[yc.HydratedPassage],
+    gold_cids: Sequence[int],
 ) -> float:
-    q_toks = _vocab_tokens(query)
-    g_toks = _vocab_tokens(" ".join(gold_docs or gold_answers))
-    lbl_toks = _vocab_tokens(f"{clean_pref} {' '.join(alt_labels)}")
+    from yaw.retrieval.lexical import fetch_vocab_docs
+    from yaw.retrieval.types import CACHE_LOCK
+
+    q_toks = _u61_tokens(query)
+    if gold_docs is not None and bool(gold_docs):
+        gold_text = " ".join(gold_docs)
+    elif gold_cids:
+        gset = set(gold_cids)
+        gold_text = " ".join([*(hp.text for hp in fresh_passages if hp.pointer.chunk_id in gset), *gold_answers])
+    else:
+        gold_text = " ".join(gold_answers)
+    g_toks = _u61_tokens(gold_text)
     targets = (g_toks - q_toks) or g_toks
     if not targets:
-        return 1.0 if alt_labels else 0.0
-    overlap = min(1.0, len(lbl_toks & targets) / min(3, len(targets)))
-    return overlap if alt_labels else 0.5 * overlap
+        return 1.0
+    lbl_toks = _u61_tokens(f"{clean_pref} {' '.join(alt_labels)}")
+    with yret.snapshot_tx(conn, require_fts=True):
+        fetch_vocab_docs(conn, sorted(targets), index.vocab_doc_cache)
+    n_docs = max(1, index.size)
+    with CACHE_LOCK:
+        target_bits = {
+            t: math.log2(n_docs / df) for t in targets if 0 < (df := index.vocab_doc_cache.get(t, 0)) < n_docs
+        }
+    total_bits = sum(target_bits.values())
+    if total_bits <= 0.0:
+        k_slot = min(len(targets), max(len(lbl_toks), len(q_toks), 1))
+        return min(1.0, len(lbl_toks & targets) / k_slot)
+    k_slot = min(len(target_bits), max(len(lbl_toks), len(q_toks), 1))
+    denom = sum(sorted(target_bits.values(), reverse=True)[:k_slot])
+    achieved = sum(bits for t, bits in target_bits.items() if t in lbl_toks)
+    return min(1.0, achieved / denom)
+
+
+def _get_query_capture_ref(
+    conn: sqlite3.Connection,
+    index: yret.RetrievalIndex,
+    embed_fn: yc.EmbedFn,
+    query: str,
+    task_mode: str,
+    query_cache: dict[str, tuple[NDArray[np.float32], NDArray[np.float64]]] | None,
+    cache_lock: threading.Lock | None,
+) -> tuple[NDArray[np.float32], NDArray[np.float64]]:
+    import numpy as np
+
+    from yaw.retrieval.diffusion import compute_all_query_cosines, fetch_point_vectors, prepare_query_vector
+    from yaw.retrieval.rabitq import eval_pos_beta_nats_lut
+
+    if query_cache is not None:
+        if cache_lock is not None:
+            with cache_lock:
+                cached = query_cache.get(query)
+        else:
+            cached = query_cache.get(query)
+        if cached is not None:
+            return cached
+
+    q_raw = np.asarray(embed_fn([yc.format_query_for_embedding(query, task_mode)]), dtype=np.float32).reshape(-1)
+    q_hat = prepare_query_vector(index, q_raw)
+    corpus_mask = np.array([not p.startswith(yc.WIKI_REL_PREFIX) for p in index.distinct_paths], dtype=bool)[
+        index.path_idx
+    ]
+    corpus_pos = np.flatnonzero(corpus_mask)
+    if corpus_pos.size == 0:
+        topk_nats = np.zeros(0, dtype=np.float64)
+    else:
+        all_cos = compute_all_query_cosines(index, q_hat)
+        m_cand = min(20, int(corpus_pos.size))
+        cand_pos = corpus_pos[np.argsort(-all_cos[corpus_pos], kind="stable")[:m_cand]].tolist()
+        vec_cache: dict[int, NDArray[np.float32]] = {}
+        with yret.snapshot_tx(conn, require_fts=False):
+            fetch_point_vectors(conn, index, cand_pos, vec_cache)
+        v_mat = np.vstack([vec_cache[p] for p in cand_pos]).astype(np.float64, copy=False)
+        exact_cos = np.clip(v_mat @ q_hat.astype(np.float64), 0.0, 1.0)
+        topk_cos = np.sort(exact_cos)[::-1][: min(5, exact_cos.size)]
+        topk_nats = eval_pos_beta_nats_lut(
+            topk_cos, index.d_eff, index.sem_beta_lut, index.sem_beta_lut_diff, index.sem_beta_scale
+        )
+    ref = (q_hat, topk_nats)
+    if query_cache is not None:
+        if cache_lock is not None:
+            with cache_lock:
+                query_cache.setdefault(query, ref)
+        else:
+            query_cache.setdefault(query, ref)
+    return ref
+
+
+def _compute_query_capture(
+    conn: sqlite3.Connection,
+    index: yret.RetrievalIndex,
+    embed_fn: yc.EmbedFn,
+    query: str,
+    clean_pref: str,
+    rendered_card_md: str,
+    *,
+    task_mode: str,
+    query_cache: dict[str, tuple[NDArray[np.float32], NDArray[np.float64]]] | None,
+    cache_lock: threading.Lock | None,
+) -> float:
+    import numpy as np
+
+    from yaw.retrieval.rabitq import eval_pos_beta_nats_lut, transform_vectors
+
+    if index.size == 0:
+        raise yc.YawRuntimeError("EMPTY_INDEX", "scout_gepa_metric requires a non-empty RetrievalIndex.")
+    q_hat, topk_nats = _get_query_capture_ref(conn, index, embed_fn, query, task_mode, query_cache, cache_lock)
+    c_raw = embed_fn([yc.format_doc_for_embedding(rendered_card_md, title=clean_pref, task_mode=task_mode)])
+    c_unit = yret.normalize_embedding_batch(c_raw, expected_rows=1, expected_dim=index.dim, label="Scout card embedder")
+    c_hat = transform_vectors(c_unit, index.mean_vec)[0]
+    card_cos = float(np.clip(np.dot(c_hat.astype(np.float64), q_hat.astype(np.float64)), -1.0, 1.0))
+    if card_cos <= 0.0:
+        return 0.0
+    pos_topk = topk_nats[topk_nats > 1e-12]
+    if pos_topk.size == 0:
+        return 1.0
+    card_nats = float(
+        eval_pos_beta_nats_lut(
+            np.array([card_cos], dtype=np.float64),
+            index.d_eff,
+            index.sem_beta_lut,
+            index.sem_beta_lut_diff,
+            index.sem_beta_scale,
+        )[0]
+    )
+    return float(np.mean(np.minimum(1.0, card_nats / pos_topk)))
+
+
+def _compute_src_f1(
+    inline_ids: Sequence[int],
+    gold_cids: Sequence[int],
+    gold_doc_groups: Sequence[Sequence[int]] | None = None,
+) -> float:
+    if not inline_ids:
+        return 0.0
+    cset = set(inline_ids)
+    groups = [set(grp) for grp in (gold_doc_groups or ()) if grp]
+    if groups:
+        all_gold = {c for grp in groups for c in grp}
+        prec = len(cset & all_gold) / len(cset)
+        rec = sum(1 for grp in groups if cset & grp) / len(groups)
+        return (2.0 * prec * rec) / (prec + rec) if (prec + rec) > 0.0 else 0.0
+    if not gold_cids:
+        return 1.0
+    gset = set(gold_cids)
+    return (2.0 * len(cset & gset)) / (len(cset) + len(gset))
+
+
+def _scout_feedback_notes(
+    *,
+    query_capture: float,
+    graph_hit: float,
+    vocab_bridge: float,
+    src_f1: float,
+    card_bytes: int,
+    max_bytes: int,
+    cited_body: str,
+    target_titles: Sequence[str],
+    alt_labels: Sequence[str],
+    inline_ids: Sequence[int],
+    gold_cids: Sequence[int] = (),
+    gold_doc_groups: Sequence[Sequence[int]] | None = None,
+    slug_ok: float,
+    clean_slug: str,
+) -> str:
+    notes = [
+        f"query_capture={query_capture:.2f}, graph_edge_hit={graph_hit:.2f}, "
+        f"vocab_bridge={vocab_bridge:.2f}, gold_f1={src_f1:.2f}, card_bytes={card_bytes}/{max_bytes}."
+    ]
+    if card_bytes > max_bytes:
+        overhead = card_bytes - len(cited_body.encode())
+        target_body = max(120, max_bytes - overhead)
+        notes.append(
+            f"Rendered card is {card_bytes} UTF-8 bytes (exceeds {max_bytes}; metadata uses {overhead} bytes); "
+            f"tighten body to <= {target_body} bytes."
+        )
+    if query_capture < 0.8:
+        notes.append("Align card title/body semantically with query intent so it ranks in corpus top-k.")
+    if graph_hit < 1.0 and target_titles:
+        notes.append(f"Include exact target H1 title(s) in related_titles: {', '.join(target_titles)}.")
+    if not alt_labels or vocab_bridge < 0.8:
+        notes.append("Provide distinct skos:altLabel synonyms bridging query terms to rare corpus vocabulary.")
+    if not inline_ids:
+        notes.append(
+            "Cite supporting source passages explicitly with exact [chunk_id=<int>] markers "
+            "(not bare [id] or <chunk_id=...>)."
+        )
+    elif src_f1 < 1.0:
+        cset = set(inline_ids)
+        groups = [set(grp) for grp in (gold_doc_groups or ()) if grp]
+        if groups:
+            all_gold = {c for grp in groups for c in grp}
+            missed_docs = sum(1 for grp in groups if not (cset & grp))
+            distractors = sorted(cset - all_gold)
+        else:
+            gset = set(gold_cids)
+            missed_docs = 1 if (gset and not (cset & gset)) else 0
+            distractors = sorted(cset - gset)
+        if missed_docs:
+            notes.append(
+                f"Missed {missed_docs} gold document(s); dig with tools and cite their [chunk_id=<int>] markers."
+            )
+        elif not groups and (missing_cids := sorted(set(gold_cids) - cset)):
+            notes.append(f"Cite missing gold [chunk_id=<int>] markers ({missing_cids}).")
+        if distractors:
+            notes.append(f"Remove distractor [chunk_id=<int>] citation(s) {distractors}.")
+    if slug_ok == 0.0:
+        notes.append(f"Choose a slug distinct from existing_slugs ({clean_slug!r} collides).")
+    return " ".join(notes)
 
 
 def scout_gepa_metric(
@@ -192,9 +510,19 @@ def scout_gepa_metric(
     trace: DSPyTrace | None = None,
     pred_name: str | None = None,
     pred_trace: DSPyTrace | None = None,
+    *,
+    index: yret.RetrievalIndex | None = None,
+    conn: sqlite3.Connection | None = None,
+    embed_fn: yc.EmbedFn | None = None,
+    task_mode: str = "distinct-titled",
+    query_cache: dict[str, tuple[NDArray[np.float32], NDArray[np.float64]]] | None = None,
+    cache_lock: threading.Lock | None = None,
 ) -> ScoreWithFeedback:
-    """5-argument GEPA metric scoring grounded SKOS wiki card synthesis strictly in `[0.0, 1.0]`."""
+    """5-argument GEPA metric scoring SKOS cards via full-corpus Gold-Chunk Set F1, RetrievalIndex, and fts5vocab."""
     _ = (trace, pred_name, pred_trace)
+    term_reason = getattr(pred, "termination_reason", None)
+    if term_reason not in (None, "submit", "forced_submit"):
+        return _score_feedback(0.0, f"Scout ReAct terminated without submit ({term_reason}).")
     clean_body = raw_body.strip() if isinstance(raw_body := getattr(pred, "body", ""), str) else ""
     if getattr(gold, "should_abstain", False):
         return _score_feedback(
@@ -205,54 +533,115 @@ def scout_gepa_metric(
         )
 
     gold_docs, gold_answers = _extract_gold_strings(gold)
-    fresh_passages, gold_cids, source_titles = _build_scout_eval_inputs(gold, gold_docs)
+    fresh_passages, gold_cids, gold_doc_groups, source_titles = _build_scout_eval_inputs(gold, gold_docs, gold_answers)
+    eval_fresh, eval_titles = _merge_scout_observed_passages(pred, fresh_passages, source_titles, index)
     max_bytes = int(getattr(gold, "chunk_size", 1000) or 1000)
     evaluated, reason = ywiki.evaluate_scout_prediction(
-        pred, fresh_passages, source_titles=source_titles, auto_attach_related=False, max_body_bytes=max_bytes
+        pred,
+        eval_fresh,
+        source_titles=eval_titles,
+        auto_attach_related=False,
+        max_body_bytes=None,
     )
     if evaluated is None:
-        abstain_msg = "Do not abstain when fresh passages are present; synthesize a concise SKOS card."
+        abstain_msg = (
+            "Do not abstain when grounded evidence exists in corpus; use tools to dig and cite [chunk_id=<int>]."
+        )
         return _score_feedback(0.0, abstain_msg if reason == "abstain" else reason)
 
+    if index is None or conn is None or embed_fn is None:
+        raise yc.YawRuntimeError(
+            "CONSISTENCY_ERROR", "scout_gepa_metric requires loaded RetrievalIndex, SQLite conn, and embed_fn."
+        )
+
     clean_slug, clean_pref, rendered_body, _kind, _cited_ids = evaluated
+    existing = {s.casefold() for s in ywiki.parse_csv_items(getattr(gold, "existing_slugs", ""))}
+    slug_ok = 1.0 if clean_slug.casefold() not in existing else 0.0
     cited_body, _, tail = rendered_body.partition("\n\n**Aliases (`skos:altLabel`):**")
     related_part = tail.partition("\n**Related (`skos:related`):**")[2].strip()
     inline_ids = yc.extract_inline_chunk_ids(clean_body)
     alt_labels = [
         lbl for lbl in ywiki.parse_csv_items(getattr(pred, "alt_labels", "")) if lbl.casefold() != clean_pref.casefold()
     ]
-    graph_hit, target_titles = _scout_graph_edge_and_targets(
-        gold_docs, source_titles, gold_cids, cited_body, related_part
-    )
-    vocab_bridge = _compute_vocab_bridge(
-        str(getattr(gold, "query", "") or ""), clean_pref, alt_labels, gold_docs, gold_answers
-    )
-    if not inline_ids:
-        src_rec = 0.0
-    elif not gold_cids:
-        src_rec = 1.0
-    else:
-        cset, gset = set(inline_ids), set(gold_cids)
-        src_rec = (2.0 * len(cset & gset)) / (len(cset) + len(gset))
-    existing = {s.casefold() for s in ywiki.parse_csv_items(getattr(gold, "existing_slugs", ""))}
-    slug_ok = 1.0 if clean_slug.casefold() not in existing else 0.0
-    ratio = len(f"# {clean_pref}\n\n{rendered_body}\n".encode()) / max(1, max_bytes)
-    conc = 0.5 * slug_ok + 0.5 * (1.0 if ratio <= 0.6 else max(0.0, (1.0 - ratio) / 0.4))
+    query_str = str(getattr(gold, "query", "") or "")
+    card_md = f"# {clean_pref}\n\n{rendered_body}\n"
+    card_bytes = len(card_md.encode())
 
-    score = min(1.0, max(0.0, 0.35 * graph_hit + 0.25 * vocab_bridge + 0.25 * src_rec + 0.15 * conc))
-    notes = [
-        f"graph_edge_hit={graph_hit:.2f}, vocab_bridge={vocab_bridge:.2f}, "
-        f"source_recall={src_rec:.2f}, conciseness={conc:.2f}."
-    ]
-    if graph_hit < 1.0 and target_titles:
-        notes.append(f"Include exact target H1 title(s) in related_titles: {', '.join(target_titles)}.")
-    if not alt_labels or vocab_bridge < 0.8:
-        notes.append("Provide distinct skos:altLabel synonyms bridging query terms to corpus vocabulary.")
-    if not inline_ids or src_rec < 1.0:
-        notes.append("Cite supporting source passages explicitly with inline [chunk_id=<int>] markers.")
-    if slug_ok == 0.0:
-        notes.append(f"Choose a slug distinct from existing_slugs ({clean_slug!r} collides).")
-    return _score_feedback(score, " ".join(notes))
+    query_capture = _compute_query_capture(
+        conn,
+        index,
+        embed_fn,
+        query_str,
+        clean_pref,
+        card_md,
+        task_mode=task_mode,
+        query_cache=query_cache,
+        cache_lock=cache_lock,
+    )
+    graph_hit, target_titles = _scout_graph_edge_and_targets(
+        index, gold_docs, eval_titles, gold_cids, cited_body, related_part
+    )
+    gold_f1 = _compute_src_f1(inline_ids, gold_cids, gold_doc_groups)
+    vocab_bridge = _compute_shannon_vocab_bridge(
+        conn, index, query_str, clean_pref, alt_labels, gold_docs, gold_answers, eval_fresh, gold_cids
+    )
+    utility = (query_capture * graph_hit * gold_f1 * vocab_bridge) ** 0.25
+    score = min(1.0, max(0.0, utility * min(1.0, max_bytes / max(1, card_bytes)) * slug_ok))
+    feedback = _scout_feedback_notes(
+        query_capture=query_capture,
+        graph_hit=graph_hit,
+        vocab_bridge=vocab_bridge,
+        src_f1=gold_f1,
+        card_bytes=card_bytes,
+        max_bytes=max_bytes,
+        cited_body=cited_body,
+        target_titles=target_titles,
+        alt_labels=alt_labels,
+        inline_ids=inline_ids,
+        gold_cids=gold_cids,
+        gold_doc_groups=gold_doc_groups,
+        slug_ok=slug_ok,
+        clean_slug=clean_slug,
+    )
+    return _score_feedback(score, feedback)
+
+
+def _make_scout_gepa_metric(rt: yrt.YawRuntime) -> Callable[..., ScoreWithFeedback]:
+    index = yrt.get_retrieval_index(rt)
+    db_path = yc.require_path(rt.config.db_path, "db_path")
+    embed_fn = rt.embed_fn
+    task_mode = rt.config.embedding_task_mode
+    embed_lock = threading.Lock()
+    cache_lock = threading.Lock()
+    query_cache: dict[str, tuple[NDArray[np.float32], NDArray[np.float64]]] = {}
+
+    def _locked_embed(texts: list[str]) -> Any:
+        with embed_lock:
+            return embed_fn(texts)
+
+    def _metric(
+        gold: dspy.Example,
+        pred: dspy.Prediction,
+        trace: DSPyTrace | None = None,
+        pred_name: str | None = None,
+        pred_trace: DSPyTrace | None = None,
+    ) -> ScoreWithFeedback:
+        with contextlib.closing(yret.open_readonly_db(db_path)) as conn:
+            return scout_gepa_metric(
+                gold,
+                pred,
+                trace,
+                pred_name,
+                pred_trace,
+                index=index,
+                conn=conn,
+                embed_fn=_locked_embed,
+                task_mode=task_mode,
+                query_cache=query_cache,
+                cache_lock=cache_lock,
+            )
+
+    return _metric
 
 
 @functools.cache
@@ -521,10 +910,69 @@ def _build_train_val_splits(
 def _corpus_recall_5(payload: Mapping[str, Any], gold_docs: Sequence[str]) -> float:
     texts = [
         str(item.get("text", ""))
-        for item in (payload.get("results") or ())[:5]
+        for item in (payload.get("results") or ())
         if not item.get("stale") and not str(item.get("source", {}).get("rel_posix_path", "")).startswith("wiki:")
-    ]
+    ][:5]
     return float(yds.score_retrieval_recalls([gold_docs], [texts], k_list=(5,))[0]["Recall@5"])
+
+
+def _precompute_corpus_gold_chunks(
+    rt: yrt.YawRuntime, unique_golds: Sequence[str]
+) -> tuple[dict[str, list[int]], dict[int, str]]:
+    if not unique_golds:
+        return {}, {}
+    corpus_root = yc.require_path(rt.config.corpus_root, "corpus_root")
+    wiki_root = rt.config.wiki_root
+    raw_root = yrt.resolve_raw_root(rt.config)
+    index = yrt.get_retrieval_index(rt)
+    by_gold: dict[str, list[int]] = {g: [] for g in unique_golds}
+    titles: dict[int, str] = {}
+    cg = index.citation_graph
+    for doc_i, rel_path in enumerate(index.distinct_paths):
+        if rel_path.startswith(yc.WIKI_REL_PREFIX):
+            continue
+        src_path = yc.resolve_source_path(rel_path, corpus_root, wiki_root=wiki_root, raw_root=raw_root)
+        if not src_path.is_file():
+            continue
+        doc_text = yc.normalize_lf(src_path.read_text(encoding="utf-8"))
+        matched_golds = [g for g in unique_golds if yds.doc_matches_gold(doc_text, g)]
+        if not matched_golds:
+            continue
+        positions = (
+            cg.dc_indices[int(cg.dc_indptr[doc_i]) : int(cg.dc_indptr[doc_i + 1])]
+            if cg is not None
+            else (index.path_idx == doc_i).nonzero()[0]
+        )
+        cids = [int(index.chunk_ids[int(pos)]) for pos in positions]
+        title = index.doc_titles.get(rel_path, "")
+        for g in matched_golds:
+            by_gold[g].extend(cids)
+        if title:
+            for cid in cids:
+                titles[cid] = title
+    return by_gold, titles
+
+
+def _payload_to_passages(payload: Mapping[str, Any]) -> tuple[list[yc.HydratedPassage], tuple[tuple[int, float], ...]]:
+    passages = [
+        yc.HydratedPassage(
+            yc.ChunkPointer(
+                int(it["chunk_id"]),
+                str(s["rel_posix_path"]),
+                "",
+                int(s["start_line"]),
+                int(s["end_line"]),
+                title=str(s.get("title", "")),
+            ),
+            str(it.get("text", "")),
+            float(it["score"]),
+            bool(it.get("stale")),
+        )
+        for it in payload.get("results") or ()
+        for s in (it["source"],)
+    ]
+    next_cands = tuple([(int(n["chunk_id"]), float(n["score"])) for n in (payload.get("next") or ())])
+    return passages, next_cands
 
 
 def _collect_split_scout_examples(
@@ -532,54 +980,66 @@ def _collect_split_scout_examples(
 ) -> tuple[list[dspy.Example], float | None]:
     import dspy
 
-    collected: list[dspy.Example] = []
+    candidates: list[tuple[dspy.Example, list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]] = []
+    fallback_candidates: list[tuple[dspy.Example, list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]] = []
     r5_scores: list[float] = []
     for ex in examples:
-        payload = yrt.call_on_loop(rt, yrt.arecall_payload(rt, str(ex.question), top_k=5, allow_scout=False))
-        passages = [
-            yc.HydratedPassage(
-                yc.ChunkPointer(
-                    int(it["chunk_id"]),
-                    str(s["rel_posix_path"]),
-                    "",
-                    int(s["start_line"]),
-                    int(s["end_line"]),
-                    title=str(s.get("title", "")),
-                ),
-                str(it.get("text", "")),
-                float(it["score"]),
-                bool(it.get("stale")),
-            )
-            for it in payload.get("results") or ()
-            for s in (it["source"],)
-        ]
-        next_cands = tuple([(int(n["chunk_id"]), float(n["score"])) for n in (payload.get("next") or ())])
+        payload = yrt.call_on_loop(rt, yrt.arecall_payload(rt, str(ex.question), top_k=20, allow_scout=False))
+        gold_docs, gold_answers = getattr(ex, "gold_docs", None), getattr(ex, "gold_answers", ()) or ()
+        if (r5 := _corpus_recall_5(payload, gold_docs) if gold_docs else None) is not None:
+            r5_scores.append(r5)
+        should_abstain = _is_refusal_gold(gold_docs, gold_answers)
+        if not should_abstain and not gold_docs:
+            continue
+        passages, next_cands = _payload_to_passages(payload)
+        passages = passages[:5]
         sr: yret.SearchResult | None = None
         if passages or "log_bf" in payload:
             ranked = tuple([(hp.pointer.chunk_id, hp.score) for hp in passages])
             lbf, cov = float(payload.get("log_bf", float("nan"))), float(payload.get("coverage", 0.0))
             max_sc = max([hp.score for hp in passages], default=0.0)
             sr = yret.SearchResult(ranked, lbf, max_sc, 0.0, 0.0, len(passages), cov, next_candidates=next_cands)
-        gold_docs, gold_answers = getattr(ex, "gold_docs", None), getattr(ex, "gold_answers", ()) or ()
-        if (r5 := _corpus_recall_5(payload, gold_docs) if gold_docs else None) is not None:
-            r5_scores.append(r5)
-        no_docs = gold_docs is not None and len(gold_docs) == 0
-        ga_lows = [a.casefold() for a in gold_answers] if no_docs else ()
-        should_abstain = no_docs and any(m in a for a in ga_lows for m in _REFUSAL_MARKERS)
-        if not (should_abstain or ywiki.should_queue_scout(sr, passages) or (r5 is not None and r5 < 1.0)):
-            continue
+        if should_abstain or (r5 is not None and r5 < 1.0):
+            candidates.append((ex, passages, next_cands, should_abstain))
+        elif ywiki.should_queue_scout(sr, passages):
+            fallback_candidates.append((ex, passages, next_cands, should_abstain))
+
+    active_candidates = candidates if candidates else fallback_candidates
+    unique_golds: dict[str, None] = {}
+    for ex, _, _, should_abstain in active_candidates:
+        if not should_abstain:
+            for g in getattr(ex, "gold_docs", None) or ():
+                unique_golds.setdefault(g, None)
+
+    by_gold, all_titles = _precompute_corpus_gold_chunks(rt, list(unique_golds))
+    collected: list[dspy.Example] = []
+    for ex, passages, next_cands, should_abstain in active_candidates:
         fresh, slugs, src_titles = yrt.prepare_scout_context(rt, passages, next_cands)
         if not fresh:
             continue
-        gd = gold_docs or ()
-        gcids = [hp.pointer.chunk_id for hp in fresh if any(yds.doc_matches_gold(hp.text, g) for g in gd)] if gd else []
+        gold_docs = getattr(ex, "gold_docs", None)
+        gold_answers = getattr(ex, "gold_answers", ()) or ()
+        if should_abstain:
+            full_gcids: list[int] = []
+            gold_doc_chunk_groups: list[list[int]] = []
+        else:
+            gold_doc_chunk_groups = [
+                list(dict.fromkeys(grp)) for g in dict.fromkeys(gold_docs or ()) if (grp := by_gold.get(g, ()))
+            ]
+            full_gcids = list(dict.fromkeys([cid for grp in gold_doc_chunk_groups for cid in grp]))
+            if not full_gcids:
+                continue
+        gold_titles = {cid: all_titles[cid] for cid in full_gcids if cid in all_titles}
         ex_out = dspy.Example(
             query=str(ex.question),
-            passages=yret.format_recall_text(yret.build_recall_payload(fresh)),
+            passages=ywiki.format_scout_passages(fresh, source_titles=src_titles),
             existing_slugs=", ".join(slugs) if slugs else "none",
             source_titles=src_titles,
             fresh_ids=[hp.pointer.chunk_id for hp in fresh],
-            gold_chunk_ids=gcids,
+            gold_chunk_ids=full_gcids,
+            full_gold_chunk_ids=full_gcids,
+            gold_doc_chunk_groups=gold_doc_chunk_groups,
+            gold_source_titles=gold_titles,
             gold_docs=gold_docs,
             gold_answers=list(gold_answers),
             should_abstain=should_abstain,
@@ -592,12 +1052,21 @@ def _collect_split_scout_examples(
 def _warm_trainset_wiki(rt: yrt.YawRuntime, trainset: Sequence[dspy.Example], scout_prog_path: Path) -> float | None:
     if scout_prog_path.is_file():
         yrt.reload_scout_predictor(rt, scout_prog_path)
+    pass1_payloads: list[tuple[Sequence[str], dict[str, Any]]] = []
+    any_queued = False
     for ex in trainset:
-        yrt.call_on_loop(rt, yrt.arecall_payload(rt, str(ex.question), top_k=5, allow_scout=True))
-    yrt.call_on_loop(rt, yrt.wait_for_scout_idle(rt, timeout=120.0))
+        payload = yrt.call_on_loop(rt, yrt.arecall_payload(rt, str(ex.question), top_k=20, allow_scout=True))
+        if payload.get("card_queued"):
+            any_queued = True
+        if gd := getattr(ex, "gold_docs", None):
+            pass1_payloads.append((gd, payload))
+    yrt.call_on_loop(rt, yrt.wait_for_scout_idle(rt, timeout=None))
+    if not any_queued:
+        scores = [_corpus_recall_5(payload, gd) for gd, payload in pass1_payloads]
+        return (sum(scores) / len(scores)) if scores else None
     scores = [
         _corpus_recall_5(
-            yrt.call_on_loop(rt, yrt.arecall_payload(rt, str(ex.question), top_k=5, allow_scout=False)), gd
+            yrt.call_on_loop(rt, yrt.arecall_payload(rt, str(ex.question), top_k=20, allow_scout=False)), gd
         )
         for ex in trainset
         if (gd := getattr(ex, "gold_docs", None))
@@ -661,11 +1130,12 @@ def _execute_4_stage_pipeline(
         scout_train, pass1_r5 = _collect_split_scout_examples(rt, trainset, chunk_size=run_cfg.chunk_size)
         scout_val, _ = _collect_split_scout_examples(rt, valset, chunk_size=run_cfg.chunk_size)
         if scout_train:
+            scout_tools = yqa.make_qa_tools(rt, allow_scout=False, include_title=True)
             best_scout, scout_n, scout_scores = _run_gepa_compile(
-                ywiki.build_scout_predictor(),
+                ywiki.build_scout_predictor(tools=scout_tools, max_iters=4),
                 scout_train,
                 scout_val or None,
-                scout_gepa_metric,
+                _make_scout_gepa_metric(rt),
                 opts,
                 scout_prog_path,
                 telem_dir / "scout",
@@ -755,19 +1225,37 @@ def optimize_dspy(
         trainset, valset = _build_train_val_splits(loaded)
         if len(valset) > 35:
             yc.get_logger("yaw.optimize").info("Validation set has %d (> 35 GEPA Pareto threshold).", len(valset))
-        eff_wiki_root = (Path(opt_cfg.wiki_root) if opt_cfg.wiki_root is not None else (opt_dir / "wiki")).resolve()
+        eff_wiki_root = (
+            Path(opt_cfg.wiki_root) if opt_cfg.wiki_root is not None else (opt_dir / "optimize_wiki")
+        ).resolve()
         opt_dir.mkdir(parents=True, exist_ok=True)
         _write_json(status_path, {"state": "running", "pid": os.getpid(), "started_at": time.time()})
         try:
             if fresh:
+                live_roots = tuple(Path(p).resolve() for p in (cfg.wiki_root, cfg.raw_root) if p is not None)
+                wiki_overlaps_live = any(
+                    eff_wiki_root == r or eff_wiki_root.is_relative_to(r) or r.is_relative_to(eff_wiki_root)
+                    for r in live_roots
+                )
+                opt_state_root = None if opt_cfg.state_dir is None else yc.resolve_coco_state_root(opt_cfg.state_dir)
+                live_state_root = None if cfg.state_dir is None else yc.resolve_coco_state_root(cfg.state_dir)
+                state_overlaps_live = (
+                    opt_state_root is not None
+                    and live_state_root is not None
+                    and (
+                        opt_state_root == live_state_root
+                        or opt_state_root.is_relative_to(live_state_root)
+                        or live_state_root.is_relative_to(opt_state_root)
+                    )
+                )
                 wipe = (
                     prog_path,
                     scout_prog_path,
                     audit_path,
                     telem_dir,
                     *(Path(f"{db_path}{s}") for s in ("", "-wal", "-shm", "-journal")),
-                    *([] if opt_cfg.wiki_root is not None else [eff_wiki_root]),
-                    *([] if opt_cfg.state_dir is None else [yc.resolve_coco_state_root(opt_cfg.state_dir)]),
+                    *([] if opt_cfg.wiki_root is not None or wiki_overlaps_live else [eff_wiki_root]),
+                    *([] if opt_state_root is None or state_overlaps_live else [opt_state_root]),
                 )
                 for p in wipe:
                     shutil.rmtree(p) if p.is_dir() else p.unlink(missing_ok=True)

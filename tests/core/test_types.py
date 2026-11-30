@@ -13,6 +13,7 @@ from typing import Any, cast, get_args
 import yaw.core.types as core_types
 from yaw.core.types import (
     EMBEDDING_TASK_MODES,
+    RAW_REL_PREFIX,
     WIKI_REL_PREFIX,
     ChunkPointer,
     DaemonStatus,
@@ -27,9 +28,11 @@ from yaw.core.types import (
     format_doc_for_embedding,
     format_query_for_embedding,
     inclusive_end_line,
+    is_raw_rel_path,
     is_strict_int,
     is_wiki_rel_path,
     leading_frontmatter_end,
+    make_raw_rel_path,
     make_wiki_rel_path,
     markdown_heading_level,
     normalize_ast_heading,
@@ -46,6 +49,7 @@ from yaw.core.types import (
     split_lf_lines,
     strip_host_brackets,
     strip_inline_citations,
+    strip_raw_rel_path,
     strip_wiki_rel_path,
 )
 
@@ -201,6 +205,19 @@ class TypesTests(unittest.TestCase):
         self.assertNotIn("tok_99", masked)
         self.assertNotIn("my-raw-secret", masked)
 
+        quoted_masked = redact_secrets(
+            '{"api_key": "custom-secret-123"} api_key="toml secret 456" '
+            'api_key = \'single-quoted-789\' OPENAI_API_KEY="env-secret-000" api_key_name="public"',
+            "",
+        )
+        for leaked in ("custom-secret-123", "toml secret 456", "single-quoted-789", "env-secret-000"):
+            self.assertNotIn(leaked, quoted_masked)
+        self.assertIn('"api_key": [REDACTED]', quoted_masked)
+        self.assertIn("api_key=[REDACTED]", quoted_masked)
+        self.assertIn("api_key = [REDACTED]", quoted_masked)
+        self.assertIn("OPENAI_API_KEY=[REDACTED]", quoted_masked)
+        self.assertIn('api_key_name="public"', quoted_masked)
+
         self.assertEqual(render_document_text("Doc", "Body"), "Doc\nBody")
         self.assertEqual(format_query_for_embedding("who?"), "task: question answering | query: who?")
         self.assertEqual(format_doc_for_embedding("Body", title="Doc"), "title: Doc | text: Body")
@@ -248,6 +265,7 @@ class TypesTests(unittest.TestCase):
             "ErrorCode",
             "HydratedPassage",
             "QAResult",
+            "RAW_REL_PREFIX",
             "WIKI_REL_PREFIX",
             "YawRuntimeError",
             "advance_markdown_fence",
@@ -257,9 +275,11 @@ class TypesTests(unittest.TestCase):
             "format_doc_for_embedding",
             "format_query_for_embedding",
             "inclusive_end_line",
+            "is_raw_rel_path",
             "is_strict_int",
             "is_wiki_rel_path",
             "leading_frontmatter_end",
+            "make_raw_rel_path",
             "make_wiki_rel_path",
             "markdown_heading_level",
             "normalize_ast_heading",
@@ -276,6 +296,7 @@ class TypesTests(unittest.TestCase):
             "split_lf_lines",
             "strip_host_brackets",
             "strip_inline_citations",
+            "strip_raw_rel_path",
             "strip_wiki_rel_path",
         ]
         self.assertEqual(core_types.__all__, expected_all)
@@ -351,17 +372,32 @@ class TypesTests(unittest.TestCase):
 
         corpus_ptr = ChunkPointer(1, "docs/sample.md", "h", 1, 5)
         wiki_ptr = ChunkPointer(2, "wiki:cards/topic.md", "h", 1, 5)
+        raw_ptr = ChunkPointer(3, "raw:notes/session.md", "h", 1, 5)
         self.assertEqual(corpus_ptr.provenance, "corpus")
         self.assertEqual(wiki_ptr.provenance, "wiki")
+        self.assertEqual(raw_ptr.provenance, "raw")
+
+        self.assertEqual(RAW_REL_PREFIX, "raw:")
+        self.assertFalse(is_raw_rel_path("wiki:cards/a.md"))
+        self.assertTrue(is_raw_rel_path("raw:notes/a.md"))
+        self.assertEqual(make_raw_rel_path("notes\\session.md"), "raw:notes/session.md")
+        self.assertEqual(strip_raw_rel_path("raw:notes/session.md"), "notes/session.md")
+        with self.assertRaises(ValueError):
+            make_raw_rel_path("raw:dup.md")
+        with self.assertRaises(ValueError):
+            strip_raw_rel_path("raw:   ")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir).resolve()
             corpus_root = root / "corpus"
             wiki_root = root / "wiki"
+            raw_root = root / "raw"
             (corpus_root / "docs").mkdir(parents=True)
             (wiki_root / "cards").mkdir(parents=True)
+            (raw_root / "notes").mkdir(parents=True)
             (corpus_root / "docs" / "sample.md").write_text("# Doc\n", encoding="utf-8")
             (wiki_root / "cards" / "topic.md").write_text("# Topic\n", encoding="utf-8")
+            (raw_root / "notes" / "session.md").write_text("# Session\n", encoding="utf-8")
 
             self.assertEqual(
                 resolve_source_path("docs/sample.md", corpus_root),
@@ -371,11 +407,20 @@ class TypesTests(unittest.TestCase):
                 resolve_source_path("wiki:cards/topic.md", corpus_root, wiki_root),
                 (wiki_root / "cards" / "topic.md").resolve(),
             )
+            self.assertEqual(
+                resolve_source_path("raw:notes/session.md", corpus_root, wiki_root, raw_root),
+                (raw_root / "notes" / "session.md").resolve(),
+            )
             with self.assertRaises(YawRuntimeError) as exc_ctx:
                 resolve_source_path("wiki:cards/topic.md", corpus_root, None)
             self.assertEqual(exc_ctx.exception.code, "CONSISTENCY_ERROR")
+            with self.assertRaises(YawRuntimeError) as exc_raw_ctx:
+                resolve_source_path("raw:notes/session.md", corpus_root, wiki_root, None)
+            self.assertEqual(exc_raw_ctx.exception.code, "CONSISTENCY_ERROR")
             with self.assertRaises(ValueError):
                 resolve_source_path("wiki:../escape.md", corpus_root, wiki_root)
+            with self.assertRaises(ValueError):
+                resolve_source_path("raw:../escape.md", corpus_root, wiki_root, raw_root)
 
     def test_leading_frontmatter_end_and_markdown_heading_level_edge_cases(self):
         fm_lines = [

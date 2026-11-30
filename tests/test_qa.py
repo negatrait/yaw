@@ -52,6 +52,7 @@ from yaw.runtime import (
     arecall_payload,
     get_retrieval_index,
     runtime_lifespan,
+    write_wiki_and_sync,
 )
 from yaw.wiki import WikiCardSource, create_lm, write_wiki_card
 
@@ -1235,6 +1236,364 @@ def test_qa_tools_and_ask_question_enforce_wiki_card_provenance_drift(tmp_path: 
                 with pytest.raises(YawRuntimeError) as exc_stale_cite:
                     await aask_runtime(rt, "What happened?")
                 assert exc_stale_cite.value.code == "CONSISTENCY_ERROR"
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_qa_abstention_after_stale_view_and_ast_island_budget(tmp_path: Path) -> None:
+    import inspect
+
+    from cocoindex.connectorkits.fingerprint import fingerprint_str
+
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+
+    src_text = "# Core\nApollo nominal telemetry fact."
+    (corpus_dir / "core.md").write_text(src_text + "\n", encoding="utf-8")
+    big_lines = [f"QuantumCalibUnique calibration line {i:03d} with unique details." for i in range(1, 90)]
+    (corpus_dir / "island.md").write_text("# Giant Island\n" + "\n".join(big_lines) + "\n", encoding="utf-8")
+    src_hash = fingerprint_str(src_text).hex()
+    write_wiki_card(
+        wiki_dir,
+        "stale-abstain-card",
+        "Stale Abstain Card",
+        "Zirconium thruster synthesis quoting Core.",
+        sources=[WikiCardSource(rel_path="core.md", start_line=1, end_line=2, source_hash=src_hash)],
+    )
+    cfg = _make_cfg(tmp_path, corpus_root=corpus_dir, wiki_root=wiki_dir, chunk_size=500, chunk_overlap=0)
+
+    abstain_mode = {"reply": "Insufficient references in corpus."}
+
+    def _abstain_after_stale_responder(_turn: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        if "tool" not in [m.get("role") for m in msgs]:
+            return 200, tool_reply("Search", [{"name": "search_passages", "args": {"query": "Zirconium"}}])
+        return 200, tool_reply("Submit", [{"name": "submit", "args": {"answer": abstain_mode["reply"]}}])
+
+    srv, state = start_wire_replay_server(chat_responder=_abstain_after_stale_responder)
+    try:
+        qa_cfg = replace(cfg, base_url=state["base_url"], qa_model="openai/mock-qa")
+
+        async def _run() -> None:
+            async with _open_qa_runtime(qa_cfg, lm=create_lm(qa_cfg)) as rt:
+                idx = get_retrieval_index(rt)
+                island_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "island.md")
+                (corpus_dir / "core.md").write_text("# Core\nDrifted after wiki synthesis.\n", encoding="utf-8")
+
+                # Abstaining after retrieving a [STALE ON DISK] wiki card succeeds cleanly with empty citations
+                res = await aask_runtime(rt, "What is Zirconium?")
+                assert res.answer == ABSTAIN_REPLY
+                assert res.citations == ()
+                assert res.passages == ()
+
+                # Abstaining with a hallucinated chunk_id still fails fast with MODEL_ERROR
+                abstain_mode["reply"] = f"{ABSTAIN_REPLY} [chunk_id=999999]"
+                with pytest.raises(YawRuntimeError) as exc_bad:
+                    await aask_runtime(rt, "What is Zirconium?")
+                assert exc_bad.value.code == "MODEL_ERROR"
+
+                with pytest.raises(YawRuntimeError) as exc_budget:
+                    make_qa_tools(rt, max_chars=-1)
+                assert exc_budget.value.code == "INVALID_INPUT"
+
+                tools = make_qa_tools(rt, allow_scout=False)
+                assert [inspect.signature(t.func).parameters["top_k"].default for t in tools[:3]] == [5, 6, 5]
+                search_fn, grep_fn, _exp_fn, read_fn = (t.func for t in tools)
+
+                def _check_budget() -> None:
+                    s_out = search_fn("QuantumCalibUnique")
+                    g_out = grep_fn("QuantumCalibUnique", top_k=2)
+                    r_out = read_fn(island_cid)
+                    assert "[... lines " in s_out and "[... lines " in g_out
+                    assert "[... lines " not in r_out
+
+                await asyncio.to_thread(_check_budget)
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_read_chunk_tool_bounds_giant_passage_while_aread_chunk_payload_stays_uncropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaw.runtime.queries as rt_queries
+    from yaw.runtime import aread_chunk_payload
+
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir(parents=True)
+    lines = [f"TelemetryLine{i:03d} nominal payload data." for i in range(1, 25)]
+    (corpus_dir / "long.md").write_text("# Long Chunk\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    cfg = _make_cfg(tmp_path, corpus_root=corpus_dir, chunk_size=1200, chunk_overlap=0)
+
+    async def _run() -> None:
+        async with _open_qa_runtime(cfg, lm=None) as rt:
+            idx = get_retrieval_index(rt)
+            long_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "long.md")
+
+            uncropped = await aread_chunk_payload(rt, long_cid)
+            uncropped_text = str(uncropped["results"][0]["text"])
+            assert len(uncropped_text) > 700
+            assert "[... lines " not in uncropped_text and "[... AST section cropped ...]" not in uncropped_text
+
+            cropped = await aread_chunk_payload(rt, long_cid, max_chars=250)
+            cropped_text = str(cropped["results"][0]["text"])
+            assert "[... lines " in cropped_text and len(cropped_text) <= 250
+
+            with pytest.raises(YawRuntimeError) as exc_bad_mc:
+                await aread_chunk_payload(rt, long_cid, max_chars=-1)
+            assert exc_bad_mc.value.code == "INVALID_INPUT"
+
+            seen_max_chars: list[int | None] = []
+            orig_aread = rt_queries.aread_chunk_payload
+
+            async def _spy_aread(
+                rt_arg: YawRuntime, chunk_id: int, *, max_chars: int | None = None, _admitted: bool = False
+            ) -> dict[str, Any]:
+                seen_max_chars.append(max_chars)
+                return await orig_aread(rt_arg, chunk_id, max_chars=max_chars, _admitted=_admitted)
+
+            monkeypatch.setattr(rt_queries, "aread_chunk_payload", _spy_aread)
+
+            _, _, _, read_default = (t.func for t in make_qa_tools(rt, allow_scout=False))
+            out_default = await asyncio.to_thread(read_default, long_cid)
+            assert "TelemetryLine001" in out_default and "TelemetryLine024" in out_default
+
+            _, _, _, read_large_budget = (t.func for t in make_qa_tools(rt, allow_scout=False, max_chars=3000))
+            await asyncio.to_thread(read_large_budget, long_cid)
+            assert seen_max_chars == [max(max(cfg.chunk_size * 2, 2000) * 4, 8000), 12000]
+
+    asyncio.run(_run())
+
+
+def test_qa_accepts_fresh_wiki_inline_primary_citations_and_rejects_ungrounded_or_stale(tmp_path: Path) -> None:
+    from cocoindex.connectorkits.fingerprint import fingerprint_str
+
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+
+    src_text = "# SoulStice\nAshley J. Llorens (SoulStice) was born in Chicago, IL."
+    (corpus_dir / "soulstice.md").write_text(src_text + "\n", encoding="utf-8")
+    cfg = _make_cfg(tmp_path, corpus_root=corpus_dir, wiki_root=wiki_dir)
+
+    async def _discover_primary_cid() -> int:
+        async with _open_qa_runtime(cfg, lm=None) as rt:
+            idx = get_retrieval_index(rt)
+            return next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "soulstice.md")
+
+    primary_cid = asyncio.run(_discover_primary_cid())
+    src_hash = fingerprint_str(src_text).hex()
+    write_wiki_card(
+        wiki_dir,
+        "soulstice",
+        "SoulStice",
+        f"Ashley J. Llorens (SoulStice) was born in Chicago, IL [chunk_id={primary_cid}] (phantom [chunk_id=999999]).",
+        sources=[WikiCardSource(rel_path="soulstice.md", start_line=1, end_line=2, source_hash=src_hash)],
+    )
+
+    wiki_cid_box = [0]
+    answer_box = [""]
+
+    def _wiki_cite_responder(_turn: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        if "tool" not in [m.get("role") for m in msgs]:
+            return 200, tool_reply("Read wiki card", [{"name": "read_chunk", "args": {"chunk_id": wiki_cid_box[0]}}])
+        return 200, tool_reply("Submit", [{"name": "submit", "args": {"answer": answer_box[0]}}])
+
+    srv, state = start_wire_replay_server(chat_responder=_wiki_cite_responder)
+    try:
+        qa_cfg = replace(cfg, base_url=state["base_url"], qa_model="openai/mock-qa")
+
+        async def _run() -> None:
+            async with _open_qa_runtime(qa_cfg, lm=create_lm(qa_cfg)) as rt:
+                idx = get_retrieval_index(rt)
+                wiki_cid = next(
+                    int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "wiki:soulstice.md"
+                )
+                wiki_cid_box[0] = wiki_cid
+
+                # 1. Citing a real primary [chunk_id=<int>] observed inside a fresh hydrated wiki: card succeeds
+                # and hydrates/verifies the primary chunk directly from disk.
+                answer_box[0] = f"Chicago, IL [chunk_id={primary_cid}]"
+                res = await aask_runtime(rt, "Where was SoulStice born?")
+                assert res.answer == f"Chicago, IL [chunk_id={primary_cid}]"
+                assert len(res.passages) == 1
+                assert res.passages[0].pointer.chunk_id == primary_cid
+                assert res.passages[0].pointer.rel_posix_path == "soulstice.md"
+                assert not res.passages[0].stale_on_disk
+                assert "Chicago, IL" in res.passages[0].text
+
+                # 2. Citing a phantom [chunk_id=999999] (even if mentioned inside the wiki: card) raises MODEL_ERROR.
+                answer_box[0] = f"Chicago, IL [chunk_id={primary_cid}] [chunk_id=999999]"
+                with pytest.raises(YawRuntimeError) as exc_phantom:
+                    await aask_runtime(rt, "Where was SoulStice born?")
+                assert exc_phantom.value.code == "MODEL_ERROR"
+                assert "999999" in str(exc_phantom.value)
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 3. Non-wiki: inline IDs, [STALE ON DISK] wiki blocks, and trailing next:/links:/scout: metadata are excluded.
+    pred = dspy.Prediction(
+        answer="Test",
+        history=dspy.History(
+            messages=[
+                {
+                    "tool_calls": {
+                        "tool_calls": [
+                            {"id": "c-1", "name": "search_passages"},
+                            {"id": "c-2", "name": "read_chunk"},
+                            {"id": "c-3", "name": "search_passages"},
+                        ],
+                        "tool_call_results": [
+                            {
+                                "tool_call_id": "c-1",
+                                "value": (
+                                    "[chunk_id=10] (corpus.md:1-3) score=0.900:\n"
+                                    "Non-wiki raw text [chunk_id=111].\n\n"
+                                    "[chunk_id=20] (wiki:stale.md:1-4) score=0.850:\n"
+                                    "[STALE ON DISK] wiki:stale.md [chunk_id=222]"
+                                ),
+                            },
+                            {
+                                "tool_call_id": "c-2",
+                                "value": (
+                                    "[chunk_id=30] (wiki:fresh.md:1-4) score=0.750:\n"
+                                    "Verified fact [chunk_id=333].\n"
+                                    'next: 444 "Neighbor [chunk_id=555]" (0.600)\n'
+                                    "links: 30->666\n"
+                                    "scout: queued"
+                                ),
+                            },
+                            {
+                                "tool_call_id": "c-3",
+                                "value": (
+                                    "[chunk_id=31] (wiki:multi.md:1-4) score=0.800:\n"
+                                    "First block [chunk_id=334].\n\n"
+                                    "[chunk_id=40] (other.md:1-2) score=0.500:\n"
+                                    "Second block [chunk_id=777]."
+                                ),
+                            },
+                        ],
+                    }
+                }
+            ]
+        ),
+    )
+    _, call_count, seen = collect_tool_history(pred)
+    assert call_count == 3
+    assert seen == {
+        10: (0.9, 0),
+        20: (0.85, 1),
+        30: (0.75, 2),
+        333: (0.75, 3),
+        31: (0.8, 4),
+        334: (0.8, 5),
+        40: (0.5, 6),
+    }
+    for excluded_cid in (111, 222, 444, 555, 666, 777):
+        assert excluded_cid not in seen
+
+
+def test_aask_runtime_accepts_mid_episode_synced_wiki_citation_and_rejects_phantom(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "corpus"
+    wiki_dir = tmp_path / "wiki"
+    corpus_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+    (corpus_dir / "core.md").write_text("# Core\nZephyrTelemetry baseline nominal.\n", encoding="utf-8")
+    cfg = _make_cfg(tmp_path, corpus_root=corpus_dir, wiki_root=wiki_dir, chunk_size=500, chunk_overlap=0)
+
+    episode_state: dict[str, Any] = {
+        "rt": None,
+        "loop": None,
+        "core_cid": 0,
+        "initial_idx": None,
+        "synced_wiki_cid": 0,
+        "cite_phantom": False,
+    }
+
+    def _mid_episode_responder(_turn: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+        if not tool_msgs:
+            if episode_state["synced_wiki_cid"] == 0:
+                rt_obj = episode_state["rt"]
+                loop_obj = episode_state["loop"]
+                assert rt_obj is not None and loop_obj is not None
+                written = asyncio.run_coroutine_threadsafe(
+                    write_wiki_and_sync(
+                        rt_obj,
+                        slug="mid-episode-card",
+                        title="Mid Episode Synthesis",
+                        body="CobaltBeacon91 synthesis confirmed from Core.",
+                        source_chunk_ids=[int(episode_state["core_cid"])],
+                    ),
+                    loop_obj,
+                ).result(timeout=15.0)
+                assert written["synced"] is True
+            return 200, tool_reply(
+                "Grep fresh wiki synthesis",
+                [{"name": "lexical_grep", "args": {"query": "CobaltBeacon91", "top_k": 5}}],
+            )
+        tool_text = str(tool_msgs[-1].get("content", ""))
+        match = _CID_IN_PROMPT_RE.search(tool_text)
+        assert match is not None, f"Expected [chunk_id=...] in tool output, got: {tool_text}"
+        new_wiki_cid = int(match.group(1))
+        initial_idx = episode_state["initial_idx"]
+        assert initial_idx is not None and initial_idx.pos_of(new_wiki_cid) is None
+        episode_state["synced_wiki_cid"] = new_wiki_cid
+        if episode_state["cite_phantom"]:
+            return 200, tool_reply(
+                "Submit with phantom",
+                [{"name": "submit", "args": {"answer": f"CobaltBeacon91 [chunk_id={new_wiki_cid}] [chunk_id=999999]"}}],
+            )
+        return 200, tool_reply(
+            "Submit fresh wiki citation",
+            [{"name": "submit", "args": {"answer": f"CobaltBeacon91 [chunk_id={new_wiki_cid}]"}}],
+        )
+
+    srv, state = start_wire_replay_server(chat_responder=_mid_episode_responder)
+    try:
+        qa_cfg = replace(cfg, base_url=state["base_url"], qa_model="openai/mock-qa")
+
+        async def _run() -> None:
+            async with _open_qa_runtime(qa_cfg, lm=create_lm(qa_cfg)) as rt:
+                initial_idx = get_retrieval_index(rt)
+                core_cid = next(
+                    int(initial_idx.chunk_ids[i])
+                    for i in range(initial_idx.size)
+                    if initial_idx.rel_path_at(i) == "core.md"
+                )
+                episode_state["rt"] = rt
+                episode_state["loop"] = asyncio.get_running_loop()
+                episode_state["core_cid"] = core_cid
+                episode_state["initial_idx"] = initial_idx
+
+                res = await aask_runtime(rt, "What is CobaltBeacon91?")
+                synced_cid = int(episode_state["synced_wiki_cid"])
+                assert synced_cid > 0
+                assert res.answer == f"CobaltBeacon91 [chunk_id={synced_cid}]"
+                assert len(res.passages) == 1
+                assert res.passages[0].pointer.chunk_id == synced_cid
+                assert res.passages[0].pointer.rel_posix_path == "wiki:mid-episode-card.md"
+                assert not res.passages[0].stale_on_disk
+                assert "CobaltBeacon91 synthesis confirmed from Core." in res.passages[0].text
+
+                episode_state["cite_phantom"] = True
+                with pytest.raises(YawRuntimeError) as exc_phantom:
+                    await aask_runtime(rt, "What is CobaltBeacon91?")
+                assert exc_phantom.value.code == "MODEL_ERROR"
+                assert "999999" in str(exc_phantom.value)
 
         asyncio.run(_run())
     finally:

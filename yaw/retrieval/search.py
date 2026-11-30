@@ -219,7 +219,6 @@ def _score_query_evidence(
             excl_mat = None
         q_hat = prepare_query_vector(idx, query_embedding, exclude_vecs=excl_mat)
         all_q_cos = compute_all_query_cosines(idx, q_hat)
-        elig_list = None if all_elig else eligible.tolist()
         q_eff = norm_entity_text(query_text)
         q_anchors = extract_multilingual_anchors(conn, idx, eligible, q_eff, max_df_filter=d_query)
         q_trefs = extract_title_references(
@@ -231,7 +230,6 @@ def _score_query_evidence(
             d_query,
             d_bridge,
             all_eligible=all_elig,
-            elig_list=elig_list,
         )
 
         pos_cos = all_q_cos.astype(np.float64)
@@ -402,6 +400,7 @@ def prepare_search_rescore(
     exclude_chunk_ids: Sequence[int] | None = None,
     corpus_root: Path | str | None = None,
     wiki_root: Path | str | None = None,
+    raw_root: Path | str | None = None,
     embedding_task_mode: str = "distinct-titled",
 ) -> SearchResult | SentenceRescorePlan:
     """Run L4f + L4c diffusion and return a SentenceRescorePlan when k_eff > 1, else final SearchResult."""
@@ -442,7 +441,7 @@ def prepare_search_rescore(
             ptr_by_pos = {}
     if sub and corpus_root is not None:
         sent_offsets, formatted_sentences = hydrate_keff_sentences(
-            idx, sub, ptr_by_pos, corpus_root, wiki_root, embedding_task_mode
+            idx, sub, ptr_by_pos, corpus_root, wiki_root, embedding_task_mode, raw_root=raw_root
         )
         if formatted_sentences:
             v_chunk = np.vstack([vec_cache[p] for p in sub]).astype(np.float32, copy=False)
@@ -509,6 +508,7 @@ def search_index(
     embed_fn: EmbedFn | None = None,
     corpus_root: Path | str | None = None,
     wiki_root: Path | str | None = None,
+    raw_root: Path | str | None = None,
     embedding_task_mode: str = "distinct-titled",
 ) -> SearchResult:
     """Run M_EPIC4_KEFF retrieval: L4f <f2> frontier sharpening, L4c diffusion, Keff sentence MaxSim, and DPP."""
@@ -524,6 +524,7 @@ def search_index(
         exclude_chunk_ids=exclude_chunk_ids,
         corpus_root=corpus_root if embed_fn is not None else None,
         wiki_root=wiki_root,
+        raw_root=raw_root,
         embedding_task_mode=embedding_task_mode,
     )
     if isinstance(prepared, SearchResult):
@@ -563,6 +564,7 @@ def expand_citation_neighbors(
     *,
     corpus_root: Path | str,
     wiki_root: Path | str | None = None,
+    raw_root: Path | str | None = None,
     conn: sqlite3.Connection | None = None,
     top_k: int = 6,
     path_glob: str | None = None,
@@ -575,7 +577,7 @@ def expand_citation_neighbors(
     assert conn is not None and idx.citation_graph is not None and idx.diffusion_ops is not None
     pos, eligible, elig_pos = validated
 
-    c_root, w_root = resolve_roots(corpus_root, wiki_root)
+    c_root, w_root, r_root = resolve_roots(corpus_root, wiki_root, raw_root)
     vec_cache: dict[int, NDArray[np.float32]] = {}
     with snapshot_tx(conn, require_fts=True):
         src_ptr = fetch_chunk_pointers(conn, idx, [pos])[pos]
@@ -586,6 +588,7 @@ def expand_citation_neighbors(
         strict=True,
         path_cache=idx.resolved_path_cache,
         wiki_root=w_root,
+        raw_root=r_root,
     )
     n_elig_total = int(elig_pos.size) + 1
     lex_cap = min(int(elig_pos.size), max(top_k, math.ceil(2.0 * math.log(float(n_elig_total) + 1.0))))

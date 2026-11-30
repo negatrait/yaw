@@ -45,7 +45,7 @@ yaw/
 
 ## 5. System Invariants & Failure Policy
 
-1. **Declarative Ingestion (`yaw/pipeline/`):** Event-driven `localfs.walk_dir` over `corpus_root` and optional `wiki_root` with dir+subtree exclusions (`DEFAULT_EXCLUDED_PATTERNS`), AST-island parsing, bounded `16,384`-row streaming index/graph builds under a `512 MiB` pre-flight BLOB guard.
+1. **Declarative Ingestion (`yaw/pipeline/`):** Event-driven `localfs.walk_dir` over `corpus_root` and optional `wiki_root` / `raw_root` (`wiki:`, `raw:`) with dir+subtree exclusions (`DEFAULT_EXCLUDED_PATTERNS`), AST-island parsing, bounded `16,384`-row streaming index/graph builds under a `512 MiB` pre-flight BLOB guard.
 2. **Snapshot-Isolated Hydration (`yaw/retrieval/`):** Read paths use `?mode=ro` WAL connections wrapped in `snapshot_tx`; direct `fetch_chunk_pointers(..., strict=True)` fails fast on missing chunks, while `hydrate_ranked_passages(..., strict=False)` degrades live mid-reindex chunk replacement cleanly to `stale_on_disk=True` (`text=""`).
 3. **Fail-Fast Semantics:** Transient model retries use `dspy.LM(num_retries=...)` exclusively. Exhausted retries, SQLite errors, invalid TOML config, stopped daemon queries (`[NOT_READY]`), or invariant violations raise the original exception or typed `YawRuntimeError("[CODE]", ...)` immediately.
 4. **Zero-SLM Mode & Native Tool Calling:** `qa_model = ""` runs strictly in Tier-0 zero-LLM mode (`0` LM calls; background scouting disabled). QA and GEPA enforce native `dspy.lm15` tool calling (`temperature=1.0`, `tool_choice="required"`) and verify inline `[chunk_id=<int>]` citations against tool observations.

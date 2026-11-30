@@ -23,4 +23,7 @@ scratch/
 *.db
 .lean-ctx/
 .sentrux/
-.agents/
+.agents/*
+!.agents/plugins/
+.agents/plugins/*
+!.agents/plugins/yaw/

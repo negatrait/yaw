@@ -77,10 +77,8 @@ def match_postings(
     *,
     row_limit: int | None = None,
     all_eligible: bool | None = None,
-    elig_list: list[bool] | None = None,
 ) -> tuple[set[int], bool]:
     """Execute one FTS5 MATCH query and map matching rowids to eligible index positions via searchsorted."""
-    _ = elig_list
     if not expr:
         return set(), False
     sql = "SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?"
@@ -120,7 +118,6 @@ def lookup_u61_postings(
     row_limit: int | None = None,
     oversized_keys: set[tuple[str, bool, bool]],
     all_eligible: bool,
-    elig_list: list[bool] | None,
 ) -> set[int]:
     """Cached unicode61 FTS5 postings lookup supporting CJK bigrams and prefix stems."""
     if not term:
@@ -138,9 +135,7 @@ def lookup_u61_postings(
     else:
         expr = fts_quote(term)
 
-    out, truncated = match_postings(
-        conn, idx, eligible, expr, row_limit=row_limit, all_eligible=all_eligible, elig_list=elig_list
-    )
+    out, truncated = match_postings(conn, idx, eligible, expr, row_limit=row_limit, all_eligible=all_eligible)
     if truncated:
         oversized_keys.add(cache_key)
         return set()
@@ -220,7 +215,6 @@ def _lookup_anchor_term(
         row_limit=row_limit,
         oversized_keys=ctx.oversized,
         all_eligible=ctx.all_eligible,
-        elig_list=None,
     )
 
 
@@ -484,7 +478,6 @@ def extract_title_references(
     d_bridge: int,
     *,
     all_eligible: bool,
-    elig_list: list[bool] | None,
 ) -> list[tuple[str, tuple[int, ...], float, int]]:
     """Extract and IDF-score document title references matched in query text."""
     title_tbl = idx.title_by_first_word
@@ -497,11 +490,7 @@ def extract_title_references(
     probe_terms: list[str] = []
     for tk in matched_keys:
         pos_tup = title_tbl[tk[0]][1][tk]
-        cand_pos = (
-            pos_tup
-            if all_eligible
-            else tuple(v for v in pos_tup if (elig_list[v] if elig_list is not None else eligible[v]))
-        )
+        cand_pos = pos_tup if all_eligible else tuple(v for v in pos_tup if bool(eligible[v]))
         if not cand_pos or len(cand_pos) > d_bridge:
             continue
         filtered.append((tk, cand_pos))

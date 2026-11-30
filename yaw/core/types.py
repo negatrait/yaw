@@ -77,7 +77,9 @@ def require_path(path: Path | None, label: str) -> Path:
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b")
 _URL_USERINFO_RE = re.compile(r"(https?://)([^:/@\s]+):([^@/\s]+)@")
-_API_KEY_KV_RE = re.compile(r"(?i)(api_key\s*[=:]\s*)([^\s,;\"']+)")
+_API_KEY_KV_RE = re.compile(
+    r"(?i)([\"']?(?:\b|_)api_key\b[\"']?\s*[=:]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',;{}\[\]]+)"
+)
 
 
 def redact_secrets(text: str, api_key: str = "") -> str:
@@ -297,6 +299,7 @@ def require_corpus_dir(corpus_root: Path | str) -> Path:
 
 
 WIKI_REL_PREFIX = "wiki:"
+RAW_REL_PREFIX = "raw:"
 
 
 def is_wiki_rel_path(rel_path: str) -> bool:
@@ -304,41 +307,75 @@ def is_wiki_rel_path(rel_path: str) -> bool:
     return isinstance(rel_path, str) and rel_path.startswith(WIKI_REL_PREFIX)
 
 
-def make_wiki_rel_path(rel_path: str) -> str:
-    """Normalize `\\` to `/` and prefix a validated relative wiki path with `wiki:`."""
+def is_raw_rel_path(rel_path: str) -> bool:
+    """Return whether `rel_path` carries the canonical `raw:` provenance prefix."""
+    return isinstance(rel_path, str) and rel_path.startswith(RAW_REL_PREFIX)
+
+
+def _make_prefixed_rel_path(rel_path: str, prefix: str, kind: str) -> str:
     if not isinstance(rel_path, str) or not rel_path.strip():
-        raise ValueError("Relative wiki path must be a non-empty string.")
+        raise ValueError(f"Relative {kind} path must be a non-empty string.")
     if CTRL_CHAR_RE.search(rel_path):
-        raise ValueError(f"Control characters not allowed in wiki path: {rel_path!r}")
+        raise ValueError(f"Control characters not allowed in {kind} path: {rel_path!r}")
     norm = rel_path.replace("\\", "/")
-    if norm.startswith(WIKI_REL_PREFIX):
-        raise ValueError(f"Wiki path is already prefixed: {rel_path!r}")
+    if norm.startswith(prefix):
+        raise ValueError(f"{kind.capitalize()} path is already prefixed: {rel_path!r}")
     raw_rel = Path(norm)
     if raw_rel.is_absolute() or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
         raise ValueError(f"Absolute path not allowed: {rel_path!r}")
     if ".." in norm.split("/") or not raw_rel.parts or norm.endswith("/"):
-        raise ValueError(f"Invalid relative wiki path: {rel_path!r}")
-    return f"{WIKI_REL_PREFIX}{norm}"
+        raise ValueError(f"Invalid relative {kind} path: {rel_path!r}")
+    return f"{prefix}{norm}"
+
+
+def _strip_prefixed_rel_path(rel_path: str, prefix: str, kind: str) -> str:
+    if not isinstance(rel_path, str) or not rel_path.startswith(prefix):
+        raise ValueError(f"Expected {prefix!r}-prefixed path, got {rel_path!r}")
+    suffix = rel_path[len(prefix) :]
+    if not suffix.strip():
+        raise ValueError(f"{kind.capitalize()} path suffix must not be empty: {rel_path!r}")
+    return suffix
+
+
+def make_wiki_rel_path(rel_path: str) -> str:
+    """Normalize `\\` to `/` and prefix a validated relative wiki path with `wiki:`."""
+    return _make_prefixed_rel_path(rel_path, WIKI_REL_PREFIX, "wiki")
+
+
+def make_raw_rel_path(rel_path: str) -> str:
+    """Normalize `\\` to `/` and prefix a validated relative raw path with `raw:`."""
+    return _make_prefixed_rel_path(rel_path, RAW_REL_PREFIX, "raw")
 
 
 def strip_wiki_rel_path(rel_path: str) -> str:
     """Strip the `wiki:` prefix from a wiki relative path, raising ValueError if invalid."""
-    if not isinstance(rel_path, str) or not rel_path.startswith(WIKI_REL_PREFIX):
-        raise ValueError(f"Expected {WIKI_REL_PREFIX!r}-prefixed path, got {rel_path!r}")
-    suffix = rel_path[len(WIKI_REL_PREFIX) :]
-    if not suffix.strip():
-        raise ValueError(f"Wiki path suffix must not be empty: {rel_path!r}")
-    return suffix
+    return _strip_prefixed_rel_path(rel_path, WIKI_REL_PREFIX, "wiki")
 
 
-def resolve_source_path(rel_path: str, corpus_root: Path | str, wiki_root: Path | str | None = None) -> Path:
-    """Resolve a corpus or `wiki:`-prefixed relative path against its configured root."""
+def strip_raw_rel_path(rel_path: str) -> str:
+    """Strip the `raw:` prefix from a raw relative path, raising ValueError if invalid."""
+    return _strip_prefixed_rel_path(rel_path, RAW_REL_PREFIX, "raw")
+
+
+def resolve_source_path(
+    rel_path: str,
+    corpus_root: Path | str,
+    wiki_root: Path | str | None = None,
+    raw_root: Path | str | None = None,
+) -> Path:
+    """Resolve a corpus, `wiki:`-, or `raw:`-prefixed relative path against its configured root."""
     if is_wiki_rel_path(rel_path):
         if wiki_root is None:
             raise YawRuntimeError(
                 "CONSISTENCY_ERROR", f"Cannot resolve wiki path {rel_path!r} when wiki_root is not configured."
             )
         return resolve_corpus_path(wiki_root, strip_wiki_rel_path(rel_path))
+    if is_raw_rel_path(rel_path):
+        if raw_root is None:
+            raise YawRuntimeError(
+                "CONSISTENCY_ERROR", f"Cannot resolve raw path {rel_path!r} when raw_root is not configured."
+            )
+        return resolve_corpus_path(raw_root, strip_raw_rel_path(rel_path))
     return resolve_corpus_path(corpus_root, rel_path)
 
 
@@ -362,8 +399,13 @@ class ChunkPointer:
         return self.rel_path.replace("\\", "/")
 
     @property
-    def provenance(self) -> Literal["corpus", "wiki"]:
-        return "wiki" if is_wiki_rel_path(self.rel_posix_path) else "corpus"
+    def provenance(self) -> Literal["corpus", "wiki", "raw"]:
+        rel = self.rel_posix_path
+        if is_wiki_rel_path(rel):
+            return "wiki"
+        if is_raw_rel_path(rel):
+            return "raw"
+        return "corpus"
 
     @property
     def span_label(self) -> str:
@@ -499,6 +541,7 @@ __all__ = [
     "ErrorCode",
     "HydratedPassage",
     "QAResult",
+    "RAW_REL_PREFIX",
     "WIKI_REL_PREFIX",
     "YawRuntimeError",
     "advance_markdown_fence",
@@ -508,9 +551,11 @@ __all__ = [
     "format_doc_for_embedding",
     "format_query_for_embedding",
     "inclusive_end_line",
+    "is_raw_rel_path",
     "is_strict_int",
     "is_wiki_rel_path",
     "leading_frontmatter_end",
+    "make_raw_rel_path",
     "make_wiki_rel_path",
     "markdown_heading_level",
     "normalize_ast_heading",
@@ -527,5 +572,6 @@ __all__ = [
     "split_lf_lines",
     "strip_host_brackets",
     "strip_inline_citations",
+    "strip_raw_rel_path",
     "strip_wiki_rel_path",
 ]

@@ -35,7 +35,7 @@ import yaw.runtime.queries as rt_queries
 import yaw.runtime.scout as rt_scout
 import yaw.runtime.state as rt_state
 from tests.wire_replay import DEFAULT_TOPICS, make_test_config, start_wire_replay_server, tool_reply, topic_embed
-from yaw.core import YawConfig, YawRuntimeError, redact_secrets, require_path
+from yaw.core import YawConfig, YawRuntimeError, make_raw_rel_path, redact_secrets, require_path
 from yaw.pipeline import DspyBatchEmbedder
 from yaw.qa import aask_runtime, build_qa_agent, make_qa_tools
 from yaw.retrieval import (
@@ -72,7 +72,7 @@ from yaw.runtime import (
     wait_ready_async,
     write_wiki_and_sync,
 )
-from yaw.wiki import create_lm, lint_wiki
+from yaw.wiki import build_scout_predictor, create_lm, lint_wiki
 
 
 def _cfg(root: Path, **overrides: Any) -> YawConfig:
@@ -1013,30 +1013,20 @@ def test_write_wiki_and_sync_reactive_event_persistence_and_stale_guard(
 def test_background_scout_queue_with_and_without_slm(tmp_path: Path) -> None:
     chat_gate = threading.Event()
 
-    def _scout_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str]:
+    def _scout_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         chat_gate.wait(timeout=10.0)
-        if "response_format" in req:
-            content = json.dumps(
-                {
-                    "slug": "scout-bridge",
-                    "pref_label": "Scout Bridge",
-                    "alt_labels": "apollo telemetry, booster bridge",
-                    "related_titles": "Apollo Note 0",
-                    "kind": "concept",
-                    "body": "Grounded Apollo telemetry synthesis note.",
-                }
-            )
-        else:
-            content = (
-                "[[ ## slug ## ]]\nscout-bridge\n"
-                "[[ ## pref_label ## ]]\nScout Bridge\n"
-                "[[ ## alt_labels ## ]]\napollo telemetry, booster bridge\n"
-                "[[ ## related_titles ## ]]\nApollo Note 0\n"
-                "[[ ## kind ## ]]\nconcept\n"
-                "[[ ## body ## ]]\nGrounded Apollo telemetry synthesis note.\n"
-                "[[ ## completed ## ]]"
-            )
-        return 200, content
+        m = re.search(r"\[chunk_id=(\d+)\]", json.dumps(req.get("messages", [])))
+        assert m is not None, "Expected [chunk_id=<int>] in scout prompt"
+        cid = int(m.group(1))
+        fields = {
+            "slug": "scout-bridge",
+            "pref_label": "Scout Bridge",
+            "alt_labels": "apollo telemetry, booster bridge",
+            "related_titles": "Apollo Note 0",
+            "kind": "concept",
+            "body": f"Grounded Apollo telemetry synthesis note [chunk_id={cid}].",
+        }
+        return 200, tool_reply("Submit", [{"name": "submit", "args": fields}])
 
     srv, state = start_wire_replay_server(chat_responder=_scout_chat)
     try:
@@ -1127,37 +1117,19 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
             noise_scale=0.005,
         )
 
-    def _mixed_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str]:
+    def _mixed_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        m = re.search(r"\[chunk_id=(\d+)\]", json.dumps(req.get("messages", [])))
+        assert m is not None, "Expected fresh [chunk_id=<int>] in scout prompt"
+        cid = int(m.group(1))
         fields = {
             "slug": "mixed-scout-card",
             "pref_label": "Mixed Scout Card",
             "alt_labels": "shared rover telemetry, fresh apollo",
             "related_titles": "Fresh",
             "kind": "concept",
-            "body": "Synthesized strictly from fresh source.",
+            "body": f"Synthesized strictly from fresh source [chunk_id={cid}].",
         }
-        if "response_format" in req:
-            content = json.dumps(fields)
-        elif "<slug>" in "\n".join(str(m.get("content", "")) for m in req.get("messages", [])):
-            content = (
-                f"<slug>{fields['slug']}</slug>\n"
-                f"<pref_label>{fields['pref_label']}</pref_label>\n"
-                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
-                f"<related_titles>{fields['related_titles']}</related_titles>\n"
-                f"<kind>{fields['kind']}</kind>\n"
-                f"<body>{fields['body']}</body>\n"
-            )
-        else:
-            content = (
-                f"[[ ## slug ## ]]\n{fields['slug']}\n"
-                f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
-                f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
-                f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
-                f"[[ ## kind ## ]]\n{fields['kind']}\n"
-                f"[[ ## body ## ]]\n{fields['body']}\n"
-                "[[ ## completed ## ]]"
-            )
-        return 200, content
+        return 200, tool_reply("Submit", [{"name": "submit", "args": fields}])
 
     srv, state = start_wire_replay_server(chat_responder=_mixed_chat)
     try:
@@ -1306,13 +1278,16 @@ def test_positive_chunk_id_and_wiki_validation_precedence(tmp_path: Path) -> Non
     asyncio.run(_run())
 
 
-def test_scout_error_handling_narrows_to_recoverable_and_propagates_bugs(
+def test_scout_error_handling_propagates_failures_and_records_runtime_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    from dspy.lm15 import LM15Error
+
     cfg = replace(
         _cfg(tmp_path / "scout_errors"),
         base_url="http://127.0.0.1:1/v1",
         wiki_root=tmp_path / "scout_errors" / "wiki",
+        api_key="secret-scout-err-key",
     )
     assert cfg.corpus_root is not None and cfg.wiki_root is not None
     cfg.corpus_root.mkdir(parents=True)
@@ -1324,58 +1299,44 @@ def test_scout_error_handling_narrows_to_recoverable_and_propagates_bugs(
         )
 
     lm = create_lm(cfg)
-    recoverable = iter(
-        [
-            YawRuntimeError("MODEL_ERROR", "transient scout failure"),
-            DSPyError("malformed dspy output"),
-        ]
+    failures: tuple[tuple[type[Exception], Exception], ...] = (
+        (YawRuntimeError, YawRuntimeError("MODEL_ERROR", "transient scout failure secret-scout-err-key")),
+        (DSPyError, DSPyError("malformed dspy output")),
+        (LM15Error, LM15Error("lm15 failure")),
+        (OSError, OSError("disk full")),
+        (TimeoutError, TimeoutError("lm timeout")),
+        (ValueError, ValueError("bad scout value")),
+        (TypeError, TypeError("unexpected scout bug")),
     )
 
-    def _raise_recoverable(*_args: Any, **_kwargs: Any) -> tuple[str, str, str, str] | None:
-        raise next(recoverable)
-
-    monkeypatch.setattr(rt_scout, "synthesize_scout_card", _raise_recoverable)
     runtime_logger = logging.getLogger("yaw.runtime")
     runtime_logger.addHandler(caplog.handler)
-    caplog.set_level(logging.WARNING, logger="yaw.runtime")
+    caplog.set_level(logging.ERROR, logger="yaw.runtime")
     try:
+        for exc_cls, exc_obj in failures:
+            caplog.clear()
 
-        async def _run_recoverable() -> None:
-            async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=lm) as rt:
-                assert rt.scout_queue is not None
-                for suffix in ("alpha", "beta"):
-                    payload = await arecall_payload(rt, f"Apollo lunar telemetry {suffix}", top_k=1)
+            def _raise_err(*_args: Any, _exc: Exception = exc_obj, **_kwargs: Any) -> tuple[str, str, str, str] | None:
+                raise _exc
+
+            monkeypatch.setattr(rt_scout, "synthesize_scout_card", _raise_err)
+
+            async def _run_fail(expected_cls: type[Exception] = exc_cls) -> None:
+                async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=lm) as rt:
+                    assert rt.scout_queue is not None
+                    payload = await arecall_payload(rt, "Apollo lunar telemetry", top_k=1)
                     assert payload["card_queued"] is True
-                await asyncio.wait_for(rt.scout_queue.join(), timeout=5.0)
-                assert rt.lifecycle == "ready"
-                assert rt.last_error is None
+                    with pytest.raises(expected_cls):
+                        await wait_for_scout_idle(rt, timeout=5.0)
+                    assert rt.lifecycle == "error"
+                    assert rt.last_error is not None
+                    assert expected_cls.__name__ in rt.last_error
+                    assert "secret-scout-err-key" not in rt.last_error
 
-        asyncio.run(_run_recoverable())
-        warnings = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
-        assert any("YawRuntimeError: [MODEL_ERROR] transient scout failure" in msg for msg in warnings)
-        assert any("DSPyError: malformed dspy output" in msg for msg in warnings)
-
-        caplog.clear()
-
-        def _raise_type_error(*_args: Any, **_kwargs: Any) -> tuple[str, str, str, str] | None:
-            raise TypeError("unexpected scout bug")
-
-        monkeypatch.setattr(rt_scout, "synthesize_scout_card", _raise_type_error)
-
-        async def _run_bug() -> None:
-            async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=lm) as rt:
-                assert rt.scout_queue is not None
-                payload = await arecall_payload(rt, "Apollo lunar telemetry", top_k=1)
-                assert payload["card_queued"] is True
-                await asyncio.wait_for(rt.scout_queue.join(), timeout=5.0)
-                assert rt.lifecycle == "error"
-                assert rt.last_error is not None and "TypeError: unexpected scout bug" in rt.last_error
-
-        with pytest.raises(TypeError, match="unexpected scout bug"):
-            asyncio.run(_run_bug())
-        assert not any(
-            "unexpected scout bug" in rec.getMessage() and rec.levelno == logging.WARNING for rec in caplog.records
-        )
+            with pytest.raises(exc_cls):
+                asyncio.run(_run_fail())
+            errors = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.ERROR]
+            assert any(f"Fatal wiki scout worker error: {exc_cls.__name__}:" in msg for msg in errors)
     finally:
         runtime_logger.removeHandler(caplog.handler)
 
@@ -1754,32 +1715,16 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
     prompts_seen: list[str] = []
     replies: list[dict[str, str]] = []
 
-    def _chat_handler(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str]:
-        prompts_seen.append(json.dumps(req.get("messages", [])))
+    def _chat_handler(_turn_idx: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs_json = json.dumps(req.get("messages", []))
+        prompts_seen.append(msgs_json)
         assert replies, "Unexpected scout LM call with exhausted reply script"
-        fields = replies.pop(0)
-        if "response_format" in req:
-            content = json.dumps(fields)
-        elif "<slug>" in "\n".join(str(m.get("content", "")) for m in req.get("messages", [])):
-            content = (
-                f"<slug>{fields['slug']}</slug>\n"
-                f"<pref_label>{fields['pref_label']}</pref_label>\n"
-                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
-                f"<related_titles>{fields['related_titles']}</related_titles>\n"
-                f"<kind>{fields['kind']}</kind>\n"
-                f"<body>{fields['body']}</body>\n"
-            )
-        else:
-            content = (
-                f"[[ ## slug ## ]]\n{fields['slug']}\n"
-                f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
-                f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
-                f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
-                f"[[ ## kind ## ]]\n{fields['kind']}\n"
-                f"[[ ## body ## ]]\n{fields['body']}\n"
-                "[[ ## completed ## ]]"
-            )
-        return 200, content
+        fields = dict(replies.pop(0))
+        if "[chunk_id=" not in fields["body"]:
+            m = re.search(r"\[chunk_id=(\d+)\]", msgs_json)
+            assert m is not None, f"Expected [chunk_id=<int>] in scout prompt: {msgs_json}"
+            fields["body"] = f"{fields['body']} [chunk_id={int(m.group(1))}]"
+        return 200, tool_reply("Submit", [{"name": "submit", "args": fields}])
 
     srv, state = start_wire_replay_server(chat_responder=_chat_handler)
     try:
@@ -1869,6 +1814,13 @@ def test_lazy_librarian_staleness_dedup_nonclobber_and_next_hydration(tmp_path: 
                 assert {"human-fresh", "stale-target"} <= set(ctx_slugs)
                 assert ctx_titles.get(fresh_cid) == "Core Spec"
                 assert ctx_titles.get(hop_cid) == "Secondary Valve Hop"
+
+                # prepare_scout_context caps oversized fresh_top and next_candidates at max(chunk_size * 2, 2000)
+                budget = max(cfg.chunk_size * 2, 2000)
+                oversized_hp = replace(top_hp[0], text="X" * (budget + 500))
+                bounded_passages, _, _ = prepare_scout_context(rt, [oversized_hp], ((hop_cid, 0.8),))
+                assert all(len(hp.text) <= budget for hp in bounded_passages)
+                assert len(bounded_passages[0].text) == budget
 
         asyncio.run(_verify_read_time_staleness())
 
@@ -2087,7 +2039,7 @@ def test_gate_g2_skos_vocabulary_gap_citation_edge_and_pass2_lift(
 
     cid_re = re.compile(r"\[chunk_id=(\d+)\]\s+\(continuous_batching\.md:")
 
-    def _g2_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str]:
+    def _g2_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         msgs_json = json.dumps(req.get("messages", []))
         m = cid_re.search(msgs_json)
         assert m is not None, f"Expected continuous_batching.md chunk_id in scout prompt: {msgs_json}"
@@ -2102,27 +2054,7 @@ def test_gate_g2_skos_vocabulary_gap_citation_edge_and_pass2_lift(
                 f"Continuous batching handles uneven prompt lengths via iteration-level scheduling [chunk_id={cb_cid}]."
             ),
         }
-        if "response_format" in req:
-            return 200, json.dumps(fields)
-        sys_prompt = "\n".join(str(msg.get("content", "")) for msg in req.get("messages", []))
-        if "<slug>" in sys_prompt:
-            return 200, (
-                f"<slug>{fields['slug']}</slug>\n"
-                f"<pref_label>{fields['pref_label']}</pref_label>\n"
-                f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
-                f"<related_titles>{fields['related_titles']}</related_titles>\n"
-                f"<kind>{fields['kind']}</kind>\n"
-                f"<body>{fields['body']}</body>\n"
-            )
-        return 200, (
-            f"[[ ## slug ## ]]\n{fields['slug']}\n"
-            f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
-            f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
-            f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
-            f"[[ ## kind ## ]]\n{fields['kind']}\n"
-            f"[[ ## body ## ]]\n{fields['body']}\n"
-            "[[ ## completed ## ]]"
-        )
+        return 200, tool_reply("Submit", [{"name": "submit", "args": fields}])
 
     srv, state = start_wire_replay_server(chat_responder=_g2_chat)
     try:
@@ -2156,10 +2088,14 @@ def test_gate_g2_skos_vocabulary_gap_citation_edge_and_pass2_lift(
             async with runtime_lifespan(
                 cfg, live=True, wait_for_ready=True, ready_timeout=None, embed_fn=g2_embed, lm=create_lm(cfg)
             ) as rt:
-                # Reload scout predictor cleanly (no compiled file yet -> fresh Predict)
+                # Reload scout predictor cleanly (uncompiled -> ReAct still carries all 4 tools in instructions)
                 assert resolve_scout_path(cfg) is None
+                assert rt.scout_predictor is None
                 reloaded = reload_scout_predictor(rt)
-                assert isinstance(reloaded, dspy.Predict)
+                assert isinstance(reloaded, dspy.ReAct)
+                assert reloaded.react.signature is not None
+                for tool_name in ("search_passages", "lexical_grep", "expand_neighbors", "read_chunk"):
+                    assert tool_name in reloaded.react.signature.instructions
 
                 # Pass-1: vocabulary-gap query has weak certainty (coverage < 0.5) and ranks continuous_batching.md > 1
                 p1 = await arecall_payload(rt, "uneven prompt lengths", top_k=3)
@@ -2229,6 +2165,552 @@ def test_gate_g2_skos_vocabulary_gap_citation_edge_and_pass2_lift(
             assert raised_in_wait is True
 
         asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_raw_root_empty_corpus_wiki_provenance_and_make_runtime_tools(tmp_path: Path) -> None:
+    from yaw.wiki import write_raw_note
+
+    raw_dir = tmp_path / "raw_ws" / ".yaw" / "raw"
+    wiki_dir = tmp_path / "raw_ws" / "wiki"
+
+    def _qa_raw_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = req.get("messages", [])
+        if "tool" not in [m.get("role") for m in msgs]:
+            return 200, tool_reply("Search", [{"name": "search_passages", "args": {"query": "cryo valve 1.9 Kelvin"}}])
+        joined = json.dumps(msgs)
+        m = re.search(r"\[chunk_id=(\d+)\]\s+\(raw:preseed/session-a\.md:", joined)
+        assert m is not None, f"Expected raw:preseed/session-a.md in tool output: {joined}"
+        cid = int(m.group(1))
+        return 200, tool_reply(
+            "Submit",
+            [{"name": "submit", "args": {"answer": f"It operates at 1.9 Kelvin [chunk_id={cid}]."}}],
+        )
+
+    srv, state = start_wire_replay_server(chat_responder=_qa_raw_chat)
+    try:
+        cfg = replace(
+            _cfg(tmp_path / "raw_ws"),
+            base_url=state["base_url"],
+            qa_model="openai/mock-qa",
+            wiki_root=wiki_dir,
+            raw_root=raw_dir,
+        )
+        assert cfg.corpus_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        wiki_dir.mkdir(parents=True)
+        raw_dir.mkdir(parents=True)
+        assert yaw_runtime.resolve_raw_root(cfg) == raw_dir
+
+        raw_path, changed = write_raw_note(
+            raw_dir,
+            "preseed/session-a",
+            "Session Alpha",
+            "Helium thruster cryo valve operates at 1.9 Kelvin.",
+            kind="session",
+        )
+        assert changed is True and raw_path.is_file()
+
+        async def _run() -> None:
+            async with runtime_lifespan(
+                cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=create_lm(cfg), enable_scout=False
+            ) as rt:
+                assert rt.lifecycle == "ready"
+                assert get_retrieval_index(rt).size >= 1
+
+                rec = await arecall_payload(rt, "cryo valve 1.9 Kelvin", top_k=3)
+                raw_hits = [r for r in rec["results"] if r["source"]["rel_posix_path"] == "raw:preseed/session-a.md"]
+                assert raw_hits and "1.9 Kelvin" in raw_hits[0]["text"]
+                assert "stale" not in raw_hits[0]
+                raw_cid = int(raw_hits[0]["chunk_id"])
+
+                read_raw = await aread_chunk_payload(rt, raw_cid)
+                assert "1.9 Kelvin" in read_raw["results"][0]["text"]
+                grep_raw = await alexical_grep_payload(rt, "Kelvin", top_k=2)
+                assert any(r["chunk_id"] == raw_cid for r in grep_raw["results"])
+
+                qa_res = await aask_runtime(rt, "What temperature does the helium thruster cryo valve operate at?")
+                assert "1.9 Kelvin" in qa_res.answer
+                assert qa_res.passages and qa_res.passages[0].pointer.rel_posix_path == "raw:preseed/session-a.md"
+                assert qa_res.citations and "raw:preseed/session-a.md" in qa_res.citations[0]
+
+                bad_wait_flag: Any = "yes"
+                with pytest.raises(YawRuntimeError) as exc_bad_raw:
+                    await yaw_runtime.write_raw_and_sync(
+                        rt,
+                        slug="bad-raw",
+                        title="T",
+                        body="B",
+                        wait_for_sync=bad_wait_flag,
+                    )
+                assert exc_bad_raw.value.code == "INVALID_INPUT"
+
+                live_raw = await yaw_runtime.write_raw_and_sync(
+                    rt,
+                    slug="live/session-b",
+                    title="Session Beta",
+                    body="Orbital booster gimbal telemetry note.",
+                    kind="session",
+                    wait_for_sync=True,
+                )
+                assert live_raw["changed"] is True and live_raw["synced"] is True
+                assert live_raw["card_queued"] is False
+                assert live_raw["rel_path"] == "raw:live/session-b.md"
+                assert "raw:live/session-b.md" in get_retrieval_index(rt).doc_titles
+
+                tmo_raw = await yaw_runtime.write_raw_and_sync(
+                    rt,
+                    slug="live/session-timeout",
+                    title="Session Timeout",
+                    body="Timeout check note.",
+                    wait_for_sync=True,
+                    sync_timeout=0.0,
+                )
+                assert tmo_raw["changed"] is True and tmo_raw["synced"] is False and tmo_raw["card_queued"] is True
+
+                synth = await write_wiki_and_sync(
+                    rt,
+                    slug="synth-cryo",
+                    title="Synth Cryo",
+                    body=f"Synthesized cryo summary [chunk_id={raw_cid}].",
+                    source_chunk_ids=[raw_cid],
+                    wait_for_sync=True,
+                )
+                assert synth["changed"] is True and synth["synced"] is True
+                assert lint_wiki(cfg).ok is True
+
+                rt_tools = yaw_runtime.make_runtime_tools(rt, allow_scout=False)
+                assert [getattr(fn, "__name__", "") for fn in rt_tools] == [
+                    "search_passages",
+                    "lexical_grep",
+                    "expand_neighbors",
+                    "read_chunk",
+                ]
+                search_fn = rt_tools[0]
+                s_out = await asyncio.to_thread(search_fn, "cryo valve 1.9 Kelvin")
+                assert "raw:preseed/session-a.md" in s_out and "[STALE ON DISK]" not in s_out
+                assert "Title: Session Alpha" not in s_out
+
+                # include_title=True surfaces Title: <H1> on tool outputs and scout tools keep RUNTIME_TOOL_ARG_DESCS
+                titled_tools = yaw_runtime.make_runtime_tools(rt, allow_scout=False, include_title=True)
+                titled_out = await asyncio.to_thread(titled_tools[0], "cryo valve 1.9 Kelvin")
+                assert "Title: Session Alpha\n" in titled_out
+                titled_read = await asyncio.to_thread(titled_tools[3], raw_cid)
+                assert "Title: Session Alpha\n" in titled_read
+                assert format_recall_text(rec, include_title=True).count("Title: Session Alpha\n") == 1
+                # Already prefixed body is not double-prefixed
+                prefixed_payload = {
+                    "results": [
+                        {
+                            "chunk_id": raw_cid,
+                            "score": 1.0,
+                            "text": "Title: Session Alpha\nBody line.",
+                            "source": {
+                                "rel_posix_path": "raw:preseed/session-a.md",
+                                "start_line": 1,
+                                "end_line": 2,
+                                "title": "Session Alpha",
+                            },
+                        }
+                    ]
+                }
+                assert format_recall_text(prefixed_payload, include_title=True).count("Title: Session Alpha") == 1
+
+                assert yaw_runtime.RUNTIME_TOOL_ARG_DESCS is rt_state.RUNTIME_TOOL_ARG_DESCS
+                scout_dspy_tools, _ = rt_scout._build_scout_dspy_tools_and_predictor(rt, None)
+                assert len(scout_dspy_tools) == 4
+                for tool_obj, expected_desc in zip(scout_dspy_tools, rt_state.RUNTIME_TOOL_ARG_DESCS, strict=True):
+                    assert tool_obj.arg_desc == expected_desc
+                assert await wait_for_scout_idle(rt, timeout=None) is True
+
+                # Drift on raw_root note marks both raw: hit and dependent wiki: card stale on disk
+                raw_path.write_text("# Session Alpha\nMutated offline without reindexing.\n", encoding="utf-8")
+                drifted = await arecall_payload(rt, "cryo valve", top_k=5)
+                by_rel = {r["source"]["rel_posix_path"]: r for r in drifted["results"]}
+                assert by_rel["raw:preseed/session-a.md"].get("stale") is True
+                assert by_rel["raw:preseed/session-a.md"]["text"] == ""
+                assert by_rel["wiki:synth-cryo.md"].get("stale") is True
+                assert by_rel["wiki:synth-cryo.md"]["text"] == ""
+                assert lint_wiki(cfg).ok is False
+
+                with pytest.raises(YawRuntimeError) as exc_stale_raw:
+                    await write_wiki_and_sync(
+                        rt,
+                        slug="stale-raw-ref",
+                        title="Stale Raw Ref",
+                        body="Should fail.",
+                        source_chunk_ids=[raw_cid],
+                    )
+                assert exc_stale_raw.value.code == "CONSISTENCY_ERROR"
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_burst_scout_writes_all_cards_across_index_generation_bumps_and_queue_full_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    burst_count = 6
+    burst_topics: tuple[tuple[str, ...], ...] = tuple(
+        (f"bursttoken{i}", f"sector{i}", f"module{i}") for i in range(burst_count)
+    ) + (("calibration", "mineral", "archive", "telemetry"),)
+
+    def _burst_embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=64, topics=burst_topics, weight=0.6, noise_scale=0.05)
+
+    chat_gate = threading.Event()
+    gen_state: dict[str, Any] = {"rt": None, "gen_initial": 0, "calls": 0}
+
+    def _burst_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        chat_gate.wait(timeout=15.0)
+        call_idx = gen_state["calls"]
+        gen_state["calls"] += 1
+        # Wait on the 2nd scout item until CocoIndex live-syncs card 0 and bumps index_generation
+        if call_idx == 1 and (rt_obj := gen_state["rt"]) is not None:
+            deadline = time.monotonic() + 15.0
+            while rt_obj.index_generation <= gen_state["gen_initial"] and time.monotonic() < deadline:
+                time.sleep(0.05)
+        msgs_blob = json.dumps(req.get("messages", []))
+        m_cid = re.search(r"\[chunk_id=(\d+)\]", msgs_blob)
+        assert m_cid is not None, f"Expected [chunk_id=<int>] in scout prompt: {msgs_blob}"
+        cid = int(m_cid.group(1))
+        m_tok = re.search(r"bursttoken(\d+)", msgs_blob, re.IGNORECASE)
+        idx = int(m_tok.group(1)) if m_tok is not None else call_idx
+        fields = {
+            "slug": f"burst-card-{idx}",
+            "pref_label": f"Burst Card {idx}",
+            "alt_labels": f"burst alias {idx}, bursttoken{idx}",
+            "related_titles": f"Burst Topic {idx}",
+            "kind": "concept",
+            "body": f"Grounded burst synthesis for topic {idx} [chunk_id={cid}].",
+        }
+        return 200, tool_reply("Submit", [{"name": "submit", "args": fields}])
+
+    srv, state = start_wire_replay_server(chat_responder=_burst_chat)
+    try:
+        cfg_default = _cfg(tmp_path / "burst_default", queue_maxsize=32, wiki_root=tmp_path / "burst_default" / "wiki")
+        assert cfg_default.corpus_root is not None and cfg_default.wiki_root is not None
+        cfg_default.corpus_root.mkdir(parents=True)
+        cfg_default.wiki_root.mkdir(parents=True)
+        for idx in range(burst_count):
+            (cfg_default.corpus_root / f"burst_{idx}.md").write_text(
+                f"# Burst Topic {idx}\n"
+                f"Calibration mineral archive telemetry bursttoken{idx} in sector{idx} module{idx}.\n",
+                encoding="utf-8",
+            )
+        # Distractor docs ensure weak certainty triggers scouting for all burst queries
+        for d in range(8):
+            (cfg_default.corpus_root / f"bg_{d}.md").write_text(
+                f"# Archive {d}\nCalibration mineral archive telemetry log entry {d}.\n",
+                encoding="utf-8",
+            )
+        cfg = replace(cfg_default, base_url=state["base_url"])
+
+        async def _verify_burst() -> None:
+            async with runtime_lifespan(
+                cfg, live=True, wait_for_ready=True, embed_fn=_burst_embed, lm=create_lm(cfg)
+            ) as rt:
+                assert rt.scout_queue is not None
+                assert rt.scout_queue.maxsize == 128
+                gen_initial = rt.index_generation
+                gen_state["rt"] = rt
+                gen_state["gen_initial"] = gen_initial
+
+                # QueueFull logs explicit warning and does not poison scout_seen_queries
+                # Run before burst writes while wiki_root is empty so no watcher reload races gen_initial
+                orig_q = rt.scout_queue
+                tiny_q: asyncio.Queue[yaw_runtime.ScoutQueueItem] = asyncio.Queue(maxsize=1)
+                tiny_q.put_nowait(("dummy", (), (), gen_initial))
+                rt.scout_queue = tiny_q
+                runtime_logger = logging.getLogger("yaw.runtime")
+                caplog.clear()
+                caplog.set_level(logging.WARNING, logger="yaw.runtime")
+                runtime_logger.addHandler(caplog.handler)
+                try:
+                    full_query = "calibration mineral archive telemetry"
+                    full_payload = await arecall_payload(rt, full_query, top_k=1)
+                    assert "card_queued" not in full_payload
+                    assert full_query.casefold() not in rt.scout_seen_queries
+                    assert any(
+                        "Scout queue full (maxsize=1); skipped query." in rec.getMessage()
+                        for rec in caplog.records
+                        if rec.levelno == logging.WARNING
+                    )
+                finally:
+                    runtime_logger.removeHandler(caplog.handler)
+                    rt.scout_queue = orig_q
+
+                # Queue all 6 burst queries while scout worker is gated on item 0
+                for idx in range(burst_count):
+                    payload = await arecall_payload(
+                        rt, f"calibration mineral archive telemetry bursttoken{idx}", top_k=1
+                    )
+                    assert payload.get("card_queued") is True, f"Query {idx} was not queued: {payload}"
+                assert rt.scout_queue.qsize() >= burst_count - 1
+
+                chat_gate.set()
+                assert await wait_for_scout_idle(rt, timeout=30.0) is True
+                assert rt.index_generation > gen_initial
+
+                assert cfg.wiki_root is not None
+                titles = get_retrieval_index(rt).doc_titles
+                for idx in range(burst_count):
+                    assert (cfg.wiki_root / f"burst-card-{idx}.md").is_file()
+                    assert f"wiki:burst-card-{idx}.md" in titles
+                assert lint_wiki(cfg).ok is True
+
+                # await_wiki_paths_synced raises rt.pipeline.error on raw: paths when raise_on_failure=True
+                rt.pipeline.error = YawRuntimeError("CONSISTENCY_ERROR", "raw sync boom")
+                try:
+                    with pytest.raises(YawRuntimeError, match="raw sync boom"):
+                        await rt_scout.await_wiki_paths_synced(
+                            rt,
+                            (make_raw_rel_path("raw_boom.md"),),
+                            1.0,
+                            asyncio.Event(),
+                            raise_on_failure=True,
+                        )
+                finally:
+                    rt.pipeline.error = None
+
+        asyncio.run(_verify_burst())
+    finally:
+        chat_gate.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_runtime_lifespan_preserves_compiled_scout_instructions_without_tool_names(tmp_path: Path) -> None:
+    scout_path = tmp_path / "compiled_scout.json"
+    custom_instr = "Synthesize concise SKOS bridging notes grounded in verified passage IDs."
+    compiled_pred = build_scout_predictor()
+    assert compiled_pred.react.signature is not None
+    compiled_pred.react.signature = compiled_pred.react.signature.with_instructions(custom_instr)
+    compiled_pred.save(str(scout_path))
+
+    captured_prompts: list[str] = []
+    topics = (("xenon", "cryostat", "aperture"), ("distract", "archive", "padding"))
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=32, topics=topics, weight=2.0, noise_scale=0.01)
+
+    def _chat(_call_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        captured_prompts.append("\n".join(str(m.get("content", "")) for m in msgs))
+        first_user = next((str(m.get("content", "")) for m in msgs if m.get("role") == "user"), "")
+        m_cid = re.search(r"\[chunk_id=(\d+)\]", first_user)
+        cid = int(m_cid.group(1)) if m_cid else 1
+        return 200, tool_reply(
+            "Submit",
+            [
+                {
+                    "name": "submit",
+                    "args": {
+                        "slug": "compiled-instr-card",
+                        "pref_label": "Xenon Cryostat Aperture",
+                        "alt_labels": "quantum xenon telemetry",
+                        "related_titles": "Xenon Cryostat",
+                        "kind": "concept",
+                        "body": f"Xenon cryostat aperture regulates telemetry [chunk_id={cid}].",
+                    },
+                }
+            ],
+        )
+
+    srv, state = start_wire_replay_server(chat_responder=_chat)
+    try:
+        cfg = replace(
+            _cfg(tmp_path / "ws"),
+            base_url=state["base_url"],
+            wiki_root=tmp_path / "ws" / "wiki",
+            compiled_scout_path=scout_path,
+        )
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        cfg.wiki_root.mkdir(parents=True)
+        (cfg.corpus_root / "xenon.md").write_text(
+            "# Xenon Cryostat\nXenon cryostat aperture regulates supercooled propulsion telemetry.\n",
+            encoding="utf-8",
+        )
+        for idx in range(9):
+            (cfg.corpus_root / f"bg_{idx}.md").write_text(
+                f"# Archive Padding {idx}\nTelemetry calibration archive record {idx}.\n",
+                encoding="utf-8",
+            )
+
+        async def _verify() -> None:
+            async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=_embed, lm=create_lm(cfg)) as rt:
+                assert rt.scout_predictor is not None
+                assert set(getattr(rt.scout_predictor, "tools", ())) >= {
+                    "search_passages",
+                    "lexical_grep",
+                    "expand_neighbors",
+                    "read_chunk",
+                    "submit",
+                }
+                assert rt.scout_predictor.react.signature is not None
+                assert rt.scout_predictor.react.signature.instructions == custom_instr
+
+                dspy_tools, active_pred = rt_scout._build_scout_dspy_tools_and_predictor(rt, rt.scout_predictor)
+                assert len(dspy_tools) == 4
+                assert active_pred is not None and active_pred.react.signature is not None
+                assert active_pred.react.signature.instructions == custom_instr
+
+                no_tool_pred = build_scout_predictor()
+                assert no_tool_pred.react.signature is not None
+                no_tool_pred.react.signature = no_tool_pred.react.signature.with_instructions("Toolless instruction.")
+                no_tool_pred.react.demos = [{"query": "q", "reasoning": "r"}]
+                _, fallback_pred = rt_scout._build_scout_dspy_tools_and_predictor(rt, no_tool_pred)
+                assert fallback_pred is not None and fallback_pred.react.signature is not None
+                assert fallback_pred.react.signature.instructions != "Toolless instruction."
+                for tool_name in ("search_passages", "lexical_grep", "expand_neighbors", "read_chunk"):
+                    assert tool_name in fallback_pred.react.signature.instructions
+                assert fallback_pred.react.demos == no_tool_pred.react.demos
+
+                payload = await arecall_payload(rt, "quantum xenon telemetry", top_k=2, allow_scout=True)
+                assert payload.get("card_queued") is True
+                assert await wait_for_scout_idle(rt, timeout=15.0) is True
+
+        asyncio.run(_verify())
+        assert captured_prompts
+        assert custom_instr in captured_prompts[0]
+        assert (cfg.wiki_root / "compiled-instr-card.md").is_file()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_scout_survives_concurrent_corpus_edit_and_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _chat_handler(_turn_idx: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs_json = json.dumps(req.get("messages", []))
+        m = re.search(r"\[chunk_id=(\d+)\]", msgs_json)
+        cid = int(m.group(1)) if m is not None else 1
+        return 200, tool_reply(
+            "Submit",
+            [
+                {
+                    "name": "submit",
+                    "args": {
+                        "slug": f"concurrent-card-{cid}",
+                        "pref_label": "Concurrent Card",
+                        "alt_labels": "concurrent alias",
+                        "related_titles": "Beta Turbine",
+                        "kind": "concept",
+                        "body": f"Grounded reference [chunk_id={cid}].",
+                    },
+                }
+            ],
+        )
+
+    srv, state = start_wire_replay_server(chat_responder=_chat_handler)
+    try:
+        cfg = replace(
+            _cfg(tmp_path / "concurrent_scout"),
+            base_url=state["base_url"],
+            wiki_root=tmp_path / "concurrent_scout" / "wiki",
+        )
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None and cfg.db_path is not None
+        wiki_dir = cfg.wiki_root
+        cfg.corpus_root.mkdir(parents=True)
+        wiki_dir.mkdir(parents=True)
+        alpha_path = cfg.corpus_root / "alpha.md"
+        beta_path = cfg.corpus_root / "beta.md"
+        alpha_path.write_text(
+            "# Alpha Cryostat\nApollo lunar moon module regulates cryogenic purge.\n",
+            encoding="utf-8",
+        )
+        beta_path.write_text(
+            "# Beta Turbine\nQuartz arctic turbine telemetry manifold operates normally.\n",
+            encoding="utf-8",
+        )
+        for idx in range(4):
+            (cfg.corpus_root / f"bg_{idx}.md").write_text(
+                f"# Archive {idx}\nGeology basalt limestone survey entry {idx}.\n",
+                encoding="utf-8",
+            )
+
+        async def _verify() -> None:
+            async with runtime_lifespan(
+                cfg, live=True, wait_for_ready=True, ready_timeout=None, embed_fn=topic_embed, lm=create_lm(cfg)
+            ) as rt:
+                loop = asyncio.get_running_loop()
+                _, _, lm_sem = rt_state.ensure_async_primitives(rt)
+                context_prepared = asyncio.Event()
+                orig_prepare = rt_scout.prepare_scout_context
+
+                def _spy_prepare(
+                    active_rt: YawRuntime,
+                    passages: Any,
+                    next_candidates: Any,
+                ) -> tuple[Any, Any, Any]:
+                    out = orig_prepare(active_rt, passages, next_candidates)
+                    loop.call_soon_threadsafe(context_prepared.set)
+                    return out
+
+                monkeypatch.setattr(rt_scout, "prepare_scout_context", _spy_prepare)
+
+                # Capture pre-edit passages to verify prepare_scout_context filters superseded chunks too
+                pre_idx = get_retrieval_index(rt)
+                alpha_cid = next(
+                    int(pre_idx.chunk_ids[i]) for i in range(pre_idx.size) if pre_idx.rel_path_at(i) == "alpha.md"
+                )
+                assert cfg.corpus_root is not None and cfg.db_path is not None
+                stale_alpha_hp = hydrate_chunk_ids(pre_idx, [(alpha_cid, 1.0)], cfg.corpus_root, conn=cfg.db_path)
+
+                # 1. Hold async_lm_sem mid-flight while alpha.md is edited and reindexed (generation bump)
+                gen_before = rt.index_generation
+                await lm_sem.acquire()
+                try:
+                    p1 = await arecall_payload(rt, "armstrong commander", top_k=1)
+                    assert p1.get("card_queued") is True
+                    assert p1["results"][0]["source"]["rel_posix_path"] == "alpha.md"
+                    await asyncio.wait_for(context_prepared.wait(), timeout=5.0)
+
+                    alpha_path.write_text(
+                        "# Alpha Cryostat\nOrbital booster valve specification regulates pressure.\n",
+                        encoding="utf-8",
+                    )
+                    deadline = time.monotonic() + 15.0
+                    while rt.index_generation == gen_before:
+                        assert time.monotonic() < deadline
+                        await asyncio.sleep(0.05)
+                finally:
+                    lm_sem.release()
+
+                assert await wait_for_scout_idle(rt, timeout=15.0) is True
+                assert rt.lifecycle == "ready"
+                assert rt.last_error is None
+                assert not (wiki_dir / f"concurrent-card-{alpha_cid}.md").exists()
+
+                # Superseded passage from earlier generation is filtered out by prepare_scout_context
+                superseded_passages, _, _ = orig_prepare(rt, stale_alpha_hp, ())
+                assert superseded_passages == ()
+
+                # 2. Hold async_lm_sem mid-flight while alpha.md is deleted before persistence
+                context_prepared.clear()
+                await lm_sem.acquire()
+                try:
+                    p2 = await arecall_payload(rt, "emergency calibration", top_k=1)
+                    assert p2.get("card_queued") is True
+                    assert p2["results"][0]["source"]["rel_posix_path"] == "alpha.md"
+                    await asyncio.wait_for(context_prepared.wait(), timeout=5.0)
+                    alpha_path.unlink()
+                finally:
+                    lm_sem.release()
+
+                assert await wait_for_scout_idle(rt, timeout=15.0) is True
+                assert rt.lifecycle == "ready"
+                assert rt.last_error is None
+
+                # Tier-0 recall keeps serving cleanly after concurrent scout skips
+                live_recall = await arecall_payload(rt, "Quartz arctic turbine", top_k=2, allow_scout=False)
+                assert any(r["source"]["rel_posix_path"] == "beta.md" for r in live_recall["results"])
+
+        asyncio.run(_verify())
     finally:
         srv.shutdown()
         srv.server_close()

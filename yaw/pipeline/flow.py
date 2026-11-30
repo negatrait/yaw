@@ -17,6 +17,7 @@ from cocoindex.resources.chunk import Chunk, TextPosition
 from cocoindex.resources.file import FileLike, PatternFilePathMatcher
 
 from yaw.core import (
+    RAW_REL_PREFIX,
     WIKI_REL_PREFIX,
     compute_chunk_int_id,
     format_doc_for_embedding,
@@ -33,6 +34,7 @@ from .targets import FTS_MODE, FTS_TABLES, ChunkRow, FtsTableKey, SourceChunk
 
 CORPUS_ROOT = coco.ContextKey[Path]("yaw/pipeline/corpus_root")
 WIKI_ROOT = coco.ContextKey[Path]("yaw/pipeline/wiki_root")
+RAW_ROOT = coco.ContextKey[Path]("yaw/pipeline/raw_root")
 SQLITE_DB = coco.ContextKey[sqlite.ManagedConnection]("yaw/pipeline/sqlite_db")
 
 _SPLITTER = RecursiveSplitter()
@@ -421,6 +423,7 @@ async def indexing_main(
     task_mode: str,
     live: bool,
     has_wiki: bool = False,
+    has_raw: bool = False,
 ) -> None:
     """Declarative CocoIndex main flow mounting SQLite chunks and FTS5 targets."""
     embedder = coco.use_context(EMBEDDER)
@@ -431,13 +434,16 @@ async def indexing_main(
         included_patterns=list(included_patterns),
         excluded_patterns=list(excluded_patterns),
     )
+    extra_matcher = build_wiki_path_matcher(excluded_patterns) if (has_wiki or has_raw) else None
     roots: list[tuple[coco.ComponentSubpath, coco.ContextKey[Path], PatternFilePathMatcher, str]] = [
         (coco.ComponentSubpath("corpus"), CORPUS_ROOT, matcher, "")
     ]
     if has_wiki:
-        roots.append(
-            (coco.ComponentSubpath("wiki"), WIKI_ROOT, build_wiki_path_matcher(excluded_patterns), WIKI_REL_PREFIX)
-        )
+        assert extra_matcher is not None
+        roots.append((coco.ComponentSubpath("wiki"), WIKI_ROOT, extra_matcher, WIKI_REL_PREFIX))
+    if has_raw:
+        assert extra_matcher is not None
+        roots.append((coco.ComponentSubpath("raw"), RAW_ROOT, extra_matcher, RAW_REL_PREFIX))
     mounts = [
         await coco.mount_each(
             subpath,

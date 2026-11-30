@@ -33,9 +33,10 @@ _SECTION_HEADER_RE = re.compile(r"^\[([a-z][a-z0-9_]*)\]\s*$")
 
 def test_yaw_config_defaults() -> None:
     cfg = YawConfig()
-    assert len(fields(YawConfig)) == 33
+    assert len(fields(YawConfig)) == 34
     assert cfg.corpus_root is not None and cfg.corpus_root.name == "corpus"
     assert cfg.wiki_root is None
+    assert cfg.raw_root is None
     assert cfg.state_dir is not None and cfg.state_dir.name == "coco_lmdb"
     assert cfg.compiled_program_path is not None and cfg.compiled_program_path.name == "compiled_program.json"
     assert cfg.compiled_scout_path is not None and cfg.compiled_scout_path.name == "compiled_scout.json"
@@ -153,7 +154,10 @@ def test_yaw_config_for_optimization(tmp_path: Path) -> None:
     assert opt.db_path is not None and opt.db_path.name == "optimize_yaw.db"
     assert opt.lock_path is not None and opt.lock_path.name == "optimize_yaw.db.lock"
     assert opt.status_path is not None and opt.status_path.name == "dspy_status.json"
+    assert cfg.state_dir is not None
     assert opt.state_dir is not None and opt.state_dir.name == "coco_lmdb"
+    assert opt.state_dir == (tmp_path / ".yaw" / "optimize_coco" / "coco_lmdb").resolve()
+    assert resolve_coco_state_root(opt.state_dir) != resolve_coco_state_root(cfg.state_dir)
     assert opt.compiled_program_path is not None and opt.compiled_program_path.name == "optimize_program.json"
     assert opt.compiled_scout_path is not None and opt.compiled_scout_path.name == "optimize_scout.json"
     assert opt.embedding_model == cfg.embedding_model
@@ -163,12 +167,14 @@ def test_yaw_config_for_optimization(tmp_path: Path) -> None:
 
     unsuffixed = cfg.for_optimization(tmp_path / "custom" / "optimize_yaw.db")
     assert unsuffixed.status_path == (tmp_path / "custom" / "dspy_status.json").resolve()
+    assert unsuffixed.state_dir == (tmp_path / "custom" / "optimize_coco" / "coco_lmdb").resolve()
     assert unsuffixed.compiled_program_path == (tmp_path / "custom" / "optimize_program.json").resolve()
     assert unsuffixed.compiled_scout_path == (tmp_path / "custom" / "optimize_scout.json").resolve()
 
     custom = cfg.for_optimization(tmp_path / "custom" / "optimize_yaw_custom.db")
     assert custom.db_path == (tmp_path / "custom" / "optimize_yaw_custom.db").resolve()
     assert custom.status_path == (tmp_path / "custom" / "optimize_status_custom.json").resolve()
+    assert custom.state_dir == (tmp_path / "custom" / "optimize_coco_custom" / "coco_lmdb").resolve()
     assert custom.compiled_program_path == (tmp_path / "custom" / "optimize_program_custom.json").resolve()
     assert custom.compiled_scout_path == (tmp_path / "custom" / "optimize_scout_custom.json").resolve()
     assert resolve_coco_state_root(tmp_path / "coco_state") == (tmp_path / "coco_state" / "coco_lmdb").resolve()
@@ -196,7 +202,9 @@ def test_optimization_custom_database_has_stable_paths(tmp_path: Path) -> None:
     assert first == second
     assert first.lock_path == database.with_suffix(".db.lock")
     assert first.status_path == (database.parent / "optimize_status_experiment.json")
-    assert first.state_dir == (database.parent / "coco_lmdb")
+    assert cfg.state_dir is not None and first.state_dir is not None
+    assert first.state_dir == (database.parent / "optimize_coco_experiment" / "coco_lmdb")
+    assert resolve_coco_state_root(first.state_dir) != resolve_coco_state_root(cfg.state_dir)
     assert first.compiled_program_path == (database.parent / "optimize_program_experiment.json")
     assert first.compiled_scout_path == (database.parent / "optimize_scout_experiment.json")
 
@@ -303,7 +311,7 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
 
     toml_path = PROJECT_ROOT / "yaw.toml"
     loaded = load_config(toml_path)
-    expected = YawConfig(workspace_root=PROJECT_ROOT, wiki_root=Path("wiki"))
+    expected = YawConfig(workspace_root=PROJECT_ROOT, wiki_root=Path(".yaw/wiki"), raw_root=Path(".yaw/raw"))
     assert replace(loaded, api_key="") == replace(expected, api_key="")
     assert loaded == expected
 
@@ -337,7 +345,7 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
     assert toml_pairs.isdisjoint(commented_optional)
 
     expected_pairs = {(sec, field_name) for field_name, sec in config_mod._FIELD_TO_SECTION.items()}
-    assert len(config_mod._FIELD_TO_SECTION) == 32
+    assert len(config_mod._FIELD_TO_SECTION) == 33
     assert (toml_pairs | commented_optional) == expected_pairs
 
 
@@ -452,3 +460,38 @@ def test_wiki_root_validation_disjointness_toml_and_optimization_isolation(tmp_p
         set_config_value("paths.wiki_root", '""', toml_path)
     assert exc_empty.value.code == "INVALID_INPUT"
     assert load_config(toml_path).wiki_root is None
+
+    # Mirror checks for raw_root: resolution, optimization isolation, disjointness from corpus_root & wiki_root
+    cfg_raw = YawConfig(workspace_root=ws, wiki_root=Path(".yaw/wiki"), raw_root=Path(".yaw/raw"))
+    assert cfg_raw.raw_root == (ws / ".yaw/raw").resolve()
+    assert YawConfig(workspace_root=ws, raw_root=cast(Any, ".yaw/raw")).raw_root == (ws / ".yaw/raw").resolve()
+    assert cfg_raw.for_optimization().raw_root is None
+    ext_raw = (tmp_path / "ext_raw").resolve()
+    assert cfg_raw.for_optimization(db_override=ws / "opt" / "yaw.db", raw_root=ext_raw).raw_root == ext_raw
+    with pytest.raises(YawRuntimeError) as exc_opt_raw:
+        cfg_raw.for_optimization(raw_root=ws / ".yaw/raw")
+    assert exc_opt_raw.value.code == "INVALID_INPUT"
+
+    for bad_raw in ("", "   ", True, 123):
+        with pytest.raises(YawRuntimeError) as exc_bad_raw:
+            YawConfig(workspace_root=ws, raw_root=cast(Any, bad_raw))
+        assert exc_bad_raw.value.code == "INVALID_INPUT"
+
+    for overlap_raw in (
+        {"corpus_root": "corpus", "raw_root": "corpus"},
+        {"corpus_root": "corpus", "raw_root": "corpus/raw"},
+        {"corpus_root": "corpus/sub", "raw_root": "corpus"},
+        {"corpus_root": "corpus", "raw_root": "."},
+        {"wiki_root": ".yaw/wiki", "raw_root": ".yaw/wiki"},
+        {"wiki_root": ".yaw/wiki", "raw_root": ".yaw/wiki/sub"},
+        {"wiki_root": ".yaw/wiki/sub", "raw_root": ".yaw/wiki"},
+    ):
+        with pytest.raises(YawRuntimeError) as exc_overlap_raw:
+            YawConfig(workspace_root=ws, **cast(dict[str, Any], overlap_raw))
+        assert exc_overlap_raw.value.code == "INVALID_INPUT"
+
+    assert set_config_value("paths.raw_root", ".yaw/raw", toml_path) == ("paths.raw_root", ".yaw/raw")
+    assert load_config(toml_path).raw_root == (ws / ".yaw/raw").resolve()
+    assert get_config_value(toml_path, "paths.raw_root") == str((ws / ".yaw/raw").resolve())
+    assert set_config_value("paths.raw_root", "null", toml_path) == ("paths.raw_root", None)
+    assert load_config(toml_path).raw_root is None

@@ -19,7 +19,7 @@ from numpy.typing import NDArray
 
 import yaw.optimize
 from tests.wire_replay import start_wire_replay_server, tool_reply, topic_embed
-from yaw.core import YawConfig, YawRuntimeError, require_path
+from yaw.core import YawConfig, YawRuntimeError, require_path, resolve_coco_state_root
 from yaw.datasets import (
     DEFAULT_GEPA_DATASETS,
     doc_matches_gold,
@@ -61,23 +61,53 @@ def test_gepa_scores_inline_citations_against_react_observations():
     }
     grounded = qa_gepa_metric(gold, dspy.Prediction(answer="Neil Armstrong [chunk_id=42]", history=history))
     invented = qa_gepa_metric(gold, dspy.Prediction(answer="Neil Armstrong [chunk_id=99]", history=history))
+    uncited = qa_gepa_metric(gold, dspy.Prediction(answer="Neil Armstrong", history=history))
     assert grounded.score == pytest.approx(1.0)
-    assert invented.score == pytest.approx(0.85)
+    assert invented.score == pytest.approx(0.0)
     assert "citation_grounding=0.00" in invented.feedback
+    assert uncited.score == pytest.approx(0.0)
+
+    # Multi-passage dump (20 passages in 1 observation) is strictly penalized vs concise 1-passage retrieval
+    bloated_obs = "\n\n".join(
+        [f"[chunk_id=42] (apollo.md:1-2) score=1.000:\n{text}"]
+        + [f"[chunk_id={100 + i}] (dist_{i}.md:1-1) score=0.100:\nFiller {i}." for i in range(19)]
+    )
+    bloated_hist = {
+        "messages": [
+            {
+                "tool_calls": {
+                    "tool_calls": [{"id": "search", "name": "search_passages"}],
+                    "tool_call_results": [{"tool_call_id": "search", "value": bloated_obs}],
+                }
+            }
+        ]
+    }
+    bloated = qa_gepa_metric(gold, dspy.Prediction(answer="Neil Armstrong [chunk_id=42]", history=bloated_hist))
+    assert 0.0 < bloated.score < grounded.score
 
 
 def test_gepa_abstention_error_tool_calls_and_deduped_gold_docs() -> None:
     assert ABSTAIN_REPLY.lower() in QASignature.instructions.lower()
 
     assert not hasattr(yaw.optimize, "_ABSTAIN_PHRASES")
+    # Answerable query: wrongful abstention MUST score 0.0
     for reply in (ABSTAIN_REPLY, ABSTAIN_REPLY.swapcase()):
         res_abs = qa_gepa_metric(
             dspy.Example(gold_answers=["Neil Armstrong"]),
             dspy.Prediction(answer=reply),
         )
-        assert res_abs.score == pytest.approx(0.15)
-        assert "citation_grounding=1.00" in res_abs.feedback
-        assert "Cite passages" not in res_abs.feedback
+        assert res_abs.score == pytest.approx(0.0)
+        assert "Do not abstain" in res_abs.feedback
+
+    # Unanswerable ERB refusal query: exact abstention without citations scores 1.0, others 0.0
+    refusal_gold = dspy.Example(gold_answers=["Info Not Found"], gold_docs=[])
+    assert qa_gepa_metric(refusal_gold, dspy.Prediction(answer=ABSTAIN_REPLY)).score == pytest.approx(1.0)
+    assert qa_gepa_metric(refusal_gold, dspy.Prediction(answer=f"{ABSTAIN_REPLY} [chunk_id=1]")).score == pytest.approx(
+        0.0
+    )
+    assert qa_gepa_metric(refusal_gold, dspy.Prediction(answer="Neil Armstrong [chunk_id=1]")).score == pytest.approx(
+        0.0
+    )
 
     res_non_canon = qa_gepa_metric(
         dspy.Example(gold_answers=["Neil Armstrong"]),
@@ -139,7 +169,8 @@ def test_gepa_abstention_error_tool_calls_and_deduped_gold_docs() -> None:
     )
     assert "tool_calls=2." in res_err_count.feedback
     assert "citation_grounding=1.00" in res_err_count.feedback
-    assert res_err_count.score == pytest.approx(0.55 + 0.15 + 0.15 + 0.15 * expected_recall)
+    assert 0.0 <= res_err_count.score <= 1.0
+    assert res_err_count.score == pytest.approx((1.0 * expected_recall * 1.0 * 1.0) ** 0.25)
 
     # Citing an errored observation must NOT count as grounded
     res_cite_err = qa_gepa_metric(
@@ -148,6 +179,7 @@ def test_gepa_abstention_error_tool_calls_and_deduped_gold_docs() -> None:
     )
     assert "tool_calls=2." in res_cite_err.feedback
     assert "citation_grounding=0.00" in res_cite_err.feedback
+    assert res_cite_err.score == pytest.approx(0.0)
 
     # Dead trajectory / citations / pred_trace fields must be ignored when history is absent
     res_no_hist = qa_gepa_metric(
@@ -272,17 +304,36 @@ def test_optimize_optuna_removed_and_shared_em_f1_metric(tmp_path: Path) -> None
     assert proc.returncode == 0, proc.stderr
 
     # Uses yaw.datasets.compute_qa_em_f1 (NFD normalization) and skips blank gold answers
-    nfd_res = qa_gepa_metric(dspy.Example(gold_answers=["Café", ""]), dspy.Prediction(answer="Cafe\u0301"))
-    assert nfd_res.score == pytest.approx(0.85)
-    blank_res = qa_gepa_metric(dspy.Example(gold_answers=["", "   ", "Paris"]), dspy.Prediction(answer=""))
+    hist_1 = {
+        "messages": [
+            {
+                "tool_calls": {
+                    "tool_calls": [{"id": "c1", "name": "search_passages"}],
+                    "tool_call_results": [{"tool_call_id": "c1", "value": "[chunk_id=1] (a.md:1-1) score=1.000:\nX"}],
+                }
+            }
+        ]
+    }
+    nfd_res = qa_gepa_metric(
+        dspy.Example(gold_answers=["Café", ""]), dspy.Prediction(answer="Cafe\u0301 [chunk_id=1]", history=hist_1)
+    )
+    assert nfd_res.score == pytest.approx(1.0)
+    blank_res = qa_gepa_metric(
+        dspy.Example(gold_answers=["", "   ", "Paris"]), dspy.Prediction(answer="[chunk_id=1]", history=hist_1)
+    )
     assert blank_res.score == pytest.approx(0.0)
     assert "EM=0.0" in blank_res.feedback
 
     # Fallback gold_answers=None -> gold.answer, string gold_answers, and empty gold_answers/answer
-    single_ans = qa_gepa_metric(dspy.Example(answer="Neil Armstrong"), dspy.Prediction(answer="Neil Armstrong"))
-    assert single_ans.score == pytest.approx(0.85)
-    str_ans = qa_gepa_metric(dspy.Example(gold_answers="Neil Armstrong"), dspy.Prediction(answer="Neil Armstrong"))
-    assert str_ans.score == pytest.approx(0.85)
+    single_ans = qa_gepa_metric(
+        dspy.Example(answer="Neil Armstrong"), dspy.Prediction(answer="Neil Armstrong [chunk_id=1]", history=hist_1)
+    )
+    assert single_ans.score == pytest.approx(1.0)
+    str_ans = qa_gepa_metric(
+        dspy.Example(gold_answers="Neil Armstrong"),
+        dspy.Prediction(answer="Neil Armstrong [chunk_id=1]", history=hist_1),
+    )
+    assert str_ans.score == pytest.approx(1.0)
     empty_gold = qa_gepa_metric(dspy.Example(gold_answers=[]), dspy.Prediction(answer=""))
     assert empty_gold.score == pytest.approx(0.0)
 
@@ -644,7 +695,7 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
                 "Propose instruction",
                 [{"name": "submit", "args": {"improved_instruction": "Search and cite [chunk_id=<int>]."}}],
             )
-        if not tool_names:
+        if "pref_label" in json.dumps(payload.get("tools", [])) or not tool_names:
             cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
             cid = cids[0] if cids else "1"
             card = {
@@ -655,6 +706,8 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
                 "kind": "concept",
                 "body": f"Synthesized reference [chunk_id={cid}].",
             }
+            if tool_names:
+                return 200, tool_reply("Submit SKOS card", [{"name": "submit", "args": card}])
             if "response_format" in payload:
                 return 200, json.dumps(card)
             return 200, "\n".join([*(f"[[ ## {k} ## ]]\n{v}" for k, v in card.items()), "[[ ## completed ## ]]"])
@@ -735,9 +788,111 @@ def test_optimize_dspy_multithreaded_uses_per_call_readonly_sqlite(tmp_path: Pat
     audit_disk = json.loads(audit_path.read_text(encoding="utf-8"))
     assert audit_disk["agent_mode"] == "react"
     assert audit_disk["max_iters"] == lm_cfg.react_max_iters
-    assert audit_disk["wiki_root"] == str((opt_dir / "wiki").resolve())
+    assert audit_disk["wiki_root"] == str((opt_dir / "optimize_wiki").resolve())
     status_data = json.loads((opt_dir / "dspy_status.json").read_text(encoding="utf-8"))
     assert status_data["state"] == "completed"
+
+
+def test_optimize_dspy_fresh_preserves_live_wiki_and_coco_state(tmp_path: Path) -> None:
+    corpus = [{"idx": f"d{i}", "title": f"Doc {i}", "text": f"Fact {i} in document {i}."} for i in range(4)]
+    questions = [
+        {
+            "question": f"What is fact {i}?",
+            "answer": f"Fact {i}",
+            "gold_docs": [f"Doc {i}\nFact {i} in document {i}."],
+        }
+        for i in range(4)
+    ]
+    cp, qp = tmp_path / "c.json", tmp_path / "q.json"
+    cp.write_text(json.dumps(corpus), encoding="utf-8")
+    qp.write_text(json.dumps(questions), encoding="utf-8")
+    bundle = prepare_dataset_bundle("enterprise_rag_bench_dev", cp, qp, tmp_path / "bundles")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    live_wiki = ws / ".yaw" / "wiki"
+    live_raw = ws / ".yaw" / "raw"
+    live_wiki.mkdir(parents=True)
+    live_raw.mkdir(parents=True)
+    live_card = live_wiki / "live-card.md"
+    live_raw_note = live_raw / "live-raw.md"
+    live_card.write_text("# Live Card\nPreserved across fresh optimization.\n", encoding="utf-8")
+    live_raw_note.write_text("# Live Raw\nPreserved raw note.\n", encoding="utf-8")
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=8, topics=(), noise_scale=0.1)
+
+    def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any] | str]:
+        msgs = payload.get("messages", [])
+        tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
+        has_tool_obs = any(m.get("role") == "tool" for m in msgs)
+        if "list_examples" in tool_names:
+            if not has_tool_obs:
+                return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
+            return 200, tool_reply("Submit", [{"name": "submit", "args": {"improved_instruction": "Cite chunks."}}])
+        if "pref_label" in json.dumps(payload.get("tools", [])) or not tool_names:
+            cids = re.findall(r"\[chunk_id=(\d+)\]", json.dumps(msgs))
+            cid = cids[0] if cids else "1"
+            card = {
+                "slug": f"opt-bridge-{cid}",
+                "pref_label": "Doc 0",
+                "alt_labels": "fact zero",
+                "related_titles": "Doc 0",
+                "kind": "concept",
+                "body": f"Fact note [chunk_id={cid}].",
+            }
+            if tool_names:
+                return 200, tool_reply("Submit SKOS card", [{"name": "submit", "args": card}])
+            if "response_format" in payload:
+                return 200, json.dumps(card)
+            return 200, "\n".join([*(f"[[ ## {k} ## ]]\n{v}" for k, v in card.items()), "[[ ## completed ## ]]"])
+        if not has_tool_obs:
+            return 200, tool_reply("Search", [{"name": "search_passages", "args": {"query": "Fact", "top_k": 1}}])
+        cids = re.findall(r"\[chunk_id=(\d+)\]", json.dumps(msgs))
+        cid = cids[0] if cids else "1"
+        return 200, tool_reply("Submit", [{"name": "submit", "args": {"answer": f"Fact 0 [chunk_id={cid}]"}}])
+
+    srv, _ = start_wire_replay_server(chat_responder=_responder)
+    try:
+        cfg = YawConfig(
+            workspace_root=ws,
+            wiki_root=Path(".yaw/wiki"),
+            raw_root=Path(".yaw/raw"),
+            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            chunk_size=240,
+            chunk_overlap=0,
+            min_chunk_size=20,
+        )
+        assert cfg.state_dir is not None
+        live_lmdb_root = resolve_coco_state_root(cfg.state_dir)
+        live_lmdb_root.mkdir(parents=True, exist_ok=True)
+        live_lmdb_marker = live_lmdb_root / "live.mdb"
+        live_lmdb_marker.write_bytes(b"live-lmdb")
+
+        opt_cfg = cfg.for_optimization()
+        assert opt_cfg.state_dir is not None
+        assert resolve_coco_state_root(opt_cfg.state_dir) != live_lmdb_root
+
+        audit = optimize_dspy(
+            cfg,
+            datasets=str(bundle.root),
+            threads=1,
+            max_metric_calls=2,
+            max_queries=2,
+            query_offset=0,
+            fresh=True,
+            embed_fn=_embed,
+            student_lm=create_lm(cfg, temperature=1.0),
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert live_card.read_text(encoding="utf-8") == "# Live Card\nPreserved across fresh optimization.\n"
+    assert live_raw_note.read_text(encoding="utf-8") == "# Live Raw\nPreserved raw note.\n"
+    assert live_lmdb_marker.read_bytes() == b"live-lmdb"
+    assert audit["wiki_root"] == str((ws / ".yaw" / "optimize_wiki").resolve())
+    assert (ws / ".yaw" / "optimize_coco" / "coco_lmdb").is_dir()
 
 
 def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_path: Path) -> None:
@@ -775,7 +930,7 @@ def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_pat
             if not has_tool_obs:
                 return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
             return 200, tool_reply("Submit", [{"name": "submit", "args": {"improved_instruction": "Cite chunks."}}])
-        if not tool_names:
+        if "pref_label" in json.dumps(payload.get("tools", [])) or not tool_names:
             blob = json.dumps(msgs)
             cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
             cid = cids[0] if cids else "1"
@@ -787,6 +942,8 @@ def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_pat
                 "kind": "concept",
                 "body": f"Fact note [chunk_id={cid}].",
             }
+            if tool_names:
+                return 200, tool_reply("Submit SKOS card", [{"name": "submit", "args": card}])
             if "response_format" in payload:
                 return 200, json.dumps(card)
             return 200, "\n".join([*(f"[[ ## {k} ## ]]\n{v}" for k, v in card.items()), "[[ ## completed ## ]]"])
@@ -842,94 +999,303 @@ def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_pat
     assert disk_audit == audit
 
 
-def test_scout_gepa_metric_scoring_and_guards() -> None:
-    abstain_gold = dspy.Example(
-        query="What is the secret launch code?",
-        passages="[chunk_id=10] (note.md:1-2) score=0.400:\nPublic Mission\nApollo 11 launched in 1969.",
-        existing_slugs="none",
-        source_titles={10: "Public Mission"},
-        fresh_ids=[10],
-        gold_docs=[],
-        gold_answers=["Insufficient references in corpus"],
-        should_abstain=True,
-    )
-    assert scout_gepa_metric(abstain_gold, dspy.Prediction(body="ABSTAIN")).score == pytest.approx(1.0)
-    bad_abstain = scout_gepa_metric(abstain_gold, dspy.Prediction(body="Apollo launched in 1969 [chunk_id=10]."))
-    assert bad_abstain.score == pytest.approx(0.0)
-    assert "ABSTAIN" in bad_abstain.feedback
+def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
+    import contextlib
 
-    gold = dspy.Example(
-        query="How are uneven prompt lengths scheduled?",
-        passages=(
-            "[chunk_id=10] (cb.md:1-3) score=0.400:\n"
-            "Continuous Batching\n"
-            "Dynamic iteration scheduling packs variable sequence requests together."
-        ),
-        existing_slugs="existing-note",
-        source_titles={10: "Continuous Batching", 20: "Distractor"},
-        fresh_ids=[10, 20],
-        gold_docs=["Continuous Batching\nDynamic iteration scheduling packs variable sequence requests together."],
-        gold_answers=["continuous batching"],
-        should_abstain=False,
-        chunk_size=500,
+    from tests.wire_replay import make_test_config
+    from yaw.pipeline import close_pipeline, start_pipeline, update_pipeline_once
+    from yaw.retrieval import build_retrieval_index, open_readonly_db
+
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir(parents=True)
+    # 8 corpus docs: "commonterm" has df=8 (0 bits), "midterm" has df=4 (1 bit),
+    # while "dynamic", "iteration", "scheduling", "variable", "sequence" have df=1 (3 bits each).
+    (corpus_dir / "cb.md").write_text(
+        "# Continuous Batching\ncommonterm midterm dynamic iteration scheduling variable sequence requests.\n",
+        encoding="utf-8",
     )
-    perfect = scout_gepa_metric(
-        gold,
-        dspy.Prediction(
-            slug="continuous-batching-bridge",
+    for i in range(7):
+        extra = "midterm " if i < 3 else ""
+        (corpus_dir / f"dist_{i}.md").write_text(
+            f"# Static Padding {i}\ncommonterm {extra}static slot buffer {i}.\n",
+            encoding="utf-8",
+        )
+
+    topics = (
+        ("continuous", "batching", "dynamic", "iteration", "scheduling", "variable", "sequence"),
+        ("uneven", "prompt", "lengths"),
+        ("static", "slot", "buffer"),
+        ("commonterm",),
+    )
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=32, topics=topics, weight=2.0, noise_scale=0.01)
+
+    cfg = make_test_config(tmp_path, chunk_size=500, chunk_overlap=0, min_chunk_size=10)
+    session = start_pipeline(cfg, embed_fn=_embed, live=False)
+    try:
+        update_pipeline_once(session)
+    finally:
+        close_pipeline(session)
+
+    assert cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
+        index = build_retrieval_index(
+            conn, expected_embedding_model=cfg.embedding_model, expected_task_mode=cfg.embedding_task_mode
+        )
+        cb_pos = next(i for i in range(index.size) if index.rel_path_at(i) == "cb.md")
+        dist_pos = next(i for i in range(index.size) if index.rel_path_at(i) == "dist_0.md")
+        cb_cid = int(index.chunk_ids[cb_pos])
+        dist_cid = int(index.chunk_ids[dist_pos])
+
+        abstain_gold = dspy.Example(
+            query="What is the secret launch code?",
+            passages=f"[chunk_id={cb_cid}] (cb.md:1-2) score=0.400:\nContinuous Batching\n...",
+            existing_slugs="none",
+            source_titles={cb_cid: "Continuous Batching"},
+            fresh_ids=[cb_cid],
+            gold_docs=[],
+            gold_answers=["Insufficient references in corpus"],
+            should_abstain=True,
+        )
+        assert scout_gepa_metric(abstain_gold, dspy.Prediction(body="ABSTAIN")).score == pytest.approx(1.0)
+        bad_abstain = scout_gepa_metric(
+            abstain_gold, dspy.Prediction(body=f"Apollo launched in 1969 [chunk_id={cb_cid}].")
+        )
+        assert bad_abstain.score == pytest.approx(0.0)
+        assert "ABSTAIN" in bad_abstain.feedback
+
+        gold_doc = "Continuous Batching\ncommonterm midterm dynamic iteration scheduling variable sequence requests."
+        gold = dspy.Example(
+            query="How are uneven prompt lengths scheduled?",
+            passages=(
+                f"[chunk_id={cb_cid}] (cb.md:1-2) score=0.400:\n{gold_doc}\n\n"
+                f"[chunk_id={dist_cid}] (dist_0.md:1-2) score=0.350:\n"
+                "Static Padding 0\ncommonterm midterm static slot buffer 0."
+            ),
+            existing_slugs="existing-note",
+            source_titles={cb_cid: "Continuous Batching", dist_cid: "Static Padding 0"},
+            fresh_ids=[cb_cid, dist_cid],
+            gold_docs=[gold_doc],
+            gold_answers=["continuous batching"],
+            should_abstain=False,
+            chunk_size=500,
+        )
+
+        # Missing RetrievalIndex / conn / embed_fn on valid non-abstain card must fail fast
+        with pytest.raises(YawRuntimeError) as exc_ctx:
+            scout_gepa_metric(
+                gold,
+                dspy.Prediction(
+                    slug="ok-slug",
+                    pref_label="Continuous Batching",
+                    alt_labels="dynamic iteration scheduling",
+                    related_titles="Continuous Batching",
+                    body=f"Summary [chunk_id={cb_cid}].",
+                ),
+            )
+        assert exc_ctx.value.code == "CONSISTENCY_ERROR"
+
+        perfect = scout_gepa_metric(
+            gold,
+            dspy.Prediction(
+                slug="continuous-batching-bridge",
+                pref_label="Continuous Batching",
+                alt_labels="uneven prompt lengths, dynamic iteration scheduling, variable sequence requests, midterm",
+                related_titles="Continuous Batching",
+                kind="concept",
+                body=f"Uneven prompt lengths map to dynamic iteration scheduling [chunk_id={cb_cid}].",
+            ),
+            index=index,
+            conn=conn,
+            embed_fn=_embed,
+        )
+        assert perfect.score > 0.85
+
+        # Shannon DF weighting: bridging only common/medium-DF terms scores strictly below rare DF=1 terms
+        common_only = scout_gepa_metric(
+            gold,
+            dspy.Prediction(
+                slug="common-df-bridge",
+                pref_label="Continuous Batching",
+                alt_labels="uneven prompt lengths, commonterm, midterm",
+                related_titles="Continuous Batching",
+                kind="concept",
+                body=f"Uneven prompt lengths note [chunk_id={cb_cid}].",
+            ),
+            index=index,
+            conn=conn,
+            embed_fn=_embed,
+        )
+        assert 0.0 < common_only.score < perfect.score
+
+        # Off-topic query alignment drops query_capture and overall utility
+        off_topic = scout_gepa_metric(
+            gold,
+            dspy.Prediction(
+                slug="off-topic-bridge",
+                pref_label="Continuous Batching",
+                alt_labels="dynamic iteration scheduling, variable sequence requests, midterm",
+                related_titles="Continuous Batching",
+                kind="concept",
+                body=f"Static slot buffer unrelated text [chunk_id={cb_cid}].",
+            ),
+            index=index,
+            conn=conn,
+            embed_fn=_embed,
+        )
+        assert off_topic.score < perfect.score
+
+        # Hard epistemic gate failures -> 0.0 (no index needed for early gates; slug collision -> 0.0)
+        assert scout_gepa_metric(gold, dspy.Prediction(body="   ")).score == pytest.approx(0.0)
+        assert scout_gepa_metric(gold, dspy.Prediction(body="ABSTAIN")).score == pytest.approx(0.0)
+        assert scout_gepa_metric(
+            gold,
+            dspy.Prediction(slug="../escape", pref_label="Bad", alt_labels="x", related_titles="none", body="x"),
+        ).score == pytest.approx(0.0)
+        assert scout_gepa_metric(
+            gold,
+            dspy.Prediction(
+                slug="ok-slug",
+                pref_label="Continuous Batching",
+                alt_labels="dynamic scheduling",
+                related_titles="Continuous Batching",
+                body="Summary omitting inline chunk id.",
+            ),
+        ).score == pytest.approx(0.0)
+        assert scout_gepa_metric(
+            gold,
+            dspy.Prediction(
+                slug="ok-slug",
+                pref_label="Continuous Batching",
+                alt_labels="dynamic scheduling",
+                related_titles="Continuous Batching",
+                body="Cites ungrounded [chunk_id=99999999].",
+            ),
+        ).score == pytest.approx(0.0)
+        assert scout_gepa_metric(
+            gold,
+            dspy.Prediction(
+                slug="existing-note",
+                pref_label="Continuous Batching",
+                alt_labels="dynamic iteration scheduling, variable sequence requests",
+                related_titles="Continuous Batching",
+                body=f"Colliding slug [chunk_id={cb_cid}].",
+            ),
+            index=index,
+            conn=conn,
+            embed_fn=_embed,
+        ).score == pytest.approx(0.0)
+
+        oversized = scout_gepa_metric(
+            gold,
+            dspy.Prediction(
+                slug="ok-slug",
+                pref_label="Continuous Batching",
+                alt_labels="uneven prompt lengths, dynamic iteration scheduling, variable sequence requests, midterm",
+                related_titles="Continuous Batching",
+                body=("Uneven prompt lengths dynamic iteration scheduling " * 15) + f"[chunk_id={cb_cid}]",
+            ),
+            index=index,
+            conn=conn,
+            embed_fn=_embed,
+        )
+        assert 0.0 < oversized.score < perfect.score
+        assert "UTF-8 bytes" in oversized.feedback
+
+        # Missing related_titles and citing distractor gives 0.0 via geometric utility + actionable feedback
+        partial = scout_gepa_metric(
+            gold,
+            dspy.Prediction(
+                slug="new-slug",
+                pref_label="Scheduling Note",
+                alt_labels="none",
+                related_titles="Wrong Title",
+                body=f"Generic summary citing distractor [chunk_id={dist_cid}].",
+            ),
+            index=index,
+            conn=conn,
+            embed_fn=_embed,
+        )
+        assert partial.score == pytest.approx(0.0)
+        assert "related_titles" in partial.feedback
+        assert "skos:altLabel" in partial.feedback
+        assert "[chunk_id=<int>]" in partial.feedback
+
+        # Non-submit ReAct termination fails hard with 0.0
+        bad_term = scout_gepa_metric(
+            gold,
+            dspy.Prediction(
+                slug="ok-slug",
+                pref_label="Continuous Batching",
+                alt_labels="dynamic iteration scheduling",
+                related_titles="Continuous Batching",
+                body=f"Summary [chunk_id={cb_cid}].",
+                termination_reason="max_iters",
+            ),
+            index=index,
+            conn=conn,
+            embed_fn=_embed,
+        )
+        assert bad_term.score == pytest.approx(0.0)
+        assert "max_iters" in bad_term.feedback
+
+        # Reverse full-corpus gold F1: cb_cid omitted from fresh_ids, dug up via pred.history tools
+        r5_zero_gold = dspy.Example(
+            query="How are uneven prompt lengths scheduled?",
+            passages=f"[chunk_id={dist_cid}] (dist_0.md:1-2) score=0.350:\nStatic Padding 0\n...",
+            existing_slugs="none",
+            source_titles={dist_cid: "Static Padding 0"},
+            fresh_ids=[dist_cid],
+            gold_chunk_ids=[cb_cid],
+            full_gold_chunk_ids=[cb_cid],
+            gold_source_titles={cb_cid: "Continuous Batching"},
+            gold_docs=[gold_doc],
+            gold_answers=["continuous batching"],
+            should_abstain=False,
+            chunk_size=500,
+        )
+        assert scout_gepa_metric(
+            r5_zero_gold,
+            dspy.Prediction(
+                slug="dug-gold-no-history",
+                pref_label="Continuous Batching",
+                alt_labels="uneven prompt lengths, dynamic iteration scheduling",
+                related_titles="Continuous Batching",
+                body=f"Uneven prompt lengths map to dynamic iteration scheduling [chunk_id={cb_cid}].",
+            ),
+            index=index,
+            conn=conn,
+            embed_fn=_embed,
+        ).score == pytest.approx(0.0)
+        dug_pred = dspy.Prediction(
+            slug="dug-gold-bridge",
             pref_label="Continuous Batching",
-            alt_labels="dynamic iteration scheduling, variable sequence requests",
+            alt_labels="uneven prompt lengths, dynamic iteration scheduling, variable sequence requests, midterm",
             related_titles="Continuous Batching",
             kind="concept",
-            body="Iteration scheduling packs variable requests [chunk_id=10].",
-        ),
-    )
-    assert perfect.score == pytest.approx(1.0)
-
-    # Hard validity gate failures -> 0.0
-    assert scout_gepa_metric(gold, dspy.Prediction(body="   ")).score == pytest.approx(0.0)
-    assert scout_gepa_metric(gold, dspy.Prediction(body="ABSTAIN")).score == pytest.approx(0.0)
-    assert scout_gepa_metric(
-        gold,
-        dspy.Prediction(slug="../escape", pref_label="Bad", alt_labels="x", related_titles="none", body="x"),
-    ).score == pytest.approx(0.0)
-    assert scout_gepa_metric(
-        gold,
-        dspy.Prediction(
-            slug="ok-slug",
-            pref_label="Continuous Batching",
-            alt_labels="dynamic scheduling",
-            related_titles="Continuous Batching",
-            body="Cites ungrounded [chunk_id=999].",
-        ),
-    ).score == pytest.approx(0.0)
-    assert scout_gepa_metric(
-        gold,
-        dspy.Prediction(
-            slug="ok-slug",
-            pref_label="Continuous Batching",
-            alt_labels="dynamic scheduling",
-            related_titles="Continuous Batching",
-            body=("Long prose " * 50) + "[chunk_id=10]",
-        ),
-    ).score == pytest.approx(0.0)
-
-    # Missing related_titles, missing alt_labels, colliding slug, and omitted inline [chunk_id]
-    partial = scout_gepa_metric(
-        gold,
-        dspy.Prediction(
-            slug="existing-note",
-            pref_label="Scheduling Note",
-            alt_labels="none",
-            related_titles="Wrong Title",
-            body="Generic summary without citations.",
-        ),
-    )
-    assert 0.0 <= partial.score < 0.2
-    assert "related_titles" in partial.feedback
-    assert "skos:altLabel" in partial.feedback
-    assert "[chunk_id=<int>]" in partial.feedback
-    assert "collides" in partial.feedback
+            body=f"Uneven prompt lengths map to dynamic iteration scheduling [chunk_id={cb_cid}].",
+            termination_reason="submit",
+            history={
+                "messages": [
+                    {
+                        "tool_calls": {
+                            "tool_calls": [{"id": "c1", "name": "lexical_grep"}],
+                            "tool_call_results": [
+                                {
+                                    "tool_call_id": "c1",
+                                    "name": "lexical_grep",
+                                    "value": f"[chunk_id={cb_cid}] (cb.md:1-2) score=0.500:\nContinuous Batching",
+                                    "is_error": False,
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+        dug_res = scout_gepa_metric(r5_zero_gold, dug_pred, index=index, conn=conn, embed_fn=_embed)
+        assert dug_res.score > 0.85
 
 
 def test_optimize_dspy_disjoint_default_mix_165_plus_33_and_singletons(tmp_path: Path) -> None:
@@ -1120,7 +1486,7 @@ def test_optimize_dspy_4_stage_end_to_end_gate_g3_and_stage_modes(tmp_path: Path
                 "Submit",
                 [{"name": "submit", "args": {"improved_instruction": "Ground citations strictly with [chunk_id]."}}],
             )
-        if not tool_names:
+        if "pref_label" in json.dumps(payload.get("tools", [])) or not tool_names:
             cids = [int(c) for c in re.findall(r"\[chunk_id=(\d+)\]", blob)]
             if "Mars launch frequency" in blob:
                 card = {
@@ -1131,6 +1497,13 @@ def test_optimize_dspy_4_stage_end_to_end_gate_g3_and_stage_modes(tmp_path: Path
                     "kind": "concept",
                     "body": "ABSTAIN",
                 }
+                if tool_names:
+                    return 200, tool_reply("Submit abstain SKOS card", [{"name": "submit", "args": card}])
+            elif tool_names and not has_tool_obs:
+                return 200, tool_reply(
+                    "Dig gold chunk via lexical_grep",
+                    [{"name": "lexical_grep", "args": {"query": "extra0", "top_k": 2}}],
+                )
             else:
                 cb_match = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*cb\.md:", blob)
                 cid = int(cb_match.group(1)) if cb_match else (cids[-1] if cids else 1)
@@ -1144,6 +1517,8 @@ def test_optimize_dspy_4_stage_end_to_end_gate_g3_and_stage_modes(tmp_path: Path
                         f"Continuous batching handles uneven prompt lengths via iteration scheduling [chunk_id={cid}]."
                     ),
                 }
+                if tool_names:
+                    return 200, tool_reply("Submit grounded SKOS card", [{"name": "submit", "args": card}])
             if "response_format" in payload:
                 return 200, json.dumps(card)
             return 200, "\n".join([*(f"[[ ## {k} ## ]]\n{v}" for k, v in card.items()), "[[ ## completed ## ]]"])
@@ -1279,8 +1654,12 @@ def test_goal_c_wiki_card_never_inflates_corpus_recall_without_lifting_corpus_do
     corpus = [
         {"idx": "cb", "title": "Continuous Batching", "text": "zqzq99xcalibrationlattice99"},
         *[
-            {"idx": f"pad_{i}", "title": f"Static Padding {i}", "text": f"Static buffer {tag} slot capacity {i}."}
-            for i, tag in enumerate(("alpha", "beta", "gamma", "delta", "epsilon"))
+            {
+                "idx": f"pad_{i}",
+                "title": f"Static Padding {i}",
+                "text": f"Static buffer {tag} prompt slot capacity {i}.",
+            }
+            for i, tag in enumerate(("alpha", "beta", "gamma", "delta", "epsilon", "omicron", "rho", "sigma"))
         ],
         *[
             {"idx": f"arch_{i}", "title": f"Archive Log {i}", "text": f"Mineral survey archive record {tag} {i}."}
@@ -1318,6 +1697,9 @@ def test_goal_c_wiki_card_never_inflates_corpus_recall_without_lifting_corpus_do
         ("gamma",),
         ("delta",),
         ("epsilon",),
+        ("omicron",),
+        ("rho",),
+        ("sigma",),
         ("zeta",),
         ("eta",),
         ("theta",),
@@ -1342,18 +1724,20 @@ def test_goal_c_wiki_card_never_inflates_corpus_recall_without_lifting_corpus_do
             if not has_tool_obs:
                 return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
             return 200, tool_reply("Submit", [{"name": "submit", "args": {"improved_instruction": "Cite strictly."}}])
-        if not tool_names:
+        if "pref_label" in json.dumps(payload.get("tools", [])) or not tool_names:
             cids = [int(c) for c in re.findall(r"\[chunk_id=(\d+)\]", blob)]
-            pad_match = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*pad_0\.md:", blob)
+            pad_match = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*pad_\d+\.md:", blob)
             cid = int(pad_match.group(1)) if pad_match else (cids[0] if cids else 1)
             card = {
                 "slug": "uneven-prompts-no-lift",
-                "pref_label": "Uneven Prompt Card",
-                "alt_labels": "uneven prompt lengths, q0 q1 q2",
+                "pref_label": "Uneven Prompt Lengths Card",
+                "alt_labels": "uneven prompt",
                 "related_titles": "none",
                 "kind": "concept",
                 "body": f"zqzq99xcalibrationlattice99 [chunk_id={cid}].",
             }
+            if tool_names:
+                return 200, tool_reply("Submit SKOS card", [{"name": "submit", "args": card}])
             if "response_format" in payload:
                 return 200, json.dumps(card)
             return 200, "\n".join([*(f"[[ ## {k} ## ]]\n{v}" for k, v in card.items()), "[[ ## completed ## ]]"])
@@ -1392,3 +1776,636 @@ def test_goal_c_wiki_card_never_inflates_corpus_recall_without_lifting_corpus_do
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_collect_split_scout_examples_filters_unretrieved_gold_and_keeps_abstain(tmp_path: Path) -> None:
+    import asyncio
+
+    import yaw.runtime as yrt
+    from yaw.optimize import _collect_split_scout_examples, _make_scout_gepa_metric
+
+    corpus = [
+        {"idx": "alpha", "title": "Alpha Topic", "text": "Quantum flux capacitor operates at 1.21 GW."},
+        {"idx": "beta", "title": "Beta Archive", "text": "Unrelated warehouse inventory manifest ledger."},
+    ]
+    questions = [
+        {
+            "question": "What power does quantum flux capacitor use?",
+            "answer": "1.21 GW",
+            "gold_docs": [
+                "Alpha Topic\nQuantum flux capacitor operates at 1.21 GW.",
+                "Delta Coil\nSecond hop absent from corpus.",
+            ],
+        },
+        {
+            "question": "Unretrieved gold question",
+            "answer": "missing secret",
+            "gold_docs": ["Gamma Missing\nNever indexed anywhere in corpus."],
+        },
+        {
+            "question": "What is Hi's full name?",
+            "answer": "Herbert I. McDunnough",
+            "gold_docs": None,
+        },
+        {
+            "question": "Is launch code listed?",
+            "answer": "Insufficient references in corpus",
+            "gold_docs": [],
+        },
+    ]
+    cp, qp = tmp_path / "sc_c.json", tmp_path / "sc_q.json"
+    cp.write_text(json.dumps(corpus), encoding="utf-8")
+    qp.write_text(json.dumps(questions), encoding="utf-8")
+    bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "sc_bundles")
+
+    topics = (("quantum", "flux", "capacitor"), ("warehouse", "inventory"), ("hi", "name"))
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = YawConfig(
+        workspace_root=ws,
+        corpus_root=bundle.documents_root,
+        chunk_size=500,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    exs = [
+        dspy.Example(
+            question=q["question"],
+            answer=q["answer"],
+            gold_answers=[q["answer"]],
+            gold_docs=q["gold_docs"],
+        ).with_inputs("question")
+        for q in questions
+    ]
+
+    async def _run_collect() -> tuple[list[dspy.Example], float | None, float, float]:
+        async with yrt.runtime_lifespan(
+            cfg,
+            live=False,
+            wait_for_ready=True,
+            ready_timeout=None,
+            embed_fn=lambda t: topic_embed(t, dim=16, topics=topics),
+        ) as rt:
+
+            def _collect_and_score() -> tuple[list[dspy.Example], float | None, float, float]:
+                items, r5 = _collect_split_scout_examples(rt, exs, chunk_size=500)
+                metric = _make_scout_gepa_metric(rt)
+                q_item = next(ex for ex in items if ex.query == "What power does quantum flux capacitor use?")
+                abs_item = next(ex for ex in items if ex.query == "Is launch code listed?")
+                cid = int(q_item.gold_chunk_ids[0])
+                q_score = metric(
+                    q_item,
+                    dspy.Prediction(
+                        slug="quantum-flux-power",
+                        pref_label="Alpha Topic",
+                        alt_labels="quantum flux capacitor power, 1.21 GW",
+                        related_titles="Alpha Topic",
+                        kind="concept",
+                        body=f"Quantum flux capacitor operates at 1.21 GW [chunk_id={cid}].",
+                    ),
+                ).score
+                abs_score = metric(abs_item, dspy.Prediction(body="ABSTAIN")).score
+                return items, r5, q_score, abs_score
+
+            return await asyncio.to_thread(_collect_and_score)
+
+    collected, _, q_metric_score, abs_metric_score = asyncio.run(_run_collect())
+    assert q_metric_score > 0.5
+    assert abs_metric_score == pytest.approx(1.0)
+    queries = [ex.query for ex in collected]
+    assert "Unretrieved gold question" not in queries
+    assert "What is Hi's full name?" not in queries
+    assert "Is launch code listed?" in queries
+    assert "What power does quantum flux capacitor use?" in queries
+    q_ex = next(ex for ex in collected if ex.query == "What power does quantum flux capacitor use?")
+    assert "Title: Alpha Topic" in q_ex.passages
+
+
+def test_react_gold_digger_scout_gepa_and_pass2_recall_lift(tmp_path: Path) -> None:
+    """Scout Gold Digger lifts Pass-1 r5==0.0 via FTS5 lexical_grep + graph diffusion on a real corpus."""
+    corpus = [
+        {
+            "idx": "slot_engine",
+            "title": "Slot Engine",
+            "text": "Iteration-level scheduler zqzqslotengine packs variable sequences.",
+        },
+        *[
+            {
+                "idx": f"pad_{i}",
+                "title": f"Static Padding {i}",
+                "text": (
+                    f"Static buffer {tag} allocation; see zqzqslotengine notes."
+                    if i == 0
+                    else f"Static buffer {tag} fixed slot padding {i}."
+                ),
+            }
+            for i, tag in enumerate(("alpha", "beta", "gamma", "delta", "epsilon", "zeta"))
+        ],
+        *[
+            {"idx": f"misc_{i}", "title": f"Archive {i}", "text": f"Unrelated archive note {tag}."}
+            for i, tag in enumerate(("eta", "theta"))
+        ],
+    ]
+    questions = [
+        {
+            "question": "uneven prompt lengths q0 q1 q2",
+            "answer": "Iteration-level scheduler",
+            "gold_docs": ["Slot Engine\nIteration-level scheduler zqzqslotengine packs variable sequences."],
+        },
+        {
+            "question": "uneven prompt lengths q0 q1 q2 followup",
+            "answer": "Iteration-level scheduler",
+            "gold_docs": ["Slot Engine\nIteration-level scheduler zqzqslotengine packs variable sequences."],
+        },
+    ]
+    cp, qp = tmp_path / "gd_c.json", tmp_path / "gd_q.json"
+    cp.write_text(json.dumps(corpus), encoding="utf-8")
+    qp.write_text(json.dumps(questions), encoding="utf-8")
+    bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "gd_bundles")
+
+    topics = (
+        ("uneven", "static"),
+        ("prompt", "buffer"),
+        ("lengths", "fixed"),
+        ("q0",),
+        ("q1",),
+        ("q2",),
+        ("alpha",),
+        ("beta",),
+        ("gamma",),
+        ("delta",),
+        ("epsilon",),
+        ("zeta",),
+        ("eta",),
+        ("theta",),
+        ("iteration", "scheduler", "variable", "sequences", "slot", "engine"),
+    )
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=32, topics=topics, weight=1.0, noise_scale=0.0005)
+
+    scout_dug_tools: list[str] = []
+    tool_lock = threading.Lock()
+
+    def _responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any] | str]:
+        msgs = payload.get("messages", [])
+        tool_names = {t["function"]["name"] for t in payload.get("tools", [])}
+        blob = json.dumps(msgs)
+        has_tool_obs = any(m.get("role") == "tool" for m in msgs)
+        if "list_examples" in tool_names:
+            if not has_tool_obs:
+                return 200, tool_reply("List", [{"name": "list_examples", "args": {}}])
+            return 200, tool_reply(
+                "Submit",
+                [{"name": "submit", "args": {"improved_instruction": "Dig zqzqslotengine via lexical_grep."}}],
+            )
+        if "pref_label" in json.dumps(payload.get("tools", [])):
+            if not has_tool_obs:
+                with tool_lock:
+                    scout_dug_tools.append("lexical_grep")
+                return 200, tool_reply(
+                    "Dig slot engine gold chunk",
+                    [{"name": "lexical_grep", "args": {"query": "zqzqslotengine", "top_k": 2}}],
+                )
+            slot_match = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*slot_engine\.md:", blob)
+            cid = int(slot_match.group(1)) if slot_match else 999999
+            return 200, tool_reply(
+                "Submit Gold Digger SKOS card",
+                [
+                    {
+                        "name": "submit",
+                        "args": {
+                            "slug": "uneven-prompts-slot-engine",
+                            "pref_label": "Slot Engine for Uneven Prompt Lengths",
+                            "alt_labels": "uneven prompt lengths, q0 q1 q2, iteration scheduler, variable sequences",
+                            "related_titles": "Slot Engine",
+                            "kind": "concept",
+                            "body": f"Uneven prompt lengths route to the slot engine scheduler [chunk_id={cid}].",
+                        },
+                    }
+                ],
+            )
+        if not has_tool_obs:
+            return 200, tool_reply(
+                "Search", [{"name": "lexical_grep", "args": {"query": "zqzqslotengine", "top_k": 2}}]
+            )
+        cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
+        cite = f" [chunk_id={cids[0]}]" if cids else ""
+        return 200, tool_reply("Answer", [{"name": "submit", "args": {"answer": f"Iteration-level scheduler{cite}"}}])
+
+    srv, _ = start_wire_replay_server(chat_responder=_responder)
+    try:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        cfg = YawConfig(
+            workspace_root=ws,
+            base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+            chunk_size=500,
+            chunk_overlap=0,
+            min_chunk_size=10,
+            react_max_iters=3,
+        )
+        audit = optimize_dspy(
+            cfg,
+            datasets=str(bundle.root),
+            threads=1,
+            max_metric_calls=2,
+            max_queries=2,
+            query_offset=0,
+            fresh=True,
+            stage="all",
+            embed_fn=_embed,
+            student_lm=create_lm(cfg, temperature=1.0),
+            reflection_lm=create_lm(cfg, temperature=1.0),
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert "lexical_grep" in scout_dug_tools
+    assert audit["trainset_pass1_r5"] == pytest.approx(0.0)
+    assert audit["trainset_pass2_r5"] is not None and audit["trainset_pass2_r5"] > 0.0
+    scout_prog_path = Path(audit["scout_program_path"])
+    assert scout_prog_path.is_file()
+    scout_prog = json.loads(scout_prog_path.read_text(encoding="utf-8"))
+    assert isinstance(scout_prog.get("react"), dict) and "generate_action" not in scout_prog
+
+
+def test_whole_doc_gold_chunks_no_boilerplate_collision_and_incomplete_priority(tmp_path: Path) -> None:
+    """Whole-doc _precompute_corpus_gold_chunks avoids chunk boilerplate collisions & prioritizes r5 < 1.0."""
+    import asyncio
+    from dataclasses import replace
+
+    import yaw.runtime as yrt
+    from yaw.optimize import _collect_split_scout_examples, _precompute_corpus_gold_chunks
+
+    boilerplate = "description: Issue summary"
+    assert len(boilerplate) == 26
+    gold_doc_body = "\n\n".join(
+        [
+            boilerplate,
+            *[f"Section {i}: Aurora propulsion valve telemetry calibration value {i * 17}." for i in range(12)],
+        ]
+    )
+    distractor_body = "\n\n".join(
+        [boilerplate, *[f"Distractor {i}: Warehouse mineral inventory manifest record {i * 31}." for i in range(6)]]
+    )
+    corpus = [
+        {"idx": "gold_issue", "title": "Aurora Valve Issue", "text": gold_doc_body},
+        {"idx": "distractor_issue", "title": "Warehouse Issue", "text": distractor_body},
+        {"idx": "alpha", "title": "Alpha Spec", "text": "Alpha thruster specification zqzqalpha99."},
+    ]
+    gold_doc_str = f"Aurora Valve Issue\n{gold_doc_body}"
+    questions = [
+        {
+            "question": "What is the alpha thruster specification?",
+            "answer": "zqzqalpha99",
+            "gold_docs": ["Alpha Spec\nAlpha thruster specification zqzqalpha99."],
+        },
+        {
+            "question": "Which telemetry calibration is on Aurora propulsion?",
+            "answer": "telemetry calibration",
+            "gold_docs": [gold_doc_str, "Missing Hop\nAbsent from corpus."],
+        },
+        {
+            "question": "What is the undisclosed Neptune relay frequency?",
+            "answer": "Insufficient references in corpus",
+            "gold_docs": [],
+        },
+    ]
+    cp, qp = tmp_path / "wg_c.json", tmp_path / "wg_q.json"
+    cp.write_text(json.dumps(corpus), encoding="utf-8")
+    qp.write_text(json.dumps(questions), encoding="utf-8")
+    bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "wg_bundles")
+
+    topics = (
+        ("alpha", "thruster", "specification", "zqzqalpha99"),
+        ("aurora", "propulsion", "valve", "telemetry"),
+        ("warehouse", "mineral", "inventory"),
+    )
+    cfg = YawConfig(
+        workspace_root=tmp_path / "ws",
+        corpus_root=bundle.documents_root,
+        chunk_size=180,
+        chunk_overlap=0,
+        min_chunk_size=15,
+    )
+    (tmp_path / "ws").mkdir()
+    exs = [
+        dspy.Example(
+            question=q["question"],
+            answer=q["answer"],
+            gold_answers=[q["answer"]],
+            gold_docs=q["gold_docs"],
+        ).with_inputs("question")
+        for q in questions
+    ]
+
+    async def _run() -> None:
+        async with yrt.runtime_lifespan(
+            cfg,
+            live=False,
+            wait_for_ready=True,
+            ready_timeout=None,
+            embed_fn=lambda t: topic_embed(t, dim=24, topics=topics, weight=2.0, noise_scale=0.005),
+        ) as rt:
+
+            def _check() -> None:
+                idx = yrt.get_retrieval_index(rt)
+                gold_pos = [i for i in range(idx.size) if idx.rel_path_at(i).endswith("gold_issue.md")]
+                dist_pos = [i for i in range(idx.size) if idx.rel_path_at(i).endswith("distractor_issue.md")]
+                assert len(gold_pos) >= 3
+                assert len(dist_pos) >= 2
+                expected_gold_cids = [int(idx.chunk_ids[p]) for p in gold_pos]
+                distractor_cids = {int(idx.chunk_ids[p]) for p in dist_pos}
+
+                by_gold, titles = _precompute_corpus_gold_chunks(rt, [gold_doc_str])
+                assert sorted(by_gold[gold_doc_str]) == sorted(expected_gold_cids)
+                assert set(by_gold[gold_doc_str]).isdisjoint(distractor_cids)
+                assert all(titles.get(cid) == "Aurora Valve Issue" for cid in expected_gold_cids)
+
+                # Fallback path when citation_graph is None
+                orig_idx = rt.retrieval_index
+                with rt.index_lock:
+                    rt.retrieval_index = replace(orig_idx, citation_graph=None)
+                try:
+                    by_gold_no_cg, _ = _precompute_corpus_gold_chunks(rt, [gold_doc_str])
+                    assert sorted(by_gold_no_cg[gold_doc_str]) == sorted(expected_gold_cids)
+                finally:
+                    with rt.index_lock:
+                        rt.retrieval_index = orig_idx
+
+                # Primary incomplete-recall + refusal priority over r5 == 1.0 queries
+                # Even when alpha has r5 == 1.0 (and weak certainty if triggered), primary candidates win.
+                # Probe with alpha (r5 == 1.0) vs Neptune refusal: alpha must be excluded when refusal is present,
+                # and fallback_candidates activates only when primary candidates is empty.
+                collected_pri, _ = _collect_split_scout_examples(rt, [exs[0], exs[2]], chunk_size=180)
+                pri_queries = [ex.query for ex in collected_pri]
+                assert "What is the undisclosed Neptune relay frequency?" in pri_queries
+                assert "What is the alpha thruster specification?" not in pri_queries
+
+                # Verify gold_doc_chunk_groups populated on collected multi-chunk gold example
+                collected_gold, _ = _collect_split_scout_examples(rt, [exs[1]], chunk_size=180)
+                assert len(collected_gold) == 1
+                assert collected_gold[0].gold_doc_chunk_groups == [expected_gold_cids]
+
+            await asyncio.to_thread(_check)
+
+    asyncio.run(_run())
+
+
+def test_gold_doc_set_f1_and_length_invariant_shannon_vocab_bridge(tmp_path: Path) -> None:
+    """Gold-Document Set F1 scores 1.0 across 10-chunk docs; Shannon vocab_bridge is length-invariant & anti-spam."""
+    import contextlib
+
+    from tests.wire_replay import make_test_config
+    from yaw.optimize import _compute_shannon_vocab_bridge, _compute_src_f1
+    from yaw.pipeline import close_pipeline, start_pipeline, update_pipeline_once
+    from yaw.retrieval import build_retrieval_index, open_readonly_db
+
+    # 1. Unit invariant on _compute_src_f1 with multi-chunk gold_doc_groups
+    g1 = list(range(100, 110))
+    g2 = list(range(200, 210))
+    assert _compute_src_f1([103, 207], [*g1, *g2], [g1, g2]) == pytest.approx(1.0)
+    assert _compute_src_f1([103], [*g1, *g2], [g1, g2]) == pytest.approx(2.0 * 1.0 * 0.5 / 1.5)
+    assert _compute_src_f1([103, 207, 999], [*g1, *g2], [g1, g2]) == pytest.approx(2.0 * (2 / 3) * 1.0 / (5 / 3))
+    assert _compute_src_f1([999], [*g1, *g2], [g1, g2]) == pytest.approx(0.0)
+    assert _compute_src_f1([], [*g1, *g2], [g1, g2]) == pytest.approx(0.0)
+
+    # 2. Full-corpus metric + huge-doc Shannon vocab_bridge + anti-spam
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir(parents=True)
+    doc1_lines = [f"DocOneFact{i} xenoncryostat{i} telemetry line {i}." for i in range(10)]
+    doc2_lines = [f"DocTwoFact{i} niobiumcoil{i} calibration line {i}." for i in range(10)]
+    huge_extra = " ".join(f"uniquetok{k}" for k in range(300))
+    (corpus_dir / "doc1.md").write_text(
+        "# Doc One\n" + "\n".join(doc1_lines) + "\n" + huge_extra + "\n", encoding="utf-8"
+    )
+    (corpus_dir / "doc2.md").write_text("# Doc Two\n" + "\n".join(doc2_lines) + "\n", encoding="utf-8")
+    for i in range(6):
+        (corpus_dir / f"dist_{i}.md").write_text(
+            f"# Distractor {i}\nUnrelated warehouse manifest {i}.\n", encoding="utf-8"
+        )
+
+    topics = (("xenoncryostat0", "niobiumcoil0"), ("warehouse", "manifest"))
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=24, topics=topics, weight=2.0, noise_scale=0.01)
+
+    cfg = make_test_config(tmp_path, chunk_size=120, chunk_overlap=0, min_chunk_size=15)
+    session = start_pipeline(cfg, embed_fn=_embed, live=False)
+    try:
+        update_pipeline_once(session)
+    finally:
+        close_pipeline(session)
+
+    assert cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
+        index = build_retrieval_index(
+            conn, expected_embedding_model=cfg.embedding_model, expected_task_mode=cfg.embedding_task_mode
+        )
+        d1_cids = [int(index.chunk_ids[i]) for i in range(index.size) if index.rel_path_at(i) == "doc1.md"]
+        d2_cids = [int(index.chunk_ids[i]) for i in range(index.size) if index.rel_path_at(i) == "doc2.md"]
+        dist_cid = next(int(index.chunk_ids[i]) for i in range(index.size) if index.rel_path_at(i) == "dist_0.md")
+        assert len(d1_cids) >= 3 and len(d2_cids) >= 2
+
+        gd1 = (corpus_dir / "doc1.md").read_text(encoding="utf-8")
+        gd2 = (corpus_dir / "doc2.md").read_text(encoding="utf-8")
+        gold_ex = dspy.Example(
+            query="How do xenoncryostat0 and niobiumcoil0 link?",
+            passages=(
+                f"[chunk_id={d1_cids[0]}] (doc1.md:1-2) score=0.500:\n{doc1_lines[0]}\n\n"
+                f"[chunk_id={d2_cids[0]}] (doc2.md:1-2) score=0.450:\n{doc2_lines[0]}\n\n"
+                f"[chunk_id={dist_cid}] (dist_0.md:1-2) score=0.300:\nDistractor 0"
+            ),
+            existing_slugs="none",
+            source_titles={d1_cids[0]: "Doc One", d2_cids[0]: "Doc Two", dist_cid: "Distractor 0"},
+            fresh_ids=[d1_cids[0], d2_cids[0], dist_cid],
+            gold_chunk_ids=[*d1_cids, *d2_cids],
+            full_gold_chunk_ids=[*d1_cids, *d2_cids],
+            gold_doc_chunk_groups=[d1_cids, d2_cids],
+            gold_source_titles={d1_cids[0]: "Doc One", d2_cids[0]: "Doc Two"},
+            gold_docs=[gd1, gd2],
+            gold_answers=["xenoncryostat0"],
+            should_abstain=False,
+            chunk_size=1000,
+        )
+
+        perfect_pred = dspy.Prediction(
+            slug="doc-one-two-bridge",
+            pref_label="Doc One Two Bridge",
+            alt_labels="xenoncryostat0, niobiumcoil0, DocOneFact0, DocTwoFact0",
+            related_titles="Doc One, Doc Two",
+            kind="synthesis",
+            body=f"Links xenoncryostat0 [chunk_id={d1_cids[0]}] and niobiumcoil0 [chunk_id={d2_cids[0]}].",
+        )
+        res_perf = scout_gepa_metric(gold_ex, perfect_pred, index=index, conn=conn, embed_fn=_embed)
+        assert "gold_f1=1.00" in res_perf.feedback
+
+        missed_doc_pred = dspy.Prediction(
+            slug="doc-one-only",
+            pref_label="Doc One Bridge",
+            alt_labels="xenoncryostat0, niobiumcoil0, DocOneFact0, DocTwoFact0",
+            related_titles="Doc One",
+            kind="synthesis",
+            body=f"Links xenoncryostat0 [chunk_id={d1_cids[0]}] only.",
+        )
+        res_missed = scout_gepa_metric(gold_ex, missed_doc_pred, index=index, conn=conn, embed_fn=_embed)
+        assert res_perf.score > 0.0
+        assert res_missed.score < res_perf.score
+        assert "Missed 1 gold document" in res_missed.feedback
+
+        distractor_pred = dspy.Prediction(
+            slug="doc-with-distractor",
+            pref_label="Doc Bridge",
+            alt_labels="xenoncryostat0, niobiumcoil0, DocOneFact0, DocTwoFact0",
+            related_titles="Doc One, Doc Two",
+            kind="synthesis",
+            body=(
+                f"Links xenoncryostat0 [chunk_id={d1_cids[0]}] and niobiumcoil0 [chunk_id={d2_cids[0]}] "
+                f"with distractor [chunk_id={dist_cid}]."
+            ),
+        )
+        res_dist = scout_gepa_metric(gold_ex, distractor_pred, index=index, conn=conn, embed_fn=_embed)
+        assert res_dist.score < res_perf.score
+        assert f"Remove distractor [chunk_id=<int>] citation(s) [{dist_cid}]" in res_dist.feedback
+
+        # Length-invariant Shannon vocab_bridge: concise rare-token label scores high even on huge docs;
+        # spamming unrelated alt_labels expands k_slot and strictly reduces vocab_bridge.
+        concise_vb = _compute_shannon_vocab_bridge(
+            conn,
+            index,
+            "Cryostat link?",
+            "DocOneFact1",
+            ["xenoncryostat0", "niobiumcoil0", "uniquetok1", "uniquetok2", "DocOneFact0", "DocTwoFact0"],
+            [gd1, gd2],
+            ["xenoncryostat0"],
+            [],
+            [*d1_cids, *d2_cids],
+        )
+        spammed_vb = _compute_shannon_vocab_bridge(
+            conn,
+            index,
+            "Cryostat link?",
+            "DocOneFact1",
+            ["xenoncryostat0", "niobiumcoil0", *[f"spamnoise{j}" for j in range(40)]],
+            [gd1, gd2],
+            ["xenoncryostat0"],
+            [],
+            [*d1_cids, *d2_cids],
+        )
+        assert concise_vb == pytest.approx(1.0)
+        assert spammed_vb < 0.2 < concise_vb
+
+
+def test_corpus_recall_5_evaluates_five_primary_docs_when_wiki_ranks_first(tmp_path: Path) -> None:
+    """_corpus_recall_5 and _warm_trainset_wiki evaluate 5 primary docs even when a fresh wiki card ranks #1."""
+    import asyncio
+
+    import yaw.runtime as yrt
+    from yaw.optimize import _collect_split_scout_examples, _warm_trainset_wiki
+
+    gold_docs = [f"Gold {i}\nAurora telemetry node{i} calibration." for i in range(5)]
+    payload = {
+        "results": [
+            {
+                "text": "Wiki bridge summarizing aurora telemetry nodes.",
+                "stale": False,
+                "source": {"rel_posix_path": "wiki:aurora-hub.md"},
+            },
+            {
+                "text": "Stale primary placeholder.",
+                "stale": True,
+                "source": {"rel_posix_path": "stale.md"},
+            },
+            *[
+                {"text": gd, "stale": False, "source": {"rel_posix_path": f"gold_{i}.md"}}
+                for i, gd in enumerate(gold_docs)
+            ],
+        ]
+    }
+    assert _corpus_recall_5(payload, gold_docs) == pytest.approx(1.0)
+
+    corpus = [
+        {"idx": f"gold_{i}", "title": f"Gold {i}", "text": f"Aurora telemetry node{i} calibration."} for i in range(5)
+    ] + [
+        {
+            "idx": f"dist_{i}",
+            "title": f"Distractor {i}",
+            "text": f"Unrelated warehouse{i % 4} manifest{i % 4} record {i}.",
+        }
+        for i in range(16)
+    ]
+    q_str = "qbridge99 zqzqhub77 aurora node0 node1 node2 node3 node4"
+    cp, qp = tmp_path / "c5.json", tmp_path / "q5.json"
+    cp.write_text(json.dumps(corpus), encoding="utf-8")
+    qp.write_text(
+        json.dumps([{"question": q_str, "answer": "node0", "gold_docs": gold_docs}]),
+        encoding="utf-8",
+    )
+    bundle = prepare_dataset_bundle("sample", cp, qp, tmp_path / "c5_bundles")
+    topics = (
+        ("qbridge99",),
+        ("zqzqhub77",),
+        ("aurora",),
+        ("node0",),
+        ("node1",),
+        ("node2",),
+        ("node3",),
+        ("node4",),
+        ("warehouse0", "manifest0"),
+        ("warehouse1", "manifest1"),
+        ("warehouse2", "manifest2"),
+        ("warehouse3", "manifest3"),
+    )
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=24, topics=topics, weight=2.0, noise_scale=0.001)
+
+    wiki_dir = tmp_path / "wiki"
+    wiki_dir.mkdir()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = YawConfig(
+        workspace_root=ws,
+        corpus_root=bundle.documents_root,
+        wiki_root=wiki_dir,
+        chunk_size=500,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    ex = dspy.Example(
+        question=q_str,
+        answer="node0",
+        gold_answers=["node0"],
+        gold_docs=gold_docs,
+    ).with_inputs("question")
+
+    async def _run() -> None:
+        async with yrt.runtime_lifespan(
+            cfg, live=True, wait_for_ready=True, ready_timeout=None, embed_fn=_embed, enable_scout=False
+        ) as rt:
+            idx = yrt.get_retrieval_index(rt)
+            gold0_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i).endswith("gold_0.md"))
+            await yrt.write_wiki_and_sync(
+                rt,
+                slug="aurora-hub",
+                title="Qbridge99 Zqzqhub77 Aurora Calibration Hub",
+                body=f"Qbridge99 zqzqhub77 aurora calibration bridge [chunk_id={gold0_cid}].",
+                source_chunk_ids=(gold0_cid,),
+                kind="synthesis",
+                wait_for_sync=True,
+            )
+            live_payload = await yrt.arecall_payload(rt, ex.question, top_k=20, allow_scout=False)
+            assert live_payload["results"][0]["source"]["rel_posix_path"].startswith("wiki:")
+            assert _corpus_recall_5(live_payload, gold_docs) == pytest.approx(1.0)
+
+            def _check_sync() -> None:
+                _, split_r5 = _collect_split_scout_examples(rt, [ex], chunk_size=500)
+                assert split_r5 == pytest.approx(1.0)
+                warm_r5 = _warm_trainset_wiki(rt, [ex], tmp_path / "no_scout.json")
+                assert warm_r5 == pytest.approx(1.0)
+
+            await asyncio.to_thread(_check_sync)
+
+    asyncio.run(_run())

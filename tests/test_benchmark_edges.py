@@ -862,7 +862,7 @@ def test_benchmark_passes2_wire_replay_skos_lift_and_sequential_teardown(
         tool_msgs = [m for m in msgs if m.get("role") == "tool"]
         sys_only = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
         sys_user = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") in ("system", "user"))
-        # ScoutCardSignature prediction request vs ReAct QASignature tool-calling request
+        # ReAct ScoutCardSignature tool-calling request vs ReAct QASignature tool-calling request
         is_scout = not tool_msgs and "existing_slugs" in sys_only
         if is_scout:
             m = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*continuous_batching\.md:", sys_user)
@@ -878,26 +878,7 @@ def test_benchmark_passes2_wire_replay_skos_lift_and_sequential_teardown(
                     f"Continuous batching handles uneven prompt lengths via iteration scheduling [chunk_id={cb_cid}]."
                 ),
             }
-            if isinstance(req.get("response_format"), dict) and req["response_format"].get("type") == "json_object":
-                return 200, json.dumps(fields)
-            if "<slug>" in sys_user:
-                return 200, (
-                    f"<slug>{fields['slug']}</slug>\n"
-                    f"<pref_label>{fields['pref_label']}</pref_label>\n"
-                    f"<alt_labels>{fields['alt_labels']}</alt_labels>\n"
-                    f"<related_titles>{fields['related_titles']}</related_titles>\n"
-                    f"<kind>{fields['kind']}</kind>\n"
-                    f"<body>{fields['body']}</body>\n"
-                )
-            return 200, (
-                f"[[ ## slug ## ]]\n{fields['slug']}\n"
-                f"[[ ## pref_label ## ]]\n{fields['pref_label']}\n"
-                f"[[ ## alt_labels ## ]]\n{fields['alt_labels']}\n"
-                f"[[ ## related_titles ## ]]\n{fields['related_titles']}\n"
-                f"[[ ## kind ## ]]\n{fields['kind']}\n"
-                f"[[ ## body ## ]]\n{fields['body']}\n"
-                "[[ ## completed ## ]]"
-            )
+            return 200, tool_reply("Submit grounded SKOS bridge card.", [{"name": "submit", "args": fields}])
 
         if not tool_msgs:
             return 200, tool_reply(
@@ -1127,3 +1108,106 @@ def test_benchmark_main_mode_all_closes_embedder_when_verify_embeddings_raises(
     with pytest.raises(RuntimeError, match="embeddings are unstable"):
         benchmark.main(dataset="sample", mode="all", max_queries=1, fresh_index=True)
     assert aclose_calls == 1
+
+
+def test_benchmark_main_isolates_toml_wiki_raw_roots_and_disables_scout_on_final_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaw.qa as yqa
+    import yaw.runtime as yrt
+
+    scout_calls: list[str] = []
+
+    def _chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = req.get("messages", [])
+        tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+        sys_only = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+        if not tool_msgs and "existing_slugs" in sys_only:
+            scout_calls.append("scout")
+            return 200, tool_reply(
+                "Abstain",
+                [
+                    {
+                        "name": "submit",
+                        "args": {
+                            "slug": "s",
+                            "pref_label": "S",
+                            "alt_labels": "none",
+                            "related_titles": "none",
+                            "kind": "concept",
+                            "body": "ABSTAIN",
+                        },
+                    }
+                ],
+            )
+        if not tool_msgs:
+            return 200, tool_reply(
+                "Search", [{"name": "search_passages", "args": {"query": "Who wrote Notes?", "top_k": 1}}]
+            )
+        cids = _CHUNK_ID_RE.findall("\n".join(str(m.get("content", "")) for m in tool_msgs))
+        cite = f" [chunk_id={cids[0]}]" if cids else ""
+        return 200, tool_reply("Submit", [{"name": "submit", "args": {"answer": f"Ada{cite}"}}])
+
+    srv, state = start_wire_replay_server(chat_responder=_chat, embed_dim=64, expected_auth="benchmark-key")
+    try:
+        base_url = str(state["base_url"])
+        monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
+        monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
+        ws_wiki = tmp_path / ".yaw" / "wiki"
+        ws_raw = tmp_path / ".yaw" / "raw"
+        ws_wiki.mkdir(parents=True)
+        ws_raw.mkdir(parents=True)
+        (ws_wiki / "leak.md").write_text("# Leak Wiki\nWorkspace wiki must not leak.\n", encoding="utf-8")
+        (ws_raw / "leak_raw.md").write_text("# Leak Raw\nWorkspace raw must not leak.\n", encoding="utf-8")
+        (tmp_path / "yaw.toml").write_text(
+            '[paths]\nwiki_root = ".yaw/wiki"\nraw_root = ".yaw/raw"\n'
+            f'[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\n'
+            'qa_model = "gemma-4-e4b"\n[ingestion]\nmin_chunk_size = 10\n',
+            encoding="utf-8",
+        )
+        doc_row = {"idx": "notes", "title": "Notes", "text": "Ada wrote Notes."}
+        cp, qp = tmp_path / "corpus.json", tmp_path / "qa.json"
+        cp.write_text(json.dumps([doc_row]), encoding="utf-8")
+        qp.write_text(
+            json.dumps(
+                [{"question": "Who wrote Notes?", "answer": "Ada", "paragraphs": [{**doc_row, "is_supporting": True}]}]
+            ),
+            encoding="utf-8",
+        )
+        prepare_dataset_bundle("sample", cp, qp, tmp_path / "outputs" / "datasets")
+
+        seen_recall_scout: list[bool] = []
+        seen_qa_scout: list[bool] = []
+        seen_wait_timeouts: list[float | None] = []
+        orig_recall = yrt.arecall_payload
+        orig_qa = yqa.aask_runtime
+        orig_wait = yrt.wait_for_scout_idle
+
+        async def _spy_recall(rt: Any, query: str, **kw: Any) -> dict[str, Any]:
+            seen_recall_scout.append(bool(kw.get("allow_scout")))
+            return await orig_recall(rt, query, **kw)
+
+        async def _spy_qa(rt: Any, question: str, **kw: Any) -> Any:
+            seen_qa_scout.append(bool(kw.get("allow_scout")))
+            return await orig_qa(rt, question, **kw)
+
+        async def _spy_wait(rt: Any, timeout: float | None = 60.0) -> bool:
+            seen_wait_timeouts.append(timeout)
+            return await orig_wait(rt, timeout=timeout)
+
+        monkeypatch.setattr(yrt, "arecall_payload", _spy_recall)
+        monkeypatch.setattr(yqa, "aask_runtime", _spy_qa)
+        monkeypatch.setattr(yrt, "wait_for_scout_idle", _spy_wait)
+
+        res = benchmark.main(dataset="sample", mode="eval", max_queries=1, full_corpus=True, passes=2, fresh_index=True)
+        assert res["status"] == "passed"
+        assert res["wiki_root"] == str((Path(res["index_dir"]) / "wiki").resolve())
+        assert res["wiki_root"] != str(ws_wiki.resolve())
+        assert res["graph"]["num_wiki_docs"] == 0
+        assert res["graph"]["num_indexed_docs"] == 1
+        assert seen_recall_scout == [True, False]
+        assert seen_qa_scout == [True, False]
+        assert seen_wait_timeouts == [None]
+    finally:
+        srv.shutdown()
+        srv.server_close()

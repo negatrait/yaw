@@ -2781,22 +2781,15 @@ def test_lexical_cjk_pmi_titles_vocab_pruning_and_edge_guards(tmp_path: Path) ->
 
         # CJK title extraction, short 2-char title pruning, d_bridge filtering, and empty guards
         trefs_cjk = retrieval_lexical.extract_title_references(
-            "京都市区 Go", idx, ro, elig, idx.size, 2, 2, all_eligible=True, elig_list=None
+            "京都市区 Go", idx, ro, elig, idx.size, 2, 2, all_eligible=True
         )
         assert any(tr[0] == "京都市区" for tr in trefs_cjk)
         assert all(tr[0] != "go" for tr in trefs_cjk)
         assert (
-            retrieval_lexical.extract_title_references(
-                "京都市区", idx, ro, elig, idx.size, 0, 0, all_eligible=True, elig_list=None
-            )
+            retrieval_lexical.extract_title_references("京都市区", idx, ro, elig, idx.size, 0, 0, all_eligible=True)
             == []
         )
-        assert (
-            retrieval_lexical.extract_title_references(
-                "   ", idx, ro, elig, idx.size, 4, 4, all_eligible=True, elig_list=None
-            )
-            == []
-        )
+        assert retrieval_lexical.extract_title_references("   ", idx, ro, elig, idx.size, 4, 4, all_eligible=True) == []
 
         assert retrieval_lexical.match_postings(ro, idx, elig, "") == (set(), False)
         assert retrieval_lexical.match_postings(ro, idx, elig, '"commonword"', row_limit=1) == (set(), True)
@@ -2807,7 +2800,7 @@ def test_lexical_cjk_pmi_titles_vocab_pruning_and_edge_guards(tmp_path: Path) ->
         oversized: set[tuple[str, bool, bool]] = set()
         assert (
             retrieval_lexical.lookup_u61_postings(
-                ro, idx, elig, "", postings_cache=p_cache, oversized_keys=oversized, all_eligible=True, elig_list=None
+                ro, idx, elig, "", postings_cache=p_cache, oversized_keys=oversized, all_eligible=True
             )
             == set()
         )
@@ -2821,7 +2814,6 @@ def test_lexical_cjk_pmi_titles_vocab_pruning_and_edge_guards(tmp_path: Path) ->
                 row_limit=1,
                 oversized_keys=oversized,
                 all_eligible=True,
-                elig_list=None,
             )
             == set()
         )
@@ -2836,7 +2828,6 @@ def test_lexical_cjk_pmi_titles_vocab_pruning_and_edge_guards(tmp_path: Path) ->
                 row_limit=1,
                 oversized_keys=oversized,
                 all_eligible=True,
-                elig_list=None,
             )
             == set()
         )
@@ -3106,6 +3097,162 @@ def test_retrieval_ssot_helpers_and_title_matcher_parity(tmp_path: Path) -> None
                 1,
                 1,
                 all_eligible=True,
-                elig_list=None,
             )
             assert any(item[0] == "booster alpha" for item in refs)
+
+
+def test_locked_connection_no_leak_nested_snapshot_tx_and_filtered_title_refs(tmp_path: Path) -> None:
+    cfg = make_test_config(tmp_path / "snap_perf", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "alpha.md").write_text("# Alpha Lattice\nAlpha Lattice telemetry reference.\n", encoding="utf-8")
+    (cfg.corpus_root / "beta.md").write_text("# Beta Node\nBeta Node references Alpha Lattice.\n", encoding="utf-8")
+    _index_corpus(cfg)
+
+    # 1. Repeated open_readonly_db + snapshot_tx must carry per-instance locks with zero global dict leak
+    for _ in range(25):
+        with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+            assert isinstance(ro, retrieval_db._LockedConnection)
+            with retrieval_db.snapshot_tx(ro, require_fts=True):
+                assert ro.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 2
+    assert retrieval_db._FALLBACK_STATES == {}
+
+    # 2. Plain sqlite3.Connection fallback cleans up active-scope entries cleanly
+    with contextlib.closing(sqlite3.connect(":memory:")) as mem:
+        mem.execute("CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY)")
+        with retrieval_db.snapshot_tx(mem, require_fts=False):
+            assert len(retrieval_db._FALLBACK_STATES) == 1
+            with retrieval_db.snapshot_tx(mem, require_fts=False):
+                assert mem.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 0
+        assert retrieval_db._FALLBACK_STATES == {}
+
+        # Outer require_fts=False -> inner require_fts=True still catches missing chunk_fts and rolls back cleanly
+        with (
+            pytest.raises(YawRuntimeError) as exc_nf,
+            retrieval_db.snapshot_tx(mem, require_fts=False),
+            retrieval_db.snapshot_tx(mem, require_fts=True),
+        ):
+            pass
+        assert exc_nf.value.code == "CONSISTENCY_ERROR"
+        assert not mem.in_transaction
+        assert retrieval_db._FALLBACK_STATES == {}
+
+    # 3. Nested snapshot_tx(..., require_fts=True) scans sqlite_master at most once per outer snapshot
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
+        q_vec = _EMBED_64(["alpha lattice"])[0]
+        sql_trace: list[str] = []
+        ro.set_trace_callback(sql_trace.append)
+        try:
+            with retrieval_db.snapshot_tx(ro, require_fts=True), retrieval_db.snapshot_tx(ro, require_fts=True):
+                _ = search_index(idx, q_vec, query_text="Alpha Lattice", conn=ro, top_k=2)
+        finally:
+            ro.set_trace_callback(None)
+        master_scans = [s for s in sql_trace if "sqlite_master" in s]
+        assert len(master_scans) == 1
+
+        # 4. Filtered extract_title_references (all_eligible=False) restricts positions via eligible mask
+        masked = retrieval_lexical.eligible_mask(idx, masked_rel_paths=("alpha.md",))
+        refs_all = retrieval_lexical.extract_title_references(
+            "Alpha Lattice Beta Node",
+            idx,
+            ro,
+            retrieval_lexical.eligible_mask(idx),
+            idx.size,
+            2,
+            2,
+            all_eligible=True,
+        )
+        refs_masked = retrieval_lexical.extract_title_references(
+            "Alpha Lattice Beta Node",
+            idx,
+            ro,
+            masked,
+            int(np.count_nonzero(masked)),
+            2,
+            2,
+            all_eligible=False,
+        )
+        assert any(r[0] == "alpha lattice" for r in refs_all)
+        assert all(r[0] != "alpha lattice" for r in refs_masked)
+        assert any(r[0] == "beta node" for r in refs_masked)
+
+
+def test_raw_root_hydration_sha256_verification_and_search(tmp_path: Path) -> None:
+    raw_dir = tmp_path / ".yaw" / "raw"
+    wiki_dir = tmp_path / ".yaw" / "wiki"
+    cfg = make_test_config(
+        tmp_path / "raw_hyd",
+        wiki_root=wiki_dir,
+        raw_root=raw_dir,
+        chunk_size=300,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    raw_dir.mkdir(parents=True)
+    raw_file = raw_dir / "session.md"
+    raw_body = "Raw obsidian telemetry bridge."
+    raw_file.write_text(f"# Raw Session\n{raw_body}\n", encoding="utf-8")
+    (cfg.corpus_root / "anchor.md").write_text("# Anchor Doc\nSee Raw Session for bridge.\n", encoding="utf-8")
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
+        raw_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "raw:session.md")
+        anchor_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "anchor.md")
+
+        # Hydrate via hydrate_chunk_ids & hydrate_ranked_passages with raw_root
+        by_cid = hydrate_chunk_ids(idx, [(raw_cid, 1.0)], cfg.corpus_root, conn=ro, raw_root=raw_dir, strict=True)
+        assert len(by_cid) == 1
+        assert by_cid[0].pointer.provenance == "raw"
+        assert "Raw obsidian telemetry bridge." in by_cid[0].text
+        assert not by_cid[0].stale_on_disk
+
+        # Missing raw_root raises CONSISTENCY_ERROR cleanly
+        with pytest.raises(YawRuntimeError) as exc_no_raw:
+            hydrate_chunk_ids(idx, [(raw_cid, 1.0)], cfg.corpus_root, conn=ro, raw_root=None, strict=True)
+        assert exc_no_raw.value.code == "CONSISTENCY_ERROR"
+
+        # SHA-256 verification on raw: rel_path
+        expected_sha = by_cid[0].pointer.source_hash
+        assert retrieval_mod.verify_source_fingerprint(
+            cfg.corpus_root, "raw:session.md", 1, 2, expected_sha, raw_root=raw_dir
+        ) == (True, expected_sha)
+        with pytest.raises(YawRuntimeError) as exc_vf_raw:
+            retrieval_mod.verify_source_fingerprint(cfg.corpus_root, "raw:session.md", 1, 2, expected_sha)
+        assert exc_vf_raw.value.code == "CONSISTENCY_ERROR"
+
+        # Search + Keff + neighbor expansion with raw_root
+        q_vec = _EMBED_64(["obsidian telemetry bridge"])[0]
+        sr = search_index(
+            idx,
+            q_vec,
+            query_text="obsidian telemetry bridge",
+            conn=ro,
+            top_k=5,
+            embed_fn=_EMBED_64,
+            corpus_root=cfg.corpus_root,
+            wiki_root=wiki_dir,
+            raw_root=raw_dir,
+        )
+        ranked = hydrate_ranked_passages(
+            idx, sr.ranked, cfg.corpus_root, conn=ro, wiki_root=wiki_dir, raw_root=raw_dir, top_k=5
+        )
+        assert any(hp.pointer.rel_posix_path == "raw:session.md" and not hp.stale_on_disk for hp in ranked)
+        nbs = expand_citation_neighbors(
+            idx, raw_cid, corpus_root=cfg.corpus_root, wiki_root=wiki_dir, raw_root=raw_dir, conn=ro, top_k=5
+        )
+        assert any(cid == anchor_cid for cid, _ in nbs)
+
+        # Mutate raw file on disk -> stale_on_disk=True and verify_source_fingerprint returns False
+        raw_file.write_text("# Raw Session\nMutated after indexing.\n", encoding="utf-8")
+        stale_hp = hydrate_ranked_passages(idx, [(raw_cid, 1.0)], cfg.corpus_root, conn=ro, raw_root=raw_dir, top_k=1)[
+            0
+        ]
+        assert stale_hp.stale_on_disk is True and stale_hp.text == ""
+        matched, actual_sha = retrieval_mod.verify_source_fingerprint(
+            cfg.corpus_root, "raw:session.md", 1, 2, expected_sha, raw_root=raw_dir
+        )
+        assert matched is False and actual_sha != expected_sha

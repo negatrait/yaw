@@ -14,10 +14,19 @@ import socket
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import yaw.runtime as yrt
-from yaw.core import DaemonStatus, YawConfig, YawRuntimeError, is_strict_int, redact_secrets, strip_host_brackets
+from yaw.core import (
+    RAW_REL_PREFIX,
+    WIKI_REL_PREFIX,
+    DaemonStatus,
+    YawConfig,
+    YawRuntimeError,
+    is_strict_int,
+    redact_secrets,
+    strip_host_brackets,
+)
 
 if TYPE_CHECKING:
     from fastmcp import Context, FastMCP
@@ -42,9 +51,11 @@ _RUNTIME_ERROR_STATUS: dict[str, int] = {
 _MCP_INSTRUCTIONS = (
     "YAW Lazy Librarian MCP server (zero-LLM hybrid retrieval + disk-verified Markdown wiki). "
     "recall(query, top_k=5) returns disk-verified slips with log_bf certainty, coverage, next candidates, "
-    "cite/pmi links, stale drift flags on drifted wiki cards, and card_queued when background synthesis starts. "
+    "cite/pmi links, stale drift flags on drifted wiki cards, and card_queued ('scout: queued' in text) "
+    "when background synthesis starts. "
     "Follow next/links with expand_neighbors(chunk_id, top_k=6) or read_chunk(chunk_id), and persist durable "
-    "syntheses via write_wiki(slug, title, body, source_chunk_ids=None, kind='note', wait_for_sync=True). "
+    "syntheses or raw notes via write(slug, title, body, target='wiki', source_chunk_ids=None, kind='note', "
+    "wait_for_sync=True). "
     "Resources: yaw://status, yaw://wiki, yaw://wiki/{slug*}, yaw://chunk/{chunk_id}. "
     "Multi-hop QA (qa) and read-only provenance linting (lint) are CLI-only (`yaw qa`, `yaw lint`)."
 )
@@ -151,10 +162,49 @@ def _resolve_active_rt(ctx: Context | None, holder: dict[str, YawRuntime | None]
     return ctx_rt if isinstance(ctx_rt, yrt.YawRuntime) else holder["rt"]
 
 
-def _read_status_or_starting(active: YawRuntime | None) -> DaemonStatus:
+_OPT_STATUS_KEYS = (
+    "state",
+    "pid",
+    "stage",
+    "best_scout_val_score",
+    "best_val_score",
+    "trainset_pass1_r5",
+    "trainset_pass2_r5",
+    "error",
+)
+_MAX_OPT_STATUS_BYTES = 65536
+
+
+def _read_optimization_status(active: YawRuntime) -> dict[str, Any] | None:
+    if (opt_path := active.config.for_optimization().status_path) is None:
+        return None
+    try:
+        with opt_path.open("rb") as fh:
+            raw = fh.read(_MAX_OPT_STATUS_BYTES + 1)
+        if len(raw) > _MAX_OPT_STATUS_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    opt: dict[str, Any] = {}
+    for key in _OPT_STATUS_KEYS:
+        if (val := data.get(key)) is not None:
+            opt[key] = redact_secrets(str(val), active.config.api_key) if key == "error" else val
+    return opt or None
+
+
+def _status_payload(active: YawRuntime | None) -> dict[str, Any]:
     if active is None:
-        return DaemonStatus(lifecycle="starting", provider_ready=False, sync_state="syncing", pid=os.getpid())
-    return yrt.snapshot_status(active)
+        return DaemonStatus(lifecycle="starting", provider_ready=False, sync_state="syncing", pid=os.getpid()).to_dict()
+    payload = yrt.snapshot_status(active).to_dict()
+    idx = yrt.get_retrieval_index(active)
+    payload["wiki_cards"] = sum(1 for p in idx.distinct_paths if p.startswith(WIKI_REL_PREFIX))
+    payload["raw_docs"] = sum(1 for p in idx.distinct_paths if p.startswith(RAW_REL_PREFIX))
+    if (opt := _read_optimization_status(active)) is not None:
+        payload["optimization"] = opt
+    return payload
 
 
 async def _run_rt_op[T, E: Exception](
@@ -176,7 +226,6 @@ async def _run_rt_op[T, E: Exception](
 def _render_tool_result(payload: dict[str, Any]) -> ToolResult:
     from fastmcp.tools import ToolResult
 
-    yrt.dump_recall_json(payload)
     return ToolResult(content=yrt.format_recall_text(payload), structured_content=payload)
 
 
@@ -280,7 +329,7 @@ def _register_http_routes(
 
     @mcp.custom_route("/status", methods=["GET"])
     async def status_route(_request: Request) -> JSONResponse:
-        return _json_resp(_read_status_or_starting(holder["rt"]).to_dict())
+        return _json_resp(_status_payload(holder["rt"]))
 
     @mcp.custom_route("/_internal/stop", methods=["POST"])
     async def internal_stop(request: Request) -> JSONResponse:
@@ -310,8 +359,10 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
 
     @mcp.tool(annotations=_RO_ANN)
     async def recall(
-        query: Annotated[str, Field(min_length=1)],
-        top_k: Annotated[int, Field(ge=1, le=_MAX_RECALL_TOP_K)] = 5,
+        query: Annotated[str, Field(min_length=1, description="Non-empty search query.")],
+        top_k: Annotated[
+            int, Field(ge=1, le=_MAX_RECALL_TOP_K, description=f"Max passages to return (1..{_MAX_RECALL_TOP_K}).")
+        ] = 5,
         ctx: Context | None = None,
     ) -> ToolResult:
         """Retrieve ranked disk-hydrated corpus and wiki passages using zero-LLM RetrievalIndex."""
@@ -319,8 +370,11 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
 
     @mcp.tool(annotations=_RO_ANN)
     async def expand_neighbors(
-        chunk_id: Annotated[int, Field(ge=1)],
-        top_k: Annotated[int, Field(ge=1, le=_MAX_RECALL_TOP_K)] = 6,
+        chunk_id: Annotated[int, Field(ge=1, description="Positive chunk ID from recall, next, or links.")],
+        top_k: Annotated[
+            int,
+            Field(ge=1, le=_MAX_RECALL_TOP_K, description=f"Max neighbor passages to return (1..{_MAX_RECALL_TOP_K})."),
+        ] = 6,
         ctx: Context | None = None,
     ) -> ToolResult:
         """Expand citation, lexical, semantic, and AST-island neighbors around a verified chunk_id."""
@@ -330,23 +384,46 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
 
     @mcp.tool(annotations=_RO_ANN)
     async def read_chunk(
-        chunk_id: Annotated[int, Field(ge=1)],
+        chunk_id: Annotated[int, Field(ge=1, description="Positive chunk ID to hydrate verbatim from disk.")],
         ctx: Context | None = None,
     ) -> ToolResult:
         """Read the exact verified disk span for a single chunk_id."""
         return _render_tool_result(await _run_rt_op(ctx, holder, ToolError, yrt.aread_chunk_payload, chunk_id))
 
     @mcp.tool(annotations=_RW_ANN)
-    async def write_wiki(
-        slug: Annotated[str, Field(min_length=1)],
-        title: Annotated[str, Field(min_length=1)],
-        body: Annotated[str, Field(min_length=1)],
-        source_chunk_ids: list[Annotated[int, Field(ge=1)]] | None = None,
-        kind: str = "note",
-        wait_for_sync: bool = True,
+    async def write(
+        slug: Annotated[str, Field(min_length=1, description="Relative slug (e.g. 'topic/note', without '.md').")],
+        title: Annotated[str, Field(min_length=1, description="Note H1 title.")],
+        body: Annotated[str, Field(min_length=1, description="Markdown body; cite evidence with [chunk_id=<int>].")],
+        target: Annotated[
+            Literal["wiki", "raw"],
+            Field(description="Target store: 'wiki' (provenance card) or 'raw' (unstructured note)."),
+        ] = "wiki",
+        source_chunk_ids: Annotated[
+            list[Annotated[int, Field(ge=1)]] | None,
+            Field(description="Verified source chunk_ids for YAML provenance ('wiki' target only)."),
+        ] = None,
+        kind: Annotated[
+            str, Field(min_length=1, description="Note kind (e.g. 'note', 'concept', 'synthesis', 'session').")
+        ] = "note",
+        wait_for_sync: Annotated[bool, Field(description="Await live index sync before returning.")] = True,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Write a grounded Markdown wiki card under wiki_root and reactively index it."""
+        """Write a Markdown note under wiki_root or raw_root and reactively index it."""
+        if target == "raw":
+            if source_chunk_ids is not None and len(source_chunk_ids) > 0:
+                raise ToolError("[INVALID_INPUT] source_chunk_ids are only supported when target='wiki'.")
+            return await _run_rt_op(
+                ctx,
+                holder,
+                ToolError,
+                yrt.write_raw_and_sync,
+                slug=slug,
+                title=title,
+                body=body,
+                kind=kind,
+                wait_for_sync=wait_for_sync,
+            )
         return await _run_rt_op(
             ctx,
             holder,
@@ -366,8 +443,8 @@ def _register_mcp_resources(mcp: FastMCP, holder: dict[str, YawRuntime | None]) 
 
     @mcp.resource("yaw://status", mime_type="application/json")
     async def status_resource(ctx: Context | None = None) -> str:
-        """Return a non-blocking redacted snapshot of daemon lifecycle and chunk counts."""
-        return json.dumps(_read_status_or_starting(_resolve_active_rt(ctx, holder)).to_dict())
+        """Return a non-blocking redacted snapshot of daemon lifecycle, chunk/wiki counts, and optimization."""
+        return json.dumps(_status_payload(_resolve_active_rt(ctx, holder)))
 
     @mcp.resource("yaw://wiki", mime_type="application/json")
     async def wiki_index_resource(ctx: Context | None = None) -> str:

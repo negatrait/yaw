@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +18,7 @@ from .core import (
     extract_inline_chunk_ids,
     is_strict_int,
     require_path,
+    strip_inline_citations,
 )
 
 if TYPE_CHECKING:
@@ -26,10 +27,7 @@ if TYPE_CHECKING:
     from .retrieval import RetrievalIndex
     from .runtime import YawRuntime
 
-_MAX_TOP_K = 20
 PASSAGE_HEAD_RE = re.compile(r"^\[chunk_id=(\d+)\]\s+\([^)\n]+\)\s+score=([-+]?\d+(?:\.\d+)?):$", re.MULTILINE)
-_QUERY_DESC = {"query": "Non-empty search query.", "top_k": f"Max passages to return (1..{_MAX_TOP_K})."}
-_CHUNK_DESC = "Chunk ID from a prior [chunk_id=<int>] header."
 
 
 ABSTAIN_REPLY = "Insufficient references in corpus"
@@ -41,10 +39,9 @@ def __getattr__(name: str) -> Any:
     import dspy
 
     class QASignature(dspy.Signature):
-        """Verify multi-hop facts via tools and answer with ONLY the minimal canonical answer span grounded in
-        retrieved passages plus inline [chunk_id=<int>] citations — 'yes'/'no' for polar questions, bare
-        entity/title/date/number/single primary term without qualifiers, lists, or explanatory sentences — or
-        'Insufficient references in corpus'."""
+        """Answer strictly from retrieved passages: minimal canonical span (yes/no, bare entity/date/number,
+        no prose) with inline [chunk_id=<int>] from hydrated passage headers (call read_chunk/expand_neighbors
+        before citing next:/links: IDs), or 'Insufficient references in corpus'."""
 
         question: str = dspy.InputField(desc="Question to answer strictly from the indexed corpus.")
         answer: str = dspy.OutputField(desc="Minimal bare answer span with [chunk_id=<int>] (no prose), or refusal.")
@@ -57,65 +54,21 @@ def _field(obj: Any, key: str, default: Any = None) -> Any:
     return obj.get(key, default) if isinstance(obj, Mapping) else getattr(obj, key, default)
 
 
-def _require_query(query: str) -> str:
-    if not isinstance(query, str) or not query.strip():
-        raise ValueError("query must be a non-empty string.")
-    return query.strip()
-
-
-def _require_positive_int(val: int, label: str, max_value: int | None = None) -> int:
-    if not is_strict_int(val, min_value=1, max_value=max_value):
-        if max_value is None:
-            raise ValueError(f"{label} must be a positive integer.")
-        raise ValueError(f"{label} must be an integer between 1 and {max_value}.")
-    return val
-
-
-def _invoke_rt_tool(rt: YawRuntime, coro: Coroutine[Any, Any, dict[str, Any]]) -> str:
-    try:
-        payload = yrt.call_on_loop(rt, coro)
-    except YawRuntimeError as exc:
-        if exc.code == "INVALID_INPUT":
-            raise ValueError(exc.detail) from None
-        raise
-    return yret.format_recall_text(payload)
-
-
 def make_qa_tools(
     rt: YawRuntime,
     *,
     allow_scout: bool = True,
+    max_chars: int | None = None,
+    include_title: bool = False,
     _admitted: bool = False,
 ) -> list[dspy.Tool]:
-    """Build closure-bound DSPy tools delegating all retrieval/hydration/scouting through YawRuntime."""
+    """Build closure-bound DSPy tools wrapping `YawRuntime.make_runtime_tools`."""
     import dspy
 
-    def search_passages(query: str, top_k: int = 8) -> str:
-        """Search corpus passages using hybrid 1-bit RaBitQ, lexical, and citation diffusion ranking."""
-        q, k = _require_query(query), _require_positive_int(top_k, "top_k", _MAX_TOP_K)
-        return _invoke_rt_tool(rt, yrt.arecall_payload(rt, q, top_k=k, allow_scout=allow_scout, _admitted=_admitted))
-
-    def lexical_grep(query: str, top_k: int = 10) -> str:
-        """Run zero-embedder FTS5 keyword grep over indexed passages."""
-        q, k = _require_query(query), _require_positive_int(top_k, "top_k", _MAX_TOP_K)
-        return _invoke_rt_tool(rt, yrt.alexical_grep_payload(rt, q, top_k=k, _admitted=_admitted))
-
-    def expand_neighbors(chunk_id: int, top_k: int = 6) -> str:
-        """Expand isotropic, lexical, citation-diffusion, and same-AST-island neighbor passages for chunk_id."""
-        cid, k = _require_positive_int(chunk_id, "chunk_id"), _require_positive_int(top_k, "top_k", _MAX_TOP_K)
-        return _invoke_rt_tool(rt, yrt.aexpand_neighbors_payload(rt, cid, top_k=k, _admitted=_admitted))
-
-    def read_chunk(chunk_id: int) -> str:
-        """Read the exact hydrated passage for a single chunk_id."""
-        cid = _require_positive_int(chunk_id, "chunk_id")
-        return _invoke_rt_tool(rt, yrt.aread_chunk_payload(rt, cid, _admitted=_admitted))
-
-    return [
-        dspy.Tool(search_passages, arg_desc=_QUERY_DESC),
-        dspy.Tool(lexical_grep, arg_desc=_QUERY_DESC),
-        dspy.Tool(expand_neighbors, arg_desc={"chunk_id": _CHUNK_DESC, "top_k": _QUERY_DESC["top_k"]}),
-        dspy.Tool(read_chunk, arg_desc={"chunk_id": _CHUNK_DESC}),
-    ]
+    fns = yrt.make_runtime_tools(
+        rt, allow_scout=allow_scout, max_chars=max_chars, include_title=include_title, _admitted=_admitted
+    )
+    return [dspy.Tool(fn, arg_desc=desc) for fn, desc in zip(fns, yrt.RUNTIME_TOOL_ARG_DESCS, strict=True)]
 
 
 def iter_tool_observations(history_msgs: Sequence[Any]) -> Iterator[str]:
@@ -150,10 +103,18 @@ def collect_tool_history(pred: Any) -> tuple[list[str], int, dict[int, tuple[flo
                     tool_calls += 1
     seen: dict[int, tuple[float, int]] = {}
     for value in obs_blocks:
-        for m in PASSAGE_HEAD_RE.finditer(value):
+        matches = list(PASSAGE_HEAD_RE.finditer(value))
+        for idx, m in enumerate(matches):
             cid, score = int(m.group(1)), float(m.group(2))
-            prev = seen.get(cid, (score, len(seen)))
-            seen[cid] = (max(score, prev[0]), prev[1])
+            cids = [cid]
+            if " (wiki:" in m.group(0):
+                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(value)
+                body = value[m.end() : end].split("\nnext:", 1)[0].split("\nlinks:", 1)[0].split("\nscout:", 1)[0]
+                if not body.lstrip().startswith("[STALE ON DISK]"):
+                    cids.extend(extract_inline_chunk_ids(body))
+            for item_cid in cids:
+                prev = seen.get(item_cid, (score, len(seen)))
+                seen[item_cid] = (max(score, prev[0]), prev[1])
     return obs_blocks, tool_calls, seen
 
 
@@ -189,7 +150,7 @@ def ask_question(
     max_citations: int = 5,
     index_snapshot: RetrievalIndex | None = None,
 ) -> QAResult:
-    """Execute one ReAct QA episode against a pinned `RetrievalIndex` snapshot and disk-verify citations."""
+    """Execute one ReAct QA episode over live `YawRuntime` (or `index_snapshot`) and disk-verify citations."""
     from dspy.utils.exceptions import AdapterParseError, ContextWindowExceededError
 
     if not isinstance(question, str) or not question.strip():
@@ -197,8 +158,8 @@ def ask_question(
     q = question.strip()
     if not is_strict_int(max_citations, min_value=1):
         raise YawRuntimeError("INVALID_INPUT", "max_citations must be >= 1.")
-    index = index_snapshot if index_snapshot is not None else yrt.get_retrieval_index(rt)
-    if index.size == 0:
+    initial_index = index_snapshot if index_snapshot is not None else yrt.get_retrieval_index(rt)
+    if initial_index.size == 0:
         raise YawRuntimeError("EMPTY_INDEX", "Index contains 0 chunks.")
 
     try:
@@ -218,11 +179,16 @@ def ask_question(
 
     history_msgs = _field(_field(pred, "history"), "messages") or ()
     _, _, seen_scores = collect_tool_history(pred)
+    index = index_snapshot if index_snapshot is not None else yrt.get_retrieval_index(rt)
     inline_ids = extract_inline_chunk_ids(answer)
     for cid in inline_ids:
         if cid not in seen_scores or index.pos_of(cid) is None:
             raise YawRuntimeError("MODEL_ERROR", f"Answer cites ungrounded chunk_id={cid}.")
-    if inline_ids:
+    abstained = strip_inline_citations(answer).rstrip(" .!").casefold().startswith(ABSTAIN_REPLY.casefold())
+    if abstained:
+        answer = ABSTAIN_REPLY
+        chosen_ids: list[int] = []
+    elif inline_ids:
         chosen_ids = inline_ids[:max_citations]
     else:
         ranked_cids = sorted(seen_scores.items(), key=lambda x: (-x[1][0], x[1][1]))
@@ -232,15 +198,17 @@ def ask_question(
         db_path = require_path(rt.config.db_path, "db_path")
         corpus_root = require_path(rt.config.corpus_root, "corpus_root")
         wiki_root = Path(rt.config.wiki_root).resolve() if rt.config.wiki_root is not None else None
+        raw_root = yrt.resolve_raw_root(rt.config)
         raw_citations = yret.hydrate_chunk_ids(
             index,
             [(cid, seen_scores[cid][0]) for cid in chosen_ids],
             corpus_root,
-            conn=rt.ro_conn if rt.ro_conn is not None else db_path,
+            conn=yrt.get_ro_conn(rt, db_path),
             strict=True,
             wiki_root=wiki_root,
+            raw_root=raw_root,
         )
-        citations = yw.verify_wiki_passages_freshness(raw_citations, corpus_root, wiki_root)
+        citations = yw.verify_wiki_passages_freshness(raw_citations, corpus_root, wiki_root, raw_root=raw_root)
         for hp in citations:
             if hp.stale_on_disk:
                 raise YawRuntimeError(
@@ -271,8 +239,7 @@ async def aask_runtime(
         raise YawRuntimeError("INVALID_INPUT", "question must be a non-empty string.")
     q = question.strip()
     async with yrt.admit_qa_run(rt):
-        index_snapshot = yrt.get_retrieval_index(rt)
-        if index_snapshot.size == 0:
+        if yrt.get_retrieval_index(rt).size == 0:
             raise YawRuntimeError("EMPTY_INDEX", "Cannot answer question on an empty corpus index.")
         resolved_artifact = artifact_path if artifact_path is not None else yrt.resolve_program_path(rt.config)
         tools = make_qa_tools(rt, allow_scout=allow_scout, _admitted=True)
@@ -280,6 +247,6 @@ async def aask_runtime(
 
         def _run_sync() -> QAResult:
             with dspy.context(lm=rt.lm):
-                return ask_question(q, rt=rt, agent=agent, index_snapshot=index_snapshot)
+                return ask_question(q, rt=rt, agent=agent)
 
         return await asyncio.to_thread(_run_sync)
