@@ -10,6 +10,7 @@ from typing import Any, cast
 import pytest
 
 from yaw.core import YawConfig, YawRuntimeError, get_config_value, load_config, set_config_value
+from yaw.core.config import DEFAULT_EXCLUDED_PATTERNS, _format_toml_scalar, _parse_config_scalar
 
 
 @pytest.mark.parametrize(
@@ -130,6 +131,16 @@ def test_atomic_scalar_and_array_updates_roundtrip_real_toml(tmp_path, key, lite
     assert not list(tmp_path.glob("*.tmp.*"))
 
 
+def test_bare_sequence_scalar_update_roundtrips_real_toml(tmp_path: Path) -> None:
+    path = tmp_path / "yaw.toml"
+    path.write_text("[ingestion]\n", encoding="utf-8")
+    assert set_config_value("ingestion.included_patterns", "*.md, *.py", path) == (
+        "ingestion.included_patterns",
+        "*.md, *.py",
+    )
+    assert get_config_value(path, "ingestion.included_patterns") == ["*.md", "*.py"]
+
+
 def test_inserted_settings_preserve_section_boundaries_and_aliases(tmp_path):
     path = tmp_path / "yaw.toml"
     path.write_text('[runtime]\n# Existing section\n[optimization]\noptimize_auto = "light"\n', encoding="utf-8")
@@ -155,6 +166,8 @@ def test_unknown_and_wrong_section_edits_fail_without_altering_source(tmp_path):
     with pytest.raises(YawRuntimeError, match="not found"):
         set_config_value("queue_maxsize", "4", tmp_path / "absent.toml")
     with pytest.raises(YawRuntimeError, match="not found"):
+        set_config_value("queue_maxsize", "4", workspace_override=tmp_path / "missing_ws")
+    with pytest.raises(YawRuntimeError, match="not found"):
         load_config(tmp_path / "absent.toml")
 
 
@@ -164,7 +177,7 @@ def test_empty_last_section_can_receive_a_setting_and_plain_keys_return_native_v
     assert set_config_value("queue_maxsize", "8", path) == ("runtime.queue_maxsize", 8)
     assert get_config_value(path, "queue_maxsize") == 8
     assert get_config_value(path, "workspace_root") == str(tmp_path)
-    assert get_config_value(path, "optimize_datasets") == ["enterprise_rag_bench"]
+    assert get_config_value(path, "optimize_datasets") == ["enterprise_rag_bench_dev"]
 
 
 @pytest.mark.parametrize(
@@ -173,20 +186,32 @@ def test_empty_last_section_can_receive_a_setting_and_plain_keys_return_native_v
         ("optimize_datasets", '["popqa", true]'),
         ("optimize_datasets", '["popqa", 1.5]'),
         ("included_patterns", "[1, 2]"),
+        ("included_patterns", '["unclosed'),
         ("optimize_datasets", "[]"),
         ("optimize_datasets", '""'),
+        ("runtime.http_port", "not_a_toml_scalar"),
+        ("runtime.http_port", "13306\nother = 1"),
+        ("runtime.http_port", "true"),
+        ("runtime.http_port", "1.5"),
     ],
 )
 def test_set_config_value_rejects_non_string_and_empty_sequence_literals_without_mutating_file(
     tmp_path, key: str, literal: str
 ) -> None:
     path = tmp_path / "yaw.toml"
-    original = b'[optimization]\ndatasets = ["enterprise_rag_bench"]\n'
+    original = b'[optimization]\ndatasets = ["enterprise_rag_bench_dev"]\n'
     path.write_bytes(original)
     with pytest.raises(YawRuntimeError) as exc_info:
         set_config_value(key, literal, path)
     assert exc_info.value.code == "INVALID_INPUT"
     assert path.read_bytes() == original
+
+
+def test_internal_scalar_parsers_reject_unsupported_field_and_type() -> None:
+    with pytest.raises(YawRuntimeError, match="Unsupported scalar field"):
+        _parse_config_scalar("x", "unknown_field")
+    with pytest.raises(YawRuntimeError, match="Unsupported TOML scalar type"):
+        _format_toml_scalar(True)
 
 
 def test_set_config_value_replaces_multiline_toml_array_cleanly(tmp_path) -> None:
@@ -200,7 +225,7 @@ def test_set_config_value_replaces_multiline_toml_array_cleanly(tmp_path) -> Non
     assert updated_val == ["*.md", "*.py"]
     loaded = load_config(copy_path)
     assert loaded.included_patterns == ("*.md", "*.py")
-    assert loaded.excluded_patterns == (".*", "*/.*", "__pycache__/*")
+    assert loaded.excluded_patterns == DEFAULT_EXCLUDED_PATTERNS
     assert loaded.chunk_size == 1000
 
     bracket_edge = tmp_path / "edge.toml"
@@ -212,3 +237,69 @@ def test_set_config_value_replaces_multiline_toml_array_cleanly(tmp_path) -> Non
     edge_cfg = load_config(bracket_edge)
     assert edge_cfg.included_patterns == ("*.md",)
     assert edge_cfg.chunk_size == 500
+
+
+def test_runtime_auth_hosts_and_optimization_reflection_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("YAW_AUTH_TOKEN", "env-bearer-secret")
+    env_cfg = YawConfig(workspace_root=tmp_path)
+    assert env_cfg.auth_token == "env-bearer-secret"
+    assert env_cfg.allowed_hosts == ()
+    assert env_cfg.reflection_model == ""
+    assert env_cfg.reflection_base_url == ""
+
+    toml_path = tmp_path / "yaw.toml"
+    toml_path.write_text(
+        "[runtime]\n"
+        'auth_token = "toml-token-override"\n'
+        'allowed_hosts = ["yaw:13306", "localhost:13306"]\n'
+        "[optimization]\n"
+        'reflection_model = "frontier-reflect"\n'
+        'reflection_base_url = "http://127.0.0.1:9999/v1"\n',
+        encoding="utf-8",
+    )
+    assert load_config(toml_path).auth_token == "env-bearer-secret"
+    monkeypatch.delenv("YAW_AUTH_TOKEN", raising=False)
+    loaded = load_config(toml_path)
+    assert loaded.auth_token == "toml-token-override"
+    assert loaded.allowed_hosts == ("yaw:13306", "localhost:13306")
+    assert loaded.reflection_model == "frontier-reflect"
+    assert loaded.reflection_base_url == "http://127.0.0.1:9999/v1"
+
+    assert set_config_value("runtime.allowed_hosts", "alpha:13306, beta:13306", toml_path) == (
+        "runtime.allowed_hosts",
+        "alpha:13306, beta:13306",
+    )
+    assert get_config_value(toml_path, "runtime.allowed_hosts") == ["alpha:13306", "beta:13306"]
+    assert set_config_value("optimization.reflection_model", "model-v2", toml_path) == (
+        "optimization.reflection_model",
+        "model-v2",
+    )
+    assert get_config_value(toml_path, "reflection_model") == "model-v2"
+
+    for bad_kwargs in (
+        {"auth_token": 123},
+        {"allowed_hosts": 123},
+        {"allowed_hosts": [1]},
+        {"reflection_model": 123},
+        {"reflection_base_url": ["http://x"]},
+    ):
+        with pytest.raises(YawRuntimeError) as exc_info:
+            YawConfig(workspace_root=tmp_path, **cast(dict[str, Any], bad_kwargs))
+        assert exc_info.value.code == "INVALID_INPUT"
+
+    for bad_key in ("inference.reflection_model", "inference.reflection_base_url", "paths.auth_token"):
+        with pytest.raises(YawRuntimeError) as exc_sec:
+            set_config_value(bad_key, "x", toml_path)
+        assert exc_sec.value.code == "INVALID_INPUT"
+
+
+def test_load_config_applies_api_key_env_override_symmetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    toml_path = tmp_path / "yaw.toml"
+    toml_path.write_text('[inference]\napi_key = ""\n', encoding="utf-8")
+
+    monkeypatch.delenv("YAW_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-fallback")
+    assert load_config(toml_path).api_key == "sk-openai-fallback"
+
+    monkeypatch.setenv("YAW_API_KEY", "sk-yaw-preferred")
+    assert load_config(toml_path).api_key == "sk-yaw-preferred"

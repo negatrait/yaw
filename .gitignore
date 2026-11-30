@@ -3,13 +3,13 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+build/
+dist/
 .yaw/
 corpus/
 outputs/
-datasets/
+/datasets/
 data/*
-!data/benchmarks/
-!data/benchmarks/baselines.json
 .env
 .env.*
 !.env.example
@@ -23,4 +23,7 @@ scratch/
 *.db
 .lean-ctx/
 .sentrux/
-.agents/
+.agents/*
+!.agents/plugins/
+.agents/plugins/*
+!.agents/plugins/yaw/

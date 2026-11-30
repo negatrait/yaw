@@ -1,71 +1,142 @@
-# YAW
+# YAW (`0.9.0`)
 
-YAW is a local-first retrieval and QA library built on a single SQLite database (`yaw.db`), `sqlite-vec` (`vec0` cosine KNN), contentless `FTS5` (`chunk_fts`), live declarative `CocoIndex` ingestion, zero-LLM hybrid `VectorSearch` (`recall`), and bare `DSPy` (`dspy.ReAct` QA + `dspy.GEPA` optimization). Upstream HippoRAG is a historical benchmark reference only; legacy HippoRAG OpenIE/PPR/W3C/OWL/SKOS/SHACL/GBNF/`dspy.RLM` machinery is actively being retired into a flat 14-file codebase under the [Clean-Slate Replacement Sprint](docs/reviews/bare-bones-replacement-sprint.md).
+[![CI](https://github.com/negatrait/yaw/actions/workflows/ci.yml/badge.svg)](https://github.com/negatrait/yaw/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Read [FOUNDATIONAL](FOUNDATIONAL.md), [Epic 1](docs/epic-1-hipporag-daemon.md), [Epic 2](docs/epic-2-fastmcp-http.md), and the [Clean-Slate Replacement Sprint](docs/reviews/bare-bones-replacement-sprint.md). Reference papers are preserved locally under [HippoRAG 1 (`2405.14831v3`)](docs/arxiv-2405.14831v3-hipporag.md) and [HippoRAG 2 (`2502.14802v1`)](docs/arxiv-2502.14802v1-hipporag2.md).
+**A local-first, provenance-verified persistent memory and multi-hop Librarian for coding and research agents — backed by a single plain SQLite file (`1.2 KB/chunk`) and re-verified against disk on every read.**
 
-## Setup
+YAW separates derived retrieval geometry from authoritative truth on disk:
 
-Use Python `>=3.14` (`.python-version` `3.14.9`) and `uv`:
+- **Disk Is Ground Truth:** `.yaw/yaw.db` stores only pointer spans (`rel_path`, 1-indexed lines, AST islands), CocoIndex `fingerprint_str` hashes, `<f2>` vectors, `FTS5` lexical tokens, 1-bit rotated SoA RaBitQ codes, and sparse citation/PMI graphs — **zero authoritative copies of your files**. Every read re-verifies physical bytes on disk.
+- **Zero-LLM Hybrid Multi-Hop Recall (`M_EPIC4_KEFF`):** Combines 1-bit SoA RaBitQ + spherical-null Beta surprisal, multilingual `FTS5` + `fts5vocab`, `L4f` Hop-0 sharpening, tangent-steered cyclic citation + 64-way PMI diffusion, Shannon `Keff` sentence rescoring, rank-1 Cholesky 1-bit DPP, and AST-island hydration — zero hand-tuned scalar weights.
+- **Karpathy Dual-Root Memory + Off-Thread Gold Digger Scout:** Watch `corpus_root`, `.yaw/raw` (`raw:`), and `.yaw/wiki` (`wiki:`) in one reactive CocoIndex `1.2.0` pipeline. Run pure Tier-0 retrieval (`qa_model = ""`) or attach a local/OpenAI-compatible SLM for `yaw qa` and off-thread `dspy.ReAct` SKOS-bridging wiki synthesis (`yaw lint --json` verifies all cards against disk without mutating files or SQLite).
+- **Single-File Portable Stack:** No Qdrant/Milvus/Neo4j sidecars, no Docker required (`L0`–`L7` monotonic layer DAG, bounded `< 2 GiB` streaming index builds).
+
+---
+
+## 60-Second Quickstart
+
+Requires **Python `>=3.14`** and [`uv`](https://docs.astral.sh/uv/):
 
 ```powershell
-uv sync
+uv sync --locked
+uv run --locked yaw --version
 ```
 
-## Active CLI
+1. **Configure your workspace & OpenAI-compatible endpoint** in [yaw.toml](yaw.toml) (Ollama, `llama.cpp`, vLLM, or remote; set `YAW_API_KEY` or `OPENAI_API_KEY` if bearer auth is required):
 
-```powershell
-uv run yaw daemon {run|start|stop|status} [--config PATH] [--json]
-uv run yaw recall <query> [--top-k 5] [--config PATH] [--json]
-uv run yaw qa <question> [--config PATH] [--json]
-uv run yaw optimize dspy [--dataset ...] [--max-queries N] [--query-offset M] [--threads N] [--fresh]
-uv run yaw optimize optuna [--dataset ...] [--query-offset M] [--max-queries N] [--trials N] [--fresh]
-uv run yaw config {show|get [key]|set <key> <value>} [--config PATH] [--json]
-uv run watchdog --once [--artifact-dir PATH]
-uv run python scripts/download-datasets.py [--dataset all]
-uv run python benchmark.py --dataset sample --mode retrieval
-uv run python scripts/verify_paper_parity_gate.py --mode eval
+```toml
+[paths]
+corpus_root = "corpus"
+wiki_root = ".yaw/wiki"   # provenance-verified Markdown cards (wiki:)
+raw_root = ".yaw/raw"     # unstructured Markdown notes & session logs (raw:)
+
+[inference]
+base_url = "http://127.0.0.1:8888/v1"
+embedding_model = "embeddinggemma-2"
+qa_model = ""             # set "" for pure Tier-0 zero-SLM retrieval + MCP
 ```
 
-Guarded parity/tier-2 benchmarks (`2wikimultihopqa`, `hotpotqa`, `musique`, `popqa`, `nq`, `lveval`, `narrativeqa`) reserve query slice `[0, 10)` for held-out evaluation; pass `--query-offset 10` or set `[optimization].query_offset >= 10` in [`yaw.toml`](yaw.toml) when optimizing against those datasets.
-
-## Architecture & Model Stack
-
-The replacement CLI handles Ctrl-C, SIGTERM, and Windows Ctrl-Break during optimization. The first signal allows cleanup. Repeat it to force exit if cleanup or a provider worker is stuck. Forced exit can lose unfinished work. Restart an existing process to load this behavior.
-
-- **Declarative Live Indexing (`yaw/pipeline.py`):** Continuous `CocoIndex` (`localfs.walk_dir(..., live=live)`) writes `chunks` (`vec0` cosine embeddings + source spans, zero raw chunk text) and `chunk_fts` (`USING fts5(title, body, content='', contentless_delete=1)`) with persistent LMDB memoization under `.yaw/coco_lmdb`. Native `CodeSource`/`RecursiveSplitter` parse each file by its real format; titles are temporarily empty (`title: none`) pending native AST metadata support. Prepared v2 Markdown dataset bundles (`# {title}` headings) are indexed directly via `resolve_slice_corpus_scope` with zero `.txt` staging or JSON reparsing. `[ingestion].chunk_size` bounds UTF-8 chunk bytes (an indivisible oversized native chunk fails visibly); `embed_batch_size` sets the maximum separate inputs per native CocoIndex/DSPy batch. `[inference].embed_max_in_flight` bounds concurrent embedding HTTP calls across ingestion and queries. Batch token usage is the sum across inputs; chunk size is not a token limit. The retired `embed_batch_chars` setting must be removed.
-- **Zero-LLM Hybrid `VectorSearch` (`yaw/retrieval.py` -> `yaw recall`):** Read-only WAL retrieval (`PRAGMA data_version` snapshot reload) combining ABTT Marchenko–Pastur isotropic projection, CSLS `k=8` hubness penalty, squared-IDF bigram/BM25 lexical scoring, `spaCy` noun-phrase 2-hop bridging, coalitional branch reranking, and Submodular MMR with MaxP span deduplication and SHA-256 disk line hydration.
-- **Optuna tuning:** `yaw optimize optuna` tunes `hybrid_alpha`, `ppr_alpha`, and `seed_top_k` for a weighted combination of Recall@5 and nDCG@5. It saves the study and writes `optuna_best_params.json`.
-- **Bare `dspy.ReAct` QA & `dspy.GEPA` (`yaw/qa.py`, `yaw/optimize.py`):** Unwrapped `dspy.ReAct` over 4 read-only uncropped disk-hydration corpus tools (`search_passages`, `lexical_grep`, `expand_neighbors`, `read_chunk`), serialized under `Semaphore(1)` and verified against inline `[chunk_id=<int>]` tool provenance; QA-only `dspy.GEPA` optimization isolates telemetry in `.yaw/optimize_*` (resume by default; `--fresh` wipes `.yaw/optimize_*` while preserving `.yaw/coco_lmdb`).
-- **Streamable HTTP Transport (`yaw/mcp_server.py`, [Epic 2](docs/epic-2-fastmcp-http.md)):** `FastMCP("yaw")` on loopback `http://127.0.0.1:13306/mcp` with pre-dispatch `Host`/`Origin` `403` validation, `/healthz`, `/readyz`, and 3 read-only tools (`recall`, `qa`, `daemon_status`).
-
-### Active Local Inference Configuration (`http://127.0.0.1:8888/v1`, [`yaw.toml`](yaw.toml))
-
-- **Embeddings:** `embeddinggemma-2` (`distinct-titled` framing, 768-dim unit-norm vectors, `BoundedSemaphore(2)` shared across indexing and queries).
-- **QA & Reflection LLM:** `gemma-4-e4b` on local GPU `llama.cpp` (`--parallel 1`, `temperature = 1.0`).
-
-## Benchmarks & Baselines
-
-`benchmark.py` and `scripts/verify_paper_parity_gate.py` evaluate YAW against Standard DPR and two consolidated targets (see [evaluation ledger](docs/evaluation.md)):
-
-- **Target 1 (`MONKEYPATCHED_HIPPORAG_BASELINES`):** Archived historical runs of upstream HippoRAG 2 on the older `Qwen3-4B-Instruct-2507-GGUF` + `embeddinggemma-300m-GGUF` stack only (stored in [`outputs/benchmarks/consolidated_historical_baselines.json`](outputs/benchmarks/consolidated_historical_baselines.json)).
-- **Target 2 (`PAPER_BASELINES`):** Published HippoRAG 2 paper scores (`Llama-3.3-70B-Instruct` + `NV-Embed-v2`, `arXiv:2502.14802v1`).
-
-Across the `E1-M1` Pass-4 held-out `[0, 10)` shootout (`n=40` queries across `2wikimultihopqa`, `musique`, `hotpotqa`, `popqa`), pure-chunk hybrid `VectorSearch` scored macro `R@1/2/5/10/20 = 0.4333 / 0.6583 / 0.8146 / 0.8938 / 0.9854`, clearing `PAPER_BASELINES` `Recall@5` (`0.7828`) and outperforming legacy OpenIE + `ppr.py` (`R@5 = 0.7021`).
-
-## Quality Gates
+2. **Start the local Librarian daemon** (live CocoIndex watcher + Streamable HTTP MCP on `http://127.0.0.1:13306/mcp`):
 
 ```powershell
-uv run ty check
-uv run ruff check --fix
-uv run ruff format
-uv run --locked pytest
+uv run --locked yaw daemon start
+```
+
+3. **Recall, verify provenance, and stop cleanly** (`yaw recall` and `yaw qa` require an active daemon and fail fast with `[NOT_READY]` when stopped):
+
+```powershell
+uv run --locked yaw recall "how does snapshot isolation handle mid-reindex replacement" --top-k 5
+uv run --locked yaw lint --json
+uv run --locked yaw daemon stop
+```
+
+---
+
+## Connect Your Coding Agent (`4 + 4` MCP + Fail-Open Hooks)
+
+YAW serves Streamable HTTP MCP at `http://127.0.0.1:13306/mcp` (pre-dispatch `Host`/`Origin` `403` guard):
+
+```json
+{
+  "mcpServers": {
+    "yaw": {
+      "type": "http",
+      "url": "http://127.0.0.1:13306/mcp"
+    }
+  }
+}
+```
+
+| Surface | Name / URI | Contract |
+| --- | --- | --- |
+| **Tool** | `recall(query, top_k=5)` | Zero-LLM `M_EPIC4_KEFF` search returning verified slips, `cite`/`pmi` links, drift flags, and `card_queued` |
+| **Tool** | `expand_neighbors(chunk_id, top_k=6)` | Expand citation, PMI, lexical, semantic, and same-AST-island neighbors |
+| **Tool** | `read_chunk(chunk_id)` | Hydrate exact verified `[start_line, end_line]` slice for `chunk_id` |
+| **Tool** | `write(slug, title, body, target="wiki", source_chunk_ids=None, kind="note", wait_for_sync=True)` | Persist a `source_hash`-verified card (`target="wiki"`) or unstructured note (`target="raw"`) |
+| **Resource** | `yaw://status` | Live `DaemonStatus`, `wiki_cards`, `raw_docs`, and redacted optimization state |
+| **Resource** | `yaw://wiki` / `yaw://wiki/{slug*}` | Active wiki card index and raw YAML-provenance Markdown cards |
+| **Resource** | `yaw://chunk/{chunk_id}` | Verified exact JSON slip for `chunk_id` |
+
+- **Fail-Open JSON-RPC `2.0` Session Hooks (`.agents/plugins/yaw/`):** Stdlib hook runner (`SessionStart`, `PreInvocation`, `Stop`) communicating strictly over Streamable HTTP MCP (`recall` on prompt turns, redacted `write(..., target="raw")` on `Stop`). See [mcp-and-wiki.md](docs/mcp-and-wiki.md).
+
+---
+
+## Benchmarks (`0.9.0`)
+
+![YAW 0.9.0 Tier-0 Retrieval Benchmarks](docs/assets/retrieval_benchmarks.svg)
+
+### 1. Tier-0 5-Rung Retrieval Ablation (`4,970` Disjoint Queries; `1.2 KB/chunk`)
+
+Macro mean across `2WikiMultiHopQA`, `HotpotQA`, `PopQA`, `NQ`, and `MuSiQue` (`994` gold-doc-disjoint queries each, `embeddinggemma-2` 768-dim; see [benchmarks.md](docs/benchmarks.md)):
+
+| Rung | `Recall@1` | `Recall@2` | `Recall@5` | `Recall@10` | `Recall@20` | `MRR` | `p50` (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `FTS5` only | `0.2548` | `0.3822` | `0.5374` | `0.6426` | `0.7016` | `0.7137` | `29.40` |
+| `DPR f16` | `0.3198` | `0.5171` | `0.6704` | `0.7638` | `0.8059` | `0.8249` | `6.06` |
+| `FTS+DPR` | `0.3449` | `0.5511` | `0.6885` | `0.7829` | `0.8212` | `0.8715` | `9.69` |
+| `FTS+Graph-f16` | `0.3457` | `0.5908` | `0.7900` | `0.8974` | `0.9297` | `0.8678` | `26.35` |
+| `FTS+Graph Diffusion (pre-Keff)` | `0.3551` | `0.5950` | `0.7882` | `0.8947` | `0.9277` | `0.8799` | `26.19` |
+| **`M_EPIC4_KEFF` (Full)** | **`0.3698`** | **`0.6063`** | **`0.7921`** | **`0.8933`** | **`0.9277`** | **`0.8980`** | `169.23` |
+
+- Clears published **`HippoRAG 2`** (`7B NV-Embed-v2` + `70B Llama-3.3`, `Recall@5 = 0.7822` 5-DS mean) using pure zero-LLM Tier-0 indexing.
+- On the 5-DS gold-doc split (`500` queries), Pass-2 `+Wiki Slips` lifts `Recall@5` from `0.7835` to **`0.7925`** (`+0.0090` over Pass-1; `DPR f16 = 0.6546`).
+
+### 2. 4-Stage `dspy.GEPA`, 7-Dataset Pass-1 -> Pass-2 QA & Step D
+
+![YAW 0.9.0 GEPA and QA Lift](docs/assets/gepa_and_qa_lift.svg)
+
+Compiled with `gemma-4-e4b` on the singleton-disjoint mix (`165 train + 33 val`): Gold Digger Scout val score improves **`0.4065 -> 0.5785` (`+42.3%`)** and `dspy.ReAct` QA val score improves **`0.4328 -> 0.5198` (`+20.1%`)**. Across `700` evaluation queries (`100`/DS, `119` wiki cards), Pass-2 reduces total episode tokens by **`-5.0%`** (`5,714,602 -> 5,429,045`):
+
+| Dataset (`100` Qs) | Wiki Cards | `P1 -> P2` `R@5` | `P1 -> P2` `EM` | `P1 -> P2` `F1` | `ΔTokens` |
+| --- | --- | --- | --- | --- | --- |
+| `2WikiMultiHopQA` | `12` | `0.9475 -> 0.9525` (`+0.0050`) | `0.3300 -> 0.3500` (`+0.0200`) | `0.4425 -> 0.4886` (`+0.0461`) | `-0.5%` |
+| `HotpotQA` | `4` | `0.9550 -> 0.9600` (`+0.0050`) | `0.4400 -> 0.4500` (`+0.0100`) | `0.5784 -> 0.6080` (`+0.0296`) | `-16.5%` |
+| `PopQA` | `7` | `0.6850 -> 0.6900` (`+0.0050`) | `0.0000 -> 0.0100` (`+0.0100`) | `0.2352 -> 0.2364` (`+0.0012`) | `+2.6%` |
+| `NQ` | `4` | `0.6940 -> 0.7000` (`+0.0060`) | `0.2100 -> 0.2000` (`-0.0100`) | `0.3303 -> 0.3361` (`+0.0058`) | `+14.4%` |
+| `MuSiQue` | `44` | `0.6358 -> 0.6600` (`+0.0242`) | `0.2700 -> 0.2600` (`-0.0100`) | `0.3740 -> 0.3685` (`-0.0055`) | `-6.4%` |
+| `NarrativeQA` | `39` | `qa-only` | `0.0400 -> 0.0500` (`+0.0100`) | `0.1724 -> 0.1502` (`-0.0222`) | `-12.5%` |
+| `LVEval` | `9` | `qa-only` | `0.0400 -> 0.0300` (`-0.0100`) | `0.0955 -> 0.1158` (`+0.0203`) | `-9.5%` |
+
+- **Step D (Uncompiled vs. Compiled, First `50` Qs):** `MuSiQue` gains **`+0.0800 EM / +0.0679 F1`** (`0.2800 -> 0.3600 EM`, `0.3614 -> 0.4293 F1`, `-2,509` tokens), while `2WikiMultiHopQA` shows `-0.0200 EM / -0.0477 F1` (`0.3800 -> 0.3600 EM`).
+- **Honest `0.9.0` Headroom Disclosure:** `0.9.0` Scout Pass-1 -> Pass-2 retrieval/QA deltas (`+0.0050` to `+0.0242` `R@5`) leave substantial headroom relative to `R@20` (`0.9382`); closing the cold-query `R@5`/`R@20` gap, full-stack end-to-end Scout training, and `<= 125 ms` `Keff` latency are the core `1.0.0-rc1` Gates 1–3 in [roadmap.md](docs/roadmap.md).
+
+---
+
+## Documentation & Quality Gates
+
+- [FOUNDATIONAL.md](FOUNDATIONAL.md) — Core invariants, epistemic hierarchy, fail-fast policy, layer DAG (`L0`–`L7`)
+- [docs/architecture.md](docs/architecture.md) — Package layout, 5-table SQLite schema, CocoIndex ingestion, `< 2 GiB` streaming builds
+- [docs/retrieval-math.md](docs/retrieval-math.md) — `M_EPIC4_KEFF` mathematical specification and sparse slip contracts
+- [docs/mcp-and-wiki.md](docs/mcp-and-wiki.md) — Streamable HTTP MCP schema, SKOS-bridging Librarian wiki, `yaw lint`
+- [docs/benchmarks.md](docs/benchmarks.md) — Live-engine evaluation harness, 4-stage `dspy.GEPA` compilation, and scale telemetry
+- [docs/roadmap.md](docs/roadmap.md) — `1.0.0-rc1` release gates, persistent-memory guardrails, and post-`1.0` research
+- [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
+
+```powershell
+uv run --locked ty check
+uv run --locked ruff check
+uv run --locked ruff format --check
+uv run --locked pytest -o addopts=""
 git diff --check
 ```
-
-`preflight` runs Ruff, `ty`, and `pytest` with `--testmon` and coverage tracking; see [coverage plan](docs/coverage-plan.md). Remaining upstream algorithm references:
-
-1. **HippoRAG (`arXiv:2405.14831v3`):** [arXiv:2405.14831](https://arxiv.org/abs/2405.14831) / [Local Copy](docs/arxiv-2405.14831v3-hipporag.md)
-2. **HippoRAG 2 (`arXiv:2502.14802v1`):** [arXiv:2502.14802](https://arxiv.org/abs/2502.14802) / [Local Copy](docs/arxiv-2502.14802v1-hipporag2.md)
-3. **MaxP Passage Retrieval (Dai & Callan, SIGIR 2019):** [arXiv:1905.01988](https://arxiv.org/abs/1905.01988)
-4. **DSPy & GEPA (`arXiv:2310.03714`, `arXiv:2406.11695`):** Declarative `ReAct` and reflective Pareto optimization

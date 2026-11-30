@@ -7,7 +7,7 @@ import re
 import tomllib
 from dataclasses import fields, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -31,22 +31,36 @@ _OPTIONAL_COMMENT_KV_RE = re.compile(r"^#\s*([a-z][a-z0-9_]*)\s*=")
 _SECTION_HEADER_RE = re.compile(r"^\[([a-z][a-z0-9_]*)\]\s*$")
 
 
-def test_yaw_config_defaults() -> None:
+def test_yaw_config_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in (
+        "YAW_AUTH_TOKEN",
+        "YAW_HTTP_HOST",
+        "YAW_HTTP_PORT",
+        "YAW_ALLOWED_HOSTS",
+        "YAW_BASE_URL",
+        "YAW_EMBEDDING_MODEL",
+        "YAW_QA_MODEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
     cfg = YawConfig()
-    assert len(fields(YawConfig)) == 31
+    assert len(fields(YawConfig)) == 38
     assert cfg.corpus_root is not None and cfg.corpus_root.name == "corpus"
+    assert cfg.wiki_root is None
+    assert cfg.raw_root is None
     assert cfg.state_dir is not None and cfg.state_dir.name == "coco_lmdb"
+    assert cfg.compiled_program_path is not None and cfg.compiled_program_path.name == "compiled_program.json"
+    assert cfg.compiled_scout_path is not None and cfg.compiled_scout_path.name == "compiled_scout.json"
     assert cfg.included_patterns == DEFAULT_INCLUDED_PATTERNS
     assert cfg.excluded_patterns == DEFAULT_EXCLUDED_PATTERNS
     assert cfg.chunk_size == 1000
     assert cfg.chunk_overlap == 150
     assert cfg.min_chunk_size == 100
-    assert cfg.embed_batch_size == 5
+    assert cfg.embed_batch_size == 16
     assert cfg.base_url == "http://127.0.0.1:8888/v1"
     assert cfg.provider == "openai"
     assert cfg.embedding_model == "embeddinggemma-2"
     assert cfg.embedding_task_mode == "distinct-titled"
-    assert cfg.embed_max_in_flight == 2
+    assert cfg.embed_max_in_flight == 4
     assert cfg.qa_model == "gemma-4-e4b"
     assert cfg.max_output_tokens is None
     assert cfg.react_max_iters == 6
@@ -54,10 +68,14 @@ def test_yaw_config_defaults() -> None:
     assert cfg.http_host == "127.0.0.1"
     assert cfg.http_port == 13306
     assert cfg.http_path == "/mcp"
-    assert cfg.optimize_datasets == ("enterprise_rag_bench",)
+    assert cfg.auth_token == ""
+    assert cfg.allowed_hosts == ()
+    assert cfg.optimize_datasets == ("enterprise_rag_bench_dev",)
     assert cfg.optimize_max_queries == 162
     assert cfg.optimize_query_offset == 0
     assert cfg.optimize_auto == "light"
+    assert cfg.reflection_model == ""
+    assert cfg.reflection_base_url == ""
 
     for retired in (
         "poll_interval_seconds",
@@ -150,18 +168,35 @@ def test_yaw_config_for_optimization(tmp_path: Path) -> None:
     assert opt.db_path is not None and opt.db_path.name == "optimize_yaw.db"
     assert opt.lock_path is not None and opt.lock_path.name == "optimize_yaw.db.lock"
     assert opt.status_path is not None and opt.status_path.name == "dspy_status.json"
+    assert cfg.state_dir is not None
     assert opt.state_dir is not None and opt.state_dir.name == "coco_lmdb"
-    assert opt.compiled_program_path is not None and opt.compiled_program_path.name == "qa_program.json"
+    assert opt.state_dir == (tmp_path / ".yaw" / "optimize_coco" / "coco_lmdb").resolve()
+    assert resolve_coco_state_root(opt.state_dir) != resolve_coco_state_root(cfg.state_dir)
+    assert opt.compiled_program_path is not None and opt.compiled_program_path.name == "optimize_program.json"
+    assert opt.compiled_scout_path is not None and opt.compiled_scout_path.name == "optimize_scout.json"
     assert opt.embedding_model == cfg.embedding_model
     assert opt.qa_model == cfg.qa_model
     assert opt.optimize_auto == cfg.optimize_auto
     assert opt.react_max_iters == cfg.react_max_iters
 
-    optuna = cfg.for_optimization(tmp_path / "custom" / "optuna_index.db")
-    assert optuna.db_path == (tmp_path / "custom" / "optuna_index.db").resolve()
-    assert optuna.status_path == (tmp_path / "custom" / "optuna_status.json").resolve()
-    assert optuna.compiled_program_path == (tmp_path / "custom" / "qa_program.json").resolve()
+    unsuffixed = cfg.for_optimization(tmp_path / "custom" / "optimize_yaw.db")
+    assert unsuffixed.status_path == (tmp_path / "custom" / "dspy_status.json").resolve()
+    assert unsuffixed.state_dir == (tmp_path / "custom" / "optimize_coco" / "coco_lmdb").resolve()
+    assert unsuffixed.compiled_program_path == (tmp_path / "custom" / "optimize_program.json").resolve()
+    assert unsuffixed.compiled_scout_path == (tmp_path / "custom" / "optimize_scout.json").resolve()
+
+    custom = cfg.for_optimization(tmp_path / "custom" / "optimize_yaw_custom.db")
+    assert custom.db_path == (tmp_path / "custom" / "optimize_yaw_custom.db").resolve()
+    assert custom.status_path == (tmp_path / "custom" / "optimize_status_custom.json").resolve()
+    assert custom.state_dir == (tmp_path / "custom" / "optimize_coco_custom" / "coco_lmdb").resolve()
+    assert custom.compiled_program_path == (tmp_path / "custom" / "optimize_program_custom.json").resolve()
+    assert custom.compiled_scout_path == (tmp_path / "custom" / "optimize_scout_custom.json").resolve()
     assert resolve_coco_state_root(tmp_path / "coco_state") == (tmp_path / "coco_state" / "coco_lmdb").resolve()
+    assert resolve_coco_state_root(tmp_path / "coco_lmdb") == (tmp_path / "coco_lmdb").resolve()
+    assert resolve_coco_state_root(tmp_path / "yaw.db") == (tmp_path / "coco_lmdb").resolve()
+    plain_state_file = tmp_path / "state_marker"
+    plain_state_file.write_text("x", encoding="utf-8")
+    assert resolve_coco_state_root(plain_state_file) == (tmp_path / "coco_lmdb").resolve()
 
 
 def test_optimization_empty_db_override_raises(tmp_path: Path) -> None:
@@ -181,8 +216,11 @@ def test_optimization_custom_database_has_stable_paths(tmp_path: Path) -> None:
     assert first == second
     assert first.lock_path == database.with_suffix(".db.lock")
     assert first.status_path == (database.parent / "optimize_status_experiment.json")
-    assert first.state_dir == (database.parent / "coco_lmdb")
+    assert cfg.state_dir is not None and first.state_dir is not None
+    assert first.state_dir == (database.parent / "optimize_coco_experiment" / "coco_lmdb")
+    assert resolve_coco_state_root(first.state_dir) != resolve_coco_state_root(cfg.state_dir)
     assert first.compiled_program_path == (database.parent / "optimize_program_experiment.json")
+    assert first.compiled_scout_path == (database.parent / "optimize_scout_experiment.json")
 
 
 def test_parse_dataset_list() -> None:
@@ -243,7 +281,8 @@ def test_default_patterns_and_write_text_atomic(tmp_path: Path, monkeypatch: pyt
     assert cfg.included_patterns == DEFAULT_INCLUDED_PATTERNS
     assert cfg.excluded_patterns == DEFAULT_EXCLUDED_PATTERNS
     assert "*.md" in DEFAULT_INCLUDED_PATTERNS
-    assert "__pycache__/*" in DEFAULT_EXCLUDED_PATTERNS
+    assert "**/__pycache__/**" in DEFAULT_EXCLUDED_PATTERNS
+    assert "**/node_modules/**" in DEFAULT_EXCLUDED_PATTERNS
 
     target = tmp_path / "nested" / "atomic.json"
     write_text_atomic(target, '{"status": "ok"}\n')
@@ -269,7 +308,7 @@ def test_default_patterns_and_write_text_atomic(tmp_path: Path, monkeypatch: pyt
     assert attempts == 2
     assert target.read_text(encoding="utf-8") == '{"status": "recovered"}\n'
 
-    def always_locked_replace(src: Any, dst: Any) -> None:
+    def always_locked_replace(_src: Any, _dst: Any) -> None:
         raise PermissionError("Simulated persistent Windows file lock")
 
     monkeypatch.setattr(os, "replace", always_locked_replace)
@@ -281,12 +320,22 @@ def test_default_patterns_and_write_text_atomic(tmp_path: Path, monkeypatch: pyt
 
 def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """Checked-in yaw.toml loads equal to YawConfig defaults and matches _FIELD_TO_SECTION 1-to-1."""
-    monkeypatch.delenv("UNSLOTH_STUDIO_AUTH_TOKEN", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    for var in (
+        "YAW_API_KEY",
+        "OPENAI_API_KEY",
+        "YAW_AUTH_TOKEN",
+        "YAW_HTTP_HOST",
+        "YAW_HTTP_PORT",
+        "YAW_ALLOWED_HOSTS",
+        "YAW_BASE_URL",
+        "YAW_EMBEDDING_MODEL",
+        "YAW_QA_MODEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
     toml_path = PROJECT_ROOT / "yaw.toml"
     loaded = load_config(toml_path)
-    expected = YawConfig(workspace_root=PROJECT_ROOT)
+    expected = YawConfig(workspace_root=PROJECT_ROOT, wiki_root=Path(".yaw/wiki"), raw_root=Path(".yaw/raw"))
     assert replace(loaded, api_key="") == replace(expected, api_key="")
     assert loaded == expected
 
@@ -306,17 +355,28 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
     for line in raw_text.splitlines():
         stripped = line.strip()
         if sec_match := _SECTION_HEADER_RE.match(stripped):
-            cur_section = sec_match.group(1)
+            sec_name_match = sec_match.group(1)
+            assert isinstance(sec_name_match, str)
+            cur_section = sec_name_match
             continue
         if cur_section is not None and (opt_match := _OPTIONAL_COMMENT_KV_RE.match(stripped)):
             commented_optional.add((cur_section, opt_match.group(1)))
 
-    assert commented_optional == {("inference", "api_key"), ("inference", "max_output_tokens")}
+    optional_1_0 = {
+        ("optimization", "reflection_model"),
+        ("optimization", "reflection_base_url"),
+        ("runtime", "auth_token"),
+        ("runtime", "allowed_hosts"),
+    }
+    assert {("inference", "api_key"), ("inference", "max_output_tokens")} <= commented_optional
+    assert commented_optional <= {("inference", "api_key"), ("inference", "max_output_tokens"), *optional_1_0}
     assert toml_pairs.isdisjoint(commented_optional)
 
     expected_pairs = {(sec, field_name) for field_name, sec in config_mod._FIELD_TO_SECTION.items()}
-    assert len(config_mod._FIELD_TO_SECTION) == 30
-    assert (toml_pairs | commented_optional) == expected_pairs
+    assert len(config_mod._FIELD_TO_SECTION) == 37
+    present_pairs = toml_pairs | commented_optional
+    assert present_pairs <= expected_pairs
+    assert (expected_pairs - present_pairs) <= optional_1_0
 
 
 @pytest.mark.parametrize(
@@ -328,6 +388,7 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
         "[retrieval]\npeclet = 0.338\n",
         "[manifold]\npeclet = 0.55\n",
         "[unknown]\nfoo = 1\n",
+        "[unknown]\nchunk_size = 500\n",
         'manifold = "not_a_table"\n',
         "manifold = [1, 2, 3]\n",
         'inference = "not_a_table"\n',
@@ -379,3 +440,202 @@ def test_get_and_set_reject_retired_and_wrong_section_keys(tmp_path: Path) -> No
         assert exc_set.value.code == "INVALID_INPUT"
 
     assert toml_path.read_text(encoding="utf-8") == original
+
+
+def test_wiki_root_validation_disjointness_toml_and_optimization_isolation(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = YawConfig(workspace_root=ws, wiki_root=Path("wiki"))
+    assert cfg.wiki_root == (ws / "wiki").resolve()
+    assert YawConfig(workspace_root=ws, wiki_root=cast(Any, "wiki")).wiki_root == (ws / "wiki").resolve()
+
+    opt = cfg.for_optimization()
+    assert opt.wiki_root is None
+
+    ext_wiki = (tmp_path / "ext_wiki").resolve()
+    opt_with_wiki = cfg.for_optimization(db_override=ws / "opt" / "yaw.db", wiki_root=ext_wiki)
+    assert opt_with_wiki.wiki_root == ext_wiki
+
+    with pytest.raises(YawRuntimeError) as exc_opt_overlap:
+        cfg.for_optimization(wiki_root=ws / "wiki")
+    assert exc_opt_overlap.value.code == "INVALID_INPUT"
+
+    for bad_wiki in ("", "   ", True, 123):
+        with pytest.raises(YawRuntimeError) as exc_bad:
+            YawConfig(workspace_root=ws, wiki_root=cast(Any, bad_wiki))
+        assert exc_bad.value.code == "INVALID_INPUT"
+
+    for overlap_kwargs in (
+        {"corpus_root": "corpus", "wiki_root": "corpus"},
+        {"corpus_root": "corpus", "wiki_root": "corpus/cards"},
+        {"corpus_root": "corpus/sub", "wiki_root": "corpus"},
+        {"corpus_root": "corpus", "wiki_root": "."},
+    ):
+        with pytest.raises(YawRuntimeError) as exc_overlap:
+            YawConfig(workspace_root=ws, **cast(dict[str, Any], overlap_kwargs))
+        assert exc_overlap.value.code == "INVALID_INPUT"
+
+    toml_path = ws / "yaw.toml"
+    toml_path.write_text('[paths]\ncorpus_root = "corpus"\n', encoding="utf-8")
+    assert get_config_value(toml_path, "paths.wiki_root") is None
+
+    assert set_config_value("paths.wiki_root", "wiki", toml_path) == ("paths.wiki_root", "wiki")
+    assert load_config(toml_path).wiki_root == (ws / "wiki").resolve()
+    assert get_config_value(toml_path, "paths.wiki_root") == str((ws / "wiki").resolve())
+
+    assert set_config_value("paths.wiki_root", "null", toml_path) == ("paths.wiki_root", None)
+    assert load_config(toml_path).wiki_root is None
+
+    with pytest.raises(YawRuntimeError) as exc_empty:
+        set_config_value("paths.wiki_root", '""', toml_path)
+    assert exc_empty.value.code == "INVALID_INPUT"
+    assert load_config(toml_path).wiki_root is None
+
+    # Mirror checks for raw_root: resolution, optimization isolation, disjointness from corpus_root & wiki_root
+    cfg_raw = YawConfig(workspace_root=ws, wiki_root=Path(".yaw/wiki"), raw_root=Path(".yaw/raw"))
+    assert cfg_raw.raw_root == (ws / ".yaw/raw").resolve()
+    assert YawConfig(workspace_root=ws, raw_root=cast(Any, ".yaw/raw")).raw_root == (ws / ".yaw/raw").resolve()
+    assert cfg_raw.for_optimization().raw_root is None
+    ext_raw = (tmp_path / "ext_raw").resolve()
+    assert cfg_raw.for_optimization(db_override=ws / "opt" / "yaw.db", raw_root=ext_raw).raw_root == ext_raw
+    with pytest.raises(YawRuntimeError) as exc_opt_raw:
+        cfg_raw.for_optimization(raw_root=ws / "raw")
+    assert exc_opt_raw.value.code == "INVALID_INPUT"
+
+    cfg_dot_corpus = YawConfig(
+        workspace_root=ws, corpus_root=Path(), wiki_root=Path(".yaw/wiki"), raw_root=Path(".yaw/raw")
+    )
+    assert cfg_dot_corpus.corpus_root == ws.resolve()
+    assert cfg_dot_corpus.wiki_root == (ws / ".yaw/wiki").resolve()
+    assert cfg_dot_corpus.raw_root == (ws / ".yaw/raw").resolve()
+
+    for bad_dot_kwargs in (
+        {"corpus_root": ".", "wiki_root": ".yaw/wiki", "excluded_patterns": ()},
+        {"corpus_root": ".yaw", "wiki_root": ".yaw/wiki"},
+    ):
+        with pytest.raises(YawRuntimeError) as exc_dot_bad:
+            YawConfig(workspace_root=ws, **cast(dict[str, Any], bad_dot_kwargs))
+        assert exc_dot_bad.value.code == "INVALID_INPUT"
+
+    for bad_raw in ("", "   ", True, 123):
+        with pytest.raises(YawRuntimeError) as exc_bad_raw:
+            YawConfig(workspace_root=ws, raw_root=cast(Any, bad_raw))
+        assert exc_bad_raw.value.code == "INVALID_INPUT"
+
+    for overlap_raw in (
+        {"corpus_root": "corpus", "raw_root": "corpus"},
+        {"corpus_root": "corpus", "raw_root": "corpus/raw"},
+        {"corpus_root": "corpus/sub", "raw_root": "corpus"},
+        {"corpus_root": "corpus", "raw_root": "."},
+        {"wiki_root": ".yaw/wiki", "raw_root": ".yaw/wiki"},
+        {"wiki_root": ".yaw/wiki", "raw_root": ".yaw/wiki/sub"},
+        {"wiki_root": ".yaw/wiki/sub", "raw_root": ".yaw/wiki"},
+    ):
+        with pytest.raises(YawRuntimeError) as exc_overlap_raw:
+            YawConfig(workspace_root=ws, **cast(dict[str, Any], overlap_raw))
+        assert exc_overlap_raw.value.code == "INVALID_INPUT"
+
+    assert set_config_value("paths.raw_root", ".yaw/raw", toml_path) == ("paths.raw_root", ".yaw/raw")
+    assert load_config(toml_path).raw_root == (ws / ".yaw/raw").resolve()
+    assert get_config_value(toml_path, "paths.raw_root") == str((ws / ".yaw/raw").resolve())
+    assert set_config_value("paths.raw_root", "null", toml_path) == ("paths.raw_root", None)
+    assert load_config(toml_path).raw_root is None
+
+
+def test_runtime_http_env_overrides_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    toml_path = tmp_path / "yaw.toml"
+    toml_path.write_text(
+        '[runtime]\nhttp_host = "127.0.0.1"\nhttp_port = 13306\nallowed_hosts = ["local:13306"]\n',
+        encoding="utf-8",
+    )
+    # Empty/whitespace env overrides leave TOML and defaults intact
+    monkeypatch.setenv("YAW_HTTP_HOST", "   ")
+    monkeypatch.setenv("YAW_HTTP_PORT", "")
+    monkeypatch.setenv("YAW_ALLOWED_HOSTS", " , ")
+    baseline = load_config(toml_path)
+    assert baseline.http_host == "127.0.0.1"
+    assert baseline.http_port == 13306
+    assert baseline.allowed_hosts == ("local:13306",)
+
+    # Non-empty env overrides win over yaw.toml (Docker Compose pattern) and YawConfig defaults
+    monkeypatch.setenv("YAW_HTTP_HOST", " 0.0.0.0 ")
+    monkeypatch.setenv("YAW_HTTP_PORT", " 14444 ")
+    monkeypatch.setenv("YAW_ALLOWED_HOSTS", " yaw:13306 , localhost:13306 , ")
+    overridden = load_config(toml_path)
+    assert overridden.http_host == "0.0.0.0"
+    assert overridden.http_port == 14444
+    assert overridden.allowed_hosts == ("yaw:13306", "localhost:13306")
+
+    no_toml_dir = tmp_path / "no_toml"
+    no_toml_dir.mkdir()
+    no_toml_cfg = load_config(workspace_override=no_toml_dir)
+    assert no_toml_cfg.http_host == "0.0.0.0"
+    assert no_toml_cfg.http_port == 14444
+    assert no_toml_cfg.allowed_hosts == ("yaw:13306", "localhost:13306")
+
+    direct_cfg = YawConfig(workspace_root=tmp_path)
+    assert direct_cfg.http_host == "0.0.0.0"
+    assert direct_cfg.http_port == 14444
+    assert direct_cfg.allowed_hosts == ("yaw:13306", "localhost:13306")
+
+    explicit_cfg = YawConfig(workspace_root=tmp_path, http_host="127.0.0.1", http_port=15555, allowed_hosts=())
+    assert explicit_cfg.http_host == "127.0.0.1"
+    assert explicit_cfg.http_port == 15555
+    assert explicit_cfg.allowed_hosts == ()
+
+    for bad_port in ("0", "-1", "65536", "abc", "80.5", "true", "1_000"):
+        monkeypatch.setenv("YAW_HTTP_PORT", bad_port)
+        with pytest.raises(YawRuntimeError) as exc_toml:
+            load_config(toml_path)
+        assert exc_toml.value.code == "INVALID_INPUT"
+        with pytest.raises(YawRuntimeError) as exc_direct:
+            YawConfig(workspace_root=tmp_path)
+        assert exc_direct.value.code == "INVALID_INPUT"
+
+
+def test_runtime_and_inference_env_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    toml_path = tmp_path / "yaw.toml"
+    toml_path.write_text(
+        "[inference]\n"
+        'base_url = "http://127.0.0.1:8888/v1"\n'
+        'embedding_model = "toml-embed"\n'
+        'qa_model = "toml-qa"\n'
+        "[runtime]\n"
+        'auth_token = "toml-auth-token"\n',
+        encoding="utf-8",
+    )
+
+    # Whitespace-only values do not override TOML/defaults for non-empty env vars
+    monkeypatch.setenv("YAW_AUTH_TOKEN", "  ")
+    monkeypatch.setenv("YAW_BASE_URL", " ")
+    monkeypatch.setenv("YAW_EMBEDDING_MODEL", "\t")
+    monkeypatch.delenv("YAW_QA_MODEL", raising=False)
+    base_cfg = load_config(toml_path)
+    assert base_cfg.auth_token == "toml-auth-token"
+    assert base_cfg.base_url == "http://127.0.0.1:8888/v1"
+    assert base_cfg.embedding_model == "toml-embed"
+    assert base_cfg.qa_model == "toml-qa"
+
+    # Non-empty values override both load_config(toml_path) and YawConfig defaults
+    monkeypatch.setenv("YAW_AUTH_TOKEN", " env-secret-token ")
+    monkeypatch.setenv("YAW_BASE_URL", " http://inference:11434/v1 ")
+    monkeypatch.setenv("YAW_EMBEDDING_MODEL", " nomic-embed-text ")
+    monkeypatch.setenv("YAW_QA_MODEL", " qwen3:4b ")
+    overridden = load_config(toml_path)
+    assert overridden.auth_token == "env-secret-token"
+    assert overridden.base_url == "http://inference:11434/v1"
+    assert overridden.embedding_model == "nomic-embed-text"
+    assert overridden.qa_model == "qwen3:4b"
+
+    no_toml_dir = tmp_path / "no_toml_inf"
+    no_toml_dir.mkdir()
+    no_toml_cfg = load_config(workspace_override=no_toml_dir)
+    assert no_toml_cfg.auth_token == "env-secret-token"
+    assert no_toml_cfg.base_url == "http://inference:11434/v1"
+    assert no_toml_cfg.embedding_model == "nomic-embed-text"
+    assert no_toml_cfg.qa_model == "qwen3:4b"
+
+    # Explicit empty YAW_QA_MODEL enables Tier-0 container mode across TOML and default YawConfig
+    monkeypatch.setenv("YAW_QA_MODEL", "")
+    assert load_config(toml_path).qa_model == ""
+    assert YawConfig(workspace_root=tmp_path).qa_model == ""

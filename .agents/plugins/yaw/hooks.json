@@ -1,0 +1,26 @@
+{
+  "yaw-librarian": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "uv run --locked python hooks/yaw_session_hook.py",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "uv run --locked python hooks/yaw_session_hook.py",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "uv run --locked python hooks/yaw_session_hook.py",
+        "timeout": 15
+      }
+    ]
+  }
+}

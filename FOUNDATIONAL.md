@@ -2,54 +2,58 @@
 
 ## 1. Purpose
 
-`yaw` is a local, zero-LLM-index multi-hop retrieval engine and QA runtime built on SQLite (`sqlite-vec` + contentless `FTS5`).
+`yaw` is a local-first persistent memory and multi-hop retrieval Librarian built on one plain SQLite database (`.yaw/yaw.db` with 5 tables: `chunks`, `chunk_fts`, `chunk_vocab`, `rabitq_index`, `citation_graph`).
 
-- **Tier 0 — Primary Librarian Surface (`recall`):** Queries local corpora with **zero generative LLM dependency** (`yaw/retrieval.py`), returning verified disk spans, multi-hop entity/AST evidence routes, and SHA-256 staleness flags (`VectorSearch`).
-- **Tier 1 — Benchmark QA Harness (`qa`, `optimize dspy`, `optimize optuna`):** Optional local SLM reader (`dspy.ReAct` + `dspy.GEPA`, `temperature=1.0` unconditionally) and `optuna` hyperparameter tuner used for academic EM/F1 benchmarking (`PopQA`, `MuSiQue`, `HotpotQA`, `2WikiMultiHopQA`) and interactive multi-hop synthesis (`yaw/qa.py`, `yaw/optimize.py`).
+- **Tier 0 — Primary Librarian Surface (`recall`, MCP):** Queries local corpora with **zero generative LLM dependency** (`yaw/retrieval/`, `yaw/runtime/`), returning disk-verified spans, multi-hop citation/PMI evidence routes, and CocoIndex `fingerprint_str` staleness checks (`"sha256:..."` slip `content_hash`).
+- **Tier 1 — Daemon QA, Lazy SKOS Scouting & Optimization Harness (`qa`, `optimize dspy`):** Optional local SLM reader (`dspy.ReAct` + `dspy.GEPA`, `temperature=1.0` unconditionally) over `YawRuntime`-delegated disk-hydration tools (`yaw/qa.py`, `yaw/optimize.py`), plus non-blocking SKOS-bridging `wiki_root` card synthesis (`yaw/wiki/`).
+- **Daemon-Only Live Query Model:** `yaw recall` and `yaw qa` are thin HTTP clients hitting the running `yaw daemon` over loopback `/_internal/recall` and `/_internal/qa`, failing fast with `[NOT_READY]` when the daemon is stopped (`0` offline SQLite query bypasses).
 
-Upstream `HippoRAG 2` and `Youtu-GraphRAG` are external benchmark baselines only (`0` `hipporag` imports anywhere in `yaw/`, `scripts/`, or `tests/`).
+## 2. Epistemic Hierarchy (Zero-Theater Persistent Memory Contract)
 
-## 2. Non-Goals & Retired Stack
+1. **Corpus Files on Disk Are Ground Truth:** `yaw.db` stores only pointer spans (`rel_path`, 1-indexed lines, byte/char offsets, AST islands), `source_hash` digests, `<f2>` `embedding_f16` vectors, `FTS5` lexical tokens, and compact `rabitq_index` / `citation_graph` artifacts—never authoritative copies of corpus prose. Every hydrated passage re-verifies physical bytes on disk.
+2. **Librarian Wiki Cards Carry Receipts (`yaw/wiki/`):** Human- or scout-curated Markdown cards under `wiki_root` carry explicit YAML provenance (`sources`, `source_hash`) indexed under `wiki:` prefixes alongside plain-Markdown SKOS-style bridging fields (`skos:altLabel`, `skos:related` grounded in `index.doc_titles`, optionally compiled into `.yaw/compiled_scout.json` with zero new SQLite tables). All read surfaces lazily verify returned `wiki:` cards against physical disk via the same provenance helper as read-only `yaw lint` (flagging drifted cards `stale_on_disk=True`, `text=""` even in Tier-0), and live Tier-1 scouting never clobbers fresh existing cards or fabricates `[chunk_id=<int>]` citations.
+3. **External Hook Separation:** `yaw` exposes filesystem watching + Streamable HTTP MCP and never couples to a specific agent harness plugin. Projected session logs or external hooks write Markdown into a watched folder cleanly outside `yaw/`.
 
-`yaw` does **not** provide backward-compatibility shims, multi-backend storage abstractions, imperative SQLite bypass writers, speculative configuration knobs, wrapper subclasses (`dspy.Module`, `dspy.BaseLM`, `dspy.Adapter`), or fallback retrieval paths.
+## 3. Non-Goals & Retired Stack
 
-The following remain permanently retired unless controlled benchmarks prove material gains justifying their dependency weight:
-`rdflib`, OWL 2 RL, `pySHACL`, LLM OpenIE triple/ontology extraction, GBNF grammars, `skos:ConceptScheme`, `dspy.RLM` / Deno WASM REPL, and legacy `yaw/daemon/**`. *(Note: `spacy` with `en_core_web_sm` remains active for noun-phrase bridging in `yaw/retrieval.py` until superseded by the post-`CS-6` sprint.)*
+`yaw` does **not** ship backward-compatibility shims, multi-backend storage abstractions, imperative SQLite bypass writers, standalone offline query bypasses, speculative config knobs, wrapper subclasses (`dspy.Module`, `dspy.BaseLM`, `dspy.Adapter`), or silent fallback retrieval paths.
 
-## 3. Package Boundaries
+The following remain retired unless controlled real-corpus benchmarks prove material gains justifying their complexity:
+`rdflib`, OWL 2 RL, `pySHACL`, LLM OpenIE triple extraction, GBNF grammars, `skos:ConceptScheme`, `dspy.RLM` / Deno WASM REPL, and legacy `yaw/daemon/**`.
 
-All production code lives inside a flat 14-file boundary:
+## 4. Modular Layer Boundaries (`L0`–`L7`)
+
+All production code obeys a strict monotonic layer DAG enforced by [test_architecture.py](tests/core/test_architecture.py) (`0` horizontal sibling imports, `0` cycles, `0` `# noqa`/`C901` suppressions):
 
 ```text
 yaw/
-├── core/        # __init__.py, config.py, logger.py, types.py (Python stdlib only; 0 ML/DB imports)
-└── *.py         # __init__, __main__, cli, datasets, mcp_server, optimize, pipeline, qa, retrieval, runtime
+├── core/        # L0: stdlib-only config, types, atomic I/O, 500-line FIFO logger
+├── retrieval/   # L1: Read-only WAL RaBitQ, FTS5, cyclic diffusion, Keff, DPP, disk hydration
+├── datasets/    # L1: Content-addressed v2 dataset bundles, singleton disjoint slicing, & evaluation metrics
+├── pipeline/    # L2: CocoIndex 1.2.0 AST chunking, LMDB memo, SQLite/FTS5/artifact reconciliation
+├── wiki/        # L2: Provenance-verified SKOS-bridging Markdown cards, create_lm, compiled_scout.json loader, & yaw lint
+├── runtime/     # L3: Single-engine runtime_lifespan orchestration, semaphore admission, lock-free reload, & lazy scouting
+├── qa.py        # L4: Thin bare dspy.ReAct over 4 tools delegating through YawRuntime + wiki drift enforcement
+├── mcp_server.py# L5: Loopback FastMCP Streamable HTTP adapter (4+4 public MCP, /_internal/* control, Host/Origin 403)
+├── optimize.py  # L5: 4-stage sequential dspy.GEPA compilation over runtime_lifespan
+├── cli.py       # L6: Thin daemon HTTP client & CLI entrypoint (lazy-importing yaw.optimize)
+└── __main__.py  # L7: `python -m yaw` entrypoint
 ```
 
 - Modules never import another module's `_private` symbols or access foreign `_` attributes.
-- Transport adapters (`cli.py`, `mcp_server.py`) contain zero retrieval or ingestion logic; `mcp_server.py` serves Streamable HTTP on loopback `127.0.0.1:13306/mcp` with `/healthz`, `/readyz`, pre-dispatch `Host`/`Origin` `403`, and exact `3` read-only tools (`recall`, `qa`, `daemon_status`).
-- `cli.py` lazy-imports `optimize.py` inside optimization subcommands so Tier-0 commands run standalone outside a git checkout.
+- Intermediate `yaw/__init__.py` remains empty (`0` statements); leaf packages (`core`, `datasets`, `pipeline`, `retrieval`, `runtime`, `wiki`) export declarative `_PUBLIC_API` lazy facades.
 
-## 4. System Invariants
+## 5. System Invariants & Failure Policy
 
-1. **Declarative Ingestion (`yaw/pipeline.py`):**
-   - Sole writer to `.yaw/yaw.db` via event-driven CocoIndex (`localfs.walk_dir(..., live=live)`), per-`db_path` `app_name`, native `CodeSource`/`RecursiveSplitter` (`included_patterns` / `chunk_size` UTF-8 byte cap), configurable `embed_batch_size` + `embed_max_in_flight`, and persistent content-addressed `.yaw/coco_lmdb` memoization.
-   - Mounts `chunks` (`vec0` cosine KNN + source spans + token/entity metadata, `0` raw chunk text) and contentless `chunk_fts` (`fts5` via `_FtsTableHandler`). Native dataset bundles export directly to `.md` files (`<idx>.md`, `# Title` headings) and index without duplicate JSON-to-text re-staging.
-2. **Pointer-Only Disk Hydration (`yaw/retrieval.py`):**
-   - `yaw.db` stores 1-indexed `(rel_posix_path, start_line, end_line)`, character offsets `(char_start, char_end)`, and SHA-256 `source_hash`—never authoritative copies of corpus text.
-   - Passages hydrate pure line/character spans uniformly from disk at query time (`max_chars=None` uncropped by default, `pool_k = max(top_k * 4, 50)` before span deduplication, zero serde JSON reparsing): missing or hash-mismatched files return `stale_on_disk = True` with `text = ""`.
-3. **Zero-LLM Hybrid Ranking (`yaw/retrieval.py`):**
-   - Combines `sqlite-vec` dense KNN, `FTS5` `ORDER BY bm25(...) ASC LIMIT ?`, and SciPy entity-chunk PPR (`VectorSearch`) over `?mode=ro` WAL SQLite connections (`busy_timeout=30000`), hot-swapping outside `index_lock` via `PRAGMA data_version`.
-4. **Runtime Concurrency & Native Tool Calling (`yaw/runtime.py`, `yaw/qa.py`, `yaw/optimize.py`):**
-   - `recall` runs under `BoundedSemaphore(32)` over `?mode=ro` SQLite connections with zero LM endpoint dependency.
-   - Bare `dspy.ReAct` QA and `dspy.GEPA` instruction proposal declare `ProviderDefinition.chat` (`ModelSupport(function_calling=True)`) via `dspy.lm15.register_provider`, enforce `tool_choice="required"`, serialize under `Semaphore(1)`, run student and GEPA reflection at `temperature=1.0` unconditionally, and validate inline `[chunk_id=<int>]` citations strictly against non-`submit` tool observations (`0` SQLite writes during QA).
+1. **Declarative Ingestion (`yaw/pipeline/`):** Event-driven `localfs.walk_dir` over `corpus_root` and optional `wiki_root` / `raw_root` (`wiki:`, `raw:`) with dir+subtree exclusions (`DEFAULT_EXCLUDED_PATTERNS`), AST-island parsing, bounded `16,384`-row streaming index/graph builds under a `512 MiB` pre-flight BLOB guard.
+2. **Snapshot-Isolated Hydration (`yaw/retrieval/`):** Read paths use `?mode=ro` WAL connections wrapped in `snapshot_tx`; direct `fetch_chunk_pointers(..., strict=True)` fails fast on missing chunks, while `hydrate_ranked_passages(..., strict=False)` degrades live mid-reindex chunk replacement cleanly to `stale_on_disk=True` (`text=""`).
+3. **Fail-Fast Semantics:** Transient model retries use `dspy.LM(num_retries=...)` exclusively. Exhausted retries, SQLite errors, invalid TOML config, stopped daemon queries (`[NOT_READY]`), or invariant violations raise the original exception or typed `YawRuntimeError("[CODE]", ...)` immediately.
+4. **Zero-SLM Mode & Native Tool Calling:** `qa_model = ""` runs strictly in Tier-0 zero-LLM mode (`0` LM calls; background scouting disabled). QA and GEPA enforce native `dspy.lm15` tool calling (`temperature=1.0`, `tool_choice="required"`) and verify inline `[chunk_id=<int>]` citations against tool observations.
 
-## 5. Failure Policy & Acceptance Criteria
+## 6. Authoritative Documentation
 
-- **Fail-Fast Semantics:** Transient model-service retries use `dspy.LM(num_retries=...)` exclusively. Exhausted retries, SQLite operational errors, invalid TOML config, or invariant violations abort immediately with the original exception or typed `YawRuntimeError("[CODE]", ...)`—zero silent catch-and-continue, negative clamping, or degraded fallback loops.
-- **Evidence-Gated Acceptance:** Unit/integration tests exercise real SQLite/CocoIndex/FastMCP/filesystem substrates without mocks. Cutovers are complete only when callers, CLI/MCP surfaces, and telemetry (`scripts/watchdog.py`) pass whole-repo quality gates cleanly.
-
-## 6. Governing Specs
-
-- Active clean-slate sprint ledger (`CS-0`..`CS-6`): [docs/reviews/bare-bones-replacement-sprint.md](docs/reviews/bare-bones-replacement-sprint.md) *(queued post-`CS-6` next sprint: [docs/reviews/mdl-dag-sprint.md](docs/reviews/mdl-dag-sprint.md))*
-- Epics: [Epic 1](docs/epic-1-hipporag-daemon.md), [Epic 2](docs/epic-2-fastmcp-http.md), [Epic 3](docs/epic-3-performance.md) *(where older epic text references pre-cutover OpenIE/SHACL/PPR details, §§1–5 above take precedence)*.
+- Architecture & schema: [architecture.md](docs/architecture.md)
+- Retrieval math & slip contracts: [retrieval-math.md](docs/retrieval-math.md)
+- MCP server, Librarian wiki & external hook boundary: [mcp-and-wiki.md](docs/mcp-and-wiki.md)
+- Benchmarks, QA harness & scale telemetry: [benchmarks.md](docs/benchmarks.md)
+- Zero-Theater roadmap: [roadmap.md](docs/roadmap.md)

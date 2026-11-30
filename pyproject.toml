@@ -4,64 +4,112 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yaw"
-version = "0.1.0"
-description = "Graphless RAG QA on a local LLM"
+version = "0.9.0"
+description = "Local-first zero-LLM SQLite multi-hop retrieval engine, Librarian wiki, and DSPy QA runtime"
 readme = "README.md"
-requires-python = ">=3.14"
-dependencies = [
-    "cocoindex>=1.1.0",
-    "dspy[openai]>=3.5.0",
-    "en-core-web-sm",
-    "fastmcp>=4.2.0",
-    "filelock>=3.32.7",
-    "matplotlib>=3.11.2",
-    "numpy>=2.5.4",
-    "optuna>=5.0.0",
-    "psutil>=7.2.2",
-    "scipy>=1.18.1",
-    "spacy>=3.8.18",
-    "sqlite-vec>=0.1.9",
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["rag", "retrieval", "sqlite", "fts5", "dspy", "cocoindex", "mcp"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "cocoindex>=1.2.0,<2.0",
+    "dspy[openai]>=3.5.0,<4.0",
+    "fastmcp>=4.0.0,<5.0",
+    "filelock>=3.13.0,<5.0",
+    "numpy>=2.0.0,<3.0",
+    "pyyaml>=6.0.1,<7.0",
+    "scipy>=1.15.0,<2.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/negatrait/yaw"
+Repository = "https://github.com/negatrait/yaw"
+Issues = "https://github.com/negatrait/yaw/issues"
 
 [project.scripts]
 yaw = "yaw.cli:cli_entrypoint"
-watchdog = "scripts.watchdog:main"
-preflight = "scripts.preflight:main"
-typecheck = "scripts.preflight:typecheck"
 
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
+    "pytest-xdist>=3.6.1",
     "pytest-testmon>=2.2.0",
     "ruff>=0.17.1",
     "coverage>=7.17.0",
     "pytest-cov>=7.0.0",
     "ty>=0.0.89",
+    "matplotlib>=3.11.2",
+    "psutil>=7.2.2",
 ]
 
 [tool.uv]
 package = true
 preview-features = ["content-addressed-cache"]
 
-[tool.uv.sources]
-en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }
+[tool.setuptools]
+packages = ["yaw", "yaw.core", "yaw.datasets", "yaw.pipeline", "yaw.retrieval", "yaw.runtime", "yaw.wiki"]
 
-[tool.setuptools.packages.find]
-include = ["yaw*", "scripts*"]
+[tool.setuptools.package-data]
+yaw = ["py.typed", "baselines.json"]
 
 [tool.ruff]
 fix = true
 line-length = 120
-target-version = "py314"
+target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "C4",
+    "PIE",
+    "RET",
+    "PGH",
+    "DTZ",
+    "S110",
+    "S112",
+    "BLE",
+    "PLE",
+    "PLW",
+    "PERF",
+    "PTH",
+    "ERA",
+    "ARG",
+    "A",
+    "RUF100",
+    "ANN001",
+    "ANN201",
+    "ANN202",
+    "ANN204",
+    "C901",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ANN001", "ANN201", "ANN202", "ANN204", "A002"]
 
 [tool.ruff.format]
 exclude = ["docs/**"]
 
-[tool.ty.src]
-exclude = ["docs/reviews/inference-backend-probes/**"]
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.ty.rules]
+all = "error"
 
 [tool.pytest.ini_options]
 addopts = ["--testmon"]

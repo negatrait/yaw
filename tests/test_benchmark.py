@@ -5,34 +5,43 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
+from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import numpy as np
 from numpy.typing import NDArray
 
-from benchmark import (
+import scripts.benchmark as benchmark_mod
+from scripts.benchmark import (
     BASELINES,
     DATASET_REGISTRY,
     DATASETS,
+    _build_arg_parser,
+    _compute_pass_delta,
+    _resolve_resume_path,
+    _score_dpr_batched,
+    _validate_passes,
     build_benchmark_slice,
     check_benchmark_integrity,
     get_gold_answers,
     get_gold_docs,
     load_dataset_files,
 )
-from scripts.evaluation import RetrievalRecall
 from yaw.core import ChunkPointer, YawConfig, render_document_text
-from yaw.datasets import document_identity, prepare_dataset_bundle, resolve_dataset_name
+from yaw.datasets import document_identity, prepare_dataset_bundle, resolve_dataset_name, score_retrieval_recalls
 from yaw.pipeline import chunk_file_content, close_pipeline, start_pipeline, update_pipeline_once
 from yaw.retrieval import (
-    build_vector_search,
+    build_retrieval_index,
+    empty_retrieval_index,
     hydrate_passage,
     hydrate_ranked_passages,
     open_readonly_db,
-    search_vectors,
+    search_index,
 )
 
 
@@ -42,6 +51,7 @@ def selected_texts(ids: list[str], corpus: list[dict[str, Any]]) -> list[str]:
 
 
 class DatasetSliceTests(unittest.TestCase):
+    @override
     def setUp(self) -> None:
         self.musique_samples = [
             {
@@ -196,6 +206,7 @@ class DatasetSliceTests(unittest.TestCase):
             "nq_rear",
             "narrative",
             "enterprise",
+            "enterprise_rag_bench",
         )
         for alias in rejected_aliases:
             with self.assertRaises(ValueError):
@@ -214,9 +225,13 @@ class DatasetSliceTests(unittest.TestCase):
                 "case_study_university.json",
                 "case_study_university_corpus.json",
             ),
-            "enterprise_rag_bench": (
-                "enterprise_rag_bench_questions.json",
-                "enterprise_rag_bench_corpus.json",
+            "enterprise_rag_bench_dev": (
+                "enterprise_rag_bench_dev_questions.json",
+                "enterprise_rag_bench_dev_corpus.json",
+            ),
+            "enterprise_rag_bench_bench": (
+                "enterprise_rag_bench_bench_questions.json",
+                "enterprise_rag_bench_bench_corpus.json",
             ),
         }
         for name, files in expected_registry.items():
@@ -439,10 +454,10 @@ class DatasetSliceTests(unittest.TestCase):
             cp, qp = root / "corpus.json", root / "questions.json"
             cp.write_text(json.dumps(documents), encoding="utf-8")
             qp.write_text(json.dumps(questions), encoding="utf-8")
-            bundle = prepare_dataset_bundle("enterprise_rag_bench", cp, qp, root / "outputs/datasets")
-            loaded_q, loaded_c = load_dataset_files("enterprise_rag_bench", dataset_dir=root / "outputs/datasets")
+            bundle = prepare_dataset_bundle("enterprise_rag_bench_dev", cp, qp, root / "outputs/datasets")
+            loaded_q, loaded_c = load_dataset_files("enterprise_rag_bench_dev", dataset_dir=root / "outputs/datasets")
             doc_ids, queries, gold_docs, gold_answers = build_benchmark_slice(
-                "enterprise_rag_bench", loaded_q, loaded_c, max_queries=1
+                "enterprise_rag_bench_dev", loaded_q, loaded_c, max_queries=1
             )
             self.assertEqual(len(bundle.documents), 3)
             self.assertEqual(doc_ids, ["doc-a", "doc-b", "distractor"])
@@ -460,8 +475,7 @@ class DatasetSliceTests(unittest.TestCase):
             self.assertGreater(entry["evaluation_seconds"], 0.0)
             self.assertGreater(entry["elapsed_seconds"], 0.0)
 
-        spec_path = Path(__file__).resolve().parent.parent / "data" / "benchmarks" / "baselines.json"
-        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        spec = json.loads(resources.files("yaw").joinpath("baselines.json").read_text(encoding="utf-8"))
         self.assertEqual(set(spec["datasets"]), set(DATASETS))
         self.assertEqual(spec["baselines"], BASELINES)
 
@@ -544,113 +558,6 @@ class PaperParityGateTests(unittest.TestCase):
         for g in gold_docs:
             self.assertTrue(set(g).issubset(set(docs)))
 
-    def test_compare_and_aggregate_gate_reports_and_markdown_table(self) -> None:
-        from scripts.verify_paper_parity_gate import (
-            aggregate_gate_summary,
-            build_monkeypatched_baseline_report,
-            compare_engine_reports,
-            format_gate_markdown,
-        )
-
-        baseline_rep = build_monkeypatched_baseline_report("2wikimultihopqa", queries_per_dataset=25)
-        self.assertEqual(baseline_rep["engine"], "hipporag")
-        self.assertAlmostEqual(
-            baseline_rep["evaluation_metrics"]["hipporag"]["retrieval"]["Recall@5"],
-            BASELINES["2wikimultihopqa"]["monkeypatched_hipporag"]["Recall@5"],
-        )
-
-        hippo_rep = {
-            "engine": "hipporag",
-            "status": "passed",
-            "num_docs": 307,
-            "num_queries": 25,
-            "indexing_seconds": 42.5,
-            "evaluation_seconds": 18.2,
-            "elapsed_seconds": 60.7,
-            "run_dir": "outputs/benchmarks/run-2wikimultihopqa-hippo",
-            "index_dir": "outputs/benchmarks/indexes/2wiki_h",
-            "graph": {"num_passage_nodes": 307},
-            "evaluation_metrics": {
-                "hipporag": {
-                    "retrieval": {"Recall@1": 0.60, "Recall@2": 0.72, "Recall@5": 0.84},
-                    "qa": {"ExactMatch": 0.52, "F1": 0.64},
-                },
-                "standard_dpr": {
-                    "retrieval": {"Recall@1": 0.48, "Recall@2": 0.60, "Recall@5": 0.70},
-                },
-                "recognition_memory": {
-                    "queries_with_graph_seeds": 22,
-                    "dpr_fallback_count": 3,
-                    "dpr_fallback_rate": 0.12,
-                },
-            },
-        }
-        yaw_rep = {
-            "engine": "yaw",
-            "status": "passed",
-            "num_docs": 307,
-            "num_queries": 25,
-            "indexing_seconds": 38.0,
-            "evaluation_seconds": 15.4,
-            "elapsed_seconds": 53.4,
-            "run_dir": "outputs/benchmarks/run-2wikimultihopqa-yaw",
-            "index_dir": "outputs/benchmarks/indexes/2wiki_y",
-            "graph": {"num_passage_nodes": 307},
-            "evaluation_metrics": {
-                "hipporag": {
-                    "retrieval": {"Recall@1": 0.64, "Recall@2": 0.76, "Recall@5": 0.88},
-                    "qa": {"ExactMatch": 0.56, "F1": 0.68},
-                },
-                "standard_dpr": {
-                    "retrieval": {"Recall@1": 0.48, "Recall@2": 0.60, "Recall@5": 0.70},
-                },
-                "recognition_memory": {
-                    "queries_with_graph_seeds": 24,
-                    "dpr_fallback_count": 1,
-                    "dpr_fallback_rate": 0.04,
-                },
-            },
-        }
-
-        comp = compare_engine_reports(
-            "2wikimultihopqa",
-            hippo_rep,
-            yaw_rep,
-            queries_per_dataset=25,
-            index_queries=35,
-            mode="eval",
-        )
-        self.assertEqual(comp["dataset"], "2wikimultihopqa")
-        self.assertTrue(comp["gate_passed"])
-        self.assertEqual(comp["gate_status"], "PASS")
-        self.assertAlmostEqual(comp["delta_yaw_vs_hipporag"]["Recall@5"], 0.04)
-        self.assertAlmostEqual(comp["delta_yaw_vs_hipporag"]["F1"], 0.04)
-        self.assertAlmostEqual(comp["delta_yaw_vs_paper"]["Recall@5"], round(0.88 - 0.904, 4))
-
-        summary = aggregate_gate_summary({"2wikimultihopqa": comp}, mode="eval")
-        self.assertTrue(summary["overall_gate_passed"])
-        self.assertEqual(summary["overall_gate_status"], "PASS")
-        self.assertEqual(summary["datasets_completed"], 1)
-        self.assertEqual(summary["datasets_passed"], 1)
-
-        payload = {
-            "updated_at": "2026-10-18T10:20:00Z",
-            "config": {
-                "datasets": ["2wikimultihopqa", "musique"],
-                "queries_per_dataset": 25,
-                "index_queries": 35,
-                "compiled_program": ".yaw/compiled_program.json",
-                "mode": "eval",
-            },
-            "datasets": {"2wikimultihopqa": comp},
-            "summary": summary,
-        }
-        md = format_gate_markdown(payload)
-        self.assertIn("# Pre-Epic 2 HippoRAG 2 Paper Parity Gate Report", md)
-        self.assertIn("| `2wikimultihopqa` | 307 | 25 |", md)
-        self.assertIn("| `musique` | — | — |", md)
-        self.assertIn("**+0.0400**", md)
-
     def test_maxp_passage_hydration_and_retrieval_recall_parity_on_split_passages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp_path = Path(tmp_str)
@@ -701,7 +608,7 @@ class PaperParityGateTests(unittest.TestCase):
                 chunk_overlap=20,
                 min_chunk_size=30,
             )
-            session = start_pipeline(cfg, embed_fn=semantic_embed, vector_dim=4, live=False)
+            session = start_pipeline(cfg, embed_fn=semantic_embed, live=False)
             try:
                 update_pipeline_once(session)
             finally:
@@ -709,19 +616,39 @@ class PaperParityGateTests(unittest.TestCase):
 
             assert cfg.db_path is not None
             with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
-                vs = build_vector_search(conn)
-                self.assertGreaterEqual(vs.size, 3)
-                q_vec = semantic_embed(["task: question answering | query: Which county is Erik Hort born in?"])[0]
-                ranked = search_vectors(
-                    vs,
-                    q_vec,
-                    query_text="Which county is Erik Hort's birthplace part of?",
-                    conn=conn,
-                    top_k=max(5 * 4, 50),
+                idx = build_retrieval_index(
+                    conn,
+                    expected_embedding_model=cfg.embedding_model,
+                    expected_task_mode=cfg.embedding_task_mode,
                 )
-                hits = hydrate_ranked_passages(vs, ranked, corpus_dir, top_k=5)
-                self.assertGreaterEqual(len(hits), 2)
-                overall, _ = RetrievalRecall().calculate_metric_scores(
+                self.assertGreaterEqual(idx.size, 3)
+                q_vec = semantic_embed(["task: question answering | query: Which county is Erik Hort born in?"])[0]
+                q_text = "Which county is Erik Hort's birthplace part of?"
+                res_pool = search_index(idx, q_vec, query_text=q_text, conn=conn, top_k=5, pool_k=50)
+                ranked_legacy = search_index(idx, q_vec, query_text=q_text, conn=conn, top_k=50).ranked
+                self.assertEqual(res_pool.ranked, ranked_legacy)
+                ranked = res_pool.ranked
+                hits = hydrate_ranked_passages(idx, ranked, corpus_dir, conn=conn, top_k=5)
+                self.assertEqual([hp.pointer.rel_posix_path for hp in hits], ["montebello.md", "albany.md"])
+                mont_lines = (corpus_dir / "montebello.md").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(hits[0].resolved_start_line, 1)
+                self.assertEqual(hits[0].resolved_end_line, len(mont_lines))
+                self.assertTrue(hits[0].text.startswith("# Montebello\n"))
+                self.assertFalse(hits[0].text.startswith("Montebello\n# Montebello"))
+                self.assertIn("Montebello is an incorporated village", hits[0].text)
+                self.assertIn("Rockland County is the southernmost county", hits[0].text)
+                self.assertIn("incorporated as a village in 1986", hits[0].text)
+
+                exact = hydrate_passage(hits[0].pointer, corpus_dir)
+                self.assertEqual(exact.resolved_start_line, hits[0].pointer.start_line)
+                self.assertEqual(exact.resolved_end_line, hits[0].pointer.end_line)
+                self.assertNotEqual(
+                    (exact.resolved_start_line, exact.resolved_end_line),
+                    (hits[0].resolved_start_line, hits[0].resolved_end_line),
+                )
+                self.assertLess(len(exact.text), len(hits[0].text))
+
+                overall, _ = score_retrieval_recalls(
                     gold_docs=[[full_gold_passage]],
                     retrieved_docs=[[hp.text for hp in hits]],
                     k_list=[1, 2, 5],
@@ -756,6 +683,113 @@ class PaperParityGateTests(unittest.TestCase):
             )
             self.assertIn("/documents/", ptr.rel_posix_path)
             self.assertEqual(hydrate_passage(ptr, bundle.root.parent).text, piece.body)
+
+    def test_score_dpr_batched_multiblock_tile_parity_and_errors(self) -> None:
+        rng = np.random.default_rng(123)
+        n_rows, dim, n_queries, pool_k = 210, 64, 15, 12
+        raw = rng.standard_normal((n_rows, dim)).astype(np.float32)
+        f16 = raw.astype("<f2")
+        f32 = f16.astype(np.float32)
+        ref_mat = f32 / np.linalg.norm(f32, axis=1, keepdims=True)
+        q_vecs = rng.standard_normal((n_queries, dim)).astype(np.float32)
+        q_vecs /= np.linalg.norm(q_vecs, axis=1, keepdims=True)
+        cids = np.arange(100, 100 + n_rows * 2, 2, dtype=np.int64)
+        idx = replace(empty_retrieval_index(), chunk_ids=cids, dim=dim)
+
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            conn.execute("CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY, embedding_f16 BLOB NOT NULL)")
+            conn.executemany(
+                "INSERT INTO chunks VALUES (?, ?)",
+                [(int(cids[i]), f16[i].tobytes()) for i in range(n_rows)],
+            )
+            got = _score_dpr_batched(conn, idx, q_vecs, pool_k, batch_size=37, query_tile=4)
+            self.assertEqual(len(got), n_queries)
+            full_scores = (ref_mat @ q_vecs.T).T
+            for qi in range(n_queries):
+                order = np.lexsort((np.arange(n_rows, dtype=np.int64), -full_scores[qi]))[:pool_k]
+                exp_ids = [int(cids[int(p)]) for p in order]
+                exp_sc = [float(full_scores[qi, int(p)]) for p in order]
+                self.assertEqual([c for c, _ in got[qi]], exp_ids)
+                self.assertTrue(np.allclose([s for _, s in got[qi]], exp_sc, atol=1e-6))
+
+            # Tied scores spanning > k_blk rows inside a block preserve lowest-chunk_id order
+            with contextlib.closing(sqlite3.connect(":memory:")) as tie_conn:
+                tie_conn.execute("CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY, embedding_f16 BLOB)")
+                tie_f16 = f16.copy()
+                # Make 20 rows inside block 0 (batch_size=37) and 5 rows in block 1 identical to row 0
+                for p in (2, 7, 11, 14, 19, 25, 29, 33, 36, 40, 44):
+                    tie_f16[p] = tie_f16[0]
+                tie_f32 = tie_f16.astype(np.float32)
+                tie_ref = tie_f32 / np.linalg.norm(tie_f32, axis=1, keepdims=True)
+                tie_q = tie_ref[[0, 1]].copy()
+                tie_conn.executemany(
+                    "INSERT INTO chunks VALUES (?, ?)",
+                    [(int(cids[i]), tie_f16[i].tobytes()) for i in range(n_rows)],
+                )
+                tie_got = _score_dpr_batched(tie_conn, idx, tie_q, 6, batch_size=37, query_tile=4)
+                tie_full = (tie_ref @ tie_q.T).T
+                for qi in range(2):
+                    order = np.lexsort((np.arange(n_rows, dtype=np.int64), -tie_full[qi]))[:6]
+                    self.assertEqual([c for c, _ in tie_got[qi]], [int(cids[int(p)]) for p in order])
+
+                # NULL embedding BLOB fails fast with RuntimeError
+                tie_conn.execute("UPDATE chunks SET embedding_f16 = NULL WHERE chunk_id = ?", (int(cids[3]),))
+                with self.assertRaises(RuntimeError):
+                    _score_dpr_batched(tie_conn, idx, tie_q, 6, batch_size=37, query_tile=4)
+
+            # NaN vector fails fast with RuntimeError
+            conn.execute(
+                "UPDATE chunks SET embedding_f16 = ? WHERE chunk_id = ?",
+                (np.full(dim, np.nan, dtype="<f2").tobytes(), int(cids[5])),
+            )
+            with self.assertRaises(RuntimeError):
+                _score_dpr_batched(conn, idx, q_vecs, pool_k, batch_size=37, query_tile=4)
+
+    def test_benchmark_cli_flags_and_canonical_engine_imports(self) -> None:
+        source = Path(benchmark_mod.__file__).read_text(encoding="utf-8")
+        for forbidden in ("start_pipeline", "update_pipeline_once", "close_pipeline", "search_index", "make_qa_tools"):
+            self.assertNotIn(forbidden, source)
+
+        parser = _build_arg_parser()
+        default_args = parser.parse_args([])
+        self.assertEqual(default_args.passes, 1)
+        self.assertIsNone(default_args.enable_scout)
+        self.assertFalse(default_args.disjoint)
+
+        enabled_args = parser.parse_args(["--passes", "2", "--enable-scout", "--disjoint"])
+        self.assertEqual(enabled_args.passes, 2)
+        self.assertIs(enabled_args.enable_scout, True)
+        self.assertTrue(enabled_args.disjoint)
+
+        disabled_args = parser.parse_args(["--no-enable-scout"])
+        self.assertIs(disabled_args.enable_scout, False)
+
+        self.assertEqual(_validate_passes(2), 2)
+        for bad in (0, -1, True):
+            with self.assertRaises(ValueError):
+                _validate_passes(bad)
+
+        ckpt_dir = Path("resume")
+        self.assertIsNone(_resolve_resume_path(None, "musique", 1, 1))
+        self.assertEqual(_resolve_resume_path(ckpt_dir, "musique", 1, 1), ckpt_dir / "musique_records.jsonl")
+        self.assertEqual(_resolve_resume_path(ckpt_dir, "musique", 2, 2), ckpt_dir / "musique_pass2_records.jsonl")
+
+        delta = _compute_pass_delta(
+            {
+                "retrieval": {"Recall@1": 0.0, "Recall@2": 0.5, "Recall@5": 1.0},
+                "qa": {"ExactMatch": 0.0, "F1": 0.25},
+                "graph": {"num_wiki_docs": 0},
+            },
+            {
+                "retrieval": {"Recall@1": 1.0, "Recall@2": 1.0, "Recall@5": 1.0},
+                "qa": {"ExactMatch": 1.0, "F1": 1.0},
+                "graph": {"num_wiki_docs": 1},
+            },
+        )
+        self.assertEqual(
+            delta,
+            {"Recall@1": 1.0, "Recall@2": 0.5, "Recall@5": 0.0, "ExactMatch": 1.0, "F1": 0.75, "num_wiki_docs": 1},
+        )
 
 
 if __name__ == "__main__":

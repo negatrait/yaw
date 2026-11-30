@@ -1,0 +1,8 @@
+{
+  "error": {
+    "message": "Internal Server Error",
+    "type": "api_error",
+    "param": null,
+    "code": null
+  }
+}

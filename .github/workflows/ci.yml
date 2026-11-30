@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.14
+        run: uv python install 3.14
+
+      - name: Check lockfile
+        run: uv lock --check
+
+      - name: Sync environment
+        run: uv sync --locked
+
+      - name: Typecheck
+        run: uv run --locked ty check
+
+      - name: Typecheck session hook
+        run: uv run --locked ty check .agents/plugins/yaw/hooks/yaw_session_hook.py
+
+      - name: Lint
+        run: uv run --locked ruff check
+
+      - name: Lint session hook
+        run: uv run --locked ruff check .agents/plugins/yaw/hooks/yaw_session_hook.py
+
+      - name: Format check
+        run: uv run --locked ruff format --check
+
+      - name: Format check session hook
+        run: uv run --locked ruff format --check .agents/plugins/yaw/hooks/yaw_session_hook.py
+
+      - name: Diff check
+        run: git diff --check
+
+      - name: Test suite & coverage gate (>=95% yaw/)
+        run: uv run --locked pytest -o addopts="" -n auto --cov=yaw --cov-report=term-missing:skip-covered --cov-fail-under=95
+
+      - name: Verify CLI version
+        run: uv run --locked yaw --version
+
+      - name: Build & inspect wheel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $wdir = Join-Path $env:RUNNER_TEMP "yaw-wheel"
+          uv build --wheel --out-dir $wdir
+          uv run --locked python -c "import pathlib, zipfile
+          whl = next(pathlib.Path(r'$wdir').glob('*.whl'))
+          with zipfile.ZipFile(whl) as zf:
+              names = zf.namelist()
+              bad = [n for n in names if n.startswith(('docs/', 'tests/', 'scripts/', '.agents/'))]
+              assert not bad, f'Leaked repo dirs in wheel: {bad}'
+              assert any(n.endswith('yaw/py.typed') for n in names)
+              assert any(n.endswith('yaw/baselines.json') for n in names)
+          print('Built cleanly:', whl.name)"

@@ -3,7 +3,11 @@
 [paths]
 # Directory watched and indexed into SQLite.
 corpus_root = "corpus"
-# Primary SQLite database storing sqlite-vec chunks and contentless FTS5 rows.
+# Optional visible user-editable Librarian wiki directory watched alongside corpus_root.
+wiki_root = ".yaw/wiki"
+# Optional raw notes/documents directory watched alongside corpus_root and wiki_root.
+raw_root = ".yaw/raw"
+# Primary SQLite database storing plain ROWID chunks (<f2> embeddings), FTS5/fts5vocab, rabitq_index, and citation_graph.
 db_path = ".yaw/yaw.db"
 # Exclusive file lock guarding daemon and write access to yaw.db.
 lock_path = ".yaw/yaw.db.lock"
@@ -15,6 +19,8 @@ log_path = ".yaw/yaw.log"
 status_path = ".yaw/status.json"
 # Optional compiled DSPy QA program JSON path loaded by qa/daemon.
 compiled_program_path = ".yaw/compiled_program.json"
+# Optional compiled DSPy SKOS scout predictor JSON path loaded by daemon.
+compiled_scout_path = ".yaw/compiled_scout.json"
 
 [ingestion]
 # Glob patterns of source files included in live corpus indexing.
@@ -28,7 +34,20 @@ included_patterns = [
     "*.tex", "*.bib", "*.pas", "*.dpr", "*.f90", "*.sol", "*.dtd",
 ]
 # Glob patterns excluded from directory traversal.
-excluded_patterns = [".*", "*/.*", "__pycache__/*"]
+excluded_patterns = [
+    "**/.*",
+    "**/.*/**",
+    "**/__pycache__",
+    "**/__pycache__/**",
+    "**/build",
+    "**/build/**",
+    "**/dist",
+    "**/dist/**",
+    "**/*.egg-info",
+    "**/*.egg-info/**",
+    "**/node_modules",
+    "**/node_modules/**",
+]
 # Maximum document chunk body size in UTF-8 bytes; not a token count.
 chunk_size = 1000
 # Byte overlap preserved between adjacent document chunks.
@@ -36,12 +55,12 @@ chunk_overlap = 150
 # Minimum chunk size target passed to the native splitter.
 min_chunk_size = 100
 # Maximum separate chunk inputs per native CocoIndex/DSPy embedding batch.
-embed_batch_size = 5
+embed_batch_size = 16
 
 [inference]
-# OpenAI-compatible inference base URL for embeddings and QA chat completions.
+# OpenAI-compatible inference base URL (e.g. llama.cpp, vLLM, Ollama http://127.0.0.1:11434/v1, or OpenAI).
 base_url = "http://127.0.0.1:8888/v1"
-# Optional bearer key; defaults to UNSLOTH_STUDIO_AUTH_TOKEN or OPENAI_API_KEY env vars (never commit live secrets).
+# Optional bearer key; defaults to YAW_API_KEY or OPENAI_API_KEY env vars (never commit live secrets).
 # api_key = ""
 # DSPy LM provider prefix paired with qa_model and embedding_model.
 provider = "openai"
@@ -50,8 +69,8 @@ embedding_model = "embeddinggemma-2"
 # EmbeddingGemma prompt formatting mode ("search", "titled", "qa", "distinct", "distinct-titled", "fact").
 embedding_task_mode = "distinct-titled"
 # Shared embedding HTTP concurrency across ingestion and queries.
-embed_max_in_flight = 2
-# Chat completion model identifier used by Tier-1 dspy.ReAct QA and GEPA optimization.
+embed_max_in_flight = 4
+# Chat completion model identifier for Tier-1 ReAct QA & GEPA (set "" for Tier-0 zero-SLM persistent memory mode).
 qa_model = "gemma-4-e4b"
 # Optional completion token limit; when omitted, generation capacity is delegated to the endpoint.
 # max_output_tokens = 4096
@@ -70,7 +89,7 @@ http_path = "/mcp"
 
 [optimization]
 # Default dataset name(s) or bundle paths targeted by `yaw optimize`.
-datasets = ["enterprise_rag_bench"]
+datasets = ["enterprise_rag_bench_dev"]
 # Total question count sliced per optimization run.
 max_queries = 162
 # Starting question offset within the selected dataset slice.

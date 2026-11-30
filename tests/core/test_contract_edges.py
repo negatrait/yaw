@@ -100,7 +100,7 @@ def test_third_party_info_is_filtered_but_warnings_and_yaw_logs_remain():
 
 
 def test_all_leaf_facades_advertise_and_resolve_their_public_exports():
-    for name in ("yaw.core",):
+    for name in ("yaw.core", "yaw.datasets", "yaw.pipeline", "yaw.retrieval", "yaw.runtime", "yaw.wiki"):
         module = importlib.import_module(name)
         names = dir(module)
         assert names
@@ -109,6 +109,8 @@ def test_all_leaf_facades_advertise_and_resolve_their_public_exports():
         assert all(not value.startswith("_") for value in exports)
         for symbol in exports:
             assert getattr(module, symbol) is not None
+        with pytest.raises(AttributeError):
+            _ = module.nonexistent_public_symbol
 
 
 def test_python_module_entrypoint_exits_successfully_for_help(monkeypatch, capsys):
@@ -120,8 +122,11 @@ def test_python_module_entrypoint_exits_successfully_for_help(monkeypatch, capsy
 
 
 def test_dynamic_config_normalization_retains_defaults_for_missing_sequences(tmp_path):
-    raw = json.loads('{"optimize_datasets": null, "included_patterns": null, "excluded_patterns": null}')
+    raw = json.loads(
+        '{"optimize_datasets": null, "included_patterns": null, "excluded_patterns": null, "allowed_hosts": null}'
+    )
     config = YawConfig(workspace_root=tmp_path, **raw)
-    assert config.optimize_datasets == ("enterprise_rag_bench",)
+    assert config.optimize_datasets == ("enterprise_rag_bench_dev",)
     assert config.included_patterns == DEFAULT_INCLUDED_PATTERNS
     assert config.excluded_patterns == DEFAULT_EXCLUDED_PATTERNS
+    assert config.allowed_hosts == ()

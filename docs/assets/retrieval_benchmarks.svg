@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 580" width="1140" height="580" role="img" aria-label="YAW 0.9.0 Tier-0 retrieval benchmarks and Pass-2 wiki slip lift">
+<style>
+  .t-title { font: 700 20px system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+  .t-sub { font: 400 12.5px system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+  .t-h2 { font: 700 13.5px system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+  .t-lbl { font: 600 11px system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #334155; }
+  .t-sm { font: 400 10.5px system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+  .t-num { font: 600 10.5px 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; fill: #0f172a; }
+  .t-num-sm { font: 500 9.5px 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; fill: #334155; }
+</style>
+<rect x="0.5" y="0.5" width="1139" height="579" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+<text x="28" y="34" class="t-title">YAW 0.9.0 Tier-0 Retrieval: 5-Rung Ablation &amp; Pass-2 Wiki-Slip Lift</text>
+<text x="28" y="54" class="t-sub">5-Dataset Macro Mean (2WikiMultiHopQA, HotpotQA, PopQA, NQ, MuSiQue; 4,970 disjoint queries) | Zero-LLM Hybrid Index (1.2 KB/chunk)</text>
+<rect x="28" y="76" width="700" height="476" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+<text x="44" y="100" class="t-h2">5-Rung Tier-0 Ablation across Recall@K &amp; MRR (4,970 Disjoint Queries)</text>
+<rect x="44" y="109" width="11" height="11" rx="2" fill="#94a3b8"/>
+<text x="60" y="118" class="t-sm">FTS5</text>
+<rect x="262" y="109" width="11" height="11" rx="2" fill="#64748b"/>
+<text x="278" y="118" class="t-sm">FTS+DPR</text>
+<rect x="480" y="109" width="11" height="11" rx="2" fill="#38bdf8"/>
+<text x="496" y="118" class="t-sm">FTS+Graph-f16</text>
+<rect x="44" y="127" width="11" height="11" rx="2" fill="#6366f1"/>
+<text x="60" y="136" class="t-sm">FTS+Graph Diffusion (pre-Keff)</text>
+<rect x="299" y="127" width="11" height="11" rx="2" fill="#059669"/>
+<text x="315" y="136" class="t-sm">M_EPIC4_KEFF (Full)</text>
+<line x1="80" y1="512.0" x2="706" y2="512.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="72" y="516.0" text-anchor="end" class="t-num-sm">0.0</text>
+<line x1="80" y1="443.6" x2="706" y2="443.6" stroke="#e2e8f0" stroke-width="1"/>
+<text x="72" y="447.6" text-anchor="end" class="t-num-sm">0.2</text>
+<line x1="80" y1="375.2" x2="706" y2="375.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="72" y="379.2" text-anchor="end" class="t-num-sm">0.4</text>
+<line x1="80" y1="306.8" x2="706" y2="306.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="72" y="310.8" text-anchor="end" class="t-num-sm">0.6</text>
+<line x1="80" y1="238.4" x2="706" y2="238.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="72" y="242.4" text-anchor="end" class="t-num-sm">0.8</text>
+<line x1="80" y1="170.0" x2="706" y2="170.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="72" y="174.0" text-anchor="end" class="t-num-sm">1.0</text>
+<line x1="80" y1="512" x2="706" y2="512" stroke="#94a3b8" stroke-width="1"/>
+<line x1="80" y1="244.5" x2="706" y2="244.5" stroke="#dc2626" stroke-width="1.5" stroke-dasharray="5,4"/>
+<rect x="84" y="228.5" width="232" height="14" rx="3" fill="#fef2f2" stroke="#fecaca"/>
+<text x="89" y="239.0" class="t-num-sm" style="fill:#b91c1c">HippoRAG 2 (70B+NV-Embed) R@5 = 0.7822</text>
+<rect x="89.7" y="424.9" width="15.0" height="87.1" rx="2" fill="#94a3b8"/>
+<rect x="107.2" y="394.0" width="15.0" height="118.0" rx="2" fill="#64748b"/>
+<rect x="124.7" y="393.8" width="15.0" height="118.2" rx="2" fill="#38bdf8"/>
+<rect x="142.2" y="390.6" width="15.0" height="121.4" rx="2" fill="#6366f1"/>
+<rect x="159.7" y="385.5" width="15.0" height="126.5" rx="2" fill="#059669"/>
+<text x="167.2" y="380.5" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.3698</text>
+<text x="132.2" y="530" text-anchor="middle" class="t-lbl">Recall@1</text>
+<rect x="194.0" y="381.3" width="15.0" height="130.7" rx="2" fill="#94a3b8"/>
+<rect x="211.5" y="323.5" width="15.0" height="188.5" rx="2" fill="#64748b"/>
+<rect x="229.0" y="309.9" width="15.0" height="202.1" rx="2" fill="#38bdf8"/>
+<rect x="246.5" y="308.5" width="15.0" height="203.5" rx="2" fill="#6366f1"/>
+<rect x="264.0" y="304.6" width="15.0" height="207.4" rx="2" fill="#059669"/>
+<text x="271.5" y="299.6" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.6063</text>
+<text x="236.5" y="530" text-anchor="middle" class="t-lbl">Recall@2</text>
+<rect x="298.3" y="328.2" width="15.0" height="183.8" rx="2" fill="#94a3b8"/>
+<rect x="315.8" y="276.5" width="15.0" height="235.5" rx="2" fill="#64748b"/>
+<rect x="333.3" y="241.8" width="15.0" height="270.2" rx="2" fill="#38bdf8"/>
+<rect x="350.8" y="242.4" width="15.0" height="269.6" rx="2" fill="#6366f1"/>
+<rect x="368.3" y="241.1" width="15.0" height="270.9" rx="2" fill="#059669"/>
+<text x="375.8" y="236.1" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.7921</text>
+<text x="340.8" y="530" text-anchor="middle" class="t-lbl">Recall@5</text>
+<rect x="402.7" y="292.2" width="15.0" height="219.8" rx="2" fill="#94a3b8"/>
+<rect x="420.2" y="244.2" width="15.0" height="267.8" rx="2" fill="#64748b"/>
+<rect x="437.7" y="205.1" width="15.0" height="306.9" rx="2" fill="#38bdf8"/>
+<rect x="455.2" y="206.0" width="15.0" height="306.0" rx="2" fill="#6366f1"/>
+<rect x="472.7" y="206.5" width="15.0" height="305.5" rx="2" fill="#059669"/>
+<text x="480.2" y="201.5" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.8933</text>
+<text x="445.2" y="530" text-anchor="middle" class="t-lbl">Recall@10</text>
+<rect x="507.0" y="272.1" width="15.0" height="239.9" rx="2" fill="#94a3b8"/>
+<rect x="524.5" y="231.1" width="15.0" height="280.9" rx="2" fill="#64748b"/>
+<rect x="542.0" y="194.0" width="15.0" height="318.0" rx="2" fill="#38bdf8"/>
+<rect x="559.5" y="194.7" width="15.0" height="317.3" rx="2" fill="#6366f1"/>
+<rect x="577.0" y="194.7" width="15.0" height="317.3" rx="2" fill="#059669"/>
+<text x="584.5" y="189.7" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.9277</text>
+<text x="549.5" y="530" text-anchor="middle" class="t-lbl">Recall@20</text>
+<rect x="611.3" y="267.9" width="15.0" height="244.1" rx="2" fill="#94a3b8"/>
+<rect x="628.8" y="213.9" width="15.0" height="298.1" rx="2" fill="#64748b"/>
+<rect x="646.3" y="215.2" width="15.0" height="296.8" rx="2" fill="#38bdf8"/>
+<rect x="663.8" y="211.1" width="15.0" height="300.9" rx="2" fill="#6366f1"/>
+<rect x="681.3" y="204.9" width="15.0" height="307.1" rx="2" fill="#059669"/>
+<text x="688.8" y="199.9" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.8980</text>
+<text x="653.8" y="530" text-anchor="middle" class="t-lbl">MRR</text>
+<rect x="746" y="76" width="366" height="224" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+<text x="762" y="100" class="t-h2">Pass-2 +Wiki Slips (5-DS, 500 Qs)</text>
+<text x="862" y="133" text-anchor="end" class="t-lbl">DPR f16</text>
+<rect x="870" y="120" width="111.3" height="18" rx="3" fill="#64748b"/>
+<text x="987.3" y="133" class="t-num">0.6546</text>
+<text x="862" y="165" text-anchor="end" class="t-lbl">HippoRAG 2 (70B)</text>
+<rect x="870" y="152" width="133.0" height="18" rx="3" fill="#dc2626"/>
+<text x="1009.0" y="165" class="t-num">0.7822</text>
+<text x="862" y="197" text-anchor="end" class="t-lbl">YAW Pass-1</text>
+<rect x="870" y="184" width="133.2" height="18" rx="3" fill="#0ea5e9"/>
+<text x="1009.2" y="197" class="t-num">0.7835</text>
+<text x="862" y="229" text-anchor="end" class="t-lbl">YAW Pass-2 (+Wiki)</text>
+<rect x="870" y="216" width="134.7" height="18" rx="3" fill="#059669"/>
+<text x="1010.7" y="229" class="t-num">0.7925</text>
+<text x="762" y="260" class="t-sm">Pass-2 delta: +0.0090 R@5 over Pass-1 (+0.0103 vs HippoRAG 2)</text>
+<text x="762" y="280" class="t-num-sm">P2 R@1/2/10/20: 0.3680 / 0.6031 / 0.9047 / 0.9382</text>
+<rect x="746" y="314" width="366" height="238" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+<text x="762" y="338" class="t-h2">p50 Query Latency (ms, 4,970 Disjoint Qs)</text>
+<text x="854" y="369" text-anchor="end" class="t-lbl">DPR f16</text>
+<rect x="862" y="356" width="6.2" height="17" rx="3" fill="#94a3b8"/>
+<text x="874.2" y="369" class="t-num-sm">6.06 ms</text>
+<text x="854" y="397" text-anchor="end" class="t-lbl">FTS+DPR</text>
+<rect x="862" y="384" width="9.8" height="17" rx="3" fill="#64748b"/>
+<text x="877.8" y="397" class="t-num-sm">9.69 ms</text>
+<text x="854" y="425" text-anchor="end" class="t-lbl">Graph Diffusion</text>
+<rect x="862" y="412" width="26.6" height="17" rx="3" fill="#6366f1"/>
+<text x="894.6" y="425" class="t-num-sm">26.19 ms</text>
+<text x="854" y="453" text-anchor="end" class="t-lbl">FTS+Graph-f16</text>
+<rect x="862" y="440" width="26.8" height="17" rx="3" fill="#38bdf8"/>
+<text x="894.8" y="453" class="t-num-sm">26.35 ms</text>
+<text x="854" y="481" text-anchor="end" class="t-lbl">FTS5 only</text>
+<rect x="862" y="468" width="29.9" height="17" rx="3" fill="#cbd5e1"/>
+<text x="897.9" y="481" class="t-num-sm">29.40 ms</text>
+<text x="854" y="509" text-anchor="end" class="t-lbl">M_EPIC4_KEFF</text>
+<rect x="862" y="496" width="172.0" height="17" rx="3" fill="#059669"/>
+<text x="1040.0" y="509" class="t-num-sm">169.23 ms</text>
+<text x="762" y="534" class="t-sm">Graph Diffusion (pre-Keff) hits 0.7882 R@5 in 26.19 ms</text>
+</svg>
