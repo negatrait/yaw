@@ -4,7 +4,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .cards import (
+    from yaw.wiki.cards import (
         VALID_RELATION_TYPES,
         WikiCard,
         WikiCardRelation,
@@ -21,7 +21,12 @@ if TYPE_CHECKING:
         write_raw_note,
         write_wiki_card,
     )
-    from .lint import (
+    from yaw.wiki.gating import (
+        is_fresh_passage,
+        passes_scout_novelty_gate,
+        should_queue_scout,
+    )
+    from yaw.wiki.lint import (
         LintIssue,
         LintReport,
         find_stale_card_sources,
@@ -30,20 +35,18 @@ if TYPE_CHECKING:
         validate_wiki_card,
         verify_wiki_passages_freshness,
     )
-    from .scout import (
+    from yaw.wiki.scout import (
         SCOUT_MAX_ITERS,
         ScoutCardSignature,
         build_scout_predictor,
         create_lm,
         evaluate_scout_prediction,
+        extract_observed_chunk_ids,
         format_scout_passages,
-        is_fresh_passage,
+        iter_tool_observations,
         load_compiled_scout,
-        load_validated_dspy_artifact,
         parse_csv_items,
-        passes_scout_novelty_gate,
-        read_validated_dspy_artifact,
-        should_queue_scout,
+        read_react_dspy_artifact,
         synthesize_scout_card,
     )
 
@@ -59,23 +62,24 @@ _PUBLIC_API: dict[str, str] = {
     "build_scout_predictor": ".scout",
     "create_lm": ".scout",
     "evaluate_scout_prediction": ".scout",
+    "extract_observed_chunk_ids": ".scout",
     "find_stale_card_sources": ".lint",
     "format_scout_passages": ".scout",
-    "is_fresh_passage": ".scout",
+    "is_fresh_passage": ".gating",
     "is_ignored_wiki_rel": ".cards",
     "is_wiki_card_stale_on_disk": ".lint",
+    "iter_tool_observations": ".scout",
     "iter_wiki_card_paths": ".cards",
     "lint_wiki": ".lint",
     "list_wiki_cards": ".cards",
     "load_compiled_scout": ".scout",
-    "load_validated_dspy_artifact": ".scout",
     "parse_csv_items": ".scout",
     "parse_wiki_card": ".cards",
-    "passes_scout_novelty_gate": ".scout",
+    "passes_scout_novelty_gate": ".gating",
+    "read_react_dspy_artifact": ".scout",
     "read_wiki_card": ".cards",
-    "read_validated_dspy_artifact": ".scout",
     "render_wiki_card": ".cards",
-    "should_queue_scout": ".scout",
+    "should_queue_scout": ".gating",
     "synthesize_scout_card": ".scout",
     "validate_relations": ".cards",
     "validate_sources": ".cards",
@@ -98,21 +102,22 @@ __all__ = [
     "build_scout_predictor",
     "create_lm",
     "evaluate_scout_prediction",
+    "extract_observed_chunk_ids",
     "find_stale_card_sources",
     "format_scout_passages",
     "is_fresh_passage",
     "is_ignored_wiki_rel",
     "is_wiki_card_stale_on_disk",
+    "iter_tool_observations",
     "iter_wiki_card_paths",
     "lint_wiki",
     "list_wiki_cards",
     "load_compiled_scout",
-    "load_validated_dspy_artifact",
     "parse_csv_items",
     "parse_wiki_card",
     "passes_scout_novelty_gate",
+    "read_react_dspy_artifact",
     "read_wiki_card",
-    "read_validated_dspy_artifact",
     "render_wiki_card",
     "should_queue_scout",
     "synthesize_scout_card",

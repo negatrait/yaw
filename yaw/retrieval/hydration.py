@@ -1,192 +1,48 @@
-"""Zero-copy disk hydration, CocoIndex fingerprint freshness verification, and MaxP island deduplication."""
+"""Zero-copy disk hydration and CocoIndex fingerprint freshness verification."""
 
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import sqlite3
-import zlib
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
 
-import numpy as np
 from cocoindex.connectorkits.fingerprint import fingerprint_str
-from numpy.typing import NDArray
 
 from yaw.core import (
-    DASH_RE,
     ChunkPointer,
     HydratedPassage,
     YawRuntimeError,
-    advance_markdown_fence,
     is_raw_rel_path,
     is_strict_int,
     is_wiki_rel_path,
-    leading_frontmatter_end,
     normalize_ast_heading,
     normalize_lf,
     resolve_corpus_path,
-    resolve_h1_at,
     split_lf_lines,
     strip_raw_rel_path,
     strip_wiki_rel_path,
 )
+from yaw.retrieval.db import open_readonly_db, snapshot_tx
+from yaw.retrieval.pointers import (
+    MAX_HYDRATE_SPAN,
+    dedup_ranked_positions,
+    fetch_chunk_pointers,
+    pointer_from_cols,
+    resolve_hydrated_line_span,
+)
+from yaw.retrieval.types import CACHE_LOCK, RetrievalIndex, trim_fifo_cache
 
-from .db import iter_sql_in_batches, open_readonly_db, snapshot_tx
-from .types import CACHE_LOCK, ChunkColumns, RetrievalIndex, trim_fifo_cache
-
-_MAX_HYDRATE_SPAN = 10_000
 _MARKDOWN_SUFFIXES = (".md", ".markdown", ".mdx")
 _MISSING_FILE_ERRORS = (FileNotFoundError, IsADirectoryError, NotADirectoryError)
 
-type _FileCache = dict[str, tuple[Path, str, list[str]] | None]
+type FileCache = dict[str, tuple[Path, str, list[str]] | None]
 
 
 def is_markdown_path(rel_path: str) -> bool:
     """Return True when `rel_path` has a recognized Markdown file suffix."""
     return rel_path.lower().endswith(_MARKDOWN_SUFFIXES)
-
-
-def _resolve_island_bounds(
-    sl: int,
-    el: int,
-    is_: int,
-    ie_: int,
-    *,
-    include_island: bool,
-    total_lines: int | None = None,
-) -> tuple[int, int]:
-    """Resolve effective 1-indexed inclusive `[es, ee]` hydration lines without widening sentinel `(1, 1)`."""
-    if not include_island or is_ <= 0 or ie_ < is_ or (is_, ie_) == (1, 1):
-        return sl, el
-    es, ee = min(sl, is_), max(el, ie_)
-    if total_lines is not None:
-        max_ln = max(1, int(total_lines))
-        es = max(1, min(es, max_ln))
-        ee = max(es, min(ee, max_ln))
-    max_span = max(el - sl + 1, _MAX_HYDRATE_SPAN - 1)
-    if ee - es + 1 > max_span:
-        ee = min(ee, max(el, es + max_span - 1))
-        if ee - es + 1 > max_span:
-            es = max(1, ee - max_span + 1)
-    return es, ee
-
-
-def resolve_hydrated_line_span(
-    ptr: ChunkPointer,
-    *,
-    include_island: bool,
-    total_lines: int | None = None,
-) -> tuple[int, int]:
-    """Resolve effective 1-indexed inclusive `[es, ee]` hydration lines without widening sentinel `(1, 1)`."""
-    return _resolve_island_bounds(
-        ptr.start_line,
-        ptr.end_line,
-        ptr.ast_island_start,
-        ptr.ast_island_end,
-        include_island=include_island,
-        total_lines=total_lines,
-    )
-
-
-def pack_doc_titles_blob(doc_titles: Mapping[str, str]) -> bytes:
-    """Serialize and zlib-compress the relative-path to title mapping."""
-    payload = json.dumps(dict(doc_titles), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return zlib.compress(payload, level=6)
-
-
-def unpack_doc_titles_blob(blob: bytes) -> dict[str, str]:
-    """Decompress and validate the relative-path to title mapping from `doc_titles_blob`."""
-    if not blob:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Empty doc_titles_blob in citation_graph.")
-    try:
-        loaded = json.loads(zlib.decompress(blob).decode("utf-8"))
-    except (zlib.error, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise YawRuntimeError("CONSISTENCY_ERROR", f"Corrupt citation_graph.doc_titles_blob: {exc}") from exc
-    if not isinstance(loaded, dict):
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Corrupt citation_graph.doc_titles_blob structure.")
-    return {str(k): str(v) for k, v in loaded.items() if v}
-
-
-def _fetch_meta_by_chunk_ids(
-    conn: sqlite3.Connection, chunk_ids: Sequence[int], *, strict: bool = True
-) -> dict[int, tuple[str, str]]:
-    if conn is None:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "SQLite connection is required for chunk pointer lookup.")
-    uniq_cids = list(dict.fromkeys(int(cid) for cid in chunk_ids))
-    if not uniq_cids:
-        return {}
-    meta: dict[int, tuple[str, str]] = {}
-    with snapshot_tx(conn, require_fts=False):
-        for batch, ph in iter_sql_in_batches(uniq_cids):
-            for cid_val, src_hash, title in conn.execute(
-                f"SELECT chunk_id, source_hash, title FROM chunks WHERE chunk_id IN ({ph})",
-                batch,
-            ).fetchall():
-                meta[int(cid_val)] = (str(src_hash or ""), str(title or ""))
-    if strict:
-        for cid in uniq_cids:
-            if cid not in meta:
-                raise YawRuntimeError(
-                    "CONSISTENCY_ERROR", f"Missing chunk_id={cid} in chunks table during pointer lookup."
-                )
-    return meta
-
-
-def _pointer_from_cols(cols: RetrievalIndex | ChunkColumns, pos: int, source_hash: str, title: str) -> ChunkPointer:
-    return ChunkPointer(
-        chunk_id=int(cols.chunk_ids[pos]),
-        rel_path=cols.distinct_paths[int(cols.path_idx[pos])],
-        source_hash=source_hash,
-        start_line=int(cols.start_line[pos]),
-        end_line=int(cols.end_line[pos]),
-        char_start=int(cols.char_start[pos]),
-        char_end=int(cols.char_end[pos]),
-        ast_island_start=int(cols.ast_island_start[pos]),
-        ast_island_end=int(cols.ast_island_end[pos]),
-        title=title,
-    )
-
-
-def fetch_chunk_pointers(
-    conn: sqlite3.Connection,
-    idx: RetrievalIndex | ChunkColumns,
-    positions: Sequence[int],
-    *,
-    strict: bool = True,
-) -> dict[int, ChunkPointer]:
-    """Fetch `(source_hash, title)` from SQLite and assemble `ChunkPointer` objects for `positions`."""
-    if conn is None:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "SQLite connection is required for chunk pointer lookup.")
-    uniq_pos = list(dict.fromkeys(int(p) for p in positions))
-    if not uniq_pos:
-        return {}
-    meta = _fetch_meta_by_chunk_ids(conn, [int(idx.chunk_ids[p]) for p in uniq_pos], strict=strict)
-    out: dict[int, ChunkPointer] = {}
-    for p in uniq_pos:
-        if (row_meta := meta.get(int(idx.chunk_ids[p]))) is not None:
-            src_hash, title = row_meta
-            out[p] = _pointer_from_cols(idx, p, src_hash, title)
-    return out
-
-
-def fetch_chunk_titles(
-    conn: sqlite3.Connection,
-    idx: RetrievalIndex,
-    chunk_ids: Sequence[int],
-    *,
-    strict: bool = False,
-) -> dict[int, str]:
-    """Fetch chunk titles keyed by `chunk_id` for slip `next` labels."""
-    if conn is None:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "SQLite connection is required for chunk title lookup.")
-    valid_cids = [int(cid) for cid in chunk_ids if idx.pos_of(int(cid)) is not None]
-    if not valid_cids:
-        return {}
-    meta = _fetch_meta_by_chunk_ids(conn, valid_cids, strict=strict)
-    return {cid: title for cid, (_, title) in meta.items()}
 
 
 def _validate_max_chars(max_chars: int | None) -> int | None:
@@ -347,7 +203,7 @@ def hydrate_passage(
     full_span: bool = False,
     strict: bool = False,
     prepend_title: bool = True,
-    file_cache: _FileCache | None = None,
+    file_cache: FileCache | None = None,
     path_cache: dict[tuple[Path, str], Path] | None = None,
     wiki_root: Path | None = None,
     raw_root: Path | None = None,
@@ -355,7 +211,7 @@ def hydrate_passage(
     """Hydrate one verified slice from disk, enforcing line bounds and fingerprint freshness."""
     limit = _validate_max_chars(max_chars)
     sl, el = ptr.start_line, ptr.end_line
-    if sl < 1 or el < sl or (el - sl + 1) > _MAX_HYDRATE_SPAN:
+    if sl < 1 or el < sl or (el - sl + 1) > MAX_HYDRATE_SPAN:
         raise ValueError(f"Invalid hydration line range [{sl}, {el}] for {ptr.rel_posix_path}")
 
     rel = ptr.rel_posix_path
@@ -412,7 +268,7 @@ def read_corpus_file_lines(
     *,
     wiki_root: Path | str | None = None,
     raw_root: Path | str | None = None,
-    file_cache: _FileCache | None = None,
+    file_cache: FileCache | None = None,
     path_cache: dict[tuple[Path, str], Path] | None = None,
 ) -> list[str] | None:
     """Resolve and read LF-normalized lines for `rel_path`, optionally memoizing in `file_cache`."""
@@ -436,7 +292,7 @@ def verify_source_fingerprint(
     *,
     wiki_root: Path | str | None = None,
     raw_root: Path | str | None = None,
-    file_cache: _FileCache | None = None,
+    file_cache: FileCache | None = None,
     path_cache: dict[tuple[Path, str], Path] | None = None,
 ) -> tuple[bool, str]:
     """Verify the CocoIndex fingerprint_str hex digest for a 1-indexed source line range on disk."""
@@ -468,41 +324,6 @@ def verify_source_fingerprint(
     return actual == expected_hash, actual
 
 
-def dedup_ranked_positions(
-    idx: RetrievalIndex,
-    ranked_chunks: Sequence[tuple[int, float]],
-    *,
-    limit: int | None = None,
-    include_island: bool = False,
-) -> tuple[tuple[int, int, float], ...]:
-    """Apply MaxP span (or expanded AST island when `include_island=True`) deduplication with zero disk opens."""
-    if not ranked_chunks or (limit is not None and limit <= 0):
-        return ()
-    out: list[tuple[int, int, float]] = []
-    seen_spans: set[tuple[Any, ...]] = set()
-    for cid, score in ranked_chunks:
-        cid_int = int(cid)
-        if (pos := idx.pos_of(cid_int)) is None:
-            continue
-        p_idx = int(idx.path_idx[pos])
-        sl, el = int(idx.start_line[pos]), int(idx.end_line[pos])
-        cs, ce = int(idx.char_start[pos]), int(idx.char_end[pos])
-        span: tuple[Any, ...] = (p_idx, sl, el, cs, ce)
-        if include_island:
-            es, ee = _resolve_island_bounds(
-                sl, el, int(idx.ast_island_start[pos]), int(idx.ast_island_end[pos]), include_island=True
-            )
-            if es < ee:
-                span = (p_idx, es, ee)
-        if span in seen_spans:
-            continue
-        seen_spans.add(span)
-        out.append((pos, cid_int, float(score)))
-        if limit is not None and len(out) >= limit:
-            break
-    return tuple(out)
-
-
 def _hydrate_entries(
     idx: RetrievalIndex,
     entries: Sequence[tuple[int, float]],
@@ -516,11 +337,11 @@ def _hydrate_entries(
     wiki_root: Path | None = None,
     raw_root: Path | None = None,
 ) -> tuple[HydratedPassage, ...]:
-    file_cache: _FileCache = {}
+    file_cache: FileCache = {}
     out: list[HydratedPassage] = []
     for pos, score in entries:
         if (ptr := ptr_by_pos.get(pos)) is None:
-            out.append(HydratedPassage(_pointer_from_cols(idx, pos, "", ""), "", float(score), stale_on_disk=True))
+            out.append(HydratedPassage(pointer_from_cols(idx, pos, "", ""), "", float(score), stale_on_disk=True))
             continue
         out.append(
             hydrate_passage(
@@ -609,116 +430,3 @@ def hydrate_chunk_ids(
         wiki_root=wiki_root,
         raw_root=raw_root,
     )
-
-
-def _resolve_chunk_doc_h1(lines: Sequence[str], ptrs: Sequence[ChunkPointer]) -> str:
-    if not ptrs or not lines:
-        return ""
-    ordered = sorted(ptrs, key=lambda p: (int(p.start_line), int(p.char_start)))
-    max_el = min(len(lines), max(int(p.end_line) for p in ordered))
-    start_idx = leading_frontmatter_end(lines, max_el)
-    fence = ("", 0)
-    h1_by_line: dict[int, str] = {}
-    for idx in range(start_idx, max_el):
-        fence, is_delim = advance_markdown_fence(lines[idx], fence)
-        if not is_delim and not fence[0] and (resolved := resolve_h1_at(lines, idx)) is not None:
-            h1_by_line[idx + 1] = resolved[0]
-    has_titled_chunk = any(p.title.strip() for p in ordered)
-    for ptr in ordered:
-        t_ptr = DASH_RE.sub("-", ptr.title.strip())
-        if has_titled_chunk and not t_ptr:
-            continue
-        first_hit = ""
-        for ln in range(max(1, int(ptr.start_line)), min(max_el, int(ptr.end_line)) + 1):
-            if (h := h1_by_line.get(ln)) is not None:
-                if h == t_ptr:
-                    return t_ptr
-                if not first_hit:
-                    first_hit = h
-        if first_hit:
-            return first_hit
-    return ""
-
-
-def _flush_doc_batch(
-    conn: sqlite3.Connection,
-    cols: ChunkColumns,
-    pending_docs: list[tuple[int, str, list[int]]],
-    c_root: Path,
-    w_root: Path | None,
-    title_targets: set[int],
-    path_cache: dict[tuple[Path, str], Path] | None = None,
-    r_root: Path | None = None,
-    on_doc_lines: Callable[[int, str, Sequence[str]], None] | None = None,
-) -> Iterator[tuple[int, str, str, list[tuple[int, str]]]]:
-    if not pending_docs:
-        return
-    all_positions = [pos for _, _, pos_list in pending_docs for pos in pos_list]
-    ptr_by_pos = fetch_chunk_pointers(conn, cols, all_positions)
-    for doc_pos, rel, pos_list in pending_docs:
-        local_cache: _FileCache = {}
-        chunk_texts = [
-            (
-                pos,
-                hydrate_passage(
-                    ptr_by_pos[pos],
-                    c_root,
-                    score=1.0,
-                    strict=True,
-                    prepend_title=False,
-                    file_cache=local_cache,
-                    path_cache=path_cache,
-                    wiki_root=w_root,
-                    raw_root=r_root,
-                ).text,
-            )
-            for pos in pos_list
-        ]
-        doc_title = ""
-        if (loaded := local_cache.get(rel)) is not None:
-            if on_doc_lines is not None:
-                on_doc_lines(doc_pos, rel, loaded[2])
-            if doc_pos in title_targets:
-                doc_title = _resolve_chunk_doc_h1(loaded[2], [ptr_by_pos[pos] for pos in pos_list])
-        yield doc_pos, rel, doc_title, chunk_texts
-
-
-def hydrate_doc_chunks_iter(
-    conn: sqlite3.Connection,
-    cols: ChunkColumns,
-    dc_indptr: NDArray[np.int32],
-    dc_indices: NDArray[np.int32],
-    corpus_root: Path,
-    *,
-    extract_titles_for: Collection[int] = (),
-    wiki_root: Path | None = None,
-    raw_root: Path | None = None,
-    on_doc_lines: Callable[[int, str, Sequence[str]], None] | None = None,
-) -> Iterator[tuple[int, str, str, list[tuple[int, str]]]]:
-    """Stream raw chunk texts and optional H1 titles using 500-chunk SQLite batches and 1 file in RAM."""
-    if cols.chunk_ids.size == 0:
-        return
-    c_root = corpus_root.resolve()
-    w_root = None if wiki_root is None else wiki_root.resolve()
-    r_root = None if raw_root is None else raw_root.resolve()
-    path_cache: dict[tuple[Path, str], Path] = {}
-    title_targets = set(extract_titles_for)
-    pending_docs: list[tuple[int, str, list[int]]] = []
-    pending_chunks = 0
-    for doc_pos, rel in enumerate(cols.distinct_paths):
-        s, e = int(dc_indptr[doc_pos]), int(dc_indptr[doc_pos + 1])
-        if s >= e:
-            continue
-        pos_list = dc_indices[s:e].tolist()
-        pending_docs.append((doc_pos, rel, pos_list))
-        pending_chunks += e - s
-        if pending_chunks >= 500:
-            yield from _flush_doc_batch(
-                conn, cols, pending_docs, c_root, w_root, title_targets, path_cache, r_root, on_doc_lines
-            )
-            pending_docs.clear()
-            pending_chunks = 0
-    if pending_docs:
-        yield from _flush_doc_batch(
-            conn, cols, pending_docs, c_root, w_root, title_targets, path_cache, r_root, on_doc_lines
-        )

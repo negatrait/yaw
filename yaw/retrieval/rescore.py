@@ -1,4 +1,4 @@
-"""Keff sentence splitting, hydration, Bonferroni MaxSim mass update, and candidate link extraction."""
+"""Keff sentence splitting, hydration, lexical feature planning, Bonferroni MaxSim mass update, and link extraction."""
 
 from __future__ import annotations
 
@@ -11,11 +11,15 @@ import numpy as np
 from numpy.typing import NDArray
 
 from yaw.core import ChunkPointer, format_doc_for_embedding
-
-from .hydration import hydrate_passage
-from .rabitq import normalize_embedding_batch, parametric_null_nats_vec, transform_vectors
-from .slip import sanitize_slip_label
-from .types import (
+from yaw.retrieval.hydration import hydrate_passage
+from yaw.retrieval.rabitq import (
+    normalize_embedding_batch,
+    parametric_null_nats_vec,
+    transform_vectors,
+    unpack_1bit_signed,
+)
+from yaw.retrieval.slip import sanitize_slip_label
+from yaw.retrieval.types import (
     CACHE_LOCK,
     SENT_SPLIT_RE,
     CitationGraph,
@@ -91,6 +95,93 @@ def resolve_roots(
     return c_root, _resolve_opt_root(wiki_root), _resolve_opt_root(raw_root)
 
 
+def extract_lexical_features(
+    n_eff: int,
+    q_anchors: Sequence[tuple[str, NDArray[np.int32]]],
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+) -> tuple[tuple[NDArray[np.int32], float], ...]:
+    """Convert FTS anchor and title-reference hits into `(sorted_positions, rsj_nats)` features."""
+    num = float(n_eff) + 1.0
+    features: list[tuple[NDArray[np.int32], float]] = []
+    for _, pts in q_anchors:
+        if pts.size > 0:
+            features.append((pts, math.log(num / (float(pts.size) + 0.5))))
+    for _, pt, _, _ in q_trefs:
+        if pt:
+            features.append((np.unique(np.asarray(pt, dtype=np.int32)), math.log(num / (float(len(pt)) + 0.5))))
+    return tuple(features)
+
+
+def accumulate_lexical_nats(
+    size: int,
+    lex_features: Sequence[tuple[NDArray[np.int32], float]],
+) -> NDArray[np.float64]:
+    """Sum per-feature RSJ nats into a dense vector of length `size`."""
+    lex_n = np.zeros(size, dtype=np.float64)
+    for pts, weight in lex_features:
+        lex_n[pts] += weight
+    return lex_n
+
+
+def restrict_lex_features(
+    positions: Sequence[int],
+    lex_features: Sequence[tuple[NDArray[np.int32], float]],
+) -> tuple[tuple[NDArray[np.int32], float], ...]:
+    """Restrict lexical feature position arrays to sorted intersections within `positions`."""
+    if not positions or not lex_features:
+        return ()
+    pos_sorted = np.sort(np.asarray(positions, dtype=np.int32))
+    restricted: list[tuple[NDArray[np.int32], float]] = []
+    for pts, weight in lex_features:
+        if pts.size == 0:
+            continue
+        ins = np.searchsorted(pts, pos_sorted)
+        hit = pos_sorted[(ins < pts.size) & (pts[np.minimum(ins, pts.size - 1)] == pos_sorted)]
+        if hit.size > 0:
+            restricted.append((hit, weight))
+    return tuple(restricted)
+
+
+def build_lex_incidence(
+    pool: Sequence[int],
+    lex_features: Sequence[tuple[NDArray[np.int32], float]],
+) -> tuple[NDArray[np.bool_], NDArray[np.float64]]:
+    """Build a `(len(pool), n_active_features)` boolean incidence matrix and RSJ weight vector."""
+    if not pool or not lex_features:
+        return np.zeros((len(pool), 0), dtype=np.bool_), np.zeros(0, dtype=np.float64)
+    pool_i32 = np.asarray(pool, dtype=np.int32)
+    cols: list[NDArray[np.bool_]] = []
+    weights: list[float] = []
+    for pts, weight in lex_features:
+        if pts.size == 0:
+            continue
+        ins = np.searchsorted(pts, pool_i32)
+        hit = (ins < pts.size) & (pts[np.minimum(ins, pts.size - 1)] == pool_i32)
+        if bool(hit.any()):
+            cols.append(hit)
+            weights.append(weight)
+    if not cols:
+        return np.zeros((len(pool), 0), dtype=np.bool_), np.zeros(0, dtype=np.float64)
+    return np.column_stack(cols).astype(np.bool_, copy=False), np.asarray(weights, dtype=np.float64)
+
+
+def stack_cached_or_1bit_vecs(
+    idx: RetrievalIndex,
+    positions: Sequence[int],
+    vec_map: Mapping[int, NDArray[np.float32]] | None,
+) -> NDArray[np.float32]:
+    """Stack exact `<f2>` cached vectors for `positions`, unpacking 1-bit codes for uncached entries."""
+    if not positions:
+        return np.zeros((0, idx.dim), dtype=np.float32)
+    if vec_map is None:
+        return unpack_1bit_signed(idx.codes, list(positions), idx.dim)
+    missing = [p for p in positions if p not in vec_map]
+    if not missing:
+        return np.vstack([vec_map[p] for p in positions]).astype(np.float32, copy=False)
+    fallback = dict(zip(missing, unpack_1bit_signed(idx.codes, missing, idx.dim), strict=True))
+    return np.vstack([vec_map[p] if p in vec_map else fallback[p] for p in positions]).astype(np.float32, copy=False)
+
+
 def hydrate_keff_sentences(
     idx: RetrievalIndex,
     sub: Sequence[int],
@@ -131,6 +222,90 @@ def hydrate_keff_sentences(
                 )
         offsets.append(len(formatted))
     return tuple(offsets), tuple(formatted)
+
+
+def _lookup_cached_sentences(
+    idx: RetrievalIndex,
+    kept_sub: Sequence[int],
+    ptr_by_pos: Mapping[int, ChunkPointer],
+) -> dict[int, NDArray[np.float16]]:
+    cached: dict[int, NDArray[np.float16]] = {}
+    with CACHE_LOCK:
+        for p in kept_sub:
+            if (ptr := ptr_by_pos.get(p)) is None:
+                continue
+            if (mat_f16 := idx.sent_vec_cache.get((int(ptr.chunk_id), ptr.source_hash))) is not None:
+                cached[p] = mat_f16
+    return cached
+
+
+def prepare_keff_plan(
+    idx: RetrievalIndex,
+    *,
+    q_hat: NDArray[np.float32],
+    a0: NDArray[np.float32],
+    post: NDArray[np.float32],
+    all_q_cos: NDArray[np.float32],
+    eligible: NDArray[np.bool_],
+    order: list[int],
+    cand: list[int],
+    kept_sub: list[int],
+    i_chunk: NDArray[np.float64],
+    ptr_by_pos: Mapping[int, ChunkPointer],
+    vec_cache: dict[int, NDArray[np.float32]],
+    corpus_root: Path | str,
+    wiki_root: Path | str | None,
+    raw_root: Path | str | None,
+    embedding_task_mode: str,
+    m_pool: int,
+    top_k: int,
+    dpp_k: int,
+    n_eff: int,
+    t_path: float,
+    log_bf: float,
+    lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
+) -> SentenceRescorePlan | None:
+    """Hydrate uncached multi-sentence candidates and assemble a `SentenceRescorePlan`, or return `None`."""
+    cached_sent_vecs = _lookup_cached_sentences(idx, kept_sub, ptr_by_pos)
+    hydrated_files: dict[str, tuple[Path, str, list[str]] | None] = {}
+    sent_offsets, formatted_sentences = hydrate_keff_sentences(
+        idx,
+        kept_sub,
+        ptr_by_pos,
+        corpus_root,
+        wiki_root,
+        embedding_task_mode,
+        raw_root=raw_root,
+        file_cache=hydrated_files,
+        cached_positions=cached_sent_vecs,
+    )
+    if not formatted_sentences and not cached_sent_vecs:
+        return None
+    cand_vecs = stack_cached_or_1bit_vecs(idx, cand, vec_cache)
+    return SentenceRescorePlan(
+        q_hat=q_hat,
+        a0=a0,
+        post=post,
+        all_q_cos=all_q_cos,
+        eligible=eligible,
+        order=tuple(order),
+        cand=tuple(cand),
+        sub=tuple(kept_sub),
+        i_chunk=i_chunk,
+        sent_offsets=sent_offsets,
+        formatted_sentences=formatted_sentences,
+        m_pool=m_pool,
+        top_k=top_k,
+        dpp_k=dpp_k,
+        n_eff=n_eff,
+        t_path=t_path,
+        log_bf=log_bf,
+        cand_vecs=cand_vecs,
+        ptr_by_pos=ptr_by_pos,
+        hydrated_files=hydrated_files,
+        cached_sent_vecs=cached_sent_vecs,
+        lex_features=restrict_lex_features(cand, lex_features),
+    )
 
 
 def prune_inert_keff_candidates(

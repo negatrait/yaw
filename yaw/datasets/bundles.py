@@ -274,6 +274,14 @@ def _stream_bundle_documents(
     return list(seen_docs.values()), stream_hash.hexdigest()
 
 
+def _prune_stale_bundle_files(root: Path, docs_root: Path, stale_rels: set[str]) -> None:
+    for stale_rel in stale_rels:
+        (root / stale_rel).unlink()
+    for d_dir in sorted((d for d in docs_root.rglob("*") if d.is_dir()), key=lambda p: len(p.parts), reverse=True):
+        if not any(d_dir.iterdir()):
+            d_dir.rmdir()
+
+
 def _sync_bundle_files(
     dataset: str,
     documents: Iterable[Mapping[str, Any]],
@@ -290,8 +298,11 @@ def _sync_bundle_files(
     if not dataset or Path(dataset).name != dataset or dataset in (".", ".."):
         raise ValueError("Dataset identity must be a single directory name")
     root = output_root.resolve() / dataset
-    docs_root, eval_path = root / "documents", root / "evaluation" / "questions.json"
-    manifest_path = root / "manifest.json"
+    docs_root, eval_path, manifest_path = (
+        root / "documents",
+        root / "evaluation" / "questions.json",
+        root / "manifest.json",
+    )
     docs_root.mkdir(parents=True, exist_ok=True)
     with _bundle_lock(root):
         if docs_root.is_symlink() or eval_path.parent.is_symlink():
@@ -308,11 +319,7 @@ def _sync_bundle_files(
         if actual_paths - previous_paths - live_rels:
             raise ValueError("Unmanaged files in prepared documents directory; choose a fresh destination")
         _write_if_changed(eval_path, question_bytes.decode("utf-8"), question_bytes)
-        for stale_rel in actual_paths - live_rels:
-            (root / stale_rel).unlink()
-        for d_dir in sorted((d for d in docs_root.rglob("*") if d.is_dir()), key=lambda p: len(p.parts), reverse=True):
-            if not any(d_dir.iterdir()):
-                d_dir.rmdir()
+        _prune_stale_bundle_files(root, docs_root, actual_paths - live_rels)
         bundle = DatasetBundle(dataset, root, tuple(doc_entries), title_key, body_key, id_key)
         manifest = {
             "version": 2,

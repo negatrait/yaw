@@ -10,7 +10,9 @@ from typing import Any, cast
 import pytest
 
 from yaw.core import YawConfig, YawRuntimeError, get_config_value, load_config, set_config_value
-from yaw.core.config import DEFAULT_EXCLUDED_PATTERNS, _format_toml_scalar, _parse_config_scalar
+from yaw.core.config import DEFAULT_EXCLUDED_PATTERNS
+from yaw.core.toml_io import format_toml_scalar as _format_toml_scalar
+from yaw.core.toml_io import parse_config_scalar as _parse_config_scalar
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .bundles import (
+    from yaw.datasets.bundles import (
         BASELINES,
         DATASET_REGISTRY,
         DATASET_SOURCE_FIELDS,
@@ -33,23 +33,21 @@ if TYPE_CHECKING:
         resolve_dataset_name,
         validate_dataset_bundle,
     )
-    from .metrics import (
+    from yaw.datasets.erb import partition_enterprise_rag_bench
+    from yaw.datasets.gold import extract_gold_answers, get_gold_answers, get_gold_docs
+    from yaw.datasets.metrics import (
         compute_qa_em_f1,
         doc_matches_gold,
         normalize_answer,
         score_qa_em_f1,
         score_retrieval_recalls,
     )
-    from .slicing import (
+    from yaw.datasets.slicing import (
         DEFAULT_GEPA_DATASETS,
         HELD_OUT_DATASETS,
         build_benchmark_slice,
         build_bundle_benchmark_slice,
-        extract_gold_answers,
-        get_gold_answers,
-        get_gold_docs,
         parse_dataset_slice_spec,
-        partition_enterprise_rag_bench,
         resolve_slice_corpus_scope,
         select_disjoint_dev_indices,
     )
@@ -79,15 +77,15 @@ _PUBLIC_API: dict[str, str] = {
     "document_identity": ".bundles",
     "document_shard_path": ".bundles",
     "document_text": ".bundles",
-    "extract_gold_answers": ".slicing",
-    "get_gold_answers": ".slicing",
-    "get_gold_docs": ".slicing",
+    "extract_gold_answers": ".gold",
+    "get_gold_answers": ".gold",
+    "get_gold_docs": ".gold",
     "load_dataset_bundle": ".bundles",
     "load_dataset_files": ".bundles",
     "normalize_answer": ".metrics",
     "normalize_category_key": ".bundles",
     "parse_dataset_slice_spec": ".slicing",
-    "partition_enterprise_rag_bench": ".slicing",
+    "partition_enterprise_rag_bench": ".erb",
     "prepare_dataset_bundle": ".bundles",
     "prepare_sharded_dataset_bundle": ".bundles",
     "render_document_markdown": ".bundles",

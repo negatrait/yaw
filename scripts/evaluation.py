@@ -266,6 +266,62 @@ def _mean_defined(vals: Sequence[float | None]) -> float:
     return round(sum(valid) / len(valid), 4) if valid else 0.0
 
 
+def _extract_gate_maps(
+    gate_spec: Mapping[str, Any], primary_target: str
+) -> tuple[
+    Mapping[str, Any],
+    Mapping[str, Any],
+    tuple[Mapping[str, Any], dict[str, Any], Mapping[str, Any], dict[str, Any]],
+]:
+    raw_spec_ds = gate_spec.get("baselines", gate_spec.get("datasets", {}))
+    spec_datasets = raw_spec_ds if isinstance(raw_spec_ds, Mapping) else {}
+    targets_map = gate_spec.get("targets", {})
+    t_entry = targets_map.get(primary_target, {}) if isinstance(targets_map, Mapping) else {}
+    target_datasets = (
+        t_entry["datasets"] if isinstance(t_entry, Mapping) and isinstance(t_entry.get("datasets"), Mapping) else {}
+    )
+    spec_lower = {str(k).strip().lower(): v for k, v in spec_datasets.items()}
+    target_lower = {str(k).strip().lower(): v for k, v in target_datasets.items()}
+    return spec_datasets, target_datasets, (spec_datasets, spec_lower, target_datasets, target_lower)
+
+
+def _build_macro_means(
+    completed: Sequence[Mapping[str, Any]],
+    base_qa_vals: Mapping[str, Sequence[float | None]],
+    total_queries: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    ret_keys = ("Recall@1", "Recall@2", "Recall@5")
+    paper_keys = ("Recall@2", "Recall@5", "ExactMatch", "F1")
+    all_keys = (*ret_keys, "ExactMatch", "F1")
+    macro_means: dict[str, Any] = {
+        blk: {k: _mean_defined([d[blk][k] for d in completed]) for k in keys}
+        for blk, keys in (
+            ("yaw_hipporag", all_keys),
+            ("paper_70b", paper_keys),
+            ("yaw_dpr", ret_keys),
+            ("delta_yaw_vs_hipporag", all_keys),
+            ("delta_yaw_vs_paper", paper_keys),
+            ("delta_yaw_vs_dpr", ret_keys),
+        )
+    }
+    macro_means["monkeypatched_hipporag"] = {
+        **{k: _mean_defined([d["monkeypatched_hipporag"][k] for d in completed]) for k in ret_keys},
+        **{k: _mean_defined(base_qa_vals[k]) for k in ("ExactMatch", "F1")},
+    }
+    pooled_confidence = (
+        {
+            k: _compute_metric_confidence(
+                float(macro_means["yaw_hipporag"][k]), float(macro_means["monkeypatched_hipporag"][k]), total_queries
+            )
+            for k in ("Recall@5", "ExactMatch", "F1")
+        }
+        if completed
+        else {}
+    )
+    macro_means["confidence"] = pooled_confidence
+    return macro_means, pooled_confidence
+
+
 def evaluate_benchmark_gate(
     dataset_reports: Mapping[str, Any],
     gate_spec: Mapping[str, Any],
@@ -277,16 +333,7 @@ def evaluate_benchmark_gate(
     effective_mode = str(mode or gate_spec.get("mode", "eval")).strip().lower()
     tolerance = float(gate_spec.get("per_dataset_tolerance", gate_spec.get("tolerance", 0.0)))
     primary_target = str(target or gate_spec.get("primary_target", "monkeypatched_hipporag"))
-    raw_spec_ds = gate_spec.get("baselines", gate_spec.get("datasets", {}))
-    spec_datasets = raw_spec_ds if isinstance(raw_spec_ds, Mapping) else {}
-    targets_map = gate_spec.get("targets", {})
-    t_entry = targets_map.get(primary_target, {}) if isinstance(targets_map, Mapping) else {}
-    target_datasets = (
-        t_entry["datasets"] if isinstance(t_entry, Mapping) and isinstance(t_entry.get("datasets"), Mapping) else {}
-    )
-    spec_datasets_lower = {str(k).strip().lower(): v for k, v in spec_datasets.items()}
-    target_datasets_lower = {str(k).strip().lower(): v for k, v in target_datasets.items()}
-    maps = (spec_datasets, spec_datasets_lower, target_datasets, target_datasets_lower)
+    spec_datasets, target_datasets, maps = _extract_gate_maps(gate_spec, primary_target)
 
     dataset_evaluations: dict[str, dict[str, Any]] = {}
     total_queries = 0
@@ -318,36 +365,7 @@ def evaluate_benchmark_gate(
         base_qa_vals["F1"].append(b_f1)
 
     completed = list(dataset_evaluations.values())
-    ret_keys = ("Recall@1", "Recall@2", "Recall@5")
-    paper_keys = ("Recall@2", "Recall@5", "ExactMatch", "F1")
-    all_keys = (*ret_keys, "ExactMatch", "F1")
-    macro_means: dict[str, Any] = {
-        blk: {k: _mean_defined([d[blk][k] for d in completed]) for k in keys}
-        for blk, keys in (
-            ("yaw_hipporag", all_keys),
-            ("paper_70b", paper_keys),
-            ("yaw_dpr", ret_keys),
-            ("delta_yaw_vs_hipporag", all_keys),
-            ("delta_yaw_vs_paper", paper_keys),
-            ("delta_yaw_vs_dpr", ret_keys),
-        )
-    }
-    macro_means["monkeypatched_hipporag"] = {
-        **{k: _mean_defined([d["monkeypatched_hipporag"][k] for d in completed]) for k in ret_keys},
-        **{k: _mean_defined(base_qa_vals[k]) for k in ("ExactMatch", "F1")},
-    }
-
-    pooled_confidence = (
-        {
-            k: _compute_metric_confidence(
-                float(macro_means["yaw_hipporag"][k]), float(macro_means["monkeypatched_hipporag"][k]), total_queries
-            )
-            for k in ("Recall@5", "ExactMatch", "F1")
-        }
-        if completed
-        else {}
-    )
-    macro_means["confidence"] = pooled_confidence
+    macro_means, pooled_confidence = _build_macro_means(completed, base_qa_vals, total_queries)
     summary_failures = _collect_macro_failures(
         completed, macro_means, gate_spec, spec_datasets, target_datasets, effective_mode, primary_target
     )
@@ -586,20 +604,8 @@ def run_b5_random_controls(
     }
 
 
-def check_benchmark_integrity(
-    records: Sequence[Mapping[str, Any]],
-    graph_info: Mapping[str, Any],
-    expected_doc_count: int | None = None,
-    extraction_errors: Sequence[str] = (),
-    qa_errors: Sequence[str] = (),
-    include_qa: bool = True,
-) -> list[str]:
-    """Fail-fast integrity checks on indexed chunk counts, retrieval outputs, and QA answers."""
+def _check_index_counts(graph_info: Mapping[str, Any], expected_doc_count: int | None, has_records: bool) -> list[str]:
     errors: list[str] = []
-    if extraction_errors:
-        errors.extend(f"extraction_llm: {err}" for err in extraction_errors)
-    if include_qa and qa_errors:
-        errors.extend(f"qa_llm: {err}" for err in qa_errors)
     if (
         expected_doc_count is not None
         and (num_idx := graph_info.get("num_indexed_docs", graph_info.get("num_passage_nodes"))) != expected_doc_count
@@ -611,8 +617,24 @@ def check_benchmark_integrity(
         errors.append(f"Invalid num_wiki_docs count: {rw!r}")
     rc = graph_info.get("num_passage_nodes", 0)
     num_chunks = int(rc) if isinstance(rc, (int, float)) and not isinstance(rc, bool) else 0
-    if (bool(expected_doc_count) or bool(records)) and num_chunks <= 0:
+    if (bool(expected_doc_count) or has_records) and num_chunks <= 0:
         errors.append("No chunks indexed in SQLite index")
+    return errors
+
+
+def check_benchmark_integrity(
+    records: Sequence[Mapping[str, Any]],
+    graph_info: Mapping[str, Any],
+    expected_doc_count: int | None = None,
+    extraction_errors: Sequence[str] = (),
+    qa_errors: Sequence[str] = (),
+    include_qa: bool = True,
+) -> list[str]:
+    """Fail-fast integrity checks on indexed chunk counts, retrieval outputs, and QA answers."""
+    errors: list[str] = [f"extraction_llm: {err}" for err in extraction_errors]
+    if include_qa:
+        errors.extend(f"qa_llm: {err}" for err in qa_errors)
+    errors.extend(_check_index_counts(graph_info, expected_doc_count, bool(records)))
     if include_qa:
         errors.extend(
             f"Question {idx + 1}: empty QA answer"

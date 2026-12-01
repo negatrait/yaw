@@ -7,6 +7,8 @@ from collections import deque
 from pathlib import Path
 from typing import override
 
+from yaw.core.toml_io import write_via_temp_atomic
+
 _QUIET_PREFIXES = ("httpx", "httpx2", "httpcore", "openai", "urllib3", "litellm", "LiteLLM")
 _QUIET_EXACT = frozenset(_QUIET_PREFIXES)
 _QUIET_DOT_PREFIXES = tuple([f"{prefix}." for prefix in _QUIET_PREFIXES])
@@ -24,7 +26,6 @@ class FIFOLineRotatingHandler(logging.Handler):
     ) -> None:
         super().__init__()
         self.filename = Path(filename)
-        self._tmp_path = self.filename.with_suffix(self.filename.suffix + ".tmp")
         self.max_lines = max(1, max_lines)
         self.encoding = encoding
         self.flush_interval = max(1, flush_interval)
@@ -41,6 +42,7 @@ class FIFOLineRotatingHandler(logging.Handler):
 
     @override
     def emit(self, record: logging.LogRecord) -> None:
+        self.acquire()
         try:
             for line in self.format(record).splitlines():
                 self._buffer.append(line)
@@ -52,24 +54,36 @@ class FIFOLineRotatingHandler(logging.Handler):
         # logging.Handler.emit delegates format/flush failures to handleError without crashing callers.
         except _EMIT_ERRORS:
             self.handleError(record)
+        finally:
+            self.release()
 
     @override
     def flush(self) -> None:
-        exists = self.filename.exists()
-        if (self._unflushed == 0 and exists) or (not self._buffer and not exists):
-            return
+        self.acquire()
         try:
-            content = "\n".join(self._buffer) + ("\n" if self._buffer else "")
-            self._tmp_path.write_text(content, encoding=self.encoding)
-            self._tmp_path.replace(self.filename)
-            self._unflushed = 0
-        except OSError:
-            pass
+            exists = self.filename.exists()
+            if (self._unflushed == 0 and exists) or (not self._buffer and not exists):
+                return
+            try:
+                content = "\n".join(self._buffer) + ("\n" if self._buffer else "")
+                write_via_temp_atomic(
+                    self.filename,
+                    lambda t: t.write_text(content, encoding=self.encoding),
+                )
+                self._unflushed = 0
+            except OSError:
+                pass
+        finally:
+            self.release()
 
     @override
     def close(self) -> None:
-        if self._unflushed > 0:
-            self.flush()
+        self.acquire()
+        try:
+            if self._unflushed > 0:
+                self.flush()
+        finally:
+            self.release()
         super().close()
 
 

@@ -16,44 +16,51 @@ if TYPE_CHECKING:
     from yaw.retrieval import (
         format_recall_text as format_recall_text,
     )
-
-    from .lifecycle import runtime_lifespan, wait_ready_async
-    from .queries import (
+    from yaw.runtime.lifecycle import runtime_lifespan, wait_ready_async
+    from yaw.runtime.queries import (
         aexpand_neighbors_payload,
         alexical_grep_payload,
         aread_chunk_payload,
-        arecall_payload,
-        list_wiki_entries,
-        make_isolated_readonly_tools,
-        make_runtime_tools,
-        read_wiki_entry,
-        scoped_tool_session,
-        write_raw_and_sync,
-        write_wiki_and_sync,
     )
-    from .scout import aheal_stale_wiki, prepare_scout_context, wait_for_scout_idle
-    from .state import (
+    from yaw.runtime.recall_ops import arecall_payload, recall_payload_sync
+    from yaw.runtime.scout import prepare_scout_context, reload_scout_predictor, wait_for_scout_idle
+    from yaw.runtime.session_hook import run_session_hook
+    from yaw.runtime.state import (
         MAX_RECALL_TOP_K,
         RUNTIME_TOOL_ARG_DESCS,
         ScoutQueueItem,
         YawRuntime,
         acquire_daemon_control,
-        admit_qa_run,
         call_on_loop,
         control_token_path,
         get_retrieval_index,
         get_ro_conn,
-        get_status,
-        inspect_sqlite_health,
         is_async_embedder,
-        read_db_chunk_count,
         reload_retrieval_index,
-        reload_scout_predictor,
         resolve_program_path,
         resolve_raw_root,
         resolve_scout_path,
-        snapshot_status,
         sync_embed_concurrency_limit,
+    )
+    from yaw.runtime.status import (
+        admit_qa_run,
+        get_status,
+        inspect_sqlite_health,
+        read_db_chunk_count,
+        snapshot_status,
+    )
+    from yaw.runtime.tools import (
+        build_dspy_tools,
+        make_isolated_readonly_tools,
+        make_runtime_tools,
+        scoped_tool_session,
+    )
+    from yaw.runtime.wiki_heal import aheal_stale_wiki
+    from yaw.runtime.wiki_ops import (
+        list_wiki_entries,
+        read_wiki_entry,
+        write_raw_and_sync,
+        write_wiki_and_sync,
     )
 
 _PUBLIC_API: dict[str, str] = {
@@ -62,38 +69,41 @@ _PUBLIC_API: dict[str, str] = {
     "ScoutQueueItem": ".state",
     "YawRuntime": ".state",
     "acquire_daemon_control": ".state",
-    "admit_qa_run": ".state",
+    "admit_qa_run": ".status",
     "aexpand_neighbors_payload": ".queries",
-    "aheal_stale_wiki": ".scout",
+    "aheal_stale_wiki": ".wiki_heal",
     "alexical_grep_payload": ".queries",
     "aread_chunk_payload": ".queries",
-    "arecall_payload": ".queries",
+    "arecall_payload": ".recall_ops",
+    "build_dspy_tools": ".tools",
     "call_on_loop": ".state",
     "control_token_path": ".state",
     "get_retrieval_index": ".state",
     "get_ro_conn": ".state",
-    "get_status": ".state",
-    "inspect_sqlite_health": ".state",
+    "get_status": ".status",
+    "inspect_sqlite_health": ".status",
     "is_async_embedder": ".state",
-    "list_wiki_entries": ".queries",
-    "make_isolated_readonly_tools": ".queries",
-    "make_runtime_tools": ".queries",
+    "list_wiki_entries": ".wiki_ops",
+    "make_isolated_readonly_tools": ".tools",
+    "make_runtime_tools": ".tools",
     "prepare_scout_context": ".scout",
-    "read_db_chunk_count": ".state",
-    "read_wiki_entry": ".queries",
+    "read_db_chunk_count": ".status",
+    "read_wiki_entry": ".wiki_ops",
+    "recall_payload_sync": ".recall_ops",
     "reload_retrieval_index": ".state",
-    "reload_scout_predictor": ".state",
+    "reload_scout_predictor": ".scout",
     "resolve_program_path": ".state",
     "resolve_raw_root": ".state",
     "resolve_scout_path": ".state",
+    "run_session_hook": ".session_hook",
     "runtime_lifespan": ".lifecycle",
-    "scoped_tool_session": ".queries",
-    "snapshot_status": ".state",
+    "scoped_tool_session": ".tools",
+    "snapshot_status": ".status",
     "sync_embed_concurrency_limit": ".state",
     "wait_for_scout_idle": ".scout",
     "wait_ready_async": ".lifecycle",
-    "write_raw_and_sync": ".queries",
-    "write_wiki_and_sync": ".queries",
+    "write_raw_and_sync": ".wiki_ops",
+    "write_wiki_and_sync": ".wiki_ops",
 }
 
 _RETRIEVAL_FORWARDED = frozenset({"SearchResult", "build_recall_payload", "dump_recall_json", "format_recall_text"})
@@ -111,6 +121,7 @@ __all__ = [
     "alexical_grep_payload",
     "aread_chunk_payload",
     "arecall_payload",
+    "build_dspy_tools",
     "build_recall_payload",
     "call_on_loop",
     "control_token_path",
@@ -127,11 +138,13 @@ __all__ = [
     "prepare_scout_context",
     "read_db_chunk_count",
     "read_wiki_entry",
+    "recall_payload_sync",
     "reload_retrieval_index",
     "reload_scout_predictor",
     "resolve_program_path",
     "resolve_raw_root",
     "resolve_scout_path",
+    "run_session_hook",
     "runtime_lifespan",
     "scoped_tool_session",
     "snapshot_status",

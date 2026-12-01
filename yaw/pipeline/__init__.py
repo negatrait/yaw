@@ -7,19 +7,18 @@ from typing import TYPE_CHECKING, Any
 os.environ.setdefault("COCOINDEX_DISABLE_USAGE_TRACKING", "1")
 
 if TYPE_CHECKING:
-    from .embedder import EMBEDDER, DspyBatchEmbedder, PipelineEmbedder
-    from .flow import CORPUS_ROOT, SQLITE_DB, WIKI_ROOT, build_wiki_path_matcher, chunk_file_content
-    from .session import (
+    from yaw.pipeline.embedder import EMBEDDER, OpenAIBatchEmbedder, PipelineEmbedder
+    from yaw.pipeline.flow import CORPUS_ROOT, SQLITE_DB, WIKI_ROOT, build_wiki_path_matcher, chunk_file_content
+    from yaw.pipeline.session import (
         WORKER_ERROR_TYPES,
         PipelineSession,
         aupdate_pipeline_once,
         close_pipeline,
         drop_pipeline,
-        open_pipeline_lifespan,
         start_pipeline,
         update_pipeline_once,
     )
-    from .targets import (
+    from yaw.pipeline.targets import (
         SINK_TRACKER,
         ChunkRow,
         SinkMutationTracker,
@@ -28,12 +27,13 @@ if TYPE_CHECKING:
         open_managed_db,
         reconcile_index_tables,
     )
+    from yaw.pipeline.watch import open_pipeline_lifespan
 
 _PUBLIC_API: dict[str, str] = {
     "CORPUS_ROOT": ".flow",
     "ChunkRow": ".targets",
-    "DspyBatchEmbedder": ".embedder",
     "EMBEDDER": ".embedder",
+    "OpenAIBatchEmbedder": ".embedder",
     "PipelineEmbedder": ".embedder",
     "PipelineSession": ".session",
     "SINK_TRACKER": ".targets",
@@ -49,7 +49,7 @@ _PUBLIC_API: dict[str, str] = {
     "drop_pipeline": ".session",
     "list_user_tables": ".targets",
     "open_managed_db": ".targets",
-    "open_pipeline_lifespan": ".session",
+    "open_pipeline_lifespan": ".watch",
     "reconcile_index_tables": ".targets",
     "start_pipeline": ".session",
     "update_pipeline_once": ".session",
@@ -58,8 +58,8 @@ _PUBLIC_API: dict[str, str] = {
 __all__ = [
     "CORPUS_ROOT",
     "ChunkRow",
-    "DspyBatchEmbedder",
     "EMBEDDER",
+    "OpenAIBatchEmbedder",
     "PipelineEmbedder",
     "PipelineSession",
     "SINK_TRACKER",

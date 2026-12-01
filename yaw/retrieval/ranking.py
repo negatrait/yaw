@@ -1,0 +1,170 @@
+"""Post-diffusion distinct-first candidate pooling, two-space DPP reranking, and SearchResult assembly."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+
+import numpy as np
+from numpy.typing import NDArray
+
+from yaw.retrieval.diffusion import rerank_twospace_orth
+from yaw.retrieval.pointers import dedup_ranked_positions
+from yaw.retrieval.rescore import build_lex_incidence, extract_candidate_links, stack_cached_or_1bit_vecs
+from yaw.retrieval.types import RetrievalIndex, SearchResult
+
+
+def order_candidates_distinct_first(
+    idx: RetrievalIndex,
+    post: NDArray[np.float32],
+    all_q_cos: NDArray[np.float32],
+    pos_list: NDArray[np.intp] | Sequence[int],
+) -> tuple[list[int], int]:
+    """Order candidate positions by posterior descending with one representative per document first."""
+    pos_arr = np.asarray(pos_list, dtype=np.intp)
+    if pos_arr.size == 0:
+        return [], 0
+    ord_idx = np.lexsort((idx.chunk_ids[pos_arr], -all_q_cos[pos_arr], -post[pos_arr]))
+    ordered = pos_arr[ord_idx].tolist()
+    seen_docs: set[int] = set()
+    first_pass: list[int] = []
+    rest_pass: list[int] = []
+    pidx = idx.path_idx
+    for p in ordered:
+        doc_id = int(pidx[p])
+        if doc_id not in seen_docs:
+            seen_docs.add(doc_id)
+            first_pass.append(p)
+        else:
+            rest_pass.append(p)
+    return first_pass + rest_pass, len(first_pass)
+
+
+def distinct_pool(
+    idx: RetrievalIndex,
+    post: NDArray[np.float32],
+    all_q_cos: NDArray[np.float32],
+    eligible: NDArray[np.bool_],
+    dpp_k: int,
+    n_eff: int,
+) -> tuple[list[int], int]:
+    """Select an over-fetched distinct-first candidate pool and diversification pool size `m_pool`."""
+    all_elig = n_eff == idx.size
+    elig_pos = np.arange(idx.size, dtype=np.intp) if all_elig else np.flatnonzero(eligible)
+    n_elig_int = int(elig_pos.size)
+    m_law = math.ceil(2.0 * math.log(float(n_eff) + 1.0))
+    m_target = max(dpp_k, m_law)
+    k_pool = min(n_elig_int, max(m_target * 8, 256))
+    need_n = min(m_target, n_elig_int)
+    post_e = post if all_elig else post[elig_pos]
+    while k_pool < n_elig_int:
+        sub_idx = np.argpartition(-post_e, k_pool - 1)[:k_pool]
+        cands = sub_idx if all_elig else elig_pos[sub_idx]
+        order, n_distinct_found = order_candidates_distinct_first(idx, post, all_q_cos, cands)
+        p_cut = float(post_e[sub_idx].min())
+        if need_n == 0 or (n_distinct_found >= need_n and float(post[order[need_n - 1]]) > p_cut):
+            return order, min(n_distinct_found, m_law)
+        k_pool = min(n_elig_int, k_pool * 4)
+    order, n_distinct_found = order_candidates_distinct_first(idx, post, all_q_cos, elig_pos)
+    return order, min(n_distinct_found, m_law)
+
+
+def select_ranked_positions(
+    idx: RetrievalIndex,
+    post: NDArray[np.float32],
+    order: Sequence[int],
+    m_pool: int,
+    dpp_k: int,
+    *,
+    q_hat: NDArray[np.float32],
+    t_path: float,
+    vec_map: Mapping[int, NDArray[np.float32]] | None = None,
+    lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
+) -> tuple[tuple[tuple[int, float], ...], int]:
+    """Run two-space orthogonal-residual DPP reranking and emit monotonic `(chunk_id, score)` pairs."""
+    if len(order) > 1:
+        pool = list(order[:m_pool])
+        if len(pool) <= 1 or dpp_k <= 1:
+            reranked = pool[: min(dpp_k, len(pool))]
+        else:
+            v_pool = stack_cached_or_1bit_vecs(idx, pool, vec_map)
+            lex_mask, lex_weights = build_lex_incidence(pool, lex_features)
+            reranked = rerank_twospace_orth(
+                idx,
+                post,
+                pool,
+                q_hat=q_hat,
+                v_pool=v_pool,
+                top_k=dpp_k,
+                t_path=t_path,
+                lex_mask=lex_mask,
+                lex_weights=lex_weights,
+            )
+        target = min(dpp_k, len(order))
+        if len(reranked) < target:
+            reranked = reranked + list(order[m_pool : m_pool + (target - len(reranked))])
+        selected_pos = reranked
+    else:
+        selected_pos = list(order[: min(dpp_k, len(order))])
+
+    ranked_list: list[tuple[int, float]] = []
+    prev_sc = math.inf
+    for p in selected_pos:
+        raw_sc = float(post[p])
+        sc = raw_sc if not ranked_list else min(prev_sc - 1e-9, raw_sc)
+        prev_sc = sc
+        ranked_list.append((int(idx.chunk_ids[p]), sc))
+    return tuple(ranked_list), len(selected_pos)
+
+
+def build_search_result(
+    idx: RetrievalIndex,
+    post: NDArray[np.float32],
+    all_q_cos: NDArray[np.float32],
+    eligible: NDArray[np.bool_],
+    order: Sequence[int],
+    m_pool: int,
+    *,
+    top_k: int,
+    dpp_k: int,
+    n_eff: int,
+    log_bf: float,
+    q_hat: NDArray[np.float32],
+    t_path: float,
+    vec_map: Mapping[int, NDArray[np.float32]] | None = None,
+    lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
+) -> SearchResult:
+    """Assemble the final `SearchResult` with MaxP island dedup, coverage, next cues, and links."""
+    ranked_out, n_candidates = select_ranked_positions(
+        idx,
+        post,
+        order,
+        m_pool,
+        dpp_k,
+        q_hat=q_hat,
+        t_path=t_path,
+        vec_map=vec_map,
+        lex_features=lex_features,
+    )
+    deduped = dedup_ranked_positions(idx, ranked_out, limit=top_k + 3, include_island=True)
+    top_entries = deduped[:top_k]
+    next_entries = deduped[top_k : top_k + 3]
+    top_k_pos = [p for p, _, _ in top_entries]
+    next_pos = [p for p, _, _ in next_entries]
+    all_elig = n_eff == idx.size
+    post_sum = float(post.sum()) if all_elig else float(post[eligible].sum())
+    coverage = min(1.0, max(0.0, float(post[top_k_pos].sum() / max(post_sum, 1e-12)))) if top_k_pos else 0.0
+    next_candidates = tuple((cid, sc) for _, cid, sc in next_entries)
+    links = extract_candidate_links(idx, top_k_pos, next_pos)
+    top1_cos = float(all_q_cos.max()) if all_elig else float(all_q_cos[eligible].max())
+    return SearchResult(
+        ranked=ranked_out,
+        log_bf=log_bf,
+        max_chunk_score=ranked_out[0][1] if ranked_out else 0.0,
+        top1_cosine=top1_cos,
+        d_eff=idx.d_eff,
+        n_candidates=n_candidates,
+        coverage=coverage,
+        next_candidates=next_candidates,
+        links=links,
+    )

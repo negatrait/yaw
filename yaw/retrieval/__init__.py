@@ -4,39 +4,49 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .db import (
+    from yaw.retrieval.blob import compute_index_artifacts
+    from yaw.retrieval.db import (
         compute_db_fingerprints_and_mean,
         inspect_sqlite_health,
         normalize_fts_unicode61,
         open_readonly_db,
         snapshot_tx,
     )
-    from .diffusion import compute_all_query_cosines, fetch_point_vectors, prepare_query_vector
-    from .graph import build_title_index, compute_index_artifacts, extract_title_keys, match_title_keys
-    from .hydration import (
-        dedup_ranked_positions,
-        fetch_chunk_pointers,
-        fetch_chunk_titles,
+    from yaw.retrieval.diffusion import compute_all_query_cosines, fetch_point_vectors, prepare_query_vector
+    from yaw.retrieval.fts_query import fetch_vocab_docs, u61_vocab_key
+    from yaw.retrieval.hydration import (
         hydrate_chunk_ids,
         hydrate_passage,
         hydrate_ranked_passages,
-        resolve_hydrated_line_span,
         verify_source_fingerprint,
     )
-    from .index import build_retrieval_index
-    from .lexical import fetch_vocab_docs, lexical_search, u61_vocab_key
-    from .rabitq import compute_rabitq_streaming, eval_pos_beta_nats_lut, normalize_embedding_batch, transform_vectors
-    from .rescore import split_chunk_sentences
-    from .search import (
+    from yaw.retrieval.index import build_retrieval_index
+    from yaw.retrieval.lexical import lexical_search
+    from yaw.retrieval.neighbors import (
         CounterfactualPass1,
         eval_counterfactual_rerank,
         expand_citation_neighbors,
-        finalize_search_rescore,
         prepare_counterfactual_pass1,
+    )
+    from yaw.retrieval.pointers import (
+        dedup_ranked_positions,
+        fetch_chunk_pointers,
+        fetch_chunk_titles,
+        resolve_hydrated_line_span,
+    )
+    from yaw.retrieval.rabitq import (
+        compute_rabitq_streaming,
+        eval_pos_beta_nats_lut,
+        normalize_embedding_batch,
+        transform_vectors,
+    )
+    from yaw.retrieval.rescore import split_chunk_sentences
+    from yaw.retrieval.search import (
+        finalize_search_rescore,
         prepare_search_rescore,
         search_index,
     )
-    from .slip import (
+    from yaw.retrieval.slip import (
         NO_MATCHES_TEXT,
         build_recall_payload,
         dump_recall_json,
@@ -44,7 +54,8 @@ if TYPE_CHECKING:
         format_recall_text,
         sanitize_slip_label,
     )
-    from .types import (
+    from yaw.retrieval.titles import build_title_index, extract_title_keys, match_title_keys
+    from yaw.retrieval.types import (
         CACHE_LOCK,
         ChunkColumns,
         CitationGraph,
@@ -62,7 +73,7 @@ _PUBLIC_API: dict[str, str] = {
     "NO_MATCHES_TEXT": ".slip",
     "ChunkColumns": ".types",
     "CitationGraph": ".types",
-    "CounterfactualPass1": ".search",
+    "CounterfactualPass1": ".neighbors",
     "DiffusionOperators": ".types",
     "IndexArtifacts": ".types",
     "RetrievalIndex": ".types",
@@ -70,22 +81,22 @@ _PUBLIC_API: dict[str, str] = {
     "SentenceRescorePlan": ".types",
     "build_recall_payload": ".slip",
     "build_retrieval_index": ".index",
-    "build_title_index": ".graph",
+    "build_title_index": ".titles",
     "compute_all_query_cosines": ".diffusion",
     "compute_db_fingerprints_and_mean": ".db",
-    "compute_index_artifacts": ".graph",
+    "compute_index_artifacts": ".blob",
     "compute_rabitq_streaming": ".rabitq",
-    "dedup_ranked_positions": ".hydration",
+    "dedup_ranked_positions": ".pointers",
     "dump_recall_json": ".slip",
     "empty_retrieval_index": ".types",
-    "eval_counterfactual_rerank": ".search",
+    "eval_counterfactual_rerank": ".neighbors",
     "eval_pos_beta_nats_lut": ".rabitq",
-    "expand_citation_neighbors": ".search",
-    "extract_title_keys": ".graph",
-    "fetch_chunk_pointers": ".hydration",
-    "fetch_chunk_titles": ".hydration",
+    "expand_citation_neighbors": ".neighbors",
+    "extract_title_keys": ".titles",
+    "fetch_chunk_pointers": ".pointers",
+    "fetch_chunk_titles": ".pointers",
     "fetch_point_vectors": ".diffusion",
-    "fetch_vocab_docs": ".lexical",
+    "fetch_vocab_docs": ".fts_query",
     "finalize_search_rescore": ".search",
     "format_passages_text": ".slip",
     "format_recall_text": ".slip",
@@ -94,21 +105,21 @@ _PUBLIC_API: dict[str, str] = {
     "hydrate_ranked_passages": ".hydration",
     "inspect_sqlite_health": ".db",
     "lexical_search": ".lexical",
-    "match_title_keys": ".graph",
+    "match_title_keys": ".titles",
     "normalize_embedding_batch": ".rabitq",
     "normalize_fts_unicode61": ".db",
     "open_readonly_db": ".db",
-    "prepare_counterfactual_pass1": ".search",
+    "prepare_counterfactual_pass1": ".neighbors",
     "prepare_query_vector": ".diffusion",
     "prepare_search_rescore": ".search",
     "recall_pool_k": ".types",
-    "resolve_hydrated_line_span": ".hydration",
+    "resolve_hydrated_line_span": ".pointers",
     "sanitize_slip_label": ".slip",
     "search_index": ".search",
     "snapshot_tx": ".db",
     "split_chunk_sentences": ".rescore",
     "transform_vectors": ".rabitq",
-    "u61_vocab_key": ".lexical",
+    "u61_vocab_key": ".fts_query",
     "verify_source_fingerprint": ".hydration",
 }
 

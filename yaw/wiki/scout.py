@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import importlib.resources
 import json
-import math
 import re
 import unicodedata
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -20,22 +19,17 @@ from yaw.core import (
     YawConfig,
     YawRuntimeError,
     extract_inline_chunk_ids,
-    is_raw_rel_path,
     is_strict_int,
-    is_wiki_rel_path,
     normalize_ast_heading,
 )
 from yaw.retrieval import (
-    CACHE_LOCK,
     CitationGraph,
     RetrievalIndex,
-    SearchResult,
     build_recall_payload,
     format_recall_text,
-    u61_vocab_key,
 )
-
-from .cards import validate_wiki_slug
+from yaw.wiki.cards import validate_wiki_slug
+from yaw.wiki.gating import is_fresh_passage, passes_scout_novelty_gate
 
 SCOUT_MAX_ITERS = 10
 _VALID_SCOUT_KINDS: frozenset[str] = frozenset({"concept", "synthesis", "contradiction", "note"})
@@ -43,7 +37,6 @@ _ITEM_SPLIT_RE = re.compile(r"[,;\n]+")
 _PLACEHOLDER_ITEMS: frozenset[str] = frozenset({"none", "n/a", "na", "null"})
 _PASSAGE_HEAD_RE = re.compile(r"^\[chunk_id=(\d+)\]\s+\([^)\n]+\)\s+score=([-+]?\d+(?:\.\d+)?):$", re.MULTILINE)
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
-_FACET_TOK_RE = re.compile(r"[^\W_]+")
 
 
 def _sanitize_scout_slug(raw: str) -> str:
@@ -129,42 +122,21 @@ class ScoutCardSignature(dspy.Signature):
     )
 
 
-def _is_valid_scout_payload(payload: dict[str, Any]) -> bool:
-    return isinstance(payload.get("react"), dict) and "generate_action" not in payload
-
-
-def read_validated_dspy_artifact(
-    artifact_path: Path | None,
-    *,
-    label: str,
-    schema_ok: Callable[[dict[str, Any]], bool],
-    schema_error: str,
-) -> dict[str, Any] | None:
-    """Read and validate a compiled DSPy JSON artifact payload from disk."""
+def read_react_dspy_artifact(artifact_path: Path | None, *, label: str) -> dict[str, Any] | None:
+    """Read and validate a compiled bare-`dspy.ReAct` JSON artifact payload from disk."""
     if artifact_path is None or not artifact_path.is_file():
         return None
     try:
         payload = json.loads(artifact_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise YawRuntimeError("INVALID_INPUT", f"Invalid {label} JSON at {artifact_path}: {exc}") from exc
-    if not isinstance(payload, dict) or not schema_ok(payload):
-        raise YawRuntimeError("INVALID_INPUT", schema_error)
+    if not isinstance(payload, dict) or not isinstance(payload.get("react"), dict) or "generate_action" in payload:
+        raise YawRuntimeError(
+            "INVALID_INPUT",
+            f"{label.capitalize()} at {artifact_path} has incompatible predictor schema "
+            "(expected 'react' dict without 'generate_action').",
+        )
     return payload
-
-
-def load_validated_dspy_artifact(
-    predictor: Any,
-    artifact_path: Path | None,
-    *,
-    label: str,
-    schema_ok: Callable[[dict[str, Any]], bool],
-    schema_error: str,
-) -> None:
-    """Validate and load a compiled DSPy JSON artifact onto `predictor`, decoupling its LM."""
-    payload = read_validated_dspy_artifact(artifact_path, label=label, schema_ok=schema_ok, schema_error=schema_error)
-    if payload is not None:
-        predictor.load_state(payload)
-        predictor.set_lm(None)
 
 
 def load_compiled_scout(
@@ -174,33 +146,18 @@ def load_compiled_scout(
     use_bundled: bool = True,
 ) -> str | None:
     """Load validated compiled Scout weights, preferring local `artifact_path` over bundled defaults."""
-    if artifact_path is not None and artifact_path.is_file():
-        load_validated_dspy_artifact(
-            predictor,
-            artifact_path,
-            label="compiled scout",
-            schema_ok=_is_valid_scout_payload,
-            schema_error=(
-                f"Compiled scout at {artifact_path} has incompatible predictor schema "
-                "(expected 'react' without 'generate_action')."
-            ),
-        )
+    if (payload := read_react_dspy_artifact(artifact_path, label="compiled scout")) is not None:
+        predictor.load_state(payload)
+        predictor.set_lm(None)
         return "local"
     if use_bundled:
         bundled = importlib.resources.files("yaw").joinpath("compiled_scout.json")
         if bundled.is_file():
             with importlib.resources.as_file(bundled) as bundled_path:
-                load_validated_dspy_artifact(
-                    predictor,
-                    bundled_path,
-                    label="bundled compiled scout",
-                    schema_ok=_is_valid_scout_payload,
-                    schema_error=(
-                        "Bundled compiled scout has incompatible predictor schema "
-                        "(expected 'react' without 'generate_action')."
-                    ),
-                )
-            return "bundled"
+                if (payload := read_react_dspy_artifact(bundled_path, label="bundled compiled scout")) is not None:
+                    predictor.load_state(payload)
+                    predictor.set_lm(None)
+                    return "bundled"
     return None
 
 
@@ -225,10 +182,8 @@ def _field(obj: Any, key: str, default: Any = None) -> Any:
     return obj.get(key, default) if isinstance(obj, Mapping) else getattr(obj, key, default)
 
 
-def extract_observed_chunk_ids(pred: Any) -> tuple[int, ...]:
-    """Return deduplicated `[chunk_id=<int>]` identifiers observed in non-error ReAct tool results."""
-    history_msgs = _field(_field(pred, "history"), "messages") or ()
-    seen: dict[int, None] = {}
+def iter_tool_observations(history_msgs: Sequence[Any]) -> Iterator[str]:
+    """Yield successful text results from live or serialized DSPy ToolCalls."""
     for msg in history_msgs:
         if (tc := _field(msg, "tool_calls")) is None:
             continue
@@ -244,15 +199,18 @@ def extract_observed_chunk_ids(pred: Any) -> tuple[int, ...]:
             val = _field(res, "value")
             if name == "submit" or _field(res, "is_error") or not isinstance(val, str):
                 continue
-            for m in _PASSAGE_HEAD_RE.finditer(val):
-                if not val[m.end() :].lstrip().startswith("[STALE ON DISK]"):
-                    seen[int(m.group(1))] = None
+            yield val
+
+
+def extract_observed_chunk_ids(pred: Any) -> tuple[int, ...]:
+    """Return deduplicated `[chunk_id=<int>]` identifiers observed in non-error ReAct tool results."""
+    history_msgs = _field(_field(pred, "history"), "messages") or ()
+    seen: dict[int, None] = {}
+    for val in iter_tool_observations(history_msgs):
+        for m in _PASSAGE_HEAD_RE.finditer(val):
+            if not val[m.end() :].lstrip().startswith("[STALE ON DISK]"):
+                seen[int(m.group(1))] = None
     return tuple(seen)
-
-
-def is_fresh_passage(passage: HydratedPassage) -> bool:
-    """Return True when a hydrated passage is fresh on disk and contains non-whitespace text."""
-    return not passage.stale_on_disk and bool(passage.text.strip())
 
 
 def _preview_text(text: str, max_chars: int | None) -> str:
@@ -313,149 +271,6 @@ def format_scout_passages(
     return "\n\n".join(sections)
 
 
-def _is_primary_corpus_rel(rel_path: str) -> bool:
-    return bool(rel_path) and not is_wiki_rel_path(rel_path) and not is_raw_rel_path(rel_path)
-
-
-def _doc_citation_neighbors(cg: CitationGraph, doc_idx: int) -> set[int]:
-    if doc_idx < 0 or doc_idx + 1 >= int(cg.dc_indptr.size):
-        return set()
-    out: set[int] = set()
-    c_start, c_end = int(cg.dc_indptr[doc_idx]), int(cg.dc_indptr[doc_idx + 1])
-    for pos_val in cg.dc_indices[c_start:c_end]:
-        u = int(pos_val)
-        if u >= 0 and u + 1 < int(cg.fi.size):
-            f_start, f_end = int(cg.fi[u]), int(cg.fi[u + 1])
-            for target_doc in cg.fx[f_start:f_end]:
-                out.add(int(target_doc))
-    return out
-
-
-def _docs_have_unconnected_pair(cg: CitationGraph, doc_indices: Sequence[int]) -> bool:
-    neighbors = {d: _doc_citation_neighbors(cg, d) for d in doc_indices}
-    for idx, d_a in enumerate(doc_indices):
-        for d_b in doc_indices[idx + 1 :]:
-            if d_b not in neighbors[d_a] and d_a not in neighbors[d_b]:
-                return True
-    return False
-
-
-def passes_scout_novelty_gate(
-    cited_ids: Sequence[int],
-    pass1_top5_ids: Collection[int],
-    *,
-    index: RetrievalIndex | None = None,
-    chunk_rel_paths: Mapping[int, str] | None = None,
-    citation_graph: CitationGraph | None = None,
-) -> bool:
-    """Return True iff cited chunks include >=1 primary chunk outside Pass-1 top-5 or bridge >=2 unconnected docs."""
-    if not cited_ids:
-        return False
-    top5_set = frozenset(int(cid) for cid in pass1_top5_ids)
-    cg = citation_graph if citation_graph is not None else (index.citation_graph if index is not None else None)
-    primary_doc_keys: dict[int | str, None] = {}
-    primary_doc_indices: list[int] = []
-    seen_doc_idx: set[int] = set()
-
-    for raw_cid in dict.fromkeys(int(cid) for cid in cited_ids):
-        doc_idx: int | None = None
-        rel_path: str | None = None
-        if index is not None and (pos := index.pos_of(raw_cid)) is not None:
-            doc_idx = int(index.path_idx[pos])
-            rel_path = index.rel_path_at(pos)
-        elif chunk_rel_paths is not None:
-            rel_path = chunk_rel_paths.get(raw_cid)
-        if rel_path is None or not _is_primary_corpus_rel(rel_path):
-            continue
-        if raw_cid not in top5_set:
-            return True
-        key: int | str = doc_idx if doc_idx is not None else rel_path
-        primary_doc_keys.setdefault(key, None)
-        if doc_idx is not None and doc_idx not in seen_doc_idx:
-            seen_doc_idx.add(doc_idx)
-            primary_doc_indices.append(doc_idx)
-
-    if len(primary_doc_keys) < 2:
-        return False
-    if cg is None or len(primary_doc_indices) < 2:
-        return True
-    return _docs_have_unconnected_pair(cg, primary_doc_indices)
-
-
-def _extract_facet_tokens(text: str) -> tuple[str, ...]:
-    toks: dict[str, None] = {}
-    for tok in _FACET_TOK_RE.findall(u61_vocab_key(text.casefold())):
-        if len(tok) >= 2 or not tok.isascii():
-            toks.setdefault(tok, None)
-    return tuple(toks)
-
-
-def _has_query_facet_deficit(
-    query: str,
-    index: RetrievalIndex,
-    passages: Sequence[HydratedPassage],
-) -> bool:
-    q_tokens = _extract_facet_tokens(query)
-    if not q_tokens or index.size <= 0:
-        return False
-    covered = set(_extract_facet_tokens(" ".join(hp.text for hp in passages[:5] if is_fresh_passage(hp))))
-    with CACHE_LOCK:
-        dfs = {tok: int(index.vocab_doc_cache.get(tok, 0)) for tok in q_tokens}
-    n_docs = float(max(1, index.size))
-    total_bits = 0.0
-    missing_bits = 0.0
-    for tok, df in dfs.items():
-        if df <= 0 or df >= index.size:
-            continue
-        w_bits = math.log2((n_docs + 1.0) / (float(df) + 0.5))
-        total_bits += w_bits
-        if tok not in covered:
-            missing_bits += w_bits
-    return total_bits > 0.0 and (missing_bits >= 0.25 * total_bits or missing_bits >= 1.0)
-
-
-def _has_tail_dispersion_miss(search_result: SearchResult, passages: Sequence[HydratedPassage]) -> bool:
-    top20 = [(cid, max(0.0, float(sc))) for cid, sc in search_result.ranked[:20] if sc > 0.0]
-    k_top = min(5, len(passages))
-    if top20:
-        tot_mass = sum(sc for _, sc in top20)
-        if tot_mass > 1e-12:
-            ent = -sum((p := sc / tot_mass) * math.log(p) for _, sc in top20 if sc / tot_mass > 1e-15)
-            k_eff_20 = math.exp(ent)
-            tail_share = sum(sc for _, sc in top20[k_top:]) / tot_mass
-            if len(top20) > k_top and (k_eff_20 > max(2.0, float(k_top)) or tail_share >= 1.0 / math.e):
-                return True
-    if search_result.coverage < 0.5 and search_result.next_candidates:
-        fresh_scores = [max(0.0, hp.score) for hp in passages if is_fresh_passage(hp)]
-        top_mean = sum(fresh_scores) / max(1, len(fresh_scores))
-        max_next = max((sc for _, sc in search_result.next_candidates), default=0.0)
-        return top_mean <= 0.0 or max_next >= 0.25 * top_mean
-    return False
-
-
-def should_queue_scout(
-    search_result: SearchResult | None,
-    passages: Sequence[HydratedPassage],
-    *,
-    query: str = "",
-    index: RetrievalIndex | None = None,
-) -> bool:
-    """Return True when recall has stale wiki cards, weak certainty, facet IDF deficit, or tail dispersion."""
-    if search_result is None or not any(is_fresh_passage(hp) for hp in passages):
-        return False
-    if any(hp.stale_on_disk and hp.pointer.provenance == "wiki" for hp in passages):
-        return True
-    if any(is_fresh_passage(hp) and hp.pointer.provenance == "wiki" for hp in passages):
-        return False
-    if not math.isfinite(search_result.log_bf) or search_result.log_bf <= math.log(2.0):
-        return True
-    if search_result.top1_cosine < 1.0 / math.sqrt(max(2.0, search_result.d_eff)):
-        return True
-    if query and index is not None and _has_query_facet_deficit(query, index, passages):
-        return True
-    return _has_tail_dispersion_miss(search_result, passages)
-
-
 def parse_csv_items(raw: object) -> tuple[str, ...]:
     """Split comma/semicolon/newline text into deduplicated normalized items, dropping placeholders."""
     if not isinstance(raw, str) or not (s := raw.strip()):
@@ -492,20 +307,15 @@ def _verified_related(
     return verified if (verified or not auto_attach) else list(allowed.values())
 
 
-def evaluate_scout_prediction(
+def _validate_scout_fields(
     pred: object,
-    fresh_passages: Sequence[HydratedPassage],
+    all_fresh: Sequence[HydratedPassage],
     *,
-    source_titles: Mapping[int, str] | None = None,
-    auto_attach_related: bool = True,
-    max_body_bytes: int | None = None,
-    tail_passages: Sequence[HydratedPassage] = (),
-    pass1_top5_ids: Collection[int] | None = None,
-    index: RetrievalIndex | None = None,
-    citation_graph: CitationGraph | None = None,
-) -> tuple[tuple[str, str, str, str, tuple[int, ...]] | None, str]:
-    """Validate and render a Scout prediction into `(slug, title, body, kind, cited_ids)` + diagnostic reason."""
-    raw_body = getattr(pred, "body", "")
+    pass1_top5_ids: Collection[int] | None,
+    index: RetrievalIndex | None,
+    citation_graph: CitationGraph | None,
+) -> tuple[tuple[str, str, str, tuple[int, ...]] | None, str]:
+    raw_body: object = getattr(pred, "body", "")
     if not isinstance(raw_body, str) or not (clean_body := raw_body.strip()):
         return None, "Body must be non-empty grounded Markdown or 'ABSTAIN'."
     if clean_body.casefold() == "abstain":
@@ -521,18 +331,16 @@ def evaluate_scout_prediction(
         clean_slug = validate_wiki_slug(_sanitize_scout_slug(raw_slug))
     except ValueError as exc:
         return None, f"Invalid slug {raw_slug!r}: {exc}"
-    all_fresh = [*fresh_passages, *tail_passages]
-    fresh_ids = tuple(hp.pointer.chunk_id for hp in all_fresh)
-    if inline_ids := extract_inline_chunk_ids(clean_body):
-        fresh_id_set = frozenset(fresh_ids)
-        if not fresh_id_set.issuperset(inline_ids):
-            return None, f"Body cites ungrounded [chunk_id]; allowed fresh IDs: {sorted(fresh_id_set)}."
-        cited_ids, cited_body = tuple(inline_ids), clean_body
-    else:
+    inline_ids = extract_inline_chunk_ids(clean_body)
+    if not inline_ids:
         return None, (
             "Cite supporting source passages explicitly with exact [chunk_id=<int>] markers "
             "(not bare [id] or <chunk_id=...>)."
         )
+    fresh_id_set = frozenset(hp.pointer.chunk_id for hp in all_fresh)
+    if not fresh_id_set.issuperset(inline_ids):
+        return None, f"Body cites ungrounded [chunk_id]; allowed fresh IDs: {sorted(fresh_id_set)}."
+    cited_ids = tuple(inline_ids)
     if pass1_top5_ids is not None and not passes_scout_novelty_gate(
         cited_ids,
         pass1_top5_ids,
@@ -541,20 +349,65 @@ def evaluate_scout_prediction(
         citation_graph=citation_graph,
     ):
         return None, "abstain"
+    return (clean_slug, clean_pref, clean_body, cited_ids), "ok"
+
+
+def evaluate_scout_prediction(
+    pred: object,
+    fresh_passages: Sequence[HydratedPassage],
+    *,
+    source_titles: Mapping[int, str] | None = None,
+    auto_attach_related: bool = True,
+    max_body_bytes: int | None = None,
+    tail_passages: Sequence[HydratedPassage] = (),
+    pass1_top5_ids: Collection[int] | None = None,
+    index: RetrievalIndex | None = None,
+    citation_graph: CitationGraph | None = None,
+) -> tuple[tuple[str, str, str, str, tuple[int, ...]] | None, str]:
+    """Validate and render a Scout prediction into `(slug, title, body, kind, cited_ids)` + diagnostic reason."""
+    validated, reason = _validate_scout_fields(
+        pred,
+        [*fresh_passages, *tail_passages],
+        pass1_top5_ids=pass1_top5_ids,
+        index=index,
+        citation_graph=citation_graph,
+    )
+    if validated is None:
+        return None, reason
+    clean_slug, clean_pref, cited_body, cited_ids = validated
     pref_cf = clean_pref.casefold()
     alt = [lbl for lbl in parse_csv_items(getattr(pred, "alt_labels", "")) if lbl.casefold() != pref_cf]
     rel = _verified_related(getattr(pred, "related_titles", ""), cited_ids, source_titles, auto_attach_related)
     rk: object = getattr(pred, "kind", "")
-    clean_kind = "concept"
-    if isinstance(rk, str):
-        norm_kind = rk.strip().lower()
-        if norm_kind in _VALID_SCOUT_KINDS:
-            clean_kind = norm_kind
+    clean_kind = rk.strip().lower() if isinstance(rk, str) and rk.strip().lower() in _VALID_SCOUT_KINDS else "concept"
     alt_s, rel_s = ", ".join(alt) or "none", ", ".join(rel) or "none"
     rendered = f"{cited_body}\n\n**Aliases (`skos:altLabel`):** {alt_s}\n**Related (`skos:related`):** {rel_s}"
     if max_body_bytes is not None and (b := len(f"# {clean_pref}\n\n{rendered}\n".encode())) > max_body_bytes:
         return None, f"Rendered card is {b} UTF-8 bytes, exceeding chunk_size={max_body_bytes}; keep concise."
     return (clean_slug, clean_pref, rendered, clean_kind, cited_ids), "ok"
+
+
+def _resolve_extra_observed_passages(
+    pred: Any,
+    merged_fresh: list[HydratedPassage],
+    merged_titles: dict[int, str],
+    resolve_chunk_fn: Callable[[Sequence[int]], tuple[Sequence[HydratedPassage], Mapping[int, str]]] | None,
+) -> None:
+    known_ids = {hp.pointer.chunk_id for hp in merged_fresh}
+    extra_ids = [cid for cid in extract_observed_chunk_ids(pred) if cid not in known_ids]
+    if not extra_ids:
+        return
+    if resolve_chunk_fn is None:
+        merged_fresh.extend(
+            HydratedPassage(ChunkPointer(cid, f"tool_{cid}.md", "", 1, 1), f"observed {cid}", 1.0) for cid in extra_ids
+        )
+        return
+    extra_passages, extra_titles = resolve_chunk_fn(extra_ids)
+    for hp in extra_passages:
+        if is_fresh_passage(hp) and hp.pointer.chunk_id not in known_ids:
+            merged_fresh.append(hp)
+            known_ids.add(hp.pointer.chunk_id)
+    merged_titles.update(extra_titles)
 
 
 def synthesize_scout_card(
@@ -575,11 +428,9 @@ def synthesize_scout_card(
 ) -> tuple[str, str, str, str, tuple[int, ...]] | None:
     """Synthesize `(slug, pref_label, body, kind, cited_chunk_ids)` via `dspy.ReAct`, or return `None`."""
     clean_query = query.strip()
-    if not clean_query:
-        return None
     fresh = [hp for hp in passages if is_fresh_passage(hp)]
     fresh_tail = [hp for hp in tail_passages if is_fresh_passage(hp)]
-    if not fresh and not fresh_tail:
+    if not clean_query or (not fresh and not fresh_tail):
         return None
     p_txt = format_scout_passages(fresh, source_titles=source_titles, tail_passages=fresh_tail)
     s_hint = ", ".join(existing_slugs) or "none"
@@ -590,20 +441,7 @@ def synthesize_scout_card(
         return None
     merged_fresh = [*fresh, *fresh_tail]
     merged_titles = dict(source_titles or {})
-    known_ids = {hp.pointer.chunk_id for hp in merged_fresh}
-    if extra_ids := [cid for cid in extract_observed_chunk_ids(pred) if cid not in known_ids]:
-        if resolve_chunk_fn is not None:
-            extra_passages, extra_titles = resolve_chunk_fn(extra_ids)
-            for hp in extra_passages:
-                if is_fresh_passage(hp) and hp.pointer.chunk_id not in known_ids:
-                    merged_fresh.append(hp)
-                    known_ids.add(hp.pointer.chunk_id)
-            merged_titles.update(extra_titles)
-        else:
-            merged_fresh.extend(
-                HydratedPassage(ChunkPointer(cid, f"tool_{cid}.md", "", 1, 1), f"observed {cid}", 1.0)
-                for cid in extra_ids
-            )
+    _resolve_extra_observed_passages(pred, merged_fresh, merged_titles, resolve_chunk_fn)
     return evaluate_scout_prediction(
         pred,
         merged_fresh,

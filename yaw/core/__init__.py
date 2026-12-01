@@ -8,15 +8,17 @@ if TYPE_CHECKING:
         DEFAULT_EXCLUDED_PATTERNS,
         DEFAULT_INCLUDED_PATTERNS,
         YawConfig,
-        get_config_value,
-        load_config,
         parse_dataset_list,
         resolve_coco_state_root,
+    )
+    from .logger import FIFOLineRotatingHandler, configure_logging, get_logger
+    from .toml_io import (
+        get_config_value,
+        load_config,
         set_config_value,
         write_text_atomic,
         write_via_temp_atomic,
     )
-    from .logger import FIFOLineRotatingHandler, configure_logging, get_logger
     from .types import (
         CTRL_CHAR_RE,
         DASH_RE,
@@ -84,14 +86,14 @@ _PUBLIC_API: dict[str, str] = {
     "extract_inline_chunk_ids": ".types",
     "format_doc_for_embedding": ".types",
     "format_query_for_embedding": ".types",
-    "get_config_value": ".config",
+    "get_config_value": ".toml_io",
     "get_logger": ".logger",
     "inclusive_end_line": ".types",
     "is_raw_rel_path": ".types",
     "is_strict_int": ".types",
     "is_wiki_rel_path": ".types",
     "leading_frontmatter_end": ".types",
-    "load_config": ".config",
+    "load_config": ".toml_io",
     "make_raw_rel_path": ".types",
     "make_wiki_rel_path": ".types",
     "markdown_heading_level": ".types",
@@ -108,14 +110,14 @@ _PUBLIC_API: dict[str, str] = {
     "resolve_corpus_path": ".types",
     "resolve_h1_at": ".types",
     "resolve_source_path": ".types",
-    "set_config_value": ".config",
+    "set_config_value": ".toml_io",
     "split_lf_lines": ".types",
     "strip_host_brackets": ".types",
     "strip_inline_citations": ".types",
     "strip_raw_rel_path": ".types",
     "strip_wiki_rel_path": ".types",
-    "write_text_atomic": ".config",
-    "write_via_temp_atomic": ".config",
+    "write_text_atomic": ".toml_io",
+    "write_via_temp_atomic": ".toml_io",
 }
 
 __all__ = [

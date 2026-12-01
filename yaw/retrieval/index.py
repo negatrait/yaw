@@ -10,12 +10,13 @@ import numpy as np
 from numpy.typing import NDArray
 
 from yaw.core import YawRuntimeError
-
-from .db import compute_db_fingerprints_and_mean, snapshot_tx
-from .graph import build_diffusion_operators, build_title_index, unpack_citation_graph_blob
-from .hydration import unpack_doc_titles_blob
-from .rabitq import build_beta_nats_lut, build_rotator
-from .types import ChunkColumns, RetrievalIndex, empty_retrieval_index
+from yaw.retrieval.blob import unpack_citation_graph_blob
+from yaw.retrieval.db import compute_db_fingerprints_and_mean, snapshot_tx
+from yaw.retrieval.operators import build_diffusion_operators
+from yaw.retrieval.pointers import unpack_doc_titles_blob
+from yaw.retrieval.rabitq import build_beta_nats_lut, build_rotator
+from yaw.retrieval.titles import build_title_index
+from yaw.retrieval.types import ChunkColumns, RetrievalIndex, empty_retrieval_index
 
 
 def _fetch_index_rows(

@@ -8,7 +8,7 @@ import threading
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, NamedTuple, override
+from typing import Any, Literal, NamedTuple, override
 
 import cocoindex as coco
 from cocoindex.connectorkits import statediff
@@ -357,6 +357,89 @@ def _optimize_chunk_fts(conn: sqlite3.Connection) -> bool:
     return True
 
 
+def _plan_index_reconcile(
+    conn_mgr: sqlite.ManagedConnection,
+    embedding_model: str,
+    task_mode: str,
+    resolved_root: Path,
+    resolved_wiki: Path | None,
+    resolved_raw: Path | None,
+    optimize_fts: bool | None,
+) -> tuple[str, int, int | None, Any]:
+    with conn_mgr.readonly() as conn, snapshot_tx(conn, require_fts=False):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'").fetchone() is None:
+            return "noop", 0, None, None
+        n = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+        empty_clean, persisted, prev_n = _persisted_artifact_state(conn, n, embedding_model, task_mode)
+        if n == 0:
+            return ("noop" if empty_clean else "clear"), 0, prev_n, None
+        pass1 = None
+        if persisted is not None:
+            p1_n, p1_dim, p1_vsha, p1_ssha, _cols, mean_vec = compute_db_fingerprints_and_mean(
+                conn, collect_columns=False, compute_mean=True
+            )
+            assert mean_vec is not None
+            if (p1_dim, p1_vsha, p1_ssha) == persisted:
+                return ("optimize_only" if optimize_fts is True else "noop"), n, prev_n, None
+            pass1 = (p1_n, p1_dim, p1_vsha, p1_ssha, mean_vec)
+        artifacts = compute_index_artifacts(
+            conn, resolved_root, wiki_root=resolved_wiki, raw_root=resolved_raw, pass1=pass1
+        )
+        return "write", n, prev_n, artifacts
+
+
+def _write_reconciled_tables(
+    conn: sqlite3.Connection,
+    artifacts: Any,
+    embedding_model: str,
+    task_mode: str,
+    *,
+    optimize_fts: bool,
+) -> None:
+    if optimize_fts:
+        _optimize_chunk_fts(conn)
+    for tbl, req_cols in (("rabitq_index", _RABITQ_COLS), ("citation_graph", _CITATION_GRAPH_COLS)):
+        cur_cols = _table_cols(conn, tbl)
+        if cur_cols and not req_cols.issubset(cur_cols):
+            conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+    _create_index_tables(conn)
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO "rabitq_index" (
+            id, n_chunks, dim, embedding_model, task_mode, vec_sha256, source_sha256,
+            n_words, codes_blob, ip_norm_blob, mean_blob, d_eff_shannon
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            artifacts.n_chunks,
+            artifacts.dim,
+            embedding_model,
+            task_mode,
+            artifacts.vec_sha256,
+            artifacts.source_sha256,
+            artifacts.n_words,
+            artifacts.codes_blob,
+            artifacts.ip_norm_blob,
+            artifacts.mean_blob,
+            artifacts.d_eff_shannon,
+        ),
+    )
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO "citation_graph" (
+            id, n_chunks, vec_sha256, source_sha256, doc_titles_blob, graph_blob
+        ) VALUES (1, ?, ?, ?, ?, ?)
+        """,
+        (
+            artifacts.n_chunks,
+            artifacts.vec_sha256,
+            artifacts.source_sha256,
+            artifacts.doc_titles_blob,
+            artifacts.graph_blob,
+        ),
+    )
+
+
 def reconcile_index_tables(
     conn_mgr: sqlite.ManagedConnection,
     *,
@@ -371,91 +454,24 @@ def reconcile_index_tables(
     resolved_root = require_corpus_dir(corpus_root)
     resolved_wiki = require_corpus_dir(wiki_root) if wiki_root is not None else None
     resolved_raw = require_corpus_dir(raw_root) if raw_root is not None else None
-    artifacts = None
-    prev_n: int | None = None
-    optimize_only = False
-    with conn_mgr.readonly() as conn, snapshot_tx(conn, require_fts=False):
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'").fetchone() is None:
-            return False
-        n = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
-        empty_clean, persisted, prev_n = _persisted_artifact_state(conn, n, embedding_model, task_mode)
-        if n == 0:
-            if empty_clean:
-                return False
-        else:
-            pass1 = None
-            if persisted is not None:
-                p1_n, p1_dim, p1_vsha, p1_ssha, _cols, mean_vec = compute_db_fingerprints_and_mean(
-                    conn, collect_columns=False, compute_mean=True
-                )
-                assert mean_vec is not None
-                if (p1_dim, p1_vsha, p1_ssha) == persisted:
-                    if optimize_fts is True:
-                        optimize_only = True
-                    else:
-                        return False
-                else:
-                    pass1 = (p1_n, p1_dim, p1_vsha, p1_ssha, mean_vec)
-            if not optimize_only:
-                artifacts = compute_index_artifacts(
-                    conn, resolved_root, wiki_root=resolved_wiki, raw_root=resolved_raw, pass1=pass1
-                )
-
-    if optimize_only:
+    action, n, prev_n, artifacts = _plan_index_reconcile(
+        conn_mgr, embedding_model, task_mode, resolved_root, resolved_wiki, resolved_raw, optimize_fts
+    )
+    if action == "noop":
+        return False
+    if action == "optimize_only":
         with conn_mgr.transaction() as conn:
             return _optimize_chunk_fts(conn)
-
-    if n == 0:
+    if action == "clear":
         with conn_mgr.transaction() as conn:
             _create_index_tables(conn)
             r_del = conn.execute('DELETE FROM "rabitq_index" WHERE id = 1').rowcount
             g_del = conn.execute('DELETE FROM "citation_graph" WHERE id = 1').rowcount
         return bool((r_del or 0) + (g_del or 0))
-
     assert artifacts is not None
-    should_optimize = _should_optimize_fts(n, prev_n, optimize_fts)
     with conn_mgr.transaction() as conn:
-        if should_optimize:
-            _optimize_chunk_fts(conn)
-        for tbl, req_cols in (("rabitq_index", _RABITQ_COLS), ("citation_graph", _CITATION_GRAPH_COLS)):
-            cur_cols = _table_cols(conn, tbl)
-            if cur_cols and not req_cols.issubset(cur_cols):
-                conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
-        _create_index_tables(conn)
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO "rabitq_index" (
-                id, n_chunks, dim, embedding_model, task_mode, vec_sha256, source_sha256,
-                n_words, codes_blob, ip_norm_blob, mean_blob, d_eff_shannon
-            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                artifacts.n_chunks,
-                artifacts.dim,
-                embedding_model,
-                task_mode,
-                artifacts.vec_sha256,
-                artifacts.source_sha256,
-                artifacts.n_words,
-                artifacts.codes_blob,
-                artifacts.ip_norm_blob,
-                artifacts.mean_blob,
-                artifacts.d_eff_shannon,
-            ),
-        )
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO "citation_graph" (
-                id, n_chunks, vec_sha256, source_sha256, doc_titles_blob, graph_blob
-            ) VALUES (1, ?, ?, ?, ?, ?)
-            """,
-            (
-                artifacts.n_chunks,
-                artifacts.vec_sha256,
-                artifacts.source_sha256,
-                artifacts.doc_titles_blob,
-                artifacts.graph_blob,
-            ),
+        _write_reconciled_tables(
+            conn, artifacts, embedding_model, task_mode, optimize_fts=_should_optimize_fts(n, prev_n, optimize_fts)
         )
     return True
 

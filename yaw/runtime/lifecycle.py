@@ -4,30 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator
-from typing import TYPE_CHECKING
+from collections.abc import AsyncGenerator, Callable
+from typing import TYPE_CHECKING, Any
 
 import yaw.wiki as yw
 from yaw.core import EmbedFn, YawConfig, YawRuntimeError, configure_logging
-
-from .queries import make_runtime_tools
-from .scout import run_scout_worker
-from .state import (
+from yaw.runtime.scout import reload_scout_predictor, run_scout_worker
+from yaw.runtime.state import (
     ScoutQueueItem,
     YawRuntime,
     acquire_file_lock,
     close_ro_conn,
     ensure_async_primitives,
-    get_status,
-    mark_ready,
     notify_reconcile_waiters,
-    record_runtime_error,
     reload_retrieval_index,
-    reload_scout_predictor,
     resolve_scout_path,
-    sync_pipeline_error,
     validate_optional_timeout,
 )
+from yaw.runtime.status import (
+    get_status,
+    mark_ready,
+    persist_status_off_loop,
+    record_runtime_error,
+    sync_pipeline_error,
+)
+from yaw.runtime.tools import make_runtime_tools
 
 if TYPE_CHECKING:
     import dspy
@@ -88,6 +89,88 @@ def _resolve_initial_lm_and_scout(
     return active_lm, asyncio.Queue(maxsize=max(64, cfg.queue_maxsize * 4)), None
 
 
+def _sync_index_and_status_sync(rt: YawRuntime, *, reload_index: bool, set_ready: bool) -> None:
+    if reload_index:
+        reload_retrieval_index(rt)
+    if set_ready:
+        mark_ready(rt)
+    get_status(rt)
+
+
+def _make_lifespan_callbacks(
+    rt_box: dict[str, YawRuntime], evt: asyncio.Event
+) -> tuple[Callable[[Exception], None], Callable[[bool, bool], Any]]:
+    def _on_error(exc: Exception) -> None:
+        active_rt = rt_box.get("rt")
+        if active_rt is not None and not active_rt.stop_event.is_set():
+            record_runtime_error(active_rt, exc)
+            persist_status_off_loop(active_rt)
+        evt.set()
+        notify_reconcile_waiters(active_rt)
+
+    async def _on_reconciled(changed: bool, is_initial: bool) -> None:
+        if (active_rt := rt_box.get("rt")) is None or active_rt.stop_event.is_set():
+            return
+        await asyncio.to_thread(
+            _sync_index_and_status_sync, active_rt, reload_index=changed or is_initial, set_ready=is_initial
+        )
+        evt.set()
+        notify_reconcile_waiters(active_rt)
+
+    return _on_error, _on_reconciled
+
+
+async def _init_lifespan_runtime(
+    cfg: YawConfig,
+    pipeline: Any,
+    *,
+    active_lm: dspy.LM | None,
+    active_embed: EmbedFn,
+    active_lock: filelock.FileLock,
+    owns_file_lock: bool,
+    evt: asyncio.Event,
+    scout_queue: asyncio.Queue[ScoutQueueItem] | None,
+    scout_predictor: dspy.ReAct | None,
+    rt_box: dict[str, YawRuntime],
+    on_error: Callable[[Exception], None],
+    live: bool,
+    wait_for_ready: bool,
+    ready_timeout: float | None,
+) -> YawRuntime:
+    from yaw.pipeline import OpenAIBatchEmbedder
+
+    rt = YawRuntime(
+        config=cfg,
+        pipeline=pipeline,
+        lm=active_lm,
+        embed_fn=active_embed,
+        file_lock=active_lock,
+        owns_file_lock=owns_file_lock,
+        ready_evt=evt,
+        embed_uses_async=isinstance(active_embed, OpenAIBatchEmbedder),
+        scout_queue=scout_queue,
+        scout_predictor=scout_predictor,
+        scout_tool_factory=make_runtime_tools,
+    )
+    ensure_async_primitives(rt)
+    rt_box["rt"] = rt
+    if scout_queue is not None and resolve_scout_path(cfg) is not None:
+        reload_scout_predictor(rt)
+    needs_init = not live and rt.lifecycle == "starting"
+    await asyncio.to_thread(_sync_index_and_status_sync, rt, reload_index=needs_init, set_ready=needs_init)
+    if not live:
+        evt.set()
+        notify_reconcile_waiters(rt)
+    elif wait_for_ready and not await wait_ready_async(rt, timeout=ready_timeout):
+        raise YawRuntimeError("NOT_READY", "Timed out waiting for initial indexing readiness.")
+    rt.scout_task = (
+        asyncio.create_task(run_scout_worker(rt, scout_queue, active_lm, on_error=on_error))
+        if scout_queue is not None and active_lm is not None
+        else None
+    )
+    return rt
+
+
 @contextlib.asynccontextmanager
 async def runtime_lifespan(
     cfg: YawConfig,
@@ -102,7 +185,7 @@ async def runtime_lifespan(
     enable_scout: bool | None = None,
 ) -> AsyncGenerator[YawRuntime]:
     """Run unified CocoIndex + YawRuntime lifecycle directly on the caller's asyncio event loop."""
-    from yaw.pipeline import DspyBatchEmbedder, open_pipeline_lifespan
+    from yaw.pipeline import OpenAIBatchEmbedder, open_pipeline_lifespan
 
     validate_optional_timeout(ready_timeout, "ready_timeout")
     owns_file_lock = file_lock is None
@@ -110,66 +193,32 @@ async def runtime_lifespan(
     evt = ready_evt if ready_evt is not None else asyncio.Event()
     rt_box: dict[str, YawRuntime] = {}
     active_embed: EmbedFn | None = None
-
-    def _on_error(exc: Exception) -> None:
-        active_rt = rt_box.get("rt")
-        if active_rt is not None and not active_rt.stop_event.is_set():
-            record_runtime_error(active_rt, exc)
-            get_status(active_rt)
-        evt.set()
-        notify_reconcile_waiters(active_rt)
-
-    async def _on_reconciled(changed: bool, is_initial: bool) -> None:
-        if (active_rt := rt_box.get("rt")) is None or active_rt.stop_event.is_set():
-            return
-        if changed or is_initial:
-            await asyncio.to_thread(reload_retrieval_index, active_rt)
-        if is_initial:
-            mark_ready(active_rt)
-        await asyncio.to_thread(get_status, active_rt)
-        evt.set()
-        notify_reconcile_waiters(active_rt)
-
+    on_error, on_reconciled = _make_lifespan_callbacks(rt_box, evt)
     try:
         if cfg.log_path is not None:
             configure_logging(cfg.log_path)
-        active_embed = embed_fn or DspyBatchEmbedder(cfg)
+        active_embed = embed_fn or OpenAIBatchEmbedder(cfg)
         active_lm, scout_queue, scout_predictor = _resolve_initial_lm_and_scout(
             cfg, lm, live=live, enable_scout=enable_scout
         )
         async with open_pipeline_lifespan(
-            cfg, embed_fn=active_embed, live=live, on_reconciled=_on_reconciled, on_error=_on_error
+            cfg, embed_fn=active_embed, live=live, on_reconciled=on_reconciled, on_error=on_error
         ) as pipeline:
-            rt = YawRuntime(
-                config=cfg,
-                pipeline=pipeline,
-                lm=active_lm,
-                embed_fn=active_embed,
-                file_lock=active_lock,
+            rt = await _init_lifespan_runtime(
+                cfg,
+                pipeline,
+                active_lm=active_lm,
+                active_embed=active_embed,
+                active_lock=active_lock,
                 owns_file_lock=owns_file_lock,
-                ready_evt=evt,
-                embed_uses_async=isinstance(active_embed, DspyBatchEmbedder),
+                evt=evt,
                 scout_queue=scout_queue,
                 scout_predictor=scout_predictor,
-                scout_tool_factory=make_runtime_tools,
-            )
-            ensure_async_primitives(rt)
-            rt_box["rt"] = rt
-            if scout_queue is not None and resolve_scout_path(cfg) is not None:
-                reload_scout_predictor(rt)
-            if not live and rt.lifecycle == "starting":
-                await asyncio.to_thread(reload_retrieval_index, rt)
-                mark_ready(rt)
-            await asyncio.to_thread(get_status, rt)
-            if not live:
-                evt.set()
-                notify_reconcile_waiters(rt)
-            elif wait_for_ready and not await wait_ready_async(rt, timeout=ready_timeout):
-                raise YawRuntimeError("NOT_READY", "Timed out waiting for initial indexing readiness.")
-            rt.scout_task = (
-                asyncio.create_task(run_scout_worker(rt, scout_queue, active_lm, on_error=_on_error))
-                if scout_queue is not None and active_lm is not None
-                else None
+                rt_box=rt_box,
+                on_error=on_error,
+                live=live,
+                wait_for_ready=wait_for_ready,
+                ready_timeout=ready_timeout,
             )
             try:
                 yield rt
@@ -177,7 +226,7 @@ async def runtime_lifespan(
                 await _shutdown_rt(rt, evt)
     finally:
         try:
-            if isinstance(active_embed, DspyBatchEmbedder):
+            if isinstance(active_embed, OpenAIBatchEmbedder):
                 await active_embed.aclose()
         finally:
             await _finalize_lifespan_state(rt_box, evt, active_lock, owns_file_lock=owns_file_lock)
@@ -193,5 +242,9 @@ async def wait_ready_async(rt: YawRuntime, timeout: float | None = 30.0) -> bool
             return False
     lc, _ = sync_pipeline_error(rt)
     if rt.pipeline.error is not None:
+        with rt.state_lock:
+            pending = [t for t in rt.status_tasks if not t.done()]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         raise rt.pipeline.error
     return lc == "ready" and not rt.stop_event.is_set()

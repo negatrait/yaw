@@ -12,9 +12,8 @@ import scipy.sparse as sp
 from numpy.typing import NDArray
 
 from yaw.core import YawRuntimeError
-
-from .db import decode_f16_batch, iter_sql_in_batches, validate_chunk_embedding_bytes
-from .rabitq import (
+from yaw.retrieval.db import decode_f16_batch, iter_sql_in_batches, validate_chunk_embedding_bytes
+from yaw.retrieval.rabitq import (
     build_beta_nats_lut,
     compute_shannon_d_eff,
     eval_signed_beta_nats_lut,
@@ -25,7 +24,7 @@ from .rabitq import (
     transform_vectors,
     unpack_1bit_signed,
 )
-from .types import TANGENT_COS_CLIP, TANGENT_RHO_CLIP, DiffusionOperators, RetrievalIndex
+from yaw.retrieval.types import TANGENT_COS_CLIP, TANGENT_RHO_CLIP, DiffusionOperators, RetrievalIndex
 
 
 def fetch_point_vectors(
@@ -79,19 +78,22 @@ def prepare_query_vector(
     q = np.asarray(q_raw, dtype=np.float32).ravel()
     if q.shape[0] != idx.dim:
         raise YawRuntimeError("INVALID_INPUT", f"Query embedding dim {q.shape[0]} != index dim {idx.dim}")
-    q_norm = float(np.linalg.norm(q))
-    if q_norm <= 1e-12 or not np.all(np.isfinite(q)):
+    if not np.all(np.isfinite(q)):
         raise YawRuntimeError("INVALID_INPUT", "Query embedding must be finite and non-zero.")
-    q_unit = (q / q_norm).astype(np.float32, copy=False)
+    q64_raw = q.astype(np.float64)
+    q_norm = float(np.linalg.norm(q64_raw))
+    if not math.isfinite(q_norm) or q_norm <= 1e-12:
+        raise YawRuntimeError("INVALID_INPUT", "Query embedding must be finite and non-zero.")
+    q_unit = (q64_raw / q_norm).astype(np.float32)
     q_vec = transform_vectors(q_unit[None, :], idx.mean_vec)[0]
     if float(np.linalg.norm(q_vec)) <= 1e-12:
         q_vec = q_unit
 
     if exclude_vecs is not None and exclude_vecs.shape[0] > 0:
-        q_basis, r_mat = np.linalg.qr(exclude_vecs.T.astype(np.float64), mode="reduced")
-        keep = np.abs(np.diag(r_mat)) > 1e-8
+        u_mat, s_vals, _ = np.linalg.svd(exclude_vecs.T.astype(np.float64), full_matrices=False)
+        keep = s_vals > 1e-8
         if np.any(keep):
-            q_orth = q_basis[:, keep]
+            q_orth = u_mat[:, keep]
             q64 = q_vec.astype(np.float64)
             q_defl = q64 - q_orth @ (q_orth.T @ q64)
             d_norm = float(np.linalg.norm(q_defl))
@@ -147,7 +149,7 @@ def apply_tangent_steer_ops(
         beta_lut, beta_lut_diff, beta_scale = ops.edge_beta_lut, ops.edge_beta_lut_diff, ops.edge_beta_scale
     else:
         beta_lut, beta_lut_diff, beta_scale = build_beta_nats_lut(d_tan)
-    inv_t_path = 1.0 / t_path
+    inv_t_path = 1.0 / max(float(t_path), 1e-12)
     logits_fwd = eval_signed_beta_nats_lut(rho_fwd, beta_lut, beta_lut_diff, beta_scale, inv_t_path)
     logits_rev = eval_signed_beta_nats_lut(rho_rev, beta_lut, beta_lut_diff, beta_scale, inv_t_path)
     w_fwd = grouped_softmax(f_rows, logits_fwd, n_size)
@@ -238,8 +240,6 @@ def _update_1bit_chol(
     if diags[best] <= 1e-14:
         return diags, n_cols
     d_val = math.sqrt(float(diags[best]))
-    if d_val <= 1e-7:
-        return diags, n_cols
     proj = chol[:, :n_cols] @ chol[best, :n_cols] if n_cols > 0 else 0.0
     col = (gram[:, best] - proj) / d_val
     chol[:, n_cols] = col
@@ -271,7 +271,10 @@ def rerank_twospace_orth(
     lex_mask: NDArray[np.bool_] | None = None,
     lex_weights: NDArray[np.float64] | None = None,
 ) -> list[int]:
-    """Greedy C6a_ALPHA2 + KF1a_LEX_UNCOV two-space orthogonal-residual and uncovered-RSJ reranking."""
+    """Greedy C6a_ALPHA2 + KF1a_LEX_UNCOV two-space orthogonal-residual and uncovered-RSJ reranking.
+
+    `pool` (and aligned `v_pool`, `lex_mask`) must be ordered with the top posterior anchor at index 0.
+    """
     m = len(pool)
     k_sel = min(top_k, m)
     if k_sel <= 1:
@@ -300,6 +303,8 @@ def rerank_twospace_orth(
     cids = idx.chunk_ids[pool_arr]
     q_basis = np.zeros((dim, k_sel), dtype=np.float64)
     n_q = 0
+    q_perp = q64.copy()
+    v_perp = v_64.copy()
     avail = np.ones(m, dtype=bool)
     selected: list[int] = []
     if lex_mask is not None and lex_weights is not None and lex_weights.size > 0:
@@ -315,13 +320,6 @@ def rerank_twospace_orth(
         if step == 0:
             best = 0
         else:
-            if n_q > 0:
-                q_cur = q_basis[:, :n_q]
-                q_perp = q64 - q_cur @ (q_cur.T @ q64)
-                v_perp = v_64 - (v_64 @ q_cur) @ q_cur.T
-            else:
-                q_perp = q64
-                v_perp = v_64
             r_i = np.sqrt(np.clip(np.sum(v_perp * v_perp, axis=1), 0.0, 1.0))
             alpha2 = float(q_perp @ q_perp)
             alpha = math.sqrt(max(0.0, alpha2))
@@ -336,14 +334,24 @@ def rerank_twospace_orth(
                 i_part = i_part + (lex_b[:, uncov].astype(np.float64) @ lex_w[uncov])
             d1b = np.clip(diags, 0.0, 1.0)
             gains = np.where(avail, log_p + np.maximum(d1b * i_cor, i_part) * inv_t, -np.inf)
-            cands = np.flatnonzero(gains == gains.max())
+            max_gain = float(gains.max())
+            if not math.isfinite(max_gain):
+                raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite gain during rerank_twospace_orth.")
+            cands = np.flatnonzero(gains == max_gain)
+            if cands.size == 0:
+                raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite gain during rerank_twospace_orth.")
             best = int(cands[0]) if cands.size == 1 else int(cands[np.argmin(cids[cands])])
         avail[best] = False
         selected.append(int(pool[best]))
         if step + 1 >= k_sel:
             break
         diags, n_cols = _update_1bit_chol(gram, chol, diags, n_cols, best)
-        n_q = _update_orth_basis(q_basis, n_q, v_64[best])
+        new_nq = _update_orth_basis(q_basis, n_q, v_64[best])
+        if new_nq > n_q:
+            u_new = q_basis[:, n_q]
+            q_perp = q_perp - float(u_new @ q_perp) * u_new
+            v_perp = v_perp - np.outer(v_perp @ u_new, u_new)
+            n_q = new_nq
         if cov is not None and lex_b is not None:
             cov |= lex_b[best]
     return selected

@@ -12,18 +12,21 @@ import sqlite3
 import sys
 import tempfile
 import time
-import tomllib
-import urllib.parse
 from pathlib import Path
 from typing import Any
 
-_DEFAULT_HOST = "127.0.0.1"
-_DEFAULT_PORT = 13306
-_MCP_PROTOCOL_VERSION = "2025-03-26"
-_TRANSCRIPT_TAIL_BYTES = 65536
+from yaw.runtime.hook_mcp import (
+    mcp_call,
+    parse_jsonrpc_body,
+    redact_text,
+    resolve_auth_token,
+    resolve_mcp_url,
+)
+
 _MAX_GOAL_CHARS = 500
 _MAX_QUERY_CHARS = 500
 _MAX_PREINVOCATION_CHARS = 2400
+_TRANSCRIPT_TAIL_BYTES = 65536
 _SQLITE_BUSY_MS = 500
 _RETENTION_SECONDS = 7 * 86400
 _SESSION_START_EVENTS = frozenset({"SessionStart", "sessionStart"})
@@ -32,16 +35,13 @@ _STOP_EVENTS = frozenset({"Stop", "stop"})
 _FAIL_ALLOW_EVENTS = frozenset({"Stop", "stop", "PreToolUse"})
 _DB_ERRORS = (OSError, sqlite3.Error)
 _FAIL_OPEN_ERRORS = (OSError, ValueError, UnicodeError, EOFError, sqlite3.Error, http.client.HTTPException)
-_SECRET_ASSIGN_RE = re.compile(
-    r"(?i)([\"']?(?:\b|_)(?:api[_-]?key|auth[_-]?token|bearer|token|secret|password)\b[\"']?\s*[:=]\s*|Bearer\s+)"
-    r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"',;{}\[\]]+)"
-)
-_BEARER_KEY_RE = re.compile(r"\b(sk-[A-Za-z0-9._-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})\b")
 
-
-def _redact_text(text: str) -> str:
-    masked = _SECRET_ASSIGN_RE.sub(r"\1[REDACTED]", text)
-    return _BEARER_KEY_RE.sub("[REDACTED]", masked)
+# Test-patchable aliases preserving standalone hook test seams.
+_redact_text = redact_text
+_resolve_auth_token = resolve_auth_token
+_resolve_mcp_url = resolve_mcp_url
+_parse_jsonrpc_body = parse_jsonrpc_body
+_mcp_call = mcp_call
 
 
 def _pick_str(payload: dict[str, Any], *keys: str) -> str:
@@ -60,244 +60,6 @@ def _pick_raw_str(payload: dict[str, Any], *keys: str) -> str:
             if text.strip():
                 return text
     return ""
-
-
-def _read_runtime_toml(config_path: Path | None) -> dict[str, Any]:
-    target = config_path if config_path is not None else (Path.cwd() / "yaw.toml")
-    if not target.is_file():
-        return {}
-    with contextlib.suppress(OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        data = tomllib.loads(target.read_text(encoding="utf-8"))
-        rt_sec = data.get("runtime")
-        return rt_sec if isinstance(rt_sec, dict) else {}
-    return {}
-
-
-def _normalize_http_path(raw_path: str) -> str:
-    cleaned = raw_path.strip()
-    if not cleaned:
-        return "/mcp"
-    return cleaned if cleaned.startswith("/") else f"/{cleaned}"
-
-
-def _normalize_connect_host(raw_host: str) -> str:
-    cleaned = raw_host.strip().strip("[]")
-    if cleaned == "0.0.0.0":
-        return "127.0.0.1"
-    if cleaned in ("::", "::0"):
-        return "::1"
-    return cleaned or _DEFAULT_HOST
-
-
-def _resolve_auth_token(config_path: Path | None = None) -> str:
-    if env_tok := os.environ.get("YAW_AUTH_TOKEN", "").strip():
-        return env_tok
-    raw_tok = _read_runtime_toml(config_path).get("auth_token")
-    return str(raw_tok).strip() if isinstance(raw_tok, str) else ""
-
-
-def _has_runtime_endpoint_config(rt_cfg: dict[str, Any]) -> bool:
-    for key in ("http_host", "http_path"):
-        val = rt_cfg.get(key)
-        if isinstance(val, str) and val.strip():
-            return True
-    port = rt_cfg.get("http_port")
-    return isinstance(port, int) and not isinstance(port, bool)
-
-
-def _resolve_mcp_url(mcp_config_path: Path | None = None, *, config_path: Path | None = None) -> str:
-    if env_url := os.environ.get("YAW_MCP_URL", "").strip():
-        return env_url
-    rt_cfg = _read_runtime_toml(config_path)
-    has_env_endpoint = any(os.environ.get(k, "").strip() for k in ("YAW_HTTP_HOST", "YAW_HTTP_PORT", "YAW_HTTP_PATH"))
-    if (
-        config_path is None
-        and not has_env_endpoint
-        and not _has_runtime_endpoint_config(rt_cfg)
-        and mcp_config_path is not None
-    ):
-        with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
-            cfg = json.loads(mcp_config_path.read_text(encoding="utf-8"))
-            if isinstance(cfg, dict):
-                servers = cfg.get("mcpServers")
-                yaw_entry = servers.get("yaw") if isinstance(servers, dict) else None
-                raw_url = yaw_entry.get("url") if isinstance(yaw_entry, dict) else None
-                if isinstance(raw_url, str) and (cleaned_url := str(raw_url).strip()):
-                    return cleaned_url
-    cfg_host = rt_cfg.get("http_host")
-    host = os.environ.get("YAW_HTTP_HOST", "").strip() or (
-        cfg_host.strip() if isinstance(cfg_host, str) and cfg_host.strip() else _DEFAULT_HOST
-    )
-    cfg_port = rt_cfg.get("http_port")
-    default_port = cfg_port if isinstance(cfg_port, int) and not isinstance(cfg_port, bool) else _DEFAULT_PORT
-    raw_port = os.environ.get("YAW_HTTP_PORT", "").strip()
-    if raw_port:
-        try:
-            port = int(raw_port)
-        except ValueError:
-            port = default_port
-    else:
-        port = default_port
-    cfg_path = rt_cfg.get("http_path")
-    raw_path = os.environ.get("YAW_HTTP_PATH", "").strip() or (
-        cfg_path.strip() if isinstance(cfg_path, str) and cfg_path.strip() else "/mcp"
-    )
-    clean_host = _normalize_connect_host(host)
-    http_path = _normalize_http_path(raw_path)
-    netloc = f"[{clean_host}]:{port}" if ":" in clean_host else f"{clean_host}:{port}"
-    return f"http://{netloc}{http_path}"
-
-
-def _parse_jsonrpc_body(raw: bytes, content_type: str, expected_id: int) -> dict[str, Any] | None:
-    text = raw.decode("utf-8").strip()
-    if not text:
-        return None
-    if "text/event-stream" not in content_type.lower():
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else None
-    matched: dict[str, Any] | None = None
-    data_lines: list[str] = []
-    for line in [*text.splitlines(), ""]:
-        if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
-            continue
-        if line.strip() or not data_lines:
-            continue
-        block = "\n".join(data_lines).strip()
-        data_lines.clear()
-        if not block or block == "[DONE]":
-            continue
-        with contextlib.suppress(json.JSONDecodeError):
-            msg = json.loads(block)
-            if isinstance(msg, dict):
-                if msg.get("id") == expected_id:
-                    return msg
-                matched = msg
-    return matched
-
-
-def _open_mcp_connection(mcp_url: str, *, timeout: float) -> tuple[http.client.HTTPConnection, str] | None:
-    parsed = urllib.parse.urlsplit(mcp_url)
-    if parsed.scheme not in {"http", "https"} or parsed.hostname is None or not parsed.hostname:
-        return None
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    conn: http.client.HTTPConnection = (
-        http.client.HTTPSConnection(parsed.hostname, port, timeout=timeout)
-        if parsed.scheme == "https"
-        else http.client.HTTPConnection(parsed.hostname, port, timeout=timeout)
-    )
-    target = parsed.path or "/"
-    if parsed.query:
-        target = f"{target}?{parsed.query}"
-    return conn, target
-
-
-def _mcp_post(
-    conn: http.client.HTTPConnection,
-    target: str,
-    payload: dict[str, Any],
-    *,
-    session_id: str | None = None,
-    auth_token: str = "",
-) -> tuple[int, str | None, dict[str, Any] | None]:
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-        "Connection": "keep-alive",
-    }
-    if session_id is not None and session_id != "":
-        headers["Mcp-Session-Id"] = session_id
-    if auth_token:
-        headers["Authorization"] = f"Bearer {auth_token}"
-    conn.request("POST", target, body=json.dumps(payload).encode("utf-8"), headers=headers)
-    resp = conn.getresponse()
-    raw = resp.read()
-    sid = resp.getheader("Mcp-Session-Id") or session_id
-    ctype = resp.getheader("Content-Type") or ""
-    expected_id = payload.get("id")
-    msg = _parse_jsonrpc_body(raw, ctype, int(expected_id)) if isinstance(expected_id, int) else None
-    return int(resp.status), sid, msg
-
-
-def _mcp_delete_session(
-    conn: http.client.HTTPConnection,
-    target: str,
-    session_id: str,
-    *,
-    auth_token: str = "",
-) -> None:
-    headers = {"Mcp-Session-Id": session_id, "Connection": "close"}
-    if auth_token:
-        headers["Authorization"] = f"Bearer {auth_token}"
-    with contextlib.suppress(OSError, http.client.HTTPException, TimeoutError):
-        if conn.sock is not None:
-            conn.sock.settimeout(1.0)
-        conn.request("DELETE", target, headers=headers)
-        conn.getresponse().read()
-
-
-def _mcp_call(
-    mcp_url: str,
-    method: str,
-    params: dict[str, Any],
-    *,
-    timeout: float = 2.0,
-    config_path: Path | None = None,
-) -> dict[str, Any] | None:
-    opened = _open_mcp_connection(mcp_url, timeout=timeout)
-    if opened is None:
-        return None
-    conn, target = opened
-    auth_token = _resolve_auth_token(config_path)
-    session_id: str | None = None
-    try:
-        init_payload = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": _MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "yaw-hook", "version": "1.0.0"},
-            },
-        }
-        status, session_id, init_msg = _mcp_post(conn, target, init_payload, auth_token=auth_token)
-        if status < 200 or status >= 300 or init_msg is None or "error" in init_msg:
-            return None
-        notif_status, session_id, _ = _mcp_post(
-            conn,
-            target,
-            {"jsonrpc": "2.0", "method": "notifications/initialized"},
-            session_id=session_id,
-            auth_token=auth_token,
-        )
-        if notif_status < 200 or notif_status >= 300:
-            return None
-        call_status, session_id, call_msg = _mcp_post(
-            conn,
-            target,
-            {"jsonrpc": "2.0", "id": 2, "method": method, "params": params},
-            session_id=session_id,
-            auth_token=auth_token,
-        )
-        if call_status < 200 or call_status >= 300 or call_msg is None or "error" in call_msg:
-            return None
-        result = call_msg.get("result")
-        return result if isinstance(result, dict) else None
-    except (
-        OSError,
-        http.client.HTTPException,
-        json.JSONDecodeError,
-        UnicodeDecodeError,
-        ValueError,
-        TimeoutError,
-    ):
-        return None
-    finally:
-        if session_id is not None and session_id != "":
-            _mcp_delete_session(conn, target, session_id, auth_token=auth_token)
-        with contextlib.suppress(OSError, http.client.HTTPException):
-            conn.close()
 
 
 def _invoke_mcp(
@@ -713,6 +475,11 @@ def main(default_mcp_config_path: Path | None = None, *, config_path: Path | Non
         sys.stdout.write(json.dumps(result) + "\n")
         sys.stdout.flush()
     return 0
+
+
+def run_session_hook(default_mcp_config_path: Path | None = None, *, config_path: Path | None = None) -> int:
+    """Execute the Streamable HTTP session hook entrypoint for stdin/stdout JSON payloads."""
+    return main(default_mcp_config_path=default_mcp_config_path, config_path=config_path)
 
 
 if __name__ == "__main__":

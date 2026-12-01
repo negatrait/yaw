@@ -1,4 +1,4 @@
-"""DSPy batch embedder and CocoIndex batching adapter."""
+"""Pooled OpenAI HTTP batch embedder and CocoIndex batching adapter."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from collections.abc import AsyncGenerator, Callable
 from typing import Any, Literal
 
 import cocoindex as coco
-import dspy
 import numpy as np
 import openai
 from numpy.typing import NDArray
@@ -28,42 +27,40 @@ def _is_base64_rejection(exc: openai.APIStatusError) -> bool:
     return "encoding_format" in detail or "base64" in detail
 
 
-class DspyBatchEmbedder:
-    """Native DSPy batching with pooled sync/async HTTP and base64 embedding decode."""
+class OpenAIBatchEmbedder:
+    """Pooled sync/async OpenAI HTTP embeddings client with batching and base64 decoding."""
 
     def __init__(self, cfg: YawConfig) -> None:
-        self._model_provider = cfg.provider
         self._base_url = cfg.base_url
         self._api_key = cfg.api_key or "yaw"
         self._batch_size = max(1, int(cfg.embed_batch_size))
-        model_str = f"{self._model_provider}/{cfg.embedding_model}"
-        self._embed_model = model_str.split("/", 1)[-1]
-        kwargs: dict[str, Any] = {
-            "api_base": self._base_url,
-            "api_key": self._api_key,
-            "max_retries": 0,
-        }
-        self._embedder = dspy.Embedder(
-            model_str,
-            batch_size=self._batch_size,
-            caching=False,
-            **kwargs,
-        )
+        self._embed_model = cfg.embedding_model.split("/", 1)[-1]
         self._slot_cap = max(1, int(cfg.embed_max_in_flight))
         self._slot_in_flight = 0
         self._slot_cond = threading.Condition()
         self._async_waiters: deque[tuple[asyncio.AbstractEventLoop, asyncio.Future[Any]]] = deque()
+        self._pending_grants: set[asyncio.Future[Any]] = set()
         self._encoding_format: Literal["base64", "float"] = "base64"
         self._sync_lock = threading.Lock()
         self._sync_client: openai.OpenAI | None = None
         self._async_client: openai.AsyncOpenAI | None = None
         self._async_loop: asyncio.AbstractEventLoop | None = None
 
+    def _prune_async_waiters_locked(self) -> None:
+        if self._async_waiters:
+            self._async_waiters = deque(
+                (w_loop, w_fut) for w_loop, w_fut in self._async_waiters if not w_loop.is_closed() and not w_fut.done()
+            )
+
     def _grant_async_waiter(self, fut: asyncio.Future[Any]) -> None:
-        if fut.done():
-            self._release_slot()
-            return
-        fut.set_result(None)
+        with self._slot_cond:
+            if fut not in self._pending_grants:
+                return
+            self._pending_grants.remove(fut)
+            if fut.done():
+                self._release_slot_locked()
+                return
+            fut.set_result(None)
 
     def _release_slot_locked(self) -> None:
         self._slot_in_flight -= 1
@@ -72,9 +69,11 @@ class DspyBatchEmbedder:
             if w_loop.is_closed() or w_fut.done():
                 continue
             self._slot_in_flight += 1
+            self._pending_grants.add(w_fut)
             try:
                 w_loop.call_soon_threadsafe(self._grant_async_waiter, w_fut)
             except RuntimeError:
+                self._pending_grants.discard(w_fut)
                 self._slot_in_flight -= 1
                 continue
             return
@@ -100,6 +99,7 @@ class DspyBatchEmbedder:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] | None = None
         with self._slot_cond:
+            self._prune_async_waiters_locked()
             if self._slot_in_flight < self._slot_cap and not self._async_waiters:
                 self._slot_in_flight += 1
             else:
@@ -113,6 +113,9 @@ class DspyBatchEmbedder:
                     entry = (loop, fut)
                     if entry in self._async_waiters:
                         self._async_waiters.remove(entry)
+                    elif fut in self._pending_grants:
+                        self._pending_grants.remove(fut)
+                        self._release_slot_locked()
                     elif fut.done() and not fut.cancelled():
                         self._release_slot_locked()
                 raise
@@ -158,71 +161,56 @@ class DspyBatchEmbedder:
             out.append(np.frombuffer(base64.b64decode(emb), dtype="<f4") if isinstance(emb, str) else emb)
         return out
 
-    def _request_sync_batch(
-        self, client: openai.OpenAI, batch: list[str], fmt: Literal["base64", "float"]
-    ) -> list[Any]:
-        with self._sync_slot():
-            raw = client.embeddings.with_raw_response.create(model=self._embed_model, input=batch, encoding_format=fmt)
-        return self._decode_embeddings_response(json.loads(raw.content), len(batch))
+    def _should_retry_float(self, fmt: Literal["base64", "float"], exc: openai.APIStatusError) -> bool:
+        if fmt == "base64" and _is_base64_rejection(exc):
+            self._encoding_format = "float"
+            return True
+        return False
+
+    def _split_batches(self, texts: list[str]) -> list[list[str]]:
+        return [texts[start : start + self._batch_size] for start in range(0, len(texts), self._batch_size)]
 
     def _sync_batch(self, client: openai.OpenAI, batch: list[str]) -> list[Any]:
-        fmt = self._encoding_format
-        try:
-            return self._request_sync_batch(client, batch, fmt)
-        except openai.APIStatusError as exc:
-            if fmt == "base64" and _is_base64_rejection(exc):
-                self._encoding_format = "float"
-                return self._request_sync_batch(client, batch, "float")
-            raise
-
-    async def _request_async_batch(
-        self, client: openai.AsyncOpenAI, batch: list[str], fmt: Literal["base64", "float"]
-    ) -> list[Any]:
-        async with self._async_slot():
-            raw = await client.embeddings.with_raw_response.create(
-                model=self._embed_model, input=batch, encoding_format=fmt
-            )
-        return self._decode_embeddings_response(json.loads(raw.content), len(batch))
+        for fmt in (self._encoding_format, "float"):
+            try:
+                with self._sync_slot():
+                    raw = client.embeddings.with_raw_response.create(
+                        model=self._embed_model, input=batch, encoding_format=fmt
+                    )
+                return self._decode_embeddings_response(json.loads(raw.content), len(batch))
+            except openai.APIStatusError as exc:
+                if not self._should_retry_float(fmt, exc):
+                    raise
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def _async_batch(self, client: openai.AsyncOpenAI, batch: list[str]) -> list[Any]:
-        fmt = self._encoding_format
-        try:
-            return await self._request_async_batch(client, batch, fmt)
-        except openai.APIStatusError as exc:
-            if fmt == "base64" and _is_base64_rejection(exc):
-                self._encoding_format = "float"
-                return await self._request_async_batch(client, batch, "float")
-            raise
+        for fmt in (self._encoding_format, "float"):
+            try:
+                async with self._async_slot():
+                    raw = await client.embeddings.with_raw_response.create(
+                        model=self._embed_model, input=batch, encoding_format=fmt
+                    )
+                return self._decode_embeddings_response(json.loads(raw.content), len(batch))
+            except openai.APIStatusError as exc:
+                if not self._should_retry_float(fmt, exc):
+                    raise
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def __call__(self, texts: list[str]) -> NDArray[np.float32]:
         if not texts:
             return np.zeros((0, 0), dtype=np.float32)
-        if self._model_provider != "openai":
-            with self._sync_slot():
-                raw = self._embedder(texts)
-            return normalize_embedding_batch(raw, label="Embedder")
         client = self._get_sync_client()
-        n = len(texts)
-        if n <= self._batch_size:
-            return normalize_embedding_batch(self._sync_batch(client, texts), label="Embedder")
-        vectors: list[Any] = []
-        for start in range(0, n, self._batch_size):
-            vectors.extend(self._sync_batch(client, texts[start : start + self._batch_size]))
+        vectors = [vec for batch in self._split_batches(texts) for vec in self._sync_batch(client, batch)]
         return normalize_embedding_batch(vectors, label="Embedder")
 
     async def acall(self, texts: list[str]) -> NDArray[np.float32]:
-        """Embed texts asynchronously via pooled AsyncOpenAI (or dspy.Embedder fallback)."""
+        """Embed texts asynchronously via pooled AsyncOpenAI."""
         if not texts:
             return np.zeros((0, 0), dtype=np.float32)
-        if self._model_provider != "openai":
-            async with self._async_slot():
-                raw = await self._embedder.acall(texts)
-            return normalize_embedding_batch(raw, label="Embedder")
         client = self._get_async_client()
-        n = len(texts)
-        if n <= self._batch_size:
-            return normalize_embedding_batch(await self._async_batch(client, texts), label="Embedder")
-        batches = [texts[start : start + self._batch_size] for start in range(0, n, self._batch_size)]
+        batches = self._split_batches(texts)
+        if len(batches) == 1:
+            return normalize_embedding_batch(await self._async_batch(client, batches[0]), label="Embedder")
         results = await asyncio.gather(*(self._async_batch(client, batch) for batch in batches))
         vectors = [vec for part in results for vec in part]
         return normalize_embedding_batch(vectors, label="Embedder")
@@ -267,14 +255,14 @@ class PipelineEmbedder:
         )(self._embed_batch)
 
     async def invoke(self, texts: list[str]) -> NDArray[np.float32]:
-        if isinstance(self._embed_fn, DspyBatchEmbedder):
+        if isinstance(self._embed_fn, OpenAIBatchEmbedder):
             return await self._embed_fn.acall(texts)
         raw = await asyncio.to_thread(self._embed_fn, texts)
         return np.asarray(raw, dtype=np.float32)
 
     async def aclose(self) -> None:
-        """Close the underlying DspyBatchEmbedder client on the active event loop if present."""
-        if isinstance(self._embed_fn, DspyBatchEmbedder):
+        """Close the underlying OpenAIBatchEmbedder client on the active event loop if present."""
+        if isinstance(self._embed_fn, OpenAIBatchEmbedder):
             await self._embed_fn.aclose()
 
     def __coco_memo_key__(self) -> object:
@@ -289,7 +277,7 @@ class PipelineEmbedder:
         if (arr.ndim != 2 or arr.shape[0] != len(texts) or arr.shape[1] < 1) and len(texts) > 1:
             raise coco.RetryWithSmallerBatch()
         expected_dim = self._dim
-        if isinstance(self._embed_fn, DspyBatchEmbedder):
+        if isinstance(self._embed_fn, OpenAIBatchEmbedder):
             if (
                 arr.ndim != 2
                 or arr.shape[0] != len(texts)

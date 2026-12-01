@@ -10,8 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, TypeGuard
 
 from yaw.core import HydratedPassage
-
-from .types import RetrievalIndex, SearchResult
+from yaw.retrieval.types import RetrievalIndex, SearchResult
 
 NO_MATCHES_TEXT = "No matching passages found."
 _CONTROL_WS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\s]+")

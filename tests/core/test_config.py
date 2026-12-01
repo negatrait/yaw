@@ -347,7 +347,7 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
     for sec_name, table in parsed.items():
         assert isinstance(table, dict)
         for key in table:
-            field_name = config_mod._OPTIMIZATION_KEY_ALIASES.get(key, key) if sec_name == "optimization" else key
+            field_name = config_mod.OPTIMIZATION_KEY_ALIASES.get(key, key) if sec_name == "optimization" else key
             toml_pairs.add((sec_name, field_name))
 
     commented_optional: set[tuple[str, str]] = set()
@@ -372,8 +372,8 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
     assert commented_optional <= {("inference", "api_key"), ("inference", "max_output_tokens"), *optional_1_0}
     assert toml_pairs.isdisjoint(commented_optional)
 
-    expected_pairs = {(sec, field_name) for field_name, sec in config_mod._FIELD_TO_SECTION.items()}
-    assert len(config_mod._FIELD_TO_SECTION) == 37
+    expected_pairs = {(sec, field_name) for field_name, sec in config_mod.FIELD_TO_SECTION.items()}
+    assert len(config_mod.FIELD_TO_SECTION) == 37
     present_pairs = toml_pairs | commented_optional
     assert present_pairs <= expected_pairs
     assert (expected_pairs - present_pairs) <= optional_1_0
@@ -639,3 +639,26 @@ def test_runtime_and_inference_env_overrides(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setenv("YAW_QA_MODEL", "")
     assert load_config(toml_path).qa_model == ""
     assert YawConfig(workspace_root=tmp_path).qa_model == ""
+
+
+def test_optimization_status_path_api_key_strip_and_custom_excluded_patterns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("YAW_API_KEY", "  \t ")
+    monkeypatch.setenv("OPENAI_API_KEY", " sk-openai-42 \n")
+    cfg_openai = YawConfig(workspace_root=tmp_path)
+    assert cfg_openai.api_key == "sk-openai-42"
+
+    monkeypatch.setenv("YAW_API_KEY", " sk-yaw-99 ")
+    cfg_yaw = YawConfig(workspace_root=tmp_path)
+    assert cfg_yaw.api_key == "sk-yaw-99"
+    assert cfg_yaw.optimization_status_path == (tmp_path / ".yaw" / "dspy_status.json").resolve()
+    assert not (tmp_path / ".yaw").exists()
+
+    custom_cfg = YawConfig(workspace_root=tmp_path, excluded_patterns=("*.pyc",))
+    opt_cfg = custom_cfg.for_optimization(wiki_root=".yaw/opt_wiki", raw_root=".yaw/opt_raw")
+    assert "*.pyc" in opt_cfg.excluded_patterns
+    assert "**/.*" in opt_cfg.excluded_patterns
+    assert "**/.*/**" in opt_cfg.excluded_patterns
+    assert opt_cfg.wiki_root == (tmp_path / ".yaw" / "opt_wiki").resolve()
+    assert opt_cfg.raw_root == (tmp_path / ".yaw" / "opt_raw").resolve()

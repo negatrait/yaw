@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaw.retrieval as yret
 import yaw.runtime as yrt
 import yaw.wiki as yw
-
-from .core import (
+from yaw.core import (
     QAResult,
     YawRuntimeError,
     extract_inline_chunk_ids,
@@ -20,17 +20,23 @@ from .core import (
     require_path,
     strip_inline_citations,
 )
+from yaw.wiki import iter_tool_observations
 
 if TYPE_CHECKING:
     import dspy
 
-    from .retrieval import RetrievalIndex
-    from .runtime import YawRuntime
+    from yaw.retrieval import RetrievalIndex
+    from yaw.runtime import YawRuntime
 
 PASSAGE_HEAD_RE = re.compile(r"^\[chunk_id=(\d+)\]\s+\([^)\n]+\)\s+score=([-+]?\d+(?:\.\d+)?):$", re.MULTILINE)
 
 
 ABSTAIN_REPLY = "Insufficient references in corpus"
+
+
+def is_abstain_reply(answer: str) -> bool:
+    """Return True when `answer` matches `ABSTAIN_REPLY` modulo inline citations and trailing `.`/`!`."""
+    return strip_inline_citations(answer).strip().rstrip(" .!").casefold() == ABSTAIN_REPLY.casefold()
 
 
 def __getattr__(name: str) -> Any:
@@ -63,32 +69,10 @@ def make_qa_tools(
     _admitted: bool = False,
 ) -> list[dspy.Tool]:
     """Build closure-bound DSPy tools wrapping `YawRuntime.make_runtime_tools`."""
-    import dspy
-
     fns = yrt.make_runtime_tools(
         rt, allow_scout=allow_scout, max_chars=max_chars, include_title=include_title, _admitted=_admitted
     )
-    return [dspy.Tool(fn, arg_desc=desc) for fn, desc in zip(fns, yrt.RUNTIME_TOOL_ARG_DESCS, strict=True)]
-
-
-def iter_tool_observations(history_msgs: Sequence[Any]) -> Iterator[str]:
-    """Yield successful text results from live or serialized DSPy ToolCalls."""
-    for msg in history_msgs:
-        if (tc := _field(msg, "tool_calls")) is None:
-            continue
-        calls = _field(tc, "tool_calls") or ()
-        tcr = _field(tc, "tool_call_results")
-        results = tcr if isinstance(tcr, list | tuple) else _field(tcr, "tool_call_results")
-        if not results:
-            continue
-        by_id = {cid: _field(c, "name", "") for c in calls if (cid := _field(c, "id")) is not None}
-        for i, res in enumerate(results):
-            pos_name = _field(calls[i], "name", "") if i < len(calls) else ""
-            name = _field(res, "name") or by_id.get(_field(res, "tool_call_id")) or pos_name
-            val = _field(res, "value")
-            if name == "submit" or _field(res, "is_error") or not isinstance(val, str):
-                continue
-            yield val
+    return list(yrt.build_dspy_tools(fns))
 
 
 def collect_tool_history(pred: Any) -> tuple[list[str], int, dict[int, tuple[float, int]]]:
@@ -120,15 +104,7 @@ def collect_tool_history(pred: Any) -> tuple[list[str], int, dict[int, tuple[flo
 
 def load_qa_artifact_state(artifact_path: Path | None) -> dict[str, Any] | None:
     """Read and validate a compiled QA DSPy JSON artifact payload from disk."""
-    return yw.read_validated_dspy_artifact(
-        artifact_path,
-        label="compiled QA program",
-        schema_ok=lambda payload: "react" in payload and "generate_action" not in payload,
-        schema_error=(
-            f"Compiled QA program at {artifact_path} has incompatible predictor schema "
-            "(expected 'react' without 'generate_action')."
-        ),
-    )
+    return yw.read_react_dspy_artifact(artifact_path, label="compiled QA program")
 
 
 def build_qa_agent(
@@ -187,6 +163,7 @@ def ask_question(
     """Execute one ReAct QA episode over live `YawRuntime` (or `index_snapshot`) and disk-verify citations."""
     from dspy.utils.exceptions import AdapterParseError, ContextWindowExceededError
 
+    t0 = time.perf_counter()
     if not isinstance(question, str) or not question.strip():
         raise YawRuntimeError("INVALID_INPUT", "question must be a non-empty string.")
     q = question.strip()
@@ -202,15 +179,14 @@ def ask_question(
         raise YawRuntimeError("MODEL_ERROR", f"QA model returned an invalid tool response: {exc}") from exc
     index = index_snapshot if index_snapshot is not None else yrt.get_retrieval_index(rt)
     answer, inline_ids, seen_scores, turns = validate_qa_prediction(pred, index)
-    abstained = strip_inline_citations(answer).rstrip(" .!").casefold().startswith(ABSTAIN_REPLY.casefold())
+    abstained = is_abstain_reply(answer)
     if abstained:
         answer = ABSTAIN_REPLY
         chosen_ids: list[int] = []
     elif inline_ids:
         chosen_ids = inline_ids[:max_citations]
     else:
-        ranked_cids = sorted(seen_scores.items(), key=lambda x: (-x[1][0], x[1][1]))
-        chosen_ids = [cid for cid, _ in ranked_cids if index.pos_of(cid) is not None][:max_citations]
+        raise YawRuntimeError("MODEL_ERROR", "QA answer must cite at least one [chunk_id=<int>].")
     citations = ()
     if chosen_ids:
         db_path = require_path(rt.config.db_path, "db_path")
@@ -239,6 +215,7 @@ def ask_question(
         answer=answer,
         citations=tuple([hp.pointer.span_label for hp in citations]),
         passages=citations,
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
         turns=turns,
     )
 

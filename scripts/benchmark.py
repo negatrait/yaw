@@ -124,9 +124,9 @@ def load_dataset_files(
 
 
 def _default_embedder(config: YawConfig) -> Any:
-    from yaw.pipeline import DspyBatchEmbedder
+    from yaw.pipeline import OpenAIBatchEmbedder
 
-    return DspyBatchEmbedder(config)
+    return OpenAIBatchEmbedder(config)
 
 
 def verify_embeddings(
@@ -442,10 +442,10 @@ def _resolve_resume_path(resume_dir: Path | None, dataset: str, pass_idx: int, p
 
 
 async def _embed_pending_queries(active_embed: EmbedFn, pending_texts: list[str]) -> NDArray[np.float32]:
-    from yaw.pipeline import DspyBatchEmbedder
+    from yaw.pipeline import OpenAIBatchEmbedder
     from yaw.retrieval import normalize_embedding_batch
 
-    if isinstance(active_embed, DspyBatchEmbedder):
+    if isinstance(active_embed, OpenAIBatchEmbedder):
         return await active_embed.acall(pending_texts)
     return normalize_embedding_batch(await asyncio.to_thread(active_embed, pending_texts), label="Embedder")
 

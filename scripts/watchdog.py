@@ -262,6 +262,23 @@ def _fmt(val: Any, spec: str) -> str:
     return format(val, spec) if isinstance(val, (int, float)) and not isinstance(val, bool) else "n/a"
 
 
+def _format_llm_status(llm: dict[str, Any]) -> tuple[str, str]:
+    if llm.get("server_up"):
+        llm_st = "up"
+    elif "server_up" in llm:
+        llm_st = "down"
+    else:
+        llm_st = "n/a"
+    tps = f"{_fmt(llm.get('llm_tps'), '.1f')} tok/s" if llm.get("llm_tps") is not None else "n/a"
+    return llm_st, tps
+
+
+def _format_db_row(name: str, info: dict[str, Any], locks: dict[str, Any]) -> tuple[str, str]:
+    tables = ", ".join(info.get("tables") or ()) or "none"
+    lock_state = "locked" if locks.get(f"{name}.lock") else "unlocked"
+    return name, f"`{_fmt(info.get('chunks'), ',')}` chunks • tables: `{tables}` • `{lock_state}`"
+
+
 def generate_report_markdown(snapshot: dict[str, Any]) -> str:
     """Format a concise mobile Markdown status report from a snapshot."""
     dbs, locks = snapshot.get("databases") or {}, snapshot.get("locks") or {}
@@ -271,13 +288,7 @@ def generate_report_markdown(snapshot: dict[str, Any]) -> str:
 
     d_best = _fmt(audit.get("best_val_score", dspy_st.get("best_val_score")), ".4f")
     d_cands = audit.get("num_candidates", len(audit.get("val_aggregate_scores") or ()))
-    if llm.get("server_up"):
-        llm_st = "up"
-    elif "server_up" in llm:
-        llm_st = "down"
-    else:
-        llm_st = "n/a"
-    tps = f"{_fmt(llm.get('llm_tps'), '.1f')} tok/s" if llm.get("llm_tps") is not None else "n/a"
+    llm_st, tps = _format_llm_status(llm)
     ram = f"{_fmt(res.get('pipeline_ram_gb'), '.2f')} GB"
     vram = f"{_fmt(res.get('pipeline_vram_gb'), '.2f')}/{_fmt(res.get('total_vram_gb'), '.2f')} GB"
     rows = [
@@ -285,15 +296,7 @@ def generate_report_markdown(snapshot: dict[str, Any]) -> str:
             "Daemon",
             f"`{st.get('lifecycle', 'stopped')}` • `{st.get('sync_state', 'idle')}` • pid `{st.get('pid') or 'none'}`",
         ),
-        *[
-            (
-                n,
-                f"`{_fmt(i.get('chunks'), ',')}` chunks • tables: `{', '.join(i.get('tables') or ()) or 'none'}` • "
-                f"`{'locked' if locks.get(f'{n}.lock') else 'unlocked'}`",
-            )
-            for n in ("yaw.db", "optimize_yaw.db")
-            for i in (dbs.get(n) or {},)
-        ],
+        *[_format_db_row(n, dbs.get(n) or {}, locks) for n in ("yaw.db", "optimize_yaw.db")],
         ("DSPy GEPA", f"`{dspy_st.get('state', 'idle')}` • cands `{d_cands or 0}` • best `{d_best}`"),
         ("LLM / GPU", f"server `{llm_st}` (`{tps}`) • GPU `{_fmt(temp, '.0f')}°C` • RAM `{ram}` • VRAM `{vram}`"),
     ]

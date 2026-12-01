@@ -16,8 +16,7 @@ from typing import Any
 import numpy as np
 
 from yaw.core import DASH_RE, YawRuntimeError, is_strict_int
-
-from .types import CJK_RUN_RE, POSS_RE, ChunkColumns, empty_chunk_columns
+from yaw.retrieval.types import CJK_RUN_RE, POSS_RE, ChunkColumns, empty_chunk_columns
 
 _REQUIRED_INDEX_TABLES: frozenset[str] = frozenset(
     {"chunks", "chunk_fts", "chunk_vocab", "rabitq_index", "citation_graph"}

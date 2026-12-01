@@ -1,0 +1,878 @@
+"""Unmocked tests for cyclic diffusion, neighbor expansion, pool_k/coverage, SVD deflation, and steering."""
+
+from __future__ import annotations
+
+import builtins
+import contextlib
+import math
+import sqlite3
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, cast
+
+import numpy as np
+import pytest
+from numpy.typing import NDArray
+
+import yaw.retrieval.diffusion as retrieval_diffusion
+import yaw.retrieval.fts_query as retrieval_fts_query
+import yaw.retrieval.neighbors as retrieval_neighbors
+import yaw.retrieval.operators as retrieval_operators
+import yaw.retrieval.rabitq as retrieval_rabitq
+import yaw.retrieval.rescore as retrieval_rescore
+import yaw.retrieval.search as retrieval_search
+from tests.retrieval.retrieval_helpers import (
+    _EMBED_64,
+    _compute_exact_post,
+    _identical_embed,
+    _index_corpus,
+)
+from tests.wire_replay import make_test_config, topic_embed
+from yaw.core import YawConfig, YawRuntimeError
+from yaw.pipeline import (
+    open_managed_db,
+    reconcile_index_tables,
+)
+from yaw.retrieval import (
+    CitationGraph,
+    RetrievalIndex,
+    SearchResult,
+    SentenceRescorePlan,
+    build_recall_payload,
+    build_retrieval_index,
+    dedup_ranked_positions,
+    empty_retrieval_index,
+    expand_citation_neighbors,
+    fetch_point_vectors,
+    finalize_search_rescore,
+    format_recall_text,
+    hydrate_ranked_passages,
+    open_readonly_db,
+    prepare_query_vector,
+    prepare_search_rescore,
+    search_index,
+    split_chunk_sentences,
+)
+
+
+def _verify_duplicate_span_coverage(tmp_path: Path) -> None:
+    cfg = make_test_config(tmp_path / "dup_cov", chunk_size=140, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "doc_a.md").write_text(
+        "# Alpha Hub\n\n"
+        "## Section One\nOrbital booster primary valve calibration protocol.\n\n"
+        "## Section Two\n" + ("Geology basalt limestone secondary outcrop details. " * 3) + "\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "doc_b.md").write_text(
+        "# Beta Node\nOrbital booster emergency stage check.\n",
+        encoding="utf-8",
+    )
+    _index_corpus(cfg)
+
+    with contextlib.closing(sqlite3.connect(cfg.db_path)) as rw_conn:
+        row_top = rw_conn.execute(
+            "SELECT chunk_id, embedding_f16, rel_path, source_hash, start_line, end_line, "
+            "char_start, char_end, ast_island_start, ast_island_end, title "
+            "FROM chunks WHERE rel_path = 'doc_a.md' ORDER BY start_line LIMIT 1"
+        ).fetchone()
+        assert row_top is not None
+        dup_cid = int(rw_conn.execute("SELECT MAX(chunk_id) FROM chunks").fetchone()[0]) + 50
+        rw_conn.execute(
+            "INSERT INTO chunks (chunk_id, embedding_f16, rel_path, source_hash, start_line, end_line, "
+            "char_start, char_end, ast_island_start, ast_island_end, title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (dup_cid, *row_top[1:]),
+        )
+        rw_conn.execute(
+            "INSERT INTO chunk_fts(rowid, title, body) VALUES (?, ?, ?)",
+            (dup_cid, str(row_top[10]), "Orbital booster primary valve calibration protocol."),
+        )
+        rw_conn.commit()
+    with contextlib.closing(open_managed_db(cfg.db_path)) as conn_mgr:
+        reconcile_index_tables(
+            conn_mgr,
+            embedding_model=cfg.embedding_model,
+            task_mode=cfg.embedding_task_mode,
+            corpus_root=cfg.corpus_root,
+        )
+
+    q = "orbital booster primary valve"
+    q_vec = _EMBED_64([q])[0]
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        assert idx.size >= 4
+        res = search_index(idx, q_vec, query_text=q, conn=ro_conn, top_k=3, pool_k=50)
+        raw_top3_cids = [cid for cid, _ in res.ranked[:3]]
+        dedup3 = dedup_ranked_positions(idx, res.ranked, limit=3, include_island=True)
+        dedup_top3_cids = [cid for _, cid, _ in dedup3]
+        assert len(dedup_top3_cids) == 3
+        assert len(raw_top3_cids) == 3 and dup_cid in raw_top3_cids
+        assert dedup_top3_cids != raw_top3_cids
+        post, elig = _compute_exact_post(idx, q_vec, q, ro_conn)
+        expected_cov = float(post[[p for p, _, _ in dedup3]].sum() / max(float(post[elig].sum()), 1e-12))
+        naive_cov = float(
+            post[[p for c in raw_top3_cids if (p := idx.pos_of(c)) is not None]].sum()
+            / max(float(post[elig].sum()), 1e-12)
+        )
+        assert res.coverage == pytest.approx(expected_cov, abs=1e-12)
+        assert res.coverage != pytest.approx(naive_cov, abs=1e-6)
+        res_t1 = search_index(idx, q_vec, query_text=q, conn=ro_conn, top_k=1, pool_k=50)
+        assert dup_cid not in {c for c, _ in res_t1.next_candidates}
+        assert len({c for c, _ in res_t1.next_candidates}) == len(res_t1.next_candidates)
+
+
+def test_multihop_cyclic_diffusion_noisyor_dpp_maxp_and_staleness(tmp_path: Path) -> None:
+    cfg = make_test_config(tmp_path, chunk_size=260, chunk_overlap=0, min_chunk_size=20)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+
+    (cfg.corpus_root / "doc_a.md").write_text(
+        "# Alpha Lattice\nAlpha Lattice cites Beta Manifold and Delta Protocol for coordinate staging.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "doc_b.md").write_text(
+        "# Beta Manifold\nBeta Manifold proves the bridge between Gamma Theorem and Alpha Lattice.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "doc_c.md").write_text(
+        "# Gamma Theorem\nGamma Theorem extends Beta Manifold with harmonic XylophoneZither proof.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "doc_d.md").write_text(
+        "# Delta Protocol\nDelta Protocol confirms Alpha Lattice intersection with Beta Manifold.\n",
+        encoding="utf-8",
+    )
+    long_paras = [
+        f"Booster section {k}: " + " ".join(f"Orbital booster spec calibration step {k}_{j}." for j in range(1, 16))
+        for k in range(1, 6)
+    ]
+    (cfg.corpus_root / "long_multi.md").write_text(
+        "# Booster Spec\nCross-check Booster Backup for orbital booster staging.\n\n" + "\n\n".join(long_paras) + "\n",
+        encoding="utf-8",
+    )
+    backup_file = cfg.corpus_root / "backup.md"
+    backup_file.write_text(
+        "# Booster Backup\nSee Booster Spec. Orbital booster emergency valve procedure.\n",
+        encoding="utf-8",
+    )
+    for i in range(6):
+        (cfg.corpus_root / f"geology_{i}.md").write_text(
+            f"# Geology Sample {i}\nBasalt limestone outcrop survey log entry {i}.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        assert idx.num_citation_edges > 0
+
+        # Multi-hop cyclic citation diffusion: doc_c shares zero lexical tokens or topic axis with "alpha lattice"
+        q_cyc = _EMBED_64(["alpha lattice"])[0]
+        res_cyc = search_index(idx, q_cyc, query_text="Alpha Lattice", conn=ro_conn, top_k=12)
+        paths_cyc = [idx.rel_path_at(p) for cid, _ in res_cyc.ranked if (p := idx.pos_of(cid)) is not None]
+        assert "doc_a.md" in paths_cyc[:3]
+        assert "doc_b.md" in paths_cyc[:4]
+        assert "doc_c.md" in paths_cyc
+        score_by_path = {idx.rel_path_at(p): sc for cid, sc in res_cyc.ranked if (p := idx.pos_of(cid)) is not None}
+        assert score_by_path["doc_c.md"] > score_by_path["geology_0.md"]
+
+        # Noisy-OR across >= 2 title references in query
+        q_multi = _EMBED_64(["alpha protocol"])[0]
+        res_nor = search_index(
+            idx,
+            q_multi,
+            query_text="How do Alpha Lattice and Delta Protocol connect via Beta Manifold?",
+            conn=ro_conn,
+            top_k=5,
+        )
+        assert isinstance(res_nor, SearchResult)
+        nor_paths = [idx.rel_path_at(p) for cid, _ in res_nor.ranked if (p := idx.pos_of(cid)) is not None]
+        assert {"doc_a.md", "doc_d.md"}.issubset(set(nor_paths))
+
+        # Rank-1 Cholesky DPP + MaxP deferral: multi-chunk doc must not starve backup.md
+        q_boost = _EMBED_64(["orbital booster"])[0]
+        res_boost = search_index(idx, q_boost, query_text="orbital booster", conn=ro_conn, top_k=50)
+        top2 = hydrate_ranked_passages(idx, res_boost.ranked, cfg.corpus_root, conn=ro_conn, top_k=2)
+        assert {hp.pointer.rel_posix_path for hp in top2} == {"backup.md", "long_multi.md"}
+        assert all(not hp.stale_on_disk for hp in top2)
+
+        # Disk mutation -> stale_on_disk=True and empty text on hydration
+        backup_file.write_text("# Booster Backup\nMutated after indexing.\n", encoding="utf-8")
+        stale = hydrate_ranked_passages(idx, res_boost.ranked, cfg.corpus_root, conn=ro_conn, top_k=2)
+        by_path = {hp.pointer.rel_posix_path: hp for hp in stale}
+        assert by_path["backup.md"].stale_on_disk is True
+        assert by_path["backup.md"].text == ""
+        assert by_path["long_multi.md"].stale_on_disk is False
+
+
+def test_expand_citation_neighbors_filters_glob_masked_and_solo(tmp_path: Path) -> None:
+    cfg = make_test_config(tmp_path, chunk_size=300, chunk_overlap=0, min_chunk_size=20)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    (cfg.corpus_root / "sub").mkdir(parents=True)
+    (cfg.corpus_root / "root_doc.md").write_text(
+        "# Root Anchor\nRoot Anchor references Sub Alpha and Sub Beta.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "sub" / "sub_a.md").write_text(
+        "# Sub Alpha\nSub Alpha expands Root Anchor measurements.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "sub" / "sub_b.md").write_text(
+        "# Sub Beta\nSub Beta records distinct instrumentation from Root Anchor.\n",
+        encoding="utf-8",
+    )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        cid_by_path = {idx.rel_path_at(i): int(idx.chunk_ids[i]) for i in range(idx.size)}
+        root_cid = cid_by_path["root_doc.md"]
+
+        all_nb = expand_citation_neighbors(idx, root_cid, corpus_root=cfg.corpus_root, conn=ro_conn, top_k=5)
+        assert len(all_nb) == 2
+        assert all(cid != root_cid for cid, _ in all_nb)
+
+        glob_nb = expand_citation_neighbors(
+            idx, root_cid, corpus_root=cfg.corpus_root, conn=ro_conn, top_k=5, path_glob="sub/*.md"
+        )
+        assert {cid_by_path["sub/sub_a.md"], cid_by_path["sub/sub_b.md"]} == {cid for cid, _ in glob_nb}
+
+        masked_nb = expand_citation_neighbors(
+            idx,
+            root_cid,
+            corpus_root=cfg.corpus_root,
+            conn=ro_conn,
+            top_k=5,
+            masked_rel_paths=["sub/sub_a.md"],
+        )
+        assert [cid for cid, _ in masked_nb] == [cid_by_path["sub/sub_b.md"]]
+
+        with pytest.raises(YawRuntimeError) as exc_bad_k:
+            expand_citation_neighbors(idx, root_cid, corpus_root=cfg.corpus_root, conn=ro_conn, top_k=0)
+        assert exc_bad_k.value.code == "INVALID_INPUT"
+
+    # Solo N=1 corpus -> expand_citation_neighbors returns []
+    solo_cfg = make_test_config(tmp_path / "solo", chunk_size=300, chunk_overlap=0, min_chunk_size=20)
+    assert solo_cfg.corpus_root is not None and solo_cfg.db_path is not None
+    solo_cfg.corpus_root.mkdir(parents=True)
+    (solo_cfg.corpus_root / "solo.md").write_text("# Solo\nSingle passage corpus only.\n", encoding="utf-8")
+    _index_corpus(solo_cfg)
+    with contextlib.closing(open_readonly_db(solo_cfg.db_path)) as s_conn:
+        s_idx = build_retrieval_index(s_conn)
+        assert (
+            expand_citation_neighbors(s_idx, int(s_idx.chunk_ids[0]), corpus_root=solo_cfg.corpus_root, conn=s_conn)
+            == []
+        )
+
+
+def test_n1_and_identical_vectors_produce_zero_nan_and_finite_search_result(tmp_path: Path) -> None:
+    # N=1 corpus
+    n1_cfg = make_test_config(tmp_path / "n1", chunk_size=300, chunk_overlap=0, min_chunk_size=20)
+    assert n1_cfg.corpus_root is not None and n1_cfg.db_path is not None
+    n1_cfg.corpus_root.mkdir(parents=True)
+    (n1_cfg.corpus_root / "one.md").write_text(
+        "# Only Note\nSingle document geometric bound check.\n",
+        encoding="utf-8",
+    )
+    _index_corpus(n1_cfg, embed_fn=_EMBED_64)
+
+    with contextlib.closing(open_readonly_db(n1_cfg.db_path)) as conn1:
+        idx1 = build_retrieval_index(conn1)
+        assert idx1.size == 1 and idx1.d_eff >= 2.0
+        assert np.all(np.isfinite(idx1.mean_vec)) and np.all(np.isfinite(idx1.ip_norm))
+        q_vec = _EMBED_64(["single document"])[0]
+        res1 = search_index(idx1, q_vec, query_text="single document", conn=conn1, top_k=5)
+        assert res1.n_candidates == 1
+        assert len(res1.ranked) == 1
+        assert math.isfinite(res1.log_bf)
+        assert math.isfinite(res1.max_chunk_score)
+        assert math.isfinite(res1.top1_cosine)
+        assert math.isfinite(res1.d_eff) and res1.d_eff >= 2.0
+        assert all(math.isfinite(sc) for _, sc in res1.ranked)
+
+    # Identical embeddings across N=6 chunks
+    id_cfg = make_test_config(tmp_path / "identical", chunk_size=300, chunk_overlap=0, min_chunk_size=20)
+    assert id_cfg.corpus_root is not None and id_cfg.db_path is not None
+    id_cfg.corpus_root.mkdir(parents=True)
+    for i in range(6):
+        (id_cfg.corpus_root / f"doc_{i}.md").write_text(
+            f"# Doc {i}\nIdentical embedding vector entry number {i}.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(id_cfg, embed_fn=_identical_embed)
+
+    with contextlib.closing(open_readonly_db(id_cfg.db_path)) as conn_id:
+        idx_id = build_retrieval_index(conn_id)
+        assert idx_id.size == 6 and idx_id.d_eff >= 2.0
+        assert np.all(np.isfinite(idx_id.mean_vec))
+        assert np.all(np.isfinite(idx_id.ip_norm)) and np.all(idx_id.ip_norm > 0.0)
+        q_id = _identical_embed(["entry"])[0]
+        res_id = search_index(idx_id, q_id, query_text="entry number", conn=conn_id, top_k=4)
+        assert 1 <= res_id.n_candidates <= 4
+        assert math.isfinite(res_id.log_bf)
+        assert math.isfinite(res_id.max_chunk_score)
+        assert math.isfinite(res_id.top1_cosine)
+        assert all(math.isfinite(sc) for _, sc in res_id.ranked)
+
+
+def test_coverage_pool_k_parity_and_duplicate_span_top_k(tmp_path: Path) -> None:
+    cfg = make_test_config(tmp_path, chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for i in range(56):
+        kw = "orbital booster valve protocol" if i < 18 else f"geology basalt survey note {i}"
+        (cfg.corpus_root / f"doc_{i:02d}.md").write_text(
+            f"# Doc {i:02d}\nEntry {i:02d}: {kw} calibration record {i}.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+
+    q = "orbital booster valve"
+    q_vec = _EMBED_64([q])[0]
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        assert idx.size == 56
+        res_pool50 = search_index(idx, q_vec, query_text=q, conn=ro_conn, top_k=50)
+        res_u5 = search_index(idx, q_vec, query_text=q, conn=ro_conn, top_k=5, pool_k=50)
+        assert res_u5.ranked == res_pool50.ranked
+        assert res_u5.n_candidates == res_pool50.n_candidates
+
+        post, eligible = _compute_exact_post(idx, q_vec, q, ro_conn)
+        denom = max(float(post[eligible].sum()), 1e-12)
+        covs: list[float] = []
+        for k in (2, 5, 10):
+            rk = search_index(idx, q_vec, query_text=q, conn=ro_conn, top_k=k, pool_k=50)
+            top_pos = [p for p, _, _ in dedup_ranked_positions(idx, rk.ranked, limit=k, include_island=True)]
+            expected_cov = float(post[top_pos].sum() / denom)
+            assert 0.0 < rk.coverage <= 1.0
+            assert rk.coverage == pytest.approx(expected_cov, abs=1e-12)
+            assert len(rk.next_candidates) == 3
+            covs.append(rk.coverage)
+        assert covs[0] < covs[1] < covs[2]
+
+    _verify_duplicate_span_coverage(tmp_path)
+
+
+def _setup_links_corpus(tmp_path: Path) -> Any:
+    cfg = make_test_config(tmp_path, chunk_size=180, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+
+    (cfg.corpus_root / "source.md").write_text(
+        "# Source Hub\nSource Hub cites Beta Manifold and uses orbital quantumflux_alpha with Gamma Node.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "beta.md").write_text(
+        "# Beta Manifold\n"
+        "Beta Manifold primary orbital booster section with internal shared_intra_phrase note.\n\n"
+        + ("Filler secondary chunk mentioning shared_intra_phrase and orbital baseline details. " * 2)
+        + "\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "gamma.md").write_text(
+        "# Gamma Node\nGamma Node pairs orbital quantumflux_alpha alongside common_shared_pair calibration.\n",
+        encoding="utf-8",
+    )
+    for k in range(4):
+        (cfg.corpus_root / f"common_{k}.md").write_text(
+            f"# Common {k}\nCommon {k} uses common_shared_pair and orbital valve baseline {k}.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+    return cfg
+
+
+def test_search_result_links_multi_chunk_cites_and_cross_doc_pmi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _setup_links_corpus(tmp_path)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        assert idx.citation_graph is not None
+        beta_chunks = [int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "beta.md"]
+        assert len(beta_chunks) >= 2
+        src_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "source.md")
+
+        io_calls: list[str] = []
+        orig_open = builtins.open
+        orig_rb = Path.read_bytes
+        orig_rt = Path.read_text
+        monkeypatch.setattr(builtins, "open", lambda f, *a, **kw: (io_calls.append(str(f)), orig_open(f, *a, **kw))[1])
+        monkeypatch.setattr(Path, "read_bytes", lambda self: (io_calls.append(self.as_posix()), orig_rb(self))[1])
+        monkeypatch.setattr(
+            Path, "read_text", lambda self, *a, **kw: (io_calls.append(self.as_posix()), orig_rt(self, *a, **kw))[1]
+        )
+
+        q = "orbital booster Beta Manifold Source Hub Gamma Node"
+        q_vec = _EMBED_64([q])[0]
+        res = search_index(idx, q_vec, query_text=q, conn=ro_conn, top_k=4, pool_k=50)
+        assert io_calls == []
+
+        deduped = dedup_ranked_positions(idx, res.ranked, limit=7)
+        cand_cids = [int(idx.chunk_ids[p]) for p, _, _ in deduped]
+        best_beta_cid = next(cid for cid in cand_cids if cid in beta_chunks)
+        assert ("cite", src_cid, best_beta_cid, "") in res.links
+        for other_b in beta_chunks:
+            if other_b != best_beta_cid:
+                assert ("cite", src_cid, other_b, "") not in res.links
+
+        # Verify <= 1 global rarest cross-doc PMI edge on extracted link kernel
+        pmi_links = [lnk for lnk in res.links if lnk[0] == "pmi"]
+        assert len(pmi_links) <= 1
+        assert all(
+            (p_a := idx.pos_of(lnk[1])) is not None
+            and (p_b := idx.pos_of(lnk[2])) is not None
+            and idx.path_idx[p_a] != idx.path_idx[p_b]
+            for lnk in res.links
+        )
+
+
+def test_extract_candidate_links_rarest_global_pmi_and_render(tmp_path: Path) -> None:
+    cfg = _setup_links_corpus(tmp_path)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        assert idx.citation_graph is not None
+        q = "orbital booster Beta Manifold Source Hub Gamma Node"
+        q_vec = _EMBED_64([q])[0]
+        res = search_index(idx, q_vec, query_text=q, conn=ro_conn, top_k=4, pool_k=50)
+        deduped = dedup_ranked_positions(idx, res.ranked, limit=7)
+        top_pos = [p for p, _, _ in deduped[:4]]
+        next_pos = [p for p, _, _ in deduped[4:7]]
+
+        # Confirm global rarest cross-doc PMI selection deterministically with two synthetic cross-doc terms
+        cg = idx.citation_graph
+        p0, p1, p2 = top_pos[0], top_pos[1], top_pos[2]
+        assert len({int(idx.path_idx[p0]), int(idx.path_idx[p1]), int(idx.path_idx[p2])}) == 3
+        cpmi_lists: list[list[int]] = [[0] for _ in range(idx.size)]
+        cpmi_lists[p0] = [0, 1]
+        cpmi_lists[p1] = [0]
+        cpmi_lists[p2] = [1]
+        pmi_indptr = np.array([0, idx.size - 2, idx.size], dtype=np.int32)
+        pmi_indices = np.zeros(idx.size, dtype=np.int32)
+        cpmi_indptr = np.zeros(idx.size + 1, dtype=np.int32)
+        np.cumsum([len(lst) for lst in cpmi_lists], dtype=np.int32, out=cpmi_indptr[1:])
+        cpmi_indices = np.array([x for lst in cpmi_lists for x in lst], dtype=np.int32)
+        cg_pmi = CitationGraph(
+            fi=cg.fi,
+            fx=cg.fx,
+            ri=cg.ri,
+            rx=cg.rx,
+            dc_indptr=cg.dc_indptr,
+            dc_indices=cg.dc_indices,
+            pmi_indptr=pmi_indptr,
+            pmi_indices=pmi_indices,
+            cpmi_indptr=cpmi_indptr,
+            cpmi_indices=cpmi_indices,
+            pmi_terms=("common_phrase", 'rare\n"phrase"\x07'),
+            prop_nouns=cg.prop_nouns,
+            doc_titles=cg.doc_titles,
+        )
+        idx_pmi = replace(idx, citation_graph=cg_pmi)
+        links_pmi = retrieval_rescore.extract_candidate_links(idx_pmi, top_pos, next_pos)
+        pmi_only = [lnk for lnk in links_pmi if lnk[0] == "pmi"]
+        assert pmi_only == [("pmi", int(idx.chunk_ids[p0]), int(idx.chunk_ids[p2]), "rare phrase")]
+
+        direct_payload = build_recall_payload((), links=links_pmi) | {
+            "results": [
+                {
+                    "rank": 1,
+                    "chunk_id": int(idx.chunk_ids[p0]),
+                    "score": 1.0,
+                    "text": "x",
+                    "content_hash": "sha256:0",
+                    "source": {"rel_posix_path": "a.md", "start_line": 1, "end_line": 1},
+                }
+            ]
+        }
+        rendered_links = format_recall_text(direct_payload)
+        assert f'{int(idx.chunk_ids[p0])}~pmi("rare phrase")~{int(idx.chunk_ids[p2])}' in rendered_links
+
+
+def _build_hub_corpus(base: Path) -> tuple[YawConfig, RetrievalIndex, NDArray[np.float32]]:
+    cfg = make_test_config(base, chunk_size=130, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "hub.md").write_text(
+        "# Alpha Hub\n\n## Dual\nOrbital booster primary section one citing Beta Node telemetry details.\n\n"
+        "Orbital booster secondary section two confirming Beta Node calibration tolerances.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "beta.md").write_text("# Beta Node\nBeta Node confirms Alpha Hub telemetry.\n", encoding="utf-8")
+    (cfg.corpus_root / "plain.txt").write_text("Plain single-island note about basalt.\n", encoding="utf-8")
+    _index_corpus(cfg)
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
+    q1d = prepare_query_vector(idx, _EMBED_64(["orbital booster"]))
+    return cfg, idx, q1d
+
+
+def test_search_input_validation_exclusions_and_huge_masked_query(tmp_path: Path) -> None:
+    cfg, idx, q1d = _build_hub_corpus(tmp_path / "search_validation")
+    assert q1d.shape == (idx.dim,)
+    assert cfg.db_path is not None
+
+    for bad_q in (
+        np.ones(idx.dim + 1, dtype=np.float32),
+        np.zeros(idx.dim, dtype=np.float32),
+        np.full(idx.dim, np.nan, dtype=np.float32),
+        np.full(idx.dim, np.inf, dtype=np.float32),
+    ):
+        with pytest.raises(YawRuntimeError) as exc_q:
+            prepare_query_vector(idx, bad_q)
+        assert exc_q.value.code == "INVALID_INPUT"
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        for bad_top in (cast(Any, True), 0):
+            with pytest.raises(YawRuntimeError) as exc_top:
+                search_index(idx, q1d, conn=ro, top_k=bad_top)
+            assert exc_top.value.code == "INVALID_INPUT"
+        for bad_pool in (cast(Any, True), -1):
+            with pytest.raises(YawRuntimeError) as exc_pool:
+                search_index(idx, q1d, conn=ro, pool_k=bad_pool)
+            assert exc_pool.value.code == "INVALID_INPUT"
+
+        with pytest.raises(YawRuntimeError) as exc_miss_ops:
+            search_index(replace(idx, citation_graph=None), q1d, conn=ro)
+        assert exc_miss_ops.value.code == "CONSISTENCY_ERROR"
+
+        all_cids = [int(c) for c in idx.chunk_ids]
+        res_excl_one = search_index(idx, q1d, query_text="orbital booster", conn=ro, exclude_chunk_ids=[all_cids[0]])
+        assert all_cids[0] not in {cid for cid, _ in res_excl_one.ranked}
+
+        res_excl_all = search_index(idx, q1d, query_text="orbital booster", conn=ro, exclude_chunk_ids=all_cids)
+        assert res_excl_all.ranked == () and res_excl_all.n_candidates == 0
+        q_huge_masked = np.zeros(idx.dim, dtype=np.float32)
+        q_huge_masked[0] = np.float32(1e20)
+        res_huge_masked = search_index(
+            idx,
+            q_huge_masked,
+            query_text="orbital",
+            conn=ro,
+            masked_rel_paths=idx.distinct_paths,
+        )
+        assert res_huge_masked.ranked == () and res_huge_masked.n_candidates == 0
+        with pytest.raises(YawRuntimeError) as exc_zero_masked:
+            search_index(
+                idx,
+                np.zeros(idx.dim, dtype=np.float32),
+                query_text="orbital",
+                conn=ro,
+                masked_rel_paths=idx.distinct_paths,
+            )
+        assert exc_zero_masked.value.code == "INVALID_INPUT"
+
+
+def test_expand_neighbors_ast_island_masking_and_input_guards(tmp_path: Path) -> None:
+    cfg, idx, _ = _build_hub_corpus(tmp_path / "neighbor_edges")
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    hub_cids = sorted(
+        (int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "hub.md"),
+        key=lambda c: int(idx.start_line[idx.pos_of(c) or 0]),
+    )
+    plain_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "plain.txt")
+    assert len(hub_cids) >= 3
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        nbs = expand_citation_neighbors(idx, hub_cids[1], corpus_root=cfg.corpus_root, conn=ro, top_k=5)
+        assert any(cid == hub_cids[2] for cid, _ in nbs)
+        assert expand_citation_neighbors(idx, plain_cid, corpus_root=cfg.corpus_root, conn=ro, top_k=5)
+        assert (
+            expand_citation_neighbors(
+                idx,
+                plain_cid,
+                corpus_root=cfg.corpus_root,
+                conn=ro,
+                masked_rel_paths=[p for p in idx.distinct_paths if p != "plain.txt"],
+            )
+            == []
+        )
+        with pytest.raises(YawRuntimeError) as exc_nb_bool:
+            expand_citation_neighbors(idx, True, corpus_root=cfg.corpus_root, conn=ro)
+        assert exc_nb_bool.value.code == "INVALID_INPUT"
+        with pytest.raises(YawRuntimeError) as exc_nb_ops:
+            expand_citation_neighbors(replace(idx, diffusion_ops=None), plain_cid, corpus_root=cfg.corpus_root, conn=ro)
+        assert exc_nb_ops.value.code == "CONSISTENCY_ERROR"
+
+
+def test_diffusion_operators_lut_rebuild_and_symmetric_cycle_convergence(tmp_path: Path) -> None:
+    _, idx, q1d = _build_hub_corpus(tmp_path / "diff_ops")
+    assert idx.diffusion_ops is not None
+    steered_no_lut = retrieval_diffusion.apply_tangent_steer_ops(
+        replace(idx.diffusion_ops, edge_beta_lut=None),
+        np.zeros(idx.size, dtype=np.float32),
+        idx.d_eff,
+        idx.size,
+        1.5,
+    )
+    assert steered_no_lut.m_fwd_t is not None
+
+    sym_vecs = np.eye(2, 64, dtype=np.float32)
+    sym_rot = retrieval_rabitq.build_rotator(64)
+    sym_codes, _ = retrieval_rabitq.pack_rabitq_soa(sym_vecs, sym_rot)
+    sym_cg = CitationGraph(
+        fi=np.array([0, 1, 2], dtype=np.int32),
+        fx=np.array([1, 0], dtype=np.int32),
+        ri=np.array([0, 1, 2], dtype=np.int32),
+        rx=np.array([1, 0], dtype=np.int32),
+        dc_indptr=np.array([0, 1, 2], dtype=np.int32),
+        dc_indices=np.array([0, 1], dtype=np.int32),
+        pmi_indptr=np.zeros(1, dtype=np.int32),
+        pmi_indices=np.zeros(0, dtype=np.int32),
+        cpmi_indptr=np.zeros(3, dtype=np.int32),
+        cpmi_indices=np.zeros(0, dtype=np.int32),
+        pmi_terms=(),
+        prop_nouns=frozenset(),
+        doc_titles=("A", "B"),
+    )
+    sym_ops = retrieval_operators.build_diffusion_operators(
+        sym_cg, np.array([0, 1], dtype=np.uint32), codes=sym_codes, dim=64, d_eff=8.0
+    )
+    sym_ops = retrieval_diffusion.apply_tangent_steer_ops(sym_ops, np.zeros(2, dtype=np.float32), 8.0, 2, 1.0)
+    conv = retrieval_diffusion.diffuse_citation(
+        sym_ops,
+        np.array([0.5, 0.5], dtype=np.float32),
+        np.array([1.0, 1.0], dtype=np.float32),
+        np.ones(2, dtype=np.float32),
+        n_eff=16,
+    )
+    assert np.allclose(conv, np.array([0.5, 0.5], dtype=np.float32), atol=1e-5)
+
+    assert not hasattr(retrieval_diffusion, "rerank_dpp_1bit")
+    assert retrieval_diffusion.rerank_twospace_orth(
+        idx,
+        np.ones(idx.size, dtype=np.float32),
+        [0, 1],
+        q_hat=q1d,
+        v_pool=np.ones((2, idx.dim), dtype=np.float32),
+        top_k=1,
+        t_path=1.0,
+    ) == [0]
+    assert (
+        retrieval_diffusion.rerank_twospace_orth(
+            idx,
+            np.ones(idx.size, dtype=np.float32),
+            [],
+            q_hat=q1d,
+            v_pool=np.zeros((0, idx.dim), dtype=np.float32),
+            top_k=2,
+            t_path=1.0,
+        )
+        == []
+    )
+    assert split_chunk_sentences("This first sentence is long enough to keep. Tail.") == [
+        "This first sentence is long enough to keep. Tail."
+    ]
+
+
+def test_rescore_frontier_blank_pmi_missing_files_and_null_blob_guard(tmp_path: Path) -> None:
+    cfg, idx, q1d = _build_hub_corpus(tmp_path / "rescore_edges")
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        assert retrieval_rescore.shannon_keff(np.ones(2, dtype=np.float32), [0]) == 1
+        assert retrieval_rescore.shannon_keff(np.zeros(3, dtype=np.float32), [0, 1, 2]) == 1
+        zero_a0 = np.zeros(idx.size, dtype=np.float32)
+        assert np.array_equal(
+            retrieval_search._sharpen_hop0_frontier(
+                ro,
+                idx,
+                zero_a0,
+                q1d,
+                np.zeros(idx.size, dtype=np.float64),
+                np.ones(idx.size, dtype=bool),
+                idx.size,
+                1.0,
+                {},
+            ),
+            zero_a0,
+        )
+        assert idx.citation_graph is not None
+        blank_pmi_cg = replace(
+            idx.citation_graph,
+            pmi_indptr=np.array([0, 2], dtype=np.int32),
+            pmi_indices=np.array([0, 1], dtype=np.int32),
+            cpmi_indptr=np.array([0, 1, 2] + [2] * (idx.size - 2), dtype=np.int32),
+            cpmi_indices=np.array([0, 0], dtype=np.int32),
+            pmi_terms=('" "',),
+        )
+        assert retrieval_rescore.find_rarest_pmi_link(blank_pmi_cg, [0, 1], {0: 1, 1: 2}, {0: 0, 1: 1}) is None
+
+        plan_1s = SentenceRescorePlan(
+            q_hat=q1d,
+            a0=np.zeros(idx.size, dtype=np.float32),
+            post=np.full(idx.size, 1.0 / idx.size, dtype=np.float32),
+            all_q_cos=np.zeros(idx.size, dtype=np.float32),
+            eligible=np.ones(idx.size, dtype=bool),
+            order=tuple(range(idx.size)),
+            cand=tuple(range(min(2, idx.size))),
+            sub=tuple(range(min(2, idx.size))),
+            i_chunk=np.zeros(min(2, idx.size), dtype=np.float64),
+            sent_offsets=(0, 1, 1) if idx.size >= 2 else (0, 1),
+            formatted_sentences=("title: x",),
+            m_pool=min(2, idx.size),
+            top_k=2,
+            dpp_k=2,
+            n_eff=idx.size,
+            t_path=1.0,
+            log_bf=0.0,
+        )
+        res_1d = finalize_search_rescore(idx, plan_1s, _EMBED_64(["single sentence"])[0])
+        assert len(res_1d.ranked) >= 1
+
+        for rel in idx.distinct_paths:
+            (cfg.corpus_root / rel).unlink()
+        fallback_res = prepare_search_rescore(
+            idx, q1d, query_text="orbital booster", conn=ro, top_k=3, corpus_root=cfg.corpus_root
+        )
+        assert isinstance(fallback_res, SearchResult)
+
+    with contextlib.closing(sqlite3.connect(":memory:")) as mem:
+        mem.execute("CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY, embedding_f16 BLOB)")
+        mem.execute("INSERT INTO chunks VALUES (?, NULL)", (int(idx.chunk_ids[0]),))
+        with pytest.raises(YawRuntimeError) as exc_null_blob:
+            fetch_point_vectors(mem, idx, [0], {})
+        assert exc_null_blob.value.code == "CONSISTENCY_ERROR"
+
+
+def test_posix_glob_py312_compat_and_expand_neighbors_max_df(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Verify fts_query.py does not import PurePosixPath and matches POSIX full_match semantics
+    assert retrieval_fts_query.__file__ is not None
+    lex_src = Path(retrieval_fts_query.__file__).read_text(encoding="utf-8")
+    assert "PurePosixPath" not in lex_src
+
+    paths = ("a.md", "sub/a.md", "sub/x/a.md", "sub/x/y/b.py", "sub", "wiki:card.md")
+    idx_glob = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.arange(1, len(paths) + 1, dtype=np.int64),
+        path_idx=np.arange(len(paths), dtype=np.uint32),
+        distinct_paths=paths,
+    )
+    expected_by_pat = {
+        "*.md": [True, False, False, False, False, True],
+        "sub/*.md": [False, True, False, False, False, False],
+        "**/*.md": [True, True, True, False, False, True],
+        "sub/**/a.md": [False, True, True, False, False, False],
+        "sub/**": [False, True, True, True, False, False],
+        "**": [True, True, True, True, True, True],
+        "sub/?/*.md": [False, False, True, False, False, False],
+        "wiki:*": [False, False, False, False, False, True],
+        "a.[mM]d": [True, False, False, False, False, False],
+    }
+    for pat, exp in expected_by_pat.items():
+        got = retrieval_fts_query.eligible_mask(idx_glob, path_glob=pat).tolist()
+        assert got == exp, f"Mismatch for pattern {pat!r}: {got} != {exp}"
+
+    # 2. Verify expand_citation_neighbors passes max_df_filter (pruning high-DF common terms)
+    cfg = make_test_config(tmp_path / "max_df", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for k in range(24):
+        extra = "rarequantumtoken" if k < 2 else f"filleraxis{k}"
+        (cfg.corpus_root / f"d_{k:02d}.md").write_text(
+            f"# Doc {k:02d}\ncommonubiquitousterm {extra} baseline record {k}.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        cid0 = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "d_00.md")
+        cid1 = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i) == "d_01.md")
+        seen_max_df: list[int | None] = []
+        orig_ls = retrieval_neighbors.lexical_search
+
+        def spy_lex(*args: Any, **kwargs: Any) -> list[tuple[int, float]]:
+            seen_max_df.append(kwargs.get("max_df_filter"))
+            return orig_ls(*args, **kwargs)
+
+        monkeypatch.setattr(retrieval_neighbors, "lexical_search", spy_lex)
+        nbs = expand_citation_neighbors(idx, cid0, corpus_root=cfg.corpus_root, conn=ro_conn, top_k=5)
+        assert seen_max_df == [max(8, idx.size // 2)]
+        assert nbs[0][0] == cid1
+
+
+def test_rabitq_cosine_overshoot_clamped_before_beta_lut_and_preserves_citation_diffusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaw.retrieval.search as retrieval_search
+
+    cfg = make_test_config(tmp_path / "overshoot", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for i in range(6):
+        (cfg.corpus_root / f"d_{i}.md").write_text(
+            f"# Decoy Topic {i}\nUnrelated background decoy paragraph {i}.\n", encoding="utf-8"
+        )
+    (cfg.corpus_root / "bridge.md").write_text(
+        "# Bridge Entry\nSee TargetEntryDoc for exact details.\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "target.md").write_text(
+        "# TargetEntryDoc\nCanonical orthogonal payload zeta.\n", encoding="utf-8"
+    )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
+        pos_decoy = next(i for i in range(idx.size) if idx.rel_path_at(i) == "d_0.md")
+        pos_bridge = next(i for i in range(idx.size) if idx.rel_path_at(i) == "bridge.md")
+        pos_target = next(i for i in range(idx.size) if idx.rel_path_at(i) == "target.md")
+        cid_target = int(idx.chunk_ids[pos_target])
+
+        def _overshoot_cosines(cur_idx: Any, q_hat: Any) -> NDArray[np.float32]:
+            _ = q_hat
+            cos = np.zeros(cur_idx.size, dtype=np.float32)
+            cos[pos_decoy] = 1.05
+            cos[pos_bridge] = 0.85
+            return cos
+
+        monkeypatch.setattr(retrieval_search, "compute_all_query_cosines", _overshoot_cosines)
+        res = search_index(
+            idx,
+            topic_embed(["Bridge Entry query"], dim=idx.dim)[0],
+            query_text="Bridge Entry query",
+            conn=ro,
+            top_k=5,
+        )
+        ranked_cids = [cid for cid, _ in res.ranked]
+        assert cid_target in ranked_cids[:5], f"Expected cited target in top-5, got {ranked_cids[:5]}"
+
+
+def test_prepare_query_vector_svd_deflation_and_large_float32_norm() -> None:
+    dim = 64
+    idx = replace(empty_retrieval_index(), dim=dim, mean_vec=np.zeros(dim, dtype=np.float32))
+
+    # (a1) Rank-deficient duplicate exclude_vecs must still deflate all distinct excluded axes
+    excl_dup = np.zeros((3, dim), dtype=np.float32)
+    excl_dup[0, 0] = 1.0
+    excl_dup[1, 0] = 1.0
+    excl_dup[2, 1] = 1.0
+    q = np.zeros(dim, dtype=np.float32)
+    q[0] = 1.0
+    q[1] = 2.0
+    q[2] = 3.0
+    q_defl_dup = prepare_query_vector(idx, q, exclude_vecs=excl_dup)
+    assert abs(float(q_defl_dup[0])) < 1e-6
+    assert abs(float(q_defl_dup[1])) < 1e-6
+    assert np.isclose(float(np.linalg.norm(q_defl_dup)), 1.0, atol=1e-6)
+    assert float(q_defl_dup[2]) > 0.999
+
+    # (a2) Leading zero row in exclude_vecs must not drop subsequent valid exclusions
+    excl_zero = np.zeros((2, dim), dtype=np.float32)
+    excl_zero[1, 0] = 1.0
+    q2 = np.zeros(dim, dtype=np.float32)
+    q2[0] = 3.0
+    q2[3] = 4.0
+    q_defl_zero = prepare_query_vector(idx, q2, exclude_vecs=excl_zero)
+    assert abs(float(q_defl_zero[0])) < 1e-6
+    assert np.isclose(float(np.linalg.norm(q_defl_zero)), 1.0, atol=1e-6)
+    assert float(q_defl_zero[3]) > 0.999
+
+    # (b) Large finite float32 query (1e20) must not overflow norm to inf and collapse to zero
+    q_large = np.zeros(dim, dtype=np.float32)
+    q_large[0] = np.float32(1e20)
+    q_large[1] = np.float32(1e20)
+    q_unit = prepare_query_vector(idx, q_large)
+    assert np.all(np.isfinite(q_unit))
+    assert np.isclose(float(np.linalg.norm(q_unit)), 1.0, atol=1e-6)
+    expected_xy = np.full(2, 1.0 / math.sqrt(2.0), dtype=np.float32)
+    assert np.allclose(q_unit[:2], expected_xy, atol=1e-6)

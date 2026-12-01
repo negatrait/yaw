@@ -2,6 +2,7 @@ import inspect
 import logging
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, cast, override
@@ -148,6 +149,51 @@ class LoggerTests(unittest.TestCase):
                     rec_handler.emit(rec_record)
             finally:
                 rec_handler.close()
+
+    def test_fifo_handler_concurrent_emit_and_flush_is_thread_safe_and_leaves_no_tmp(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            log_path = tmp_path / "concurrent.log"
+            handler = FIFOLineRotatingHandler(log_path, max_lines=50, flush_interval=5)
+            errors: list[BaseException] = []
+            stop = threading.Event()
+
+            def _emitter(tid: int) -> None:
+                try:
+                    for i in range(60):
+                        rec = logging.LogRecord(
+                            "yaw.concurrent", logging.INFO, __file__, i, f"t{tid}-msg-{i}", (), None
+                        )
+                        handler.emit(rec)
+                except (RuntimeError, OSError) as exc:
+                    errors.append(exc)
+
+            def _flusher() -> None:
+                try:
+                    while not stop.is_set():
+                        handler.flush()
+                except (RuntimeError, OSError) as exc:
+                    errors.append(exc)
+
+            flushers = [threading.Thread(target=_flusher) for _ in range(2)]
+            emitters = [threading.Thread(target=_emitter, args=(tid,)) for tid in range(4)]
+            for t in flushers:
+                t.start()
+            for t in emitters:
+                t.start()
+            for t in emitters:
+                t.join(timeout=10.0)
+            stop.set()
+            for t in flushers:
+                t.join(timeout=5.0)
+            handler.close()
+
+            self.assertEqual(errors, [])
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertGreater(len(lines), 0)
+            self.assertLessEqual(len(lines), 50)
+            self.assertEqual(list(tmp_path.glob(".*")), [])
+            self.assertEqual(list(tmp_path.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":

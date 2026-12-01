@@ -1,7 +1,8 @@
-"""Declarative CocoIndex v1 chunking, memoized embedding, and file processing flow."""
+"""Declarative CocoIndex v1 chunking, embedding, and file processing flow."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -28,10 +29,9 @@ from yaw.core import (
     normalize_lf,
     split_lf_lines,
 )
+from yaw.pipeline.embedder import EMBEDDER, PipelineEmbedder
+from yaw.pipeline.targets import FTS_MODE, FTS_TABLES, ChunkRow, FtsTableKey, SourceChunk
 from yaw.retrieval import normalize_fts_unicode61
-
-from .embedder import EMBEDDER, PipelineEmbedder
-from .targets import FTS_MODE, FTS_TABLES, ChunkRow, FtsTableKey, SourceChunk
 
 CORPUS_ROOT = coco.ContextKey[Path]("yaw/pipeline/corpus_root")
 WIKI_ROOT = coco.ContextKey[Path]("yaw/pipeline/wiki_root")
@@ -305,6 +305,7 @@ def _assign_island_bounds(
     return out
 
 
+@coco.fn
 def chunk_file_content(
     rel_path: str,
     raw_text: str,
@@ -358,20 +359,7 @@ def chunk_file_content(
     return tuple(out)
 
 
-# Keyed strictly by content (title, body) so line shifts or file moves reuse CocoIndex LMDB memos.
-@coco.fn(memo=True, version=5)
-async def _compute_chunk_embedding(
-    title_body: tuple[str, str],
-    task_mode: str,
-    embedder: PipelineEmbedder,
-) -> bytes:
-    title, body = title_body
-    formatted = format_doc_for_embedding(body, title=title, task_mode=task_mode)
-    vec = await embedder.embed(formatted)
-    return np.asarray(vec, dtype="<f2").tobytes()
-
-
-@coco.fn(memo=True, version=8)
+@coco.fn(memo=True, version=9)
 async def _process_file(
     file: FileLike[Any],
     chunks_target: sqlite.TableTarget[ChunkRow],
@@ -385,7 +373,7 @@ async def _process_file(
 ) -> int:
     rel_path = rel_prefix + file.file_path.as_posix()
     raw_text = await file.read_text()
-    pieces = chunk_file_content(
+    pieces = await chunk_file_content.as_async(
         rel_path,
         raw_text,
         chunk_size=chunk_size,
@@ -394,12 +382,14 @@ async def _process_file(
     )
     if not pieces:
         return 0
-    embeddings_f16 = await coco.map(_compute_chunk_embedding, [(p.title, p.body) for p in pieces], task_mode, embedder)
-    for piece, emb_f16 in zip(pieces, embeddings_f16, strict=True):
+    vecs = await asyncio.gather(
+        *(embedder.embed(format_doc_for_embedding(p.body, title=p.title, task_mode=task_mode)) for p in pieces)
+    )
+    for piece, vec in zip(pieces, vecs, strict=True):
         chunks_target.declare_row(
             row=ChunkRow(
                 chunk_id=piece.chunk_id,
-                embedding_f16=emb_f16,
+                embedding_f16=np.asarray(vec, dtype="<f2").tobytes(),
                 rel_path=piece.rel_path,
                 source_hash=piece.source_hash,
                 start_line=piece.start_line,

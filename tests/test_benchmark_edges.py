@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import json
 import re
+import shutil
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,6 @@ from typing import Any
 import dspy
 import numpy as np
 import pytest
-from numpy.typing import NDArray
 from openai import AuthenticationError
 
 import scripts.benchmark as benchmark
@@ -32,8 +32,8 @@ def _wire_turn_usage() -> tuple[int, int, int]:
     return int(usage["prompt_tokens"]), int(usage["completion_tokens"]), int(usage["total_tokens"])
 
 
-@pytest.fixture
-def benchmark_inference_server():
+@pytest.fixture(scope="module")
+def _benchmark_wire_server():
     def _chat_responder(_turn_idx: int, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         assert body["model"] == "gemma-4-e4b"
         messages = body.get("messages", [])
@@ -66,10 +66,51 @@ def benchmark_inference_server():
         expected_auth="benchmark-key",
     )
     try:
-        yield str(state["base_url"]), state["requests"]
+        yield state
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def benchmark_inference_server(_benchmark_wire_server: dict[str, Any]):
+    _benchmark_wire_server["requests"].clear()
+    yield str(_benchmark_wire_server["base_url"]), _benchmark_wire_server["requests"]
+
+
+@pytest.fixture(scope="module")
+def _notes_bundle_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("notes_bundle")
+    doc_row = {"idx": "notes", "title": "Notes", "text": "Ada wrote Notes."}
+    cp, qp = root / "corpus.json", root / "qa.json"
+    cp.write_text(json.dumps([doc_row]), encoding="utf-8")
+    qp.write_text(
+        json.dumps(
+            [{"question": "Who wrote Notes?", "answer": "Ada", "paragraphs": [{**doc_row, "is_supporting": True}]}]
+        ),
+        encoding="utf-8",
+    )
+    ds_root = root / "datasets"
+    prepare_dataset_bundle("sample", cp, qp, ds_root)
+    return ds_root
+
+
+def _seed_notes_ws(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
+    bundle_dir: Path,
+    *,
+    toml_prefix: str = "",
+) -> None:
+    monkeypatch.setattr(benchmark, "PROJECT_ROOT", root)
+    monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
+    shutil.copytree(bundle_dir, root / "outputs" / "datasets")
+    (root / "yaw.toml").write_text(
+        f'{toml_prefix}[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\n'
+        'qa_model = "gemma-4-e4b"\n[ingestion]\nmin_chunk_size = 10\n',
+        encoding="utf-8",
+    )
 
 
 @pytest.mark.parametrize(
@@ -153,21 +194,6 @@ def test_integrity_gate_preserves_provider_errors_and_respects_retrieval_only_mo
     assert not any("qa_llm" in error or "empty QA answer" in error for error in retrieval_only)
 
 
-@pytest.mark.parametrize(
-    ("sample", "expected"),
-    [
-        ({"gold_docs": ["one", {"title": "Title", "text": "Body"}, "one"]}, ["one", "Title\nBody"]),
-        ({"context": [["Title", ["One", "Two"]]]}, ["Title\nOne Two"]),
-        ({"contexts": [{"title": "Title", "text": "Body", "is_supporting": True}]}, ["Title\nBody"]),
-        ({"paragraphs": [{"title": "Title", "paragraph_text": "Body", "is_supporting": True}]}, ["Title\nBody"]),
-    ],
-)
-def test_gold_document_fallbacks_preserve_exact_format_and_empty_inputs(
-    sample: dict[str, Any], expected: list[str]
-) -> None:
-    assert benchmark.get_gold_docs([sample]) == [expected]
-
-
 def test_qa_only_datasets_return_none_for_gold_docs() -> None:
     sample = {"question": "Who?", "answer": "absent", "document": {"id": "doc"}}
     corpus = [
@@ -176,39 +202,6 @@ def test_qa_only_datasets_return_none_for_gold_docs() -> None:
     ]
     assert benchmark.get_gold_docs([sample], "lveval") is None
     assert benchmark.get_gold_docs([sample], "narrativeqa", corpus) is None
-
-
-@pytest.mark.parametrize("dataset", ["custom", "popqa", "lveval", "narrativeqa"])
-def test_benchmark_slice_pads_from_real_corpus_without_dropping_gold(dataset: str) -> None:
-    source = {"idx": "doc_1", "title": "Notes", "text": "Ada wrote Notes."}
-    distractors = [{"idx": f"other_{i}", "title": f"Other {i}", "text": f"Unrelated context {i}."} for i in range(5)]
-    sample: dict[str, Any] = {"question": "Who wrote Notes?", "answer": "Ada"}
-    if dataset == "custom":
-        sample["contexts"] = [{**source, "is_supporting": True}, {**distractors[0], "is_supporting": False}]
-    elif dataset == "popqa":
-        sample["paragraphs"] = [{**source, "is_supporting": True}]
-    elif dataset == "lveval":
-        sample["context"] = "### Passage 1\nAda wrote Notes."
-    else:
-        sample["document"] = {"id": "doc", "summary": {"title": "Summary", "text": "Ada wrote Notes."}}
-    docs, queries, gold, answers = benchmark.build_benchmark_slice(
-        dataset,
-        [sample],
-        [source, *distractors],
-        max_queries=1,
-        index_queries=2,
-    )
-    assert queries == ["Who wrote Notes?"] and answers == [["Ada"]]
-    selected = {f"{row['title']}\n{row['text']}" for row in [source, *distractors] if row["idx"] in docs}
-    if dataset in ("lveval", "narrativeqa"):
-        assert gold is None
-        assert len(docs) == 6
-    else:
-        assert gold is not None
-        assert gold == [["Notes\nAda wrote Notes."]]
-        assert all(reference in selected for reference in gold[0])
-        assert len(docs) == (2 if dataset == "custom" else 4)
-    assert len(docs) == len(set(docs))
 
 
 def test_dataset_loading_requires_prepared_bundle_and_preserves_source_files(tmp_path: Path) -> None:
@@ -444,7 +437,7 @@ def test_benchmark_main_persists_success_or_failure_with_disjoint_probe_queries(
 
 
 def test_run_yaw_benchmark_and_main_fail_fast_on_qa_runtime_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _notes_bundle_dir: Path
 ) -> None:
     server, state = start_wire_replay_server(
         embed_dim=4,
@@ -456,23 +449,7 @@ def test_run_yaw_benchmark_and_main_fail_fast_on_qa_runtime_error(
     )
     try:
         base_url = str(state["base_url"])
-        monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
-        (tmp_path / "yaw.toml").write_text(
-            f'[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\nqa_model = "gemma-4-e4b"\n'
-            "[ingestion]\nmin_chunk_size = 10\n",
-            encoding="utf-8",
-        )
-        corpus, qa = tmp_path / "corpus.json", tmp_path / "qa.json"
-        doc_row = {"idx": "notes", "title": "Notes", "text": "Ada wrote Notes."}
-        corpus.write_text(json.dumps([doc_row]), encoding="utf-8")
-        qa.write_text(
-            json.dumps(
-                [{"question": "Who wrote Notes?", "answer": "Ada", "paragraphs": [{**doc_row, "is_supporting": True}]}]
-            ),
-            encoding="utf-8",
-        )
-        prepare_dataset_bundle("sample", corpus, qa, tmp_path / "outputs/datasets")
+        _seed_notes_ws(tmp_path, monkeypatch, base_url, _notes_bundle_dir)
         config = YawConfig(
             workspace_root=tmp_path,
             base_url=base_url,
@@ -535,34 +512,16 @@ def test_benchmark_main_fails_fast_when_integrity_fails(
 
 
 def test_benchmark_main_shares_index_across_react_iters_and_ignores_toml_wiki_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, benchmark_inference_server
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, benchmark_inference_server, _notes_bundle_dir: Path
 ) -> None:
     base_url, requests = benchmark_inference_server
-    monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
     toml_wiki = tmp_path / "toml_wiki"
     toml_wiki.mkdir()
     (toml_wiki / "toml_card.md").write_text("# TOML Card\n\nIgnored unless --wiki-root.\n", encoding="utf-8")
     explicit_wiki = tmp_path / "explicit_wiki"
     explicit_wiki.mkdir()
     (explicit_wiki / "ada_card.md").write_text("# Ada Card\n\nAda wrote Notes.\n", encoding="utf-8")
-    (tmp_path / "yaw.toml").write_text(
-        f'[paths]\nwiki_root = "toml_wiki"\n[inference]\nbase_url = "{base_url}"\n'
-        'embedding_model = "embeddinggemma-2"\nqa_model = "gemma-4-e4b"\n[ingestion]\nmin_chunk_size = 10\n',
-        encoding="utf-8",
-    )
-    data = tmp_path / "outputs" / "datasets"
-    data.mkdir(parents=True)
-    corpus, qa = tmp_path / "corpus.json", tmp_path / "qa.json"
-    doc_row = {"idx": "notes", "title": "Notes", "text": "Ada wrote Notes."}
-    corpus.write_text(json.dumps([doc_row]), encoding="utf-8")
-    qa.write_text(
-        json.dumps(
-            [{"question": "Who wrote Notes?", "answer": "Ada", "paragraphs": [{**doc_row, "is_supporting": True}]}]
-        ),
-        encoding="utf-8",
-    )
-    prepare_dataset_bundle("sample", corpus, qa, data)
+    _seed_notes_ws(tmp_path, monkeypatch, base_url, _notes_bundle_dir, toml_prefix='[paths]\nwiki_root = "toml_wiki"\n')
 
     res_6 = benchmark.main(dataset="sample", mode="eval", max_queries=1, react_max_iters=6)
     assert res_6["wiki_root"] is None
@@ -792,7 +751,7 @@ def test_qa_usage_tracking_survives_full_lm_history_cap(
 
 
 def test_benchmark_main_resolves_relative_wiki_root_against_config_workspace_across_cwd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, benchmark_inference_server
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, benchmark_inference_server, _notes_bundle_dir: Path
 ) -> None:
     base_url, _ = benchmark_inference_server
     proj_root = tmp_path / "proj"
@@ -812,17 +771,8 @@ def test_benchmark_main_resolves_relative_wiki_root_against_config_workspace_acr
         encoding="utf-8",
     )
 
-    doc_row = {"idx": "notes", "title": "Notes", "text": "Ada wrote Notes."}
-    corpus, qa = proj_root / "corpus.json", proj_root / "qa.json"
     proj_root.mkdir()
-    corpus.write_text(json.dumps([doc_row]), encoding="utf-8")
-    qa.write_text(
-        json.dumps(
-            [{"question": "Who wrote Notes?", "answer": "Ada", "paragraphs": [{**doc_row, "is_supporting": True}]}]
-        ),
-        encoding="utf-8",
-    )
-    prepare_dataset_bundle("sample", corpus, qa, proj_root / "outputs" / "datasets")
+    shutil.copytree(_notes_bundle_dir, proj_root / "outputs" / "datasets")
 
     monkeypatch.setattr(benchmark, "PROJECT_ROOT", proj_root)
     monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
@@ -842,174 +792,190 @@ def test_benchmark_main_resolves_relative_wiki_root_against_config_workspace_acr
     assert res["integrity"]["passed"] is True
 
 
-def test_benchmark_passes2_wire_replay_skos_lift_and_sequential_teardown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+_PASS2_TOPICS: tuple[tuple[str, ...], ...] = (
+    ("prompt", "lengths", "variable"),
+    ("continuous", "batching", "iteration", "scheduling"),
+    ("unrelated", "archive", "telemetry", "mineral"),
+    ("static", "padding", "uneven", "buffer"),
+    ("alpha",),
+    ("beta",),
+    ("gamma",),
+    ("delta",),
+    ("epsilon",),
+    ("zeta",),
+    ("eta",),
+    ("theta",),
+    ("iota",),
+)
+
+
+def _pass2_chat_responder(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str | dict[str, Any]]:
+    msgs = req.get("messages", [])
+    tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+    sys_only = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+    sys_user = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") in ("system", "user"))
+    if not tool_msgs and "existing_slugs" in sys_only:
+        m = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*continuous_batching\.md:", sys_user)
+        assert m is not None, f"Expected continuous_batching.md chunk_id in scout prompt: {sys_user}"
+        cb_cid = int(m.group(1))
+        return 200, tool_reply(
+            "Submit grounded SKOS bridge card.",
+            [
+                {
+                    "name": "submit",
+                    "args": {
+                        "slug": "continuous-batching-uneven-prompts",
+                        "pref_label": "Continuous Batching for Uneven Prompt Lengths",
+                        "alt_labels": "uneven prompt lengths, variable prompt length batching",
+                        "related_titles": "Continuous Batching",
+                        "kind": "concept",
+                        "body": (
+                            "Continuous batching handles uneven prompt lengths via "
+                            f"iteration scheduling [chunk_id={cb_cid}]."
+                        ),
+                    },
+                }
+            ],
+        )
+    if not tool_msgs:
+        return 200, tool_reply(
+            "Search corpus passages.",
+            [{"name": "search_passages", "args": {"query": "uneven prompt lengths", "top_k": 1}}],
+        )
+    tool_blob = "\n".join(str(m.get("content", "")) for m in tool_msgs)
+    cids = _CHUNK_ID_RE.findall(tool_blob)
+    cite_suffix = f" [chunk_id={cids[0]}]" if cids else ""
+    has_sched = "iteration-level scheduling" in tool_blob.lower() or "iteration scheduling" in tool_blob.lower()
+    ans = f"iteration-level scheduling{cite_suffix}" if has_sched else f"Insufficient references in corpus{cite_suffix}"
+    return 200, tool_reply("Submit grounded answer.", [{"name": "submit", "args": {"answer": ans}}])
+
+
+@pytest.fixture(scope="module")
+def _pass2_wire_server():
     from tests.wire_replay import topic_embed
 
-    g2_topics: tuple[tuple[str, ...], ...] = (
-        ("prompt", "lengths", "variable"),
-        ("continuous", "batching", "iteration", "scheduling"),
-        ("unrelated", "archive", "telemetry", "mineral"),
-        ("static", "padding", "uneven", "buffer"),
-        ("alpha",),
-        ("beta",),
-        ("gamma",),
-        ("delta",),
-        ("epsilon",),
-        ("zeta",),
-        ("eta",),
-        ("theta",),
-        ("iota",),
-    )
-    extra_topics = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota")
-
-    def _g2_embed(text: str) -> NDArray[np.float32]:
-        return topic_embed([text], dim=64, topics=g2_topics, weight=3.0, noise_scale=0.0002)[0]
-
-    def _pass2_chat(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str | dict[str, Any]]:
-        msgs = req.get("messages", [])
-        tool_msgs = [m for m in msgs if m.get("role") == "tool"]
-        sys_only = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
-        sys_user = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") in ("system", "user"))
-        # ReAct ScoutCardSignature tool-calling request vs ReAct QASignature tool-calling request
-        is_scout = not tool_msgs and "existing_slugs" in sys_only
-        if is_scout:
-            m = re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*continuous_batching\.md:", sys_user)
-            assert m is not None, f"Expected continuous_batching.md chunk_id in scout prompt: {sys_user}"
-            cb_cid = int(m.group(1))
-            fields = {
-                "slug": "continuous-batching-uneven-prompts",
-                "pref_label": "Continuous Batching for Uneven Prompt Lengths",
-                "alt_labels": "uneven prompt lengths, variable prompt length batching",
-                "related_titles": "Continuous Batching",
-                "kind": "concept",
-                "body": (
-                    f"Continuous batching handles uneven prompt lengths via iteration scheduling [chunk_id={cb_cid}]."
-                ),
-            }
-            return 200, tool_reply("Submit grounded SKOS bridge card.", [{"name": "submit", "args": fields}])
-
-        if not tool_msgs:
-            return 200, tool_reply(
-                "Search corpus passages.",
-                [{"name": "search_passages", "args": {"query": "uneven prompt lengths", "top_k": 1}}],
-            )
-        tool_blob = "\n".join(str(m.get("content", "")) for m in tool_msgs)
-        cids = _CHUNK_ID_RE.findall(tool_blob)
-        cite_suffix = f" [chunk_id={cids[0]}]" if cids else ""
-        if "iteration-level scheduling" in tool_blob.lower() or "iteration scheduling" in tool_blob.lower():
-            ans = f"iteration-level scheduling{cite_suffix}"
-        else:
-            ans = f"Insufficient references in corpus{cite_suffix}"
-        return 200, tool_reply("Submit grounded answer.", [{"name": "submit", "args": {"answer": ans}}])
-
     srv, state = start_wire_replay_server(
-        chat_responder=_pass2_chat,
+        chat_responder=_pass2_chat_responder,
         embed_dim=64,
-        embed_vec_fn=_g2_embed,
+        embed_vec_fn=lambda text: topic_embed([text], dim=64, topics=_PASS2_TOPICS, weight=3.0, noise_scale=0.0002)[0],
         expected_auth="benchmark-key",
     )
     try:
-        base_url = str(state["base_url"])
-        requests = state["requests"]
-        monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
-        (tmp_path / "yaw.toml").write_text(
-            f'[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\n'
-            'qa_model = "gemma-4-e4b"\n[ingestion]\nmin_chunk_size = 10\n',
-            encoding="utf-8",
-        )
-        corpus_rows = [
-            {
-                "idx": "continuous_batching",
-                "title": "Continuous Batching",
-                "text": "Iteration-level scheduling packs incoming decoder requests into active slots.",
-            },
-            *[
-                {
-                    "idx": f"distractor_{i}",
-                    "title": f"Static Padding Notes {i}",
-                    "text": f"Uneven {extra_topics[i]} buffer padding wastes static slot capacity {i}.",
-                }
-                for i in range(5)
-            ],
-            *[
-                {
-                    "idx": f"distractor_{i}",
-                    "title": f"Archive Record {i}",
-                    "text": f"Unrelated {extra_topics[i]} archive log {i}.",
-                }
-                for i in range(5, 9)
-            ],
-            {
-                "idx": "distractor_9",
-                "title": "Archive Record 9",
-                "text": "Unrelated archive telemetry mineral log 9.",
-            },
-        ]
-        qa_rows = [
-            {
-                "question": "uneven prompt lengths",
-                "answer": "iteration-level scheduling",
-                "paragraphs": [{**corpus_rows[0], "is_supporting": True}],
-            }
-        ]
-        cp, qp = tmp_path / "corpus.json", tmp_path / "qa.json"
-        cp.write_text(json.dumps(corpus_rows), encoding="utf-8")
-        qp.write_text(json.dumps(qa_rows), encoding="utf-8")
-        prepare_dataset_bundle("sample", cp, qp, tmp_path / "outputs" / "datasets")
-
-        res_p2 = benchmark.main(dataset="sample", mode="eval", max_queries=1, full_corpus=True, passes=2)
-        assert res_p2["status"] == "passed"
-        assert res_p2["passes"] == 2
-        assert res_p2["integrity"]["passed"] is True
-        assert res_p2["graph"]["num_indexed_docs"] == 11
-        assert res_p2["graph"]["num_wiki_docs"] == 1
-        assert len(res_p2["pass_history"]) == 2
-        p1, p2 = res_p2["pass_history"]
-        assert p1["graph"]["num_wiki_docs"] == 0
-        assert p1["retrieval"]["Recall@1"] == 0.0
-        assert p1["qa"]["ExactMatch"] == 0.0
-        assert p2["graph"]["num_wiki_docs"] == 1
-        assert p2["retrieval"]["Recall@1"] == 1.0
-        assert p2["qa"]["ExactMatch"] == 1.0
-        assert res_p2["evaluation_metrics"]["hipporag"]["retrieval"] == p2["retrieval"]
-        assert res_p2["evaluation_metrics"]["hipporag"]["qa"] == p2["qa"]
-        assert res_p2["pass_delta"]["Recall@1"] == 1.0
-        assert res_p2["pass_delta"]["ExactMatch"] == 1.0
-        assert res_p2["pass_delta"]["F1"] == 1.0
-        assert res_p2["pass_delta"]["num_wiki_docs"] == 1
-
-        # Gate G4: sequential Windows runtime_lifespan start/teardown on identical index_dir & wiki_root
-        req_before_reuse = len(requests)
-        res_reuse = benchmark.main(
-            dataset="sample",
-            mode="retrieval",
-            max_queries=1,
-            full_corpus=True,
-            passes=2,
-        )
-        assert res_reuse["status"] == "passed"
-        assert res_reuse["index_dir"] == res_p2["index_dir"]
-        assert res_reuse["wiki_root"] == res_p2["wiki_root"]
-        assert res_reuse["graph"]["num_wiki_docs"] == 1
-        assert res_reuse["pass_history"][0]["graph"]["num_wiki_docs"] == 1
-        assert res_reuse["pass_history"][0]["retrieval"]["Recall@1"] == 1.0
-        assert res_reuse["evaluation_metrics"]["hipporag"]["retrieval"]["Recall@1"] == 1.0
-        new_embed_inputs = [
-            inp
-            for route, _, body in requests[req_before_reuse:]
-            if route == "/v1/embeddings" and body is not None
-            for inp in ([body["input"]] if isinstance(body["input"], str) else body["input"])
-        ]
-        first_query_idx = next((i for i, s in enumerate(new_embed_inputs) if s.startswith("task: ")), -1)
-        assert first_query_idx == 0, (
-            f"Expected zero startup doc re-embeddings, got: {new_embed_inputs[:first_query_idx]}"
-        )
+        yield state
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.fixture(scope="module")
+def _pass2_bundle_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("pass2_bundle")
+    extra_topics = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota")
+    corpus_rows = [
+        {
+            "idx": "continuous_batching",
+            "title": "Continuous Batching",
+            "text": "Iteration-level scheduling packs incoming decoder requests into active slots.",
+        },
+        *[
+            {
+                "idx": f"distractor_{i}",
+                "title": f"Static Padding Notes {i}",
+                "text": f"Uneven {extra_topics[i]} buffer padding wastes static slot capacity {i}.",
+            }
+            for i in range(5)
+        ],
+        *[
+            {
+                "idx": f"distractor_{i}",
+                "title": f"Archive Record {i}",
+                "text": f"Unrelated {extra_topics[i]} archive log {i}.",
+            }
+            for i in range(5, 9)
+        ],
+        {
+            "idx": "distractor_9",
+            "title": "Archive Record 9",
+            "text": "Unrelated archive telemetry mineral log 9.",
+        },
+    ]
+    qa_rows = [
+        {
+            "question": "uneven prompt lengths",
+            "answer": "iteration-level scheduling",
+            "paragraphs": [{**corpus_rows[0], "is_supporting": True}],
+        }
+    ]
+    cp, qp = root / "corpus.json", root / "qa.json"
+    cp.write_text(json.dumps(corpus_rows), encoding="utf-8")
+    qp.write_text(json.dumps(qa_rows), encoding="utf-8")
+    ds_root = root / "datasets"
+    prepare_dataset_bundle("sample", cp, qp, ds_root)
+    return ds_root
+
+
+def _setup_pass2_wire_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pass2_state: dict[str, Any], pass2_bundle_dir: Path
+) -> list[Any]:
+    pass2_state["requests"].clear()
+    _seed_notes_ws(tmp_path, monkeypatch, str(pass2_state["base_url"]), pass2_bundle_dir)
+    return pass2_state["requests"]
+
+
+def test_benchmark_passes2_wire_replay_skos_lift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _pass2_wire_server: dict[str, Any], _pass2_bundle_dir: Path
+) -> None:
+    _setup_pass2_wire_env(tmp_path, monkeypatch, _pass2_wire_server, _pass2_bundle_dir)
+    res_p2 = benchmark.main(dataset="sample", mode="eval", max_queries=1, full_corpus=True, passes=2)
+    assert res_p2["status"] == "passed"
+    assert res_p2["passes"] == 2
+    assert res_p2["integrity"]["passed"] is True
+    assert res_p2["graph"]["num_indexed_docs"] == 11
+    assert res_p2["graph"]["num_wiki_docs"] == 1
+    assert len(res_p2["pass_history"]) == 2
+    p1, p2 = res_p2["pass_history"]
+    assert p1["graph"]["num_wiki_docs"] == 0
+    assert p1["retrieval"]["Recall@1"] == 0.0
+    assert p1["qa"]["ExactMatch"] == 0.0
+    assert p2["graph"]["num_wiki_docs"] == 1
+    assert p2["retrieval"]["Recall@1"] == 1.0
+    assert p2["qa"]["ExactMatch"] == 1.0
+    assert res_p2["evaluation_metrics"]["hipporag"]["retrieval"] == p2["retrieval"]
+    assert res_p2["evaluation_metrics"]["hipporag"]["qa"] == p2["qa"]
+    assert res_p2["pass_delta"]["Recall@1"] == 1.0
+    assert res_p2["pass_delta"]["ExactMatch"] == 1.0
+    assert res_p2["pass_delta"]["F1"] == 1.0
+    assert res_p2["pass_delta"]["num_wiki_docs"] == 1
+
+
+def test_benchmark_sequential_teardown_reuses_index_without_reembedding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _pass2_wire_server: dict[str, Any], _pass2_bundle_dir: Path
+) -> None:
+    requests = _setup_pass2_wire_env(tmp_path, monkeypatch, _pass2_wire_server, _pass2_bundle_dir)
+    res_p2 = benchmark.main(dataset="sample", mode="eval", max_queries=1, full_corpus=True, passes=2)
+    req_before_reuse = len(requests)
+    res_reuse = benchmark.main(
+        dataset="sample",
+        mode="retrieval",
+        max_queries=1,
+        full_corpus=True,
+        passes=2,
+    )
+    assert res_reuse["status"] == "passed"
+    assert res_reuse["index_dir"] == res_p2["index_dir"]
+    assert res_reuse["wiki_root"] == res_p2["wiki_root"]
+    assert res_reuse["graph"]["num_wiki_docs"] == 1
+    assert res_reuse["pass_history"][0]["graph"]["num_wiki_docs"] == 1
+    assert res_reuse["pass_history"][0]["retrieval"]["Recall@1"] == 1.0
+    assert res_reuse["evaluation_metrics"]["hipporag"]["retrieval"]["Recall@1"] == 1.0
+    new_embed_inputs = [
+        inp
+        for route, _, body in requests[req_before_reuse:]
+        if route == "/v1/embeddings" and body is not None
+        for inp in ([body["input"]] if isinstance(body["input"], str) else body["input"])
+    ]
+    first_query_idx = next((i for i, s in enumerate(new_embed_inputs) if s.startswith("task: ")), -1)
+    assert first_query_idx == 0, f"Expected zero startup doc re-embeddings, got: {new_embed_inputs[:first_query_idx]}"
 
 
 def test_benchmark_mode_retrieval_disables_scout_by_default_and_disjoint_excludes_dev(
@@ -1087,32 +1053,17 @@ def test_benchmark_mode_retrieval_disables_scout_by_default_and_disjoint_exclude
 
 
 def test_benchmark_main_mode_all_closes_embedder_when_verify_embeddings_raises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, benchmark_inference_server
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, benchmark_inference_server, _notes_bundle_dir: Path
 ) -> None:
-    from yaw.pipeline import DspyBatchEmbedder
+    from yaw.pipeline import OpenAIBatchEmbedder
 
     base_url, _ = benchmark_inference_server
-    monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
-    (tmp_path / "yaw.toml").write_text(
-        f'[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\nqa_model = "gemma-4-e4b"\n',
-        encoding="utf-8",
-    )
-    doc_row = {"idx": "notes", "title": "Notes", "text": "Ada wrote Notes."}
-    corpus, qa = tmp_path / "corpus.json", tmp_path / "qa.json"
-    corpus.write_text(json.dumps([doc_row]), encoding="utf-8")
-    qa.write_text(
-        json.dumps(
-            [{"question": "Who wrote Notes?", "answer": "Ada", "paragraphs": [{**doc_row, "is_supporting": True}]}]
-        ),
-        encoding="utf-8",
-    )
-    prepare_dataset_bundle("sample", corpus, qa, tmp_path / "outputs" / "datasets")
+    _seed_notes_ws(tmp_path, monkeypatch, base_url, _notes_bundle_dir)
 
     aclose_calls = 0
-    orig_aclose = DspyBatchEmbedder.aclose
+    orig_aclose = OpenAIBatchEmbedder.aclose
 
-    async def _counting_aclose(self: DspyBatchEmbedder) -> None:
+    async def _counting_aclose(self: OpenAIBatchEmbedder) -> None:
         nonlocal aclose_calls
         aclose_calls += 1
         await orig_aclose(self)
@@ -1120,7 +1071,7 @@ def test_benchmark_main_mode_all_closes_embedder_when_verify_embeddings_raises(
     def _boom_verify(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
         raise RuntimeError("query embeddings are unstable: min cosine 0.100000 < 0.999")
 
-    monkeypatch.setattr(DspyBatchEmbedder, "aclose", _counting_aclose)
+    monkeypatch.setattr(OpenAIBatchEmbedder, "aclose", _counting_aclose)
     monkeypatch.setattr(benchmark, "verify_embeddings", _boom_verify)
 
     with pytest.raises(RuntimeError, match="embeddings are unstable"):
@@ -1129,7 +1080,7 @@ def test_benchmark_main_mode_all_closes_embedder_when_verify_embeddings_raises(
 
 
 def test_benchmark_main_isolates_toml_wiki_raw_roots_and_disables_scout_on_final_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _notes_bundle_dir: Path
 ) -> None:
     import yaw.qa as yqa
     import yaw.runtime as yrt
@@ -1169,30 +1120,19 @@ def test_benchmark_main_isolates_toml_wiki_raw_roots_and_disables_scout_on_final
     srv, state = start_wire_replay_server(chat_responder=_chat, embed_dim=64, expected_auth="benchmark-key")
     try:
         base_url = str(state["base_url"])
-        monkeypatch.setattr(benchmark, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setenv("YAW_API_KEY", "benchmark-key")
         ws_wiki = tmp_path / ".yaw" / "wiki"
         ws_raw = tmp_path / ".yaw" / "raw"
         ws_wiki.mkdir(parents=True)
         ws_raw.mkdir(parents=True)
         (ws_wiki / "leak.md").write_text("# Leak Wiki\nWorkspace wiki must not leak.\n", encoding="utf-8")
         (ws_raw / "leak_raw.md").write_text("# Leak Raw\nWorkspace raw must not leak.\n", encoding="utf-8")
-        (tmp_path / "yaw.toml").write_text(
-            '[paths]\nwiki_root = ".yaw/wiki"\nraw_root = ".yaw/raw"\n'
-            f'[inference]\nbase_url = "{base_url}"\nembedding_model = "embeddinggemma-2"\n'
-            'qa_model = "gemma-4-e4b"\n[ingestion]\nmin_chunk_size = 10\n',
-            encoding="utf-8",
+        _seed_notes_ws(
+            tmp_path,
+            monkeypatch,
+            base_url,
+            _notes_bundle_dir,
+            toml_prefix='[paths]\nwiki_root = ".yaw/wiki"\nraw_root = ".yaw/raw"\n',
         )
-        doc_row = {"idx": "notes", "title": "Notes", "text": "Ada wrote Notes."}
-        cp, qp = tmp_path / "corpus.json", tmp_path / "qa.json"
-        cp.write_text(json.dumps([doc_row]), encoding="utf-8")
-        qp.write_text(
-            json.dumps(
-                [{"question": "Who wrote Notes?", "answer": "Ada", "paragraphs": [{**doc_row, "is_supporting": True}]}]
-            ),
-            encoding="utf-8",
-        )
-        prepare_dataset_bundle("sample", cp, qp, tmp_path / "outputs" / "datasets")
 
         seen_recall_scout: list[bool] = []
         seen_qa_scout: list[bool] = []

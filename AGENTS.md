@@ -9,7 +9,8 @@ Verify `git branch` and `git status` before editing, and check [architecture.md]
 
 **A minimal line count codebase that fails fast is infinitely better than a fallback-heavy codebase that silently degrades performance to mask failures.**
 
-- **Zero Corporate Boilerplate:** Do **not** create manager/factory/helper classes, `ABC`/`Protocol` hierarchies, single-caller wrappers, compatibility shims, or speculative config knobs. Write flat functions, `frozen=True, slots=True` dataclasses, `stdlib`, and vectorized `NumPy`/`SciPy` kernels.
+- **Zero Corporate Boilerplate & Idiomatic Libraries:** Do **not** create manager/factory/helper classes, `ABC`/`Protocol` hierarchies, single-caller wrappers, compatibility shims, or speculative config knobs. Use `dspy`, `cocoindex`, and `fastmcp` native primitives idiomatically (`@coco.fn` / `.as_async`, `build_dspy_tools`, `YawErrorMiddleware`, `dspy.GEPA` native `InstructionProposalSignature`) instead of hand-rolling equivalents. Keep focused modules (`<= 550` LOC in `yaw/`), explicit absolute intra-package imports (`from yaw.<pkg>.<submod> import ...`), and cross-package imports through public `_PUBLIC_API` facades. Write flat functions, `frozen=True, slots=True` dataclasses, `stdlib`, and vectorized `NumPy`/`SciPy` kernels.
+- **Truthful, Self-Describing Naming:** Name every module, class, function, and variable after what it actually is and does so its role is clear from the name alone; rename atomically whenever an implementation changes (no stale library prefixes like `Dspy*` on non-DSPy code).
 - **Exact Math Over Heuristics:** Never replace specified linear algebra (`svd`, `qr`, `nnls`), exact concentration bounds, or Shannon bit costs ($\log_2 N$, $\log_2 \text{df}$) with arbitrary scalar weights or stopword lists.
 - **Zero Masked Failures:** Obey [FOUNDATIONAL.md](FOUNDATIONAL.md) §5 strictly—no custom retry loops, no broad `except`, and no degraded Python fallbacks when SQLite or model endpoints fail.
 - **Atomic Deletions & DRY Docs:** Delete superseded code, config keys, dead docs, and dead types in the same commit as their replacement. Keep documentation single-owner—each invariant lives in **one** file.
@@ -23,13 +24,13 @@ Verify `git branch` and `git status` before editing, and check [architecture.md]
 
 ## Workflow, Host Processes & Review Discipline
 
-- **Environment & Hygiene:** Python `>=3.14`; run `uv sync --locked` and `uv run --locked`. Write temporary/runtime artifacts only to ignored `.yaw/`, `outputs/`, or temp dirs; never mutate corpus files without explicit intent. Log via `yaw/core/logger.py` (500-line FIFO).
+- **Environment & Hygiene:** Python `>=3.12,<3.15`; run `uv sync --locked` and `uv run --locked`. Write temporary/runtime artifacts only to ignored `.yaw/`, `outputs/`, or temp dirs; never mutate corpus files without explicit intent. Log via `yaw/core/logger.py` (`FIFOLineRotatingHandler`, 500-line FIFO).
 - **Live Process Truth:** Editing code on disk does **not** reload resident `yaw daemon` or `watchdog` processes. Stop stale daemons and verify fresh timestamps/rows before claiming live runtime behavior.
 - **Mandatory Critic Audit:** Before committing non-trivial changes, dispatch `critic` (`Model="flash"`) with an unguided prompt naming the changed scope/spec and `git diff`—never pass leading checklists. Fix all findings before committing.
 
 ## Mandatory Quality Gates & CLI
 
-Run **all** gates before every commit (`-o addopts=""` bypasses `--testmon` so SQLite/schema/config changes are never skipped):
+Run **all** gates before every commit (`-o addopts=""` bypasses `--testmon` so SQLite/schema/config changes are never skipped), plus `sentrux gate .` locally when installed (`0` cycles, `0` god files, zero structural degradation, target `>= 7000` quality signal):
 
 ```bash
 uv run --locked ty check
@@ -40,10 +41,14 @@ git diff --check
 ```
 
 - `uv run --locked yaw --version`: print installed `yaw` version.
+- `uv run --locked yaw init [--corpus PATH]`: auto-detect inference / API key, create `.yaw/raw` + `.yaw/wiki`, and write `yaw.toml` atomically.
+- `uv run --locked yaw doctor [--json]`: verify inference, embedding dims, SQLite WAL/FTS5, daemon readiness, and MCP `initialize`.
 - `uv run --locked yaw daemon {run|start|stop|status}`: Streamable HTTP FastMCP + live CocoIndex daemon.
-- `uv run --locked yaw recall "<query>" --top-k 5 [--json]`: standalone read-only Tier-0 zero-LLM recall.
-- `uv run --locked yaw qa "<question>" [--json]`: Tier-1 `dspy.ReAct` QA.
-- `uv run --locked yaw lint [--json]`: verify `wiki_root` provenance cards against disk.
-- `uv run --locked yaw optimize dspy [--fresh]`: launch or resume `dspy.GEPA` QA compilation.
+- `uv run --locked yaw recall "<query>" --top-k 5 [--fast] [--json]`: daemon-backed Tier-0 zero-LLM recall (`POST /_internal/recall`; fails fast with `[NOT_READY]` when daemon is stopped).
+- `uv run --locked yaw qa "<question>" [--json]`: daemon-backed Tier-1 `dspy.ReAct` QA (`POST /_internal/qa`).
+- `uv run --locked yaw lint [--heal [--max-cards N]] [--json]`: read-only provenance check for `wiki_root` cards (`--heal` queues bounded re-scouts via `POST /_internal/heal`).
+- `uv run --locked yaw ingest <file|url>`: convert Markdown/text/HTML/PDF or URL into `.yaw/raw/<slug>.md` with SHA-256 provenance header.
+- `uv run --locked yaw hooks {install|run}`: generate harness hook configs or run fail-open JSON-RPC session hook (`yaw.runtime.run_session_hook`).
+- `uv run --locked yaw optimize dspy [--stage {all|scout|qa}] [--fresh]`: launch or resume 4-stage `dspy.GEPA` Scout + QA compilation.
 - `uv run --locked yaw config {show|get [key]|set <key> <value>}`: inspect or update `yaw.toml` atomically.
 - `uv run --locked python -m scripts.watchdog --once [--artifact-dir PATH]`: inspect optimization telemetry.

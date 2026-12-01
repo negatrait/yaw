@@ -14,8 +14,7 @@ from scipy import special
 from scipy.linalg import get_blas_funcs
 
 from yaw.core import YawRuntimeError, is_strict_int
-
-from .db import (
+from yaw.retrieval.db import (
     append_column_row,
     compute_db_fingerprints_and_mean,
     decode_f16_batch,
@@ -24,7 +23,7 @@ from .db import (
     snapshot_tx,
     validate_chunk_embedding_bytes,
 )
-from .types import TANGENT_RHO_CLIP, ChunkColumns, Rotator, empty_chunk_columns
+from yaw.retrieval.types import TANGENT_RHO_CLIP, ChunkColumns, Rotator, empty_chunk_columns
 
 _RABITQ_SEED = 0x594157  # Fixed deterministic orthogonal rotator seed ("YAW").
 _TANGENT_Z_MAX = math.sqrt(-math.log1p(-TANGENT_RHO_CLIP * TANGENT_RHO_CLIP))

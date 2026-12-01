@@ -19,8 +19,7 @@ from yaw.core import (
     strip_wiki_rel_path,
 )
 from yaw.retrieval import verify_source_fingerprint
-
-from .cards import (
+from yaw.wiki.cards import (
     WikiCard,
     WikiCardRelation,
     WikiCardSource,
