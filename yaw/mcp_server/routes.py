@@ -223,6 +223,16 @@ async def _handle_internal_heal(active: YawRuntime, body: dict[str, Any]) -> dic
     return await yrt.aheal_stale_wiki(active, max_cards=raw_max_cards)
 
 
+async def _handle_internal_consolidate(active: YawRuntime, body: dict[str, Any]) -> dict[str, Any]:
+    raw_max_cards = body.get("max_cards", 5)
+    raw_apply = body.get("apply", False)
+    if not is_strict_int(raw_max_cards, min_value=1):
+        raise YawRuntimeError("INVALID_INPUT", "max_cards must be a positive integer.")
+    if not isinstance(raw_apply, bool):
+        raise YawRuntimeError("INVALID_INPUT", "apply must be a boolean.")
+    return await yrt.aconsolidate_graph_blindspots(active, max_cards=raw_max_cards, apply=raw_apply)
+
+
 async def _handle_internal_qa(active: YawRuntime, body: dict[str, Any]) -> dict[str, Any]:
     from yaw.qa import aask_runtime
 
@@ -290,3 +300,7 @@ def register_http_routes(
     @mcp.custom_route("/_internal/heal", methods=["POST"])
     async def internal_heal(request: Request) -> JSONResponse:
         return await _dispatch_internal_json(request, holder, control_token, _handle_internal_heal)
+
+    @mcp.custom_route("/_internal/consolidate", methods=["POST"])
+    async def internal_consolidate(request: Request) -> JSONResponse:
+        return await _dispatch_internal_json(request, holder, control_token, _handle_internal_consolidate)

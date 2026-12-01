@@ -80,6 +80,8 @@ def build_recall_payload(
     search_result: SearchResult | None = None,
     log_bf: float | None = None,
     coverage: float | None = None,
+    alpha_rem_sq: float | None = None,
+    lex_cov_frac: float | None = None,
     next_candidates: Sequence[tuple[int, float]] | None = None,
     next_titles: Mapping[int, str] | None = None,
     links: Sequence[tuple[str, int, int, str]] | None = None,
@@ -94,6 +96,10 @@ def build_recall_payload(
             log_bf = search_result.log_bf
         if coverage is None:
             coverage = search_result.coverage
+        if alpha_rem_sq is None:
+            alpha_rem_sq = search_result.alpha_rem_sq
+        if lex_cov_frac is None:
+            lex_cov_frac = search_result.lex_cov_frac
         if next_candidates is None:
             next_candidates = search_result.next_candidates
         if links is None:
@@ -103,6 +109,10 @@ def build_recall_payload(
         payload["log_bf"] = float(log_bf)
     if results and _is_finite_number(coverage):
         payload["coverage"] = float(coverage)
+    if results and _is_finite_number(alpha_rem_sq):
+        payload["alpha_rem_sq"] = float(alpha_rem_sq)
+    if results and _is_finite_number(lex_cov_frac):
+        payload["lex_cov_frac"] = float(lex_cov_frac)
     if next_candidates is not None and bool(next_candidates):
         payload["next"] = [
             {
@@ -159,6 +169,22 @@ def _format_passage_block(
     return f"[chunk_id={int(chunk_id)}] ({rel}:{int(start_line)}-{int(end_line)}) score={float(score):.3f}:\n{body}"
 
 
+def _format_certainty_line(
+    log_bf: Any,
+    coverage: Any,
+    alpha_rem_sq: Any = None,
+    lex_cov_frac: Any = None,
+) -> str | None:
+    if not (_is_finite_number(log_bf) and _is_finite_number(coverage)):
+        return None
+    parts = [f"certainty: log_bf={float(log_bf):.3f}", f"coverage={float(coverage):.3f}"]
+    if _is_finite_number(alpha_rem_sq):
+        parts.append(f"alpha_rem_sq={float(alpha_rem_sq):.3f}")
+    if _is_finite_number(lex_cov_frac):
+        parts.append(f"lex_cov_frac={float(lex_cov_frac):.3f}")
+    return " ".join(parts)
+
+
 def format_passages_text(
     passages: Sequence[HydratedPassage],
     *,
@@ -175,12 +201,17 @@ def format_passages_text(
     lines: list[str] = []
     if (
         search_result is not None
-        and _is_finite_number(search_result.log_bf)
-        and _is_finite_number(search_result.coverage)
-    ):
-        lines.append(
-            f"certainty: log_bf={float(search_result.log_bf):.3f} coverage={float(search_result.coverage):.3f}"
+        and (
+            cert_line := _format_certainty_line(
+                search_result.log_bf,
+                search_result.coverage,
+                search_result.alpha_rem_sq,
+                search_result.lex_cov_frac,
+            )
         )
+        is not None
+    ):
+        lines.append(cert_line)
 
     blocks = [
         _format_passage_block(
@@ -225,10 +256,15 @@ def format_recall_text(payload: Mapping[str, Any], *, include_title: bool = Fals
         return NO_MATCHES_TEXT
 
     lines: list[str] = []
-    log_bf = payload.get("log_bf")
-    cov = payload.get("coverage")
-    if _is_finite_number(log_bf) and _is_finite_number(cov):
-        lines.append(f"certainty: log_bf={float(log_bf):.3f} coverage={float(cov):.3f}")
+    if (
+        cert_line := _format_certainty_line(
+            payload.get("log_bf"),
+            payload.get("coverage"),
+            payload.get("alpha_rem_sq"),
+            payload.get("lex_cov_frac"),
+        )
+    ) is not None:
+        lines.append(cert_line)
 
     blocks = [
         _format_passage_block(

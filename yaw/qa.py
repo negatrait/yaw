@@ -47,7 +47,9 @@ def __getattr__(name: str) -> Any:
     class QASignature(dspy.Signature):
         """Answer strictly from retrieved passages: minimal canonical span (yes/no, bare entity/date/number,
         no prose) with inline [chunk_id=<int>] from hydrated passage headers (call read_chunk/expand_neighbors
-        before citing next:/links: IDs), or 'Insufficient references in corpus'."""
+        before citing next:/links: IDs), or 'Insufficient references in corpus'. Halt further search or
+        neighbor expansion and call submit directly once certainty telemetry shows pursuit saturation
+        (low unexplained residual energy alpha_rem_sq <= 0.15 and lexical coverage lex_cov_frac >= 0.85)."""
 
         question: str = dspy.InputField(desc="Question to answer strictly from the indexed corpus.")
         answer: str = dspy.OutputField(desc="Minimal bare answer span with [chunk_id=<int>] (no prose), or refusal.")
@@ -72,7 +74,13 @@ def make_qa_tools(
     fns = yrt.make_runtime_tools(
         rt, allow_scout=allow_scout, max_chars=max_chars, include_title=include_title, _admitted=_admitted
     )
-    return list(yrt.build_dspy_tools(fns))
+    tools: list[dspy.Tool] = list(yrt.build_dspy_tools(fns))
+    for tool in tools:
+        if getattr(tool, "name", "") == "search_passages":
+            base_desc = getattr(tool, "desc", "") or ""
+            hint = "certainty line includes alpha_rem_sq and lex_cov_frac; stop expanding when saturated."
+            tool.desc = f"{base_desc} ({hint})" if base_desc else hint
+    return tools
 
 
 def collect_tool_history(pred: Any) -> tuple[list[str], int, dict[int, tuple[float, int]]]:

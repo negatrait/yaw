@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,8 @@ from yaw.runtime.hook_mcp import (
 _MAX_GOAL_CHARS = 500
 _MAX_QUERY_CHARS = 500
 _MAX_PREINVOCATION_CHARS = 2400
+_SATURATED_ALPHA_REM_SQ_MAX = 0.15
+_SATURATED_LEX_COV_FRAC_MIN = 0.85
 _TRANSCRIPT_TAIL_BYTES = 65536
 _SQLITE_BUSY_MS = 500
 _RETENTION_SECONDS = 7 * 86400
@@ -305,8 +308,40 @@ def _filter_fresh_results(raw_results: list[Any], seen: set[int]) -> list[dict[s
     return fresh
 
 
-def _format_pre_invocation_message(fresh: list[dict[str, Any]]) -> tuple[str, list[int]]:
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return None
+
+
+def _format_pursuit_saturation_line(structured_content: Mapping[str, Any] | None) -> str | None:
+    if structured_content is None:
+        return None
+    alpha_rem_sq = _finite_float(structured_content.get("alpha_rem_sq"))
+    lex_cov_frac = _finite_float(structured_content.get("lex_cov_frac"))
+    if alpha_rem_sq is None and lex_cov_frac is None:
+        return None
+    parts: list[str] = []
+    if alpha_rem_sq is not None:
+        parts.append(f"alpha_rem_sq={alpha_rem_sq:.3f}")
+    if lex_cov_frac is not None:
+        parts.append(f"lex_cov_frac={lex_cov_frac:.3f}")
+    alpha_sat = alpha_rem_sq is not None and alpha_rem_sq <= _SATURATED_ALPHA_REM_SQ_MAX
+    lex_sat = lex_cov_frac is None or lex_cov_frac >= _SATURATED_LEX_COV_FRAC_MIN
+    status = (
+        "saturated - sufficient evidence retrieved; avoid redundant recall/expand calls"
+        if alpha_sat and lex_sat
+        else "unsaturated - residual energy or lexical anchors remain open"
+    )
+    return f"Pursuit telemetry: {', '.join(parts)} ({status})."
+
+
+def _format_pre_invocation_message(
+    fresh: list[dict[str, Any]], *, structured_content: Mapping[str, Any] | None = None
+) -> tuple[str, list[int]]:
     blocks = ["YAW relevant corpus context (verify disk paths/lines before citing):"]
+    if (sat_line := _format_pursuit_saturation_line(structured_content)) is not None:
+        blocks.append(sat_line)
     injected_ids: list[int] = []
     for item in fresh:
         raw_src = item.get("source")
@@ -359,7 +394,7 @@ def _handle_pre_invocation(
             return {}
         if not (_is_positive_finite(sc.get("log_bf")) or _is_positive_finite(fresh[0].get("score"))):
             return {}
-        msg, injected_ids = _format_pre_invocation_message(fresh)
+        msg, injected_ids = _format_pre_invocation_message(fresh, structured_content=sc)
         if injected_ids and conv_id:
             if db_conn is None:
                 db_conn = _open_hook_db(create=True)

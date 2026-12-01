@@ -5,13 +5,16 @@ from __future__ import annotations
 import builtins
 import contextlib
 import hashlib
+import http.server
 import json
 import math
 import sqlite3
 import threading
+import urllib.request
+from collections.abc import Generator
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, override
 
 import numpy as np
 import pytest
@@ -48,11 +51,13 @@ from yaw.retrieval import (
     fetch_chunk_titles,
     fetch_point_vectors,
     fetch_vocab_docs,
+    finalize_search_rescore,
     format_recall_text,
     hydrate_chunk_ids,
     hydrate_passage,
     hydrate_ranked_passages,
     open_readonly_db,
+    prepare_search_rescore,
     resolve_hydrated_line_span,
     sanitize_slip_label,
     search_index,
@@ -818,3 +823,271 @@ def test_raw_root_hydration_sha256_verification_and_search(tmp_path: Path) -> No
             cfg.corpus_root, "raw:session.md", 1, 2, expected_sha, raw_root=raw_dir
         )
         assert matched is False and actual_sha != expected_sha
+
+
+@contextlib.contextmanager
+def _loopback_embedding_server() -> Generator[tuple[Any, dict[str, Any]]]:
+    stats: dict[str, Any] = {"requests": 0, "sentences": 0, "batches": []}
+    lock = threading.Lock()
+
+    class _EmbedHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            inputs = list(req["input"])
+            vecs = _EMBED_64(inputs)
+            with lock:
+                stats["requests"] += 1
+                stats["sentences"] += len(inputs)
+                stats["batches"].append(len(inputs))
+            body = json.dumps(
+                {"data": [{"index": i, "embedding": vecs[i].astype(float).tolist()} for i in range(len(inputs))]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        @override
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EmbedHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/v1/embeddings"
+
+    def _http_embed(texts: list[str]) -> NDArray[np.float32]:
+        payload = json.dumps({"input": list(texts)}).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))["data"]
+        rows = [row["embedding"] for row in sorted(data, key=lambda r: int(r["index"]))]
+        return np.asarray(rows, dtype=np.float32)
+
+    try:
+        yield _http_embed, stats
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def _assert_zero_diff_parity(lazy_res: SearchResult, exh_res: SearchResult, *, check_scores: bool = True) -> None:
+    assert [cid for cid, _ in lazy_res.ranked] == [cid for cid, _ in exh_res.ranked]
+    if check_scores:
+        for (_, s_lazy), (_, s_exh) in zip(lazy_res.ranked, exh_res.ranked, strict=True):
+            assert math.isclose(s_lazy, s_exh, rel_tol=0.0, abs_tol=1e-6)
+    assert [cid for cid, _ in lazy_res.next_candidates] == [cid for cid, _ in exh_res.next_candidates]
+    assert lazy_res.links == exh_res.links
+    if exh_res.alpha_rem_sq is not None:
+        assert lazy_res.alpha_rem_sq is not None
+        assert math.isclose(lazy_res.alpha_rem_sq, exh_res.alpha_rem_sq, rel_tol=0.0, abs_tol=1e-6)
+    if exh_res.lex_cov_frac is not None:
+        assert lazy_res.lex_cov_frac is not None
+        assert math.isclose(lazy_res.lex_cov_frac, exh_res.lex_cov_frac, rel_tol=0.0, abs_tol=1e-6)
+
+
+def test_keff_branch_and_bound_pruning_http_savings_and_zero_diff_parity(tmp_path: Path) -> None:
+    cfg = make_test_config(tmp_path / "bnb_parity", chunk_size=900, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+
+    for i in range(4):
+        anchor = " OBV-420" if i == 0 else ""
+        (cfg.corpus_root / f"candidate_{i:02d}.md").write_text(
+            f"# Orbital Booster Spec {i}\n"
+            f"The orbital booster calibration valve{anchor} module {i} holds nominal 42 bar telemetry.\n"
+            f"Backup generator {i} completes weekly load bank diagnostics.\n"
+            f"Acoustic microphones record launch mount vibration spectra.\n"
+            f"Redundant pressure manifold {i} holds inert nitrogen purge.\n",
+            encoding="utf-8",
+        )
+    for i in range(22):
+        (cfg.corpus_root / f"other_{i:02d}.md").write_text(
+            f"# Ground Station Log {i}\n"
+            f"Ground orbital booster calibration valve check {i} cites Orbital Booster Spec 0.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+
+    with (
+        contextlib.closing(open_readonly_db(cfg.db_path)) as ro,
+        _loopback_embedding_server() as (http_embed, stats),
+    ):
+        idx_exh = build_retrieval_index(ro)
+        idx_lazy = build_retrieval_index(ro)
+        assert not idx_exh.sent_vec_cache and not idx_lazy.sent_vec_cache
+        q_text = "orbital booster OBV-420 calibration valve"
+        q_vec = _EMBED_64([q_text])[0]
+
+        plan = prepare_search_rescore(
+            idx_exh, q_vec, query_text=q_text, conn=ro, top_k=1, pool_k=1, corpus_root=cfg.corpus_root
+        )
+        assert not isinstance(plan, SearchResult)
+        assert plan.lex_features
+        exh_sentences = len(plan.formatted_sentences)
+        assert exh_sentences >= 8
+        exh_vecs = http_embed(list(plan.formatted_sentences))
+        exh_res = finalize_search_rescore(idx_exh, plan, exh_vecs)
+        exh_sent_total = int(stats["sentences"])
+        assert int(stats["requests"]) == 1 and exh_sent_total == exh_sentences
+
+        stats["requests"] = 0
+        stats["sentences"] = 0
+        stats["batches"].clear()
+        lazy_res = search_index(
+            idx_lazy,
+            q_vec,
+            query_text=q_text,
+            conn=ro,
+            top_k=1,
+            pool_k=1,
+            embed_fn=http_embed,
+            corpus_root=cfg.corpus_root,
+        )
+        _assert_zero_diff_parity(lazy_res, exh_res, check_scores=False)
+        saved_msg = (
+            f"COLD_HTTP_SAVINGS: lazy={stats['sentences']}/{exh_sent_total} "
+            f"reqs={stats['requests']} batches={stats['batches']}"
+        )
+        assert int(stats["sentences"]) < exh_sent_total, saved_msg
+        assert len(lazy_res.ranked) == 1
+        assert lazy_res.alpha_rem_sq is not None and lazy_res.lex_cov_frac is not None
+
+
+def test_keff_branch_and_bound_omp_suppressor_no_false_prune(tmp_path: Path) -> None:
+    cfg = make_test_config(tmp_path / "bnb_suppressor", chunk_size=900, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+
+    (cfg.corpus_root / "anchor_a.md").write_text(
+        "# Saturn Guidance\n"
+        "Saturn guidance computer tracks orbital booster calibration valve telemetry.\n"
+        "Stage inertial platform aligns roll gyroscopes before launch.\n"
+        "Redundant triple modular telemetry checks voter parity.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "suppressed_b.md").write_text(
+        "# Lunar Valve Bridge\n"
+        "Lunar descent valve throttles orbital propulsion with helium pressurant.\n"
+        "Cryogenic helium manifold sustains tank ullage pressure.\n"
+        "Ablative nozzle skirt radiates heat across vacuum descent.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "suppressor_c.md").write_text(
+        "# Quantum Cryo Cooler\n"
+        "Quantum superfluid cryo cooler holds helium valve near 1.9 Kelvin.\n"
+        "Superconducting magnetometer tracks flux stability inside shield.\n"
+        "Liquid neon thermal guard intercepts conductive heat leak.\n",
+        encoding="utf-8",
+    )
+    for i in range(6):
+        (cfg.corpus_root / f"noise_{i}.md").write_text(
+            f"# Calibration Log {i}\n"
+            f"Routine calibration entry {i} lists orbital guidance valve check.\n"
+            f"Technicians verified connector torque on panel {i}.\n"
+            f"Environmental chamber humidity remained within tolerance.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+
+    with (
+        contextlib.closing(open_readonly_db(cfg.db_path)) as ro,
+        _loopback_embedding_server() as (http_embed, stats),
+    ):
+        idx_exh = build_retrieval_index(ro)
+        idx_lazy = build_retrieval_index(ro)
+        assert not idx_exh.sent_vec_cache and not idx_lazy.sent_vec_cache
+        q_text = "orbital booster helium quantum valve"
+        q_vec = _EMBED_64([q_text])[0]
+        plan = prepare_search_rescore(
+            idx_exh, q_vec, query_text=q_text, conn=ro, top_k=3, pool_k=6, corpus_root=cfg.corpus_root
+        )
+        assert not isinstance(plan, SearchResult)
+        exh_res = finalize_search_rescore(idx_exh, plan, http_embed(list(plan.formatted_sentences)))
+        exh_sent_total = int(stats["sentences"])
+        stats["requests"] = 0
+        stats["sentences"] = 0
+        stats["batches"].clear()
+        lazy_res = search_index(
+            idx_lazy,
+            q_vec,
+            query_text=q_text,
+            conn=ro,
+            top_k=3,
+            pool_k=6,
+            embed_fn=http_embed,
+            corpus_root=cfg.corpus_root,
+        )
+        _assert_zero_diff_parity(lazy_res, exh_res, check_scores=False)
+        assert int(stats["sentences"]) <= exh_sent_total
+
+
+def test_keff_order_lock_checks_secondary_chunks_of_loser_docs() -> None:
+    from yaw.retrieval.rescore import is_cand_order_locked
+    from yaw.retrieval.types import SentenceRescorePlan
+
+    idx = replace(
+        empty_retrieval_index(),
+        path_idx=np.array([0, 1, 2, 2], dtype=np.uint32),
+    )
+    plan = SentenceRescorePlan(
+        cand=(0, 1, 2, 3),
+        sub=(0, 1, 2, 3),
+        order=(0, 1, 2, 3),
+        post=np.array([0.50, 0.21, 0.19, 0.10], dtype=np.float32),
+        a0=np.array([0.40, 0.21, 0.19, 0.20], dtype=np.float32),
+        all_q_cos=np.array([0.9, 0.8, 0.7, 0.6], dtype=np.float32),
+        eligible=np.ones(4, dtype=bool),
+        i_chunk=np.zeros(4, dtype=np.float64),
+        sent_offsets=(0, 1, 2, 3, 4),
+        formatted_sentences=("s0", "s1", "s2", "s3"),
+        q_hat=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        m_pool=2,
+        top_k=2,
+        dpp_k=2,
+        n_eff=4,
+        t_path=1.0,
+        log_bf=0.0,
+    )
+    # Candidate order distinct-first: [0, 1, 2 | 3] with n_dist=3, k_check=2.
+    # Doc 2 primary chunk 2 has ub=0.20 < lb[1]=0.21, while Doc 2 secondary chunk 3 has ub=0.225 > lb[1]=0.21.
+    lb = {0: 0.45, 1: 0.21, 2: 0.18, 3: 0.05}
+    ub = {0: 0.55, 1: 0.215, 2: 0.20, 3: 0.225}
+    assert is_cand_order_locked(idx, plan, [0, 1, 2, 3], 3, lb, ub) is False
+    ub_locked = {0: 0.55, 1: 0.215, 2: 0.20, 3: 0.205}
+    assert is_cand_order_locked(idx, plan, [0, 1, 2, 3], 3, lb, ub_locked) is True
+
+
+def test_keff_coupled_box_no_underflow_at_high_d_eff() -> None:
+    from yaw.retrieval.rescore import _build_keff_coupled_box, _min_post_diff
+    from yaw.retrieval.types import SentenceRescorePlan
+
+    plan = SentenceRescorePlan(
+        cand=(0, 1, 2),
+        sub=(0, 1, 2),
+        order=(0, 1, 2),
+        post=np.array([0.85, 0.1499999, 1e-7], dtype=np.float32),
+        a0=np.array([0.50, 0.4999999, 1e-10], dtype=np.float32),
+        all_q_cos=np.array([0.9, 0.5, 0.1], dtype=np.float32),
+        eligible=np.ones(3, dtype=bool),
+        i_chunk=np.zeros(3, dtype=np.float64),
+        sent_offsets=(0, 1, 2, 3),
+        formatted_sentences=("s0", "s1", "s2"),
+        q_hat=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        m_pool=2,
+        top_k=1,
+        dpp_k=1,
+        n_eff=3,
+        t_path=1.0,
+        log_bf=0.0,
+    )
+    # Candidate 2 has unembedded delta_hi=1200 nats, which shifts exp(l_lo - l_hi.max()) to 0.0 under decoupled
+    # bounds, yet d_all[0]=0.60 > 0.50 keeps candidate 0 strictly locked above candidates 1 and 2 in coupled space.
+    d_lo = np.array([100.0, 0.0, 0.0], dtype=np.float64)
+    d_hi = np.array([100.0, 5.0, 1200.0], dtype=np.float64)
+    box = _build_keff_coupled_box(plan, d_lo, d_hi)
+    assert _min_post_diff(box, 0, 1) > 1e-6
+    assert _min_post_diff(box, 0, 2) > 1e-6

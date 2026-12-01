@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -24,6 +26,10 @@ from yaw.optimize.scout_metrics import make_scout_gepa_metric
 if TYPE_CHECKING:
     import dspy
     from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
+
+
+_MAX_FAILURE_TRACES = 20
+_PASS2_DELTA_R5_RE = re.compile(r"P1->P2 R@5=[-+]?\d+(?:\.\d+)?->[-+]?\d+(?:\.\d+)?\s*\(([-+]?\d+(?:\.\d+)?)\)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +67,97 @@ def warm_trainset_wiki(rt: yrt.YawRuntime, trainset: Sequence[dspy.Example], sco
     return (sum(scores) / len(scores)) if scores else None
 
 
+def _compact_gold_label(gold_doc: str) -> str:
+    for line in gold_doc.splitlines():
+        if stripped := line.strip():
+            return stripped[:120]
+    return gold_doc.strip()[:120]
+
+
+_SCOUT_ABSTAIN_MARKERS: tuple[tuple[str, str], ...] = (
+    ("Evicted", "evicted_top5"),
+    ("Zero-lift bloat", "zero_lift_bloat"),
+    ("Pass-2 QA regressed", "qa_regressed"),
+    ("Cited zero gold chunks", "no_gold_citations"),
+)
+
+
+def _resolve_abstain_reason(
+    stage_label: str,
+    gold: dspy.Example,
+    pred: Any,
+    feedback: str,
+    score: float,
+    *,
+    abstained: bool,
+) -> str | None:
+    term_reason = getattr(pred, "termination_reason", None)
+    if term_reason not in (None, "submit", "forced_submit"):
+        return f"termination:{term_reason}"
+    if abstained:
+        return "abstained"
+    if stage_label == "scout":
+        if bool(getattr(gold, "should_abstain", False)):
+            return "missed_abstain"
+        for marker, label in _SCOUT_ABSTAIN_MARKERS:
+            if marker in feedback:
+                return label
+    else:
+        gold_docs, gold_answers = opt_ds.extract_gold_strings(gold)
+        if opt_ds.is_refusal_gold(gold_docs, gold_answers):
+            return "missed_abstain"
+        if "Cite passages observed" in feedback:
+            return "ungrounded_citations"
+    return feedback.split(".", 1)[0].strip()[:120] if score <= 0.0 and feedback else None
+
+
+def _build_failure_trace(
+    stage_label: str,
+    gold: dspy.Example,
+    pred: Any,
+    res: ScoreWithFeedback,
+) -> dict[str, Any] | None:
+    score = float(res.score)
+    if score >= 1.0 - 1e-9:
+        return None
+    query = str(getattr(gold, "query", None) or getattr(gold, "question", "") or "")
+    feedback = str(getattr(res, "feedback", "") or "")
+    m_p2 = _PASS2_DELTA_R5_RE.search(feedback)
+    pass2_delta_r5 = float(m_p2.group(1)) if m_p2 is not None else None
+    obs_blocks, _, _ = yqa.collect_tool_history(pred)
+    if stage_label == "scout":
+        raw_body = str(getattr(pred, "body", "") or "").strip()
+        pref_label = str(getattr(pred, "pref_label", "") or "").strip()
+        abstained = raw_body.casefold() == "abstain"
+        kb_cost = (
+            0.0 if (not raw_body or abstained) else round(len(f"# {pref_label}\n\n{raw_body}\n".encode()) / 1024.0, 4)
+        )
+        cited_ids = set(yc.extract_inline_chunk_ids(raw_body))
+        gold_passages = opt_ds.extract_passage_blocks(str(getattr(gold, "passages", "") or ""))
+        observed_texts = [*obs_blocks, *(t for cid, t in gold_passages if cid in cited_ids)]
+    else:
+        raw_ans = str(getattr(pred, "answer", "") or "").strip()
+        abstained = yqa.is_abstain_reply(yc.strip_inline_citations(raw_ans))
+        kb_cost = round(sum(len(b.encode()) for b in obs_blocks) / 1024.0, 4)
+        observed_texts = obs_blocks
+    abstain_reason = _resolve_abstain_reason(stage_label, gold, pred, feedback, score, abstained=abstained)
+    gold_docs = getattr(gold, "gold_docs", None) or ()
+    missing = [
+        _compact_gold_label(g_str)
+        for g_str in dict.fromkeys(str(g) for g in gold_docs if g)
+        if not any(yds.doc_matches_gold(txt, g_str) for txt in observed_texts)
+    ]
+    return {
+        "stage": stage_label,
+        "query": query,
+        "score": round(score, 4),
+        "abstain_reason": abstain_reason,
+        "pass2_delta_r5": pass2_delta_r5,
+        "kb_cost": kb_cost,
+        "missing_gold_docs": missing,
+    }
+
+
 def _run_gepa_compile(
     student: dspy.Module,
     trainset: list[dspy.Example],
@@ -69,17 +166,37 @@ def _run_gepa_compile(
     opts: _GepaOpts,
     save_path: Path,
     log_dir: Path,
-) -> tuple[float | None, int, list[float]]:
+    *,
+    stage_label: str = "qa",
+) -> tuple[float | None, int, list[float], list[dict[str, Any]]]:
     import dspy
 
     log_dir.mkdir(parents=True, exist_ok=True)
+    trace_lock = threading.Lock()
+    failures_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _tracked_metric(
+        gold: dspy.Example,
+        pred: dspy.Prediction,
+        trace: Any = None,
+        pred_name: str | None = None,
+        pred_trace: Any = None,
+        program_trace: Any = None,
+    ) -> ScoreWithFeedback:
+        _ = program_trace
+        res = metric(gold, pred, trace, pred_name, pred_trace)
+        if (entry := _build_failure_trace(stage_label, gold, pred, res)) is not None:
+            with trace_lock:
+                failures_by_key[(stage_label, entry["query"])] = entry
+        return res
+
     budget: dict[str, Any] = (
         {"max_metric_calls": opts.max_metric_calls}
         if opts.max_metric_calls is not None
         else {"auto": opts.auto if opts.auto is not None else opts.default_auto}
     )
     compiled = dspy.GEPA(
-        metric=metric,
+        metric=_tracked_metric,
         reflection_lm=opts.r_lm,
         instruction_proposer=opts.proposer,
         num_threads=opts.threads,
@@ -92,7 +209,8 @@ def _run_gepa_compile(
         compiled = compiled.compile(student, trainset=trainset, valset=valset)
     compiled.save(str(save_path))
     vs = [float(s) for s in getattr(getattr(compiled, "detailed_results", None), "val_aggregate_scores", ())]
-    return (float(max(vs)) if vs else None), len(vs), vs
+    traces = sorted(failures_by_key.values(), key=lambda r: (r["score"], r["stage"], r["query"]))[:_MAX_FAILURE_TRACES]
+    return (float(max(vs)) if vs else None), len(vs), vs, traces
 
 
 def _write_json(path: Path, data: Mapping[str, Any]) -> None:
@@ -162,7 +280,7 @@ def _execute_4_stage_pipeline(
     prog_path, scout_prog_path, telem_dir, eff_wiki_root = paths
 
     scout_train, scout_val, pass1_r5, pass2_r5 = [], [], None, None
-    best_scout, scout_n, scout_scores = None, 0, []
+    best_scout, scout_n, scout_scores, scout_traces = None, 0, [], []
     if stage in ("all", "scout"):
         tr_cands, pass1_r5 = opt_ds.scan_split_scout_candidates(rt, trainset)
         va_cands, _ = opt_ds.scan_split_scout_candidates(rt, valset)
@@ -189,7 +307,7 @@ def _execute_4_stage_pipeline(
                     scout_metric,
                     opts.s_lm,
                 )
-                best_scout, scout_n, scout_scores = _run_gepa_compile(
+                best_scout, scout_n, scout_scores, scout_traces = _run_gepa_compile(
                     bootstrapped_scout,
                     scout_train,
                     scout_val or None,
@@ -197,19 +315,23 @@ def _execute_4_stage_pipeline(
                     opts,
                     scout_prog_path,
                     telem_dir / "scout",
+                    stage_label="scout",
                 )
             finally:
                 if callable(close_fn := getattr(scout_metric, "close", None)):
                     close_fn()
     if stage == "all" and rt.scout_queue is not None:
         pass2_r5 = warm_trainset_wiki(rt, trainset, scout_prog_path)
-    best_qa, qa_n, qa_scores = 0.0, 0, []
+    best_qa, qa_n, qa_scores, qa_traces = 0.0, 0, [], []
     if stage in ("all", "qa"):
         student = yqa.build_qa_agent(yqa.make_qa_tools(rt, allow_scout=False), max_iters=run_cfg.react_max_iters)
-        b_qa, qa_n, qa_scores = _run_gepa_compile(
-            student, trainset, valset, qa_gepa_metric, opts, prog_path, telem_dir / "qa"
+        b_qa, qa_n, qa_scores, qa_traces = _run_gepa_compile(
+            student, trainset, valset, qa_gepa_metric, opts, prog_path, telem_dir / "qa", stage_label="qa"
         )
         best_qa = 0.0 if b_qa is None else b_qa
+    failure_traces = sorted([*scout_traces, *qa_traces], key=lambda r: (r["score"], r["stage"], r["query"]))[
+        :_MAX_FAILURE_TRACES
+    ]
     return {
         "program_path": str(prog_path) if prog_path.is_file() and stage in ("all", "qa") else None,
         "scout_program_path": str(scout_prog_path) if scout_prog_path.is_file() else None,
@@ -227,6 +349,7 @@ def _execute_4_stage_pipeline(
         "num_candidates": qa_n,
         "best_val_score": best_qa,
         "val_aggregate_scores": qa_scores,
+        "failure_traces": failure_traces,
         "agent_mode": "react",
         "max_iters": int(run_cfg.react_max_iters),
         "wiki_root": str(eff_wiki_root),

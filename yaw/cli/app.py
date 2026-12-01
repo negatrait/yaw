@@ -18,6 +18,7 @@ from yaw.cli.commands import (
     cmd_doctor,
     cmd_hooks_install,
     cmd_init,
+    format_consolidate_text,
     format_heal_text,
     format_lint_text,
     require_non_empty_str,
@@ -94,6 +95,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_lint = sub.add_parser("lint", parents=[common], help="Verify wiki cards against physical disk fingerprints")
     p_lint.add_argument("--heal", action="store_true", default=False, help="Queue stale wiki cards for daemon healing")
     p_lint.add_argument("--max-cards", type=int, default=10, help="Maximum stale cards to queue when --heal is set")
+
+    p_consolidate = sub.add_parser(
+        "consolidate", parents=[common], help="Inspect or queue PMI blind-spot wiki consolidation"
+    )
+    p_consolidate.add_argument("--max-cards", type=int, default=5, help="Maximum blind-spot pairs to inspect or queue")
+    p_consolidate.add_argument(
+        "--apply", action="store_true", default=False, help="Queue Scout synthesis cards for blind spots"
+    )
 
     p_init = sub.add_parser("init", parents=[common], help="Initialize yaw.toml and .yaw directories")
     p_init.add_argument("--force", action="store_true", default=False, help="Overwrite an existing yaw.toml")
@@ -202,6 +211,17 @@ def _dispatch_lint_command(args: argparse.Namespace, cfg: YawConfig) -> tuple[An
     return payload, format_lint_text(payload)
 
 
+def _dispatch_consolidate_command(args: argparse.Namespace, cfg: YawConfig) -> tuple[Any, str]:
+    require_strict_int(args.max_cards, "consolidate(): max_cards", min_value=1)
+    payload = daemon_post_json(
+        cfg,
+        "/_internal/consolidate",
+        {"max_cards": args.max_cards, "apply": bool(args.apply)},
+        timeout=60.0,
+    )
+    return payload, format_consolidate_text(payload)
+
+
 def _dispatch_optimize_command(args: argparse.Namespace, cfg: YawConfig) -> tuple[Any, str]:
     from yaw.optimize import optimize_dspy
 
@@ -227,6 +247,7 @@ _CFG_COMMAND_HANDLERS: dict[str, Callable[[argparse.Namespace, YawConfig, Path |
     "recall": lambda args, cfg, _config_path: _dispatch_query_command(args, cfg),
     "qa": lambda args, cfg, _config_path: _dispatch_query_command(args, cfg),
     "lint": lambda args, cfg, _config_path: _dispatch_lint_command(args, cfg),
+    "consolidate": lambda args, cfg, _config_path: _dispatch_consolidate_command(args, cfg),
     "optimize": lambda args, cfg, _config_path: _dispatch_optimize_command(args, cfg),
 }
 

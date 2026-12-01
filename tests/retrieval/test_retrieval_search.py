@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import json
 import math
 import sqlite3
 from dataclasses import replace
@@ -876,3 +877,70 @@ def test_prepare_query_vector_svd_deflation_and_large_float32_norm() -> None:
     assert np.isclose(float(np.linalg.norm(q_unit)), 1.0, atol=1e-6)
     expected_xy = np.full(2, 1.0 / math.sqrt(2.0), dtype=np.float32)
     assert np.allclose(q_unit[:2], expected_xy, atol=1e-6)
+
+
+def test_search_result_and_slip_saturation_telemetry(tmp_path: Path) -> None:
+    import yaw.retrieval.ranking as retrieval_ranking
+    from yaw.core import ChunkPointer, HydratedPassage
+    from yaw.retrieval import dump_recall_json, format_passages_text
+
+    cfg, idx, q1d = _build_hub_corpus(tmp_path / "telemetry")
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        res = search_index(idx, q1d, query_text="orbital booster telemetry", conn=ro, top_k=3)
+        assert res.alpha_rem_sq is not None and 0.0 <= res.alpha_rem_sq <= 1.0 + 1e-6
+        assert res.lex_cov_frac is not None and 0.0 <= res.lex_cov_frac <= 1.0
+
+        res_no_lex = search_index(idx, q1d, query_text="", conn=ro, top_k=3)
+        assert res_no_lex.alpha_rem_sq is not None and 0.0 <= res_no_lex.alpha_rem_sq <= 1.0 + 1e-6
+        assert res_no_lex.lex_cov_frac is None
+
+        passages = hydrate_ranked_passages(idx, res.ranked, cfg.corpus_root, conn=ro, top_k=2)
+        payload = build_recall_payload(passages, index=idx, search_result=res)
+        assert payload["alpha_rem_sq"] == pytest.approx(res.alpha_rem_sq)
+        assert payload["lex_cov_frac"] == pytest.approx(res.lex_cov_frac)
+        assert json.loads(dump_recall_json(payload))["alpha_rem_sq"] == pytest.approx(res.alpha_rem_sq)
+
+        txt = format_recall_text(payload)
+        assert f"alpha_rem_sq={res.alpha_rem_sq:.3f}" in txt
+        assert f"lex_cov_frac={res.lex_cov_frac:.3f}" in txt
+        assert format_passages_text(passages, index=idx, search_result=res) == txt
+
+    # Omitted when None or non-finite, and empty results stays {"results": []}
+    ptr = ChunkPointer(chunk_id=1, rel_path="a.md", source_hash="0" * 64, start_line=1, end_line=1)
+    hp = HydratedPassage(ptr, "text", 0.5)
+    sr_nan = SearchResult(
+        ranked=((1, 0.5),),
+        log_bf=1.2,
+        max_chunk_score=0.5,
+        top1_cosine=0.5,
+        d_eff=4.0,
+        n_candidates=1,
+        coverage=0.8,
+        alpha_rem_sq=float("nan"),
+        lex_cov_frac=float("inf"),
+    )
+    sparse_p = build_recall_payload((hp,), search_result=sr_nan)
+    assert "alpha_rem_sq" not in sparse_p and "lex_cov_frac" not in sparse_p
+    sparse_txt = format_recall_text(sparse_p)
+    assert "alpha_rem_sq=" not in sparse_txt and "lex_cov_frac=" not in sparse_txt
+    assert format_passages_text((hp,), search_result=sr_nan) == sparse_txt
+    empty_sr_fin = SearchResult((), -math.inf, 0.0, 0.0, 2.0, 0, alpha_rem_sq=0.25, lex_cov_frac=0.5)
+    assert build_recall_payload((), search_result=empty_sr_fin) == {"results": []}
+
+    # build_search_result supports explicit override or empty order gracefully
+    empty_sr = retrieval_ranking.build_search_result(
+        idx,
+        np.zeros(idx.size, dtype=np.float32),
+        np.zeros(idx.size, dtype=np.float32),
+        np.ones(idx.size, dtype=bool),
+        [],
+        0,
+        top_k=3,
+        dpp_k=3,
+        n_eff=idx.size,
+        log_bf=-math.inf,
+        q_hat=q1d,
+        t_path=1.0,
+    )
+    assert empty_sr.alpha_rem_sq is None and empty_sr.lex_cov_frac is None

@@ -432,7 +432,14 @@ def test_cli_optimize_dspy_and_rejects_optuna(
         program = Path(dspy_res["program_path"])
         assert program.is_file()
         assert_direct_bundle_md_indexing("dspy_corpus", "optimize_yaw.db")
-        assert json.loads(program.with_name("dspy_gepa_audit.json").read_text(encoding="utf-8")) == dspy_res
+        disk_audit = json.loads(program.with_name("dspy_gepa_audit.json").read_text(encoding="utf-8"))
+        assert disk_audit == dspy_res
+        assert isinstance(dspy_res.get("failure_traces"), list) and len(dspy_res["failure_traces"]) >= 1
+        for ftrace in dspy_res["failure_traces"]:
+            assert {"query", "abstain_reason", "pass2_delta_r5", "kb_cost", "missing_gold_docs"} <= set(ftrace)
+            assert isinstance(ftrace["query"], str)
+            assert isinstance(ftrace["kb_cost"], (int, float))
+            assert isinstance(ftrace["missing_gold_docs"], list)
 
         # Omitting --query-offset honors [optimization] query_offset = 10 from yaw.toml for dspy
         seen_chat_blobs.clear()
@@ -895,3 +902,133 @@ def test_cli_hooks_install_targets_dry_run_and_output(tmp_path: Path, capsys: py
     nlb_payload = json.loads(capsys.readouterr().out)
     assert nlb_payload["mcp_url"] == "http://yaw.internal:14444/mcp"
     assert nlb_payload["manifest"]["mcpServers"]["yaw"]["url"] == "http://yaw.internal:14444/mcp"
+
+
+def test_cli_consolidate_daemon_contract_and_live_http(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import asyncio
+    import http.client
+
+    import uvicorn
+
+    from yaw.cli import main
+    from yaw.wiki import create_lm
+
+    def _consolidate_chat(_turn: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        cids = [int(m.group(1)) for m in _CID_IN_TEXT_RE.finditer(json.dumps(payload.get("messages", [])))]
+        assert len(cids) >= 2
+        return 200, tool_reply(
+            "Submit",
+            [
+                {
+                    "name": "submit",
+                    "args": {
+                        "slug": "cli-pmi-bridge",
+                        "pref_label": "Cryogenic Manifold Bridge",
+                        "alt_labels": "cryo manifold",
+                        "related_titles": "Alpha Cryo, Beta Valve",
+                        "kind": "synthesis",
+                        "body": f"Bridge [chunk_id={cids[0]}] and [chunk_id={cids[1]}].",
+                    },
+                }
+            ],
+        )
+
+    srv, _ = start_wire_replay_server(chat_responder=_consolidate_chat)
+    try:
+        ws = tmp_path / "cli_consolidate"
+        ws.mkdir()
+        toml_path = _write_toml(ws, port=srv.server_port, wiki_root=".yaw/wiki")
+        cfg = load_config(toml_path)
+        assert cfg.corpus_root is not None and cfg.wiki_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        cfg.wiki_root.mkdir(parents=True)
+        (cfg.corpus_root / "alpha.md").write_text(
+            "# Alpha Cryo\nCryogenic manifold purge telemetry.\n", encoding="utf-8"
+        )
+        (cfg.corpus_root / "beta.md").write_text("# Beta Valve\nCryogenic manifold exhaust sensor.\n", encoding="utf-8")
+        for idx in range(3):
+            (cfg.corpus_root / f"bg_{idx}.md").write_text(
+                f"# Archive {idx}\nGeology basalt survey {idx}.\n", encoding="utf-8"
+            )
+
+        # Fail fast on invalid input and stopped daemon ([NOT_READY])
+        assert main(["consolidate", "--max-cards", "0", "--config", str(toml_path), "--json"]) == 1
+        assert "[INVALID_INPUT]" in json.loads(capsys.readouterr().err)["error"]
+        assert main(["consolidate", "--config", str(toml_path), "--json"]) == 1
+        assert "[NOT_READY]" in json.loads(capsys.readouterr().err)["error"]
+
+        with acquire_daemon_control(cfg) as (file_lock, token):
+            loop_ready = threading.Event()
+            stop_box: dict[str, Any] = {}
+
+            def _serve() -> None:
+                async def _run() -> None:
+                    async with runtime_lifespan(
+                        cfg,
+                        live=True,
+                        wait_for_ready=True,
+                        embed_fn=OpenAIBatchEmbedder(cfg),
+                        lm=create_lm(cfg),
+                        file_lock=file_lock,
+                    ) as rt:
+                        _, app = create_mcp_app(rt=rt, control_token=token)
+                        uv_srv = uvicorn.Server(
+                            uvicorn.Config(app, host="127.0.0.1", port=cfg.http_port, log_level="error", lifespan="on")
+                        )
+                        stop_box["srv"] = uv_srv
+                        loop_ready.set()
+                        await uv_srv.serve()
+
+                asyncio.run(_run())
+
+            t_http = threading.Thread(target=_serve, daemon=True)
+            t_http.start()
+            try:
+                assert loop_ready.wait(timeout=10.0)
+                _wait_cli_daemon_ready(cfg.http_port)
+
+                # Unauthenticated /_internal/consolidate rejects with 403; bad inputs reject with 400
+                conn = http.client.HTTPConnection("127.0.0.1", cfg.http_port, timeout=5.0)
+                try:
+                    conn.request(
+                        "POST", "/_internal/consolidate", body=b"{}", headers={"Content-Type": "application/json"}
+                    )
+                    r403 = conn.getresponse()
+                    r403.read()
+                    assert r403.status == 403
+                    for bad_body in (b'{"max_cards": 0}', b'{"apply": "yes"}'):
+                        conn.request(
+                            "POST",
+                            "/_internal/consolidate",
+                            body=bad_body,
+                            headers={"Content-Type": "application/json", "X-Yaw-Control-Token": token},
+                        )
+                        r400 = conn.getresponse()
+                        r400.read()
+                        assert r400.status == 400
+                finally:
+                    conn.close()
+
+                # Dry-run CLI (text + JSON)
+                assert main(["consolidate", "--config", str(toml_path)]) == 0
+                txt_out = capsys.readouterr().out
+                assert "consolidate (dry-run):" in txt_out and "alpha.md <-> beta.md" in txt_out
+
+                assert main(["consolidate", "--max-cards", "2", "--config", str(toml_path), "--json"]) == 0
+                dry_json = json.loads(capsys.readouterr().out)
+                assert dry_json["apply"] is False and dry_json["queued"] == []
+                assert len(dry_json["blindspots"]) == 1
+                assert dry_json["blindspots"][0]["doc_a"] == "alpha.md"
+
+                # Apply mode queues consolidation item cleanly
+                assert main(["consolidate", "--apply", "--max-cards", "2", "--config", str(toml_path), "--json"]) == 0
+                apply_json = json.loads(capsys.readouterr().out)
+                assert apply_json["apply"] is True
+                assert apply_json["queued"] == ["alpha.md <-> beta.md"]
+            finally:
+                if "srv" in stop_box:
+                    stop_box["srv"].should_exit = True
+                t_http.join(timeout=10.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()

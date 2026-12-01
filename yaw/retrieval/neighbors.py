@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import scipy.sparse as sp
 from numpy.typing import NDArray
 
 from yaw.core import YawRuntimeError, is_raw_rel_path, is_wiki_rel_path, require_strict_int
@@ -333,3 +334,178 @@ def eval_counterfactual_rerank(
         a0_cf /= s_cf
     post_2 = diffuse_citation(pass1.steered_ops, a0_cf, pass1.l_vec, None, idx.size)
     return _has_counterfactual_lift(idx, pass1, post_2, cited_pos)
+
+
+@dataclass(frozen=True, slots=True)
+class PmiCitationBlindspot:
+    """Primary-corpus document pair sharing strong symmetric PMI weight with zero direct citation edges."""
+
+    doc_a: str
+    doc_b: str
+    title_a: str
+    title_b: str
+    pmi_score: float
+    seed_chunk_ids: tuple[int, ...]
+
+
+def _cited_primary_doc_pairs(
+    idx: RetrievalIndex,
+    primary_doc_mask: NDArray[np.bool_],
+) -> set[int]:
+    cg = idx.citation_graph
+    assert cg is not None
+    nd = len(idx.distinct_paths)
+    n = idx.size
+    u_fwd = np.repeat(np.arange(n, dtype=np.int32), cg.fi[1:] - cg.fi[:-1])
+    src_fwd = idx.path_idx[u_fwd].astype(np.int32, copy=False)
+    dst_fwd = cg.fx.astype(np.int32, copy=False)
+    dst_rev = np.repeat(np.arange(nd, dtype=np.int32), cg.ri[1:] - cg.ri[:-1])
+    src_rev = idx.path_idx[cg.rx].astype(np.int32, copy=False)
+    src = np.concatenate((src_fwd, src_rev))
+    dst = np.concatenate((dst_fwd, dst_rev))
+    keep = (src != dst) & primary_doc_mask[src] & primary_doc_mask[dst]
+    if not bool(np.any(keep)):
+        return set()
+    s_k, d_k = src[keep], dst[keep]
+    lo = np.minimum(s_k, d_k).astype(np.int64)
+    hi = np.maximum(s_k, d_k).astype(np.int64)
+    return set(np.unique((lo << 32) | hi).tolist())
+
+
+def _doc_chunk_positions(idx: RetrievalIndex, d: int) -> NDArray[np.int32]:
+    cg = idx.citation_graph
+    assert cg is not None
+    if cg.dc_indptr.size == len(idx.distinct_paths) + 1:
+        return cg.dc_indices[int(cg.dc_indptr[d]) : int(cg.dc_indptr[d + 1])]
+    return np.flatnonzero(idx.path_idx == d).astype(np.int32)
+
+
+def _top_doc_seed_chunks(
+    idx: RetrievalIndex,
+    chunks: NDArray[np.int32],
+    shared: set[int],
+    idf_vec: NDArray[np.float64],
+) -> list[int]:
+    cg = idx.citation_graph
+    assert cg is not None
+    scored: list[tuple[float, int]] = []
+    for u in chunks.tolist():
+        u_terms = set(cg.cpmi_indices[int(cg.cpmi_indptr[u]) : int(cg.cpmi_indptr[u + 1])].tolist()) & shared
+        if u_terms and (w := sum(float(idf_vec[t]) for t in u_terms)) > 0.0:
+            scored.append((w, int(idx.chunk_ids[u])))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [cid for _, cid in scored[:2]]
+
+
+def _extract_seed_chunk_ids(
+    idx: RetrievalIndex,
+    da: int,
+    db: int,
+    idf_vec: NDArray[np.float64],
+) -> tuple[int, ...]:
+    cg = idx.citation_graph
+    assert cg is not None
+    chunks_a = _doc_chunk_positions(idx, da)
+    chunks_b = _doc_chunk_positions(idx, db)
+    terms_a = {
+        t
+        for u in chunks_a.tolist()
+        for t in cg.cpmi_indices[int(cg.cpmi_indptr[u]) : int(cg.cpmi_indptr[u + 1])].tolist()
+    }
+    terms_b = {
+        t
+        for u in chunks_b.tolist()
+        for t in cg.cpmi_indices[int(cg.cpmi_indptr[u]) : int(cg.cpmi_indptr[u + 1])].tolist()
+    }
+    shared = terms_a & terms_b
+    top_a = _top_doc_seed_chunks(idx, chunks_a, shared, idf_vec)
+    top_b = _top_doc_seed_chunks(idx, chunks_b, shared, idf_vec)
+    ordered: list[int] = []
+    for k in range(2):
+        for doc_list in (top_a, top_b):
+            if k < len(doc_list) and doc_list[k] not in ordered:
+                ordered.append(doc_list[k])
+    return tuple(ordered)
+
+
+def _compute_primary_doc_pmi_sim(
+    idx: RetrievalIndex,
+    primary_doc_mask: NDArray[np.bool_],
+) -> tuple[sp.coo_array, NDArray[np.float64]] | None:
+    cg = idx.citation_graph
+    assert cg is not None
+    prim_chunks = np.flatnonzero(primary_doc_mask[idx.path_idx]).astype(np.int32)
+    n_prim_chunks = int(prim_chunks.size)
+    if n_prim_chunks < 2:
+        return None
+    deg = cg.cpmi_indptr[prim_chunks + 1] - cg.cpmi_indptr[prim_chunks]
+    nz_mask = deg > 0
+    if not bool(np.any(nz_mask)):
+        return None
+    nz_chunks = prim_chunks[nz_mask]
+    u_rep = np.repeat(nz_chunks, deg[nz_mask])
+    t_rep = np.concatenate(
+        [cg.cpmi_indices[int(cg.cpmi_indptr[u]) : int(cg.cpmi_indptr[u + 1])] for u in nz_chunks.tolist()]
+    ).astype(np.int32, copy=False)
+    n_pmi = len(cg.pmi_terms)
+    df_prim = np.bincount(t_rep, minlength=n_pmi).astype(np.float64)
+    idf_vec = np.where(
+        df_prim >= 2.0,
+        np.log((float(n_prim_chunks) + 1.0) / (df_prim + 0.5)) / np.maximum(df_prim, 1.0),
+        0.0,
+    )
+    dt_keys = np.unique((idx.path_idx[u_rep].astype(np.int64) << 32) | t_rep.astype(np.int64))
+    d_u = (dt_keys >> 32).astype(np.int32)
+    t_u = (dt_keys & 0xFFFFFFFF).astype(np.int32)
+    w_u = idf_vec[t_u]
+    pos_w = w_u > 0.0
+    if not bool(np.any(pos_w)):
+        return None
+    d_u, t_u, w_u = d_u[pos_w], t_u[pos_w], w_u[pos_w]
+    nd = len(idx.distinct_paths)
+    mat_w = sp.csr_array((w_u, (d_u, t_u)), shape=(nd, n_pmi), dtype=np.float64)
+    mat_b = sp.csr_array((np.ones(d_u.size, dtype=np.float64), (d_u, t_u)), shape=(nd, n_pmi), dtype=np.float64)
+    return (mat_w @ mat_b.T).tocoo(), idf_vec
+
+
+def find_pmi_citation_blindspots(idx: RetrievalIndex, *, max_pairs: int = 10) -> tuple[PmiCitationBlindspot, ...]:
+    """Mine top primary-corpus document pairs with high symmetric PMI weight and zero direct citations."""
+    require_strict_int(max_pairs, "max_pairs", min_value=1)
+    cg = idx.citation_graph
+    if idx.size == 0 or cg is None or not cg.pmi_terms or cg.pmi_indices.size == 0 or cg.cpmi_indices.size == 0:
+        return ()
+    primary_doc_mask = np.array(
+        [not is_wiki_rel_path(p) and not is_raw_rel_path(p) for p in idx.distinct_paths], dtype=bool
+    )
+    if int(primary_doc_mask.sum()) < 2 or (sim_res := _compute_primary_doc_pmi_sim(idx, primary_doc_mask)) is None:
+        return ()
+    sim, idf_vec = sim_res
+    upper = (sim.row < sim.col) & (sim.data > 0.0)
+    if not bool(np.any(upper)):
+        return ()
+
+    cited_keys = _cited_primary_doc_pairs(idx, primary_doc_mask)
+    candidates: list[tuple[float, str, str, int, int]] = []
+    for d1, d2, sc in zip(
+        sim.row[upper].astype(np.int32).tolist(),
+        sim.col[upper].astype(np.int32).tolist(),
+        sim.data[upper].astype(np.float64).tolist(),
+        strict=True,
+    ):
+        if ((int(d1) << 32) | int(d2)) in cited_keys:
+            continue
+        p1, p2 = idx.distinct_paths[d1], idx.distinct_paths[d2]
+        da, db, doc_a, doc_b = (d2, d1, p2, p1) if p2 < p1 else (d1, d2, p1, p2)
+        candidates.append((sc, doc_a, doc_b, da, db))
+    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+    return tuple(
+        PmiCitationBlindspot(
+            doc_a=doc_a,
+            doc_b=doc_b,
+            title_a=idx.doc_titles.get(doc_a) or (cg.doc_titles[da] if da < len(cg.doc_titles) else ""),
+            title_b=idx.doc_titles.get(doc_b) or (cg.doc_titles[db] if db < len(cg.doc_titles) else ""),
+            pmi_score=sc,
+            seed_chunk_ids=_extract_seed_chunk_ids(idx, da, db, idf_vec),
+        )
+        for sc, doc_a, doc_b, da, db in candidates[:max_pairs]
+    )

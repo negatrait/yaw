@@ -65,6 +65,26 @@ def format_heal_text(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_consolidate_text(report: dict[str, Any]) -> str:
+    """Format a `yaw consolidate` report dict as human-readable text."""
+    blindspots = report.get("blindspots") or ()
+    queued = report.get("queued") or ()
+    skipped = report.get("skipped") or ()
+    mode = "apply" if report.get("apply") else "dry-run"
+    lines = [f"consolidate ({mode}): {len(blindspots)} blind spot(s), {len(queued)} queued, {len(skipped)} skipped."]
+    lines.extend(
+        f"- {item.get('doc_a', '')} <-> {item.get('doc_b', '')} "
+        f"(pmi={float(item.get('pmi_score', 0.0)):.4f}, seeds={len(item.get('seed_chunk_ids') or ())})"
+        for item in blindspots
+        if isinstance(item, dict)
+    )
+    if queued:
+        lines.append(f"queued: {', '.join(str(x) for x in queued)}")
+    if skipped:
+        lines.append(f"skipped: {', '.join(str(x) for x in skipped)}")
+    return "\n".join(lines)
+
+
 def _pick_models(names: Sequence[str]) -> tuple[str, str]:
     clean = [n.strip() for n in names if n.strip()]
     embed = next(

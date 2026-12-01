@@ -17,6 +17,7 @@ __all__ = [
     "evaluate_pareto_promotion_gate",
     "holm_bonferroni",
     "paired_bootstrap_ci",
+    "paired_bootstrap_test",
     "run_b5_random_controls",
 ]
 
@@ -411,21 +412,21 @@ def _validate_paired_scores(
     return cand - ctrl, n
 
 
-def paired_bootstrap_ci(
+def _paired_bootstrap_core(
     cand_scores: Sequence[float],
     ctrl_scores: Sequence[float],
     *,
-    n_resamples: int = 10_000,
-    seed: int = 42,
-    confidence: float = 0.95,
-) -> dict[str, float]:
-    """Compute paired delta mean, percentile bootstrap CI, and two-sided sign-flip p-value."""
+    n_resamples: int,
+    seed: int,
+    confidence: float,
+    two_sided: bool,
+) -> tuple[float, float, float, float]:
     import numpy as np
 
     diffs, n = _validate_paired_scores(cand_scores, ctrl_scores, n_resamples=n_resamples, confidence=confidence)
     delta_mean = float(np.mean(diffs))
     if np.all(diffs == 0.0):
-        return {"delta_mean": 0.0, "ci_low": 0.0, "ci_high": 0.0, "p_value": 1.0}
+        return 0.0, 0.0, 0.0, 1.0
 
     rng = np.random.default_rng(seed)
     chunk = max(1, min(n_resamples, 4_000_000 // max(1, n)))
@@ -438,14 +439,65 @@ def paired_bootstrap_ci(
         boot_means[start : start + size] = diffs[idx].mean(axis=1)
         signs = (rng.integers(0, 2, size=(size, n), dtype=np.int8) * 2) - 1
         perm_means = (diffs * signs).mean(axis=1)
-        exceed += int(np.sum(np.abs(perm_means) >= abs_obs - 1e-12))
+        if two_sided:
+            exceed += int(np.sum(np.abs(perm_means) >= abs_obs - 1e-12))
+        else:
+            exceed += int(np.sum(perm_means >= delta_mean - 1e-12))
 
     alpha = 1.0 - float(confidence)
+    ci_low = float(np.quantile(boot_means, alpha / 2.0))
+    ci_high = float(np.quantile(boot_means, 1.0 - alpha / 2.0))
+    p_value = float((exceed + 1) / (n_resamples + 1))
+    return delta_mean, ci_low, ci_high, p_value
+
+
+def paired_bootstrap_ci(
+    cand_scores: Sequence[float],
+    ctrl_scores: Sequence[float],
+    *,
+    n_resamples: int = 10_000,
+    seed: int = 42,
+    confidence: float = 0.95,
+) -> dict[str, float]:
+    """Compute paired delta mean, percentile bootstrap CI, and two-sided sign-flip p-value."""
+    delta_mean, ci_low, ci_high, p_value = _paired_bootstrap_core(
+        cand_scores,
+        ctrl_scores,
+        n_resamples=n_resamples,
+        seed=seed,
+        confidence=confidence,
+        two_sided=True,
+    )
     return {
         "delta_mean": delta_mean,
-        "ci_low": float(np.quantile(boot_means, alpha / 2.0)),
-        "ci_high": float(np.quantile(boot_means, 1.0 - alpha / 2.0)),
-        "p_value": float((exceed + 1) / (n_resamples + 1)),
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "p_value": p_value,
+    }
+
+
+def paired_bootstrap_test(
+    baseline_scores: Sequence[float],
+    candidate_scores: Sequence[float],
+    *,
+    n_resamples: int = 2000,
+    seed: int = 0,
+) -> dict[str, float]:
+    """Compute deterministic paired mean delta, 95% bootstrap CI, and one-sided H1(cand > base) p-value."""
+    mean_delta, ci_low, ci_high, p_value = _paired_bootstrap_core(
+        candidate_scores,
+        baseline_scores,
+        n_resamples=n_resamples,
+        seed=seed,
+        confidence=0.95,
+        two_sided=False,
+    )
+    return {
+        "mean_delta": mean_delta,
+        "delta_mean": mean_delta,
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "p_value": p_value,
     }
 
 

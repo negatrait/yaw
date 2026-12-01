@@ -1122,3 +1122,45 @@ def test_plugin_mcp_config_precedence_with_yaw_toml_and_env(tmp_path: Path, monk
 
     monkeypatch.setenv("YAW_MCP_URL", "http://127.0.0.1:21111/direct")
     assert mod._resolve_mcp_url(MCP_CONFIG_PATH) == "http://127.0.0.1:21111/direct"
+
+
+def test_pre_invocation_surfaces_pursuit_saturation_telemetry(
+    tmp_path: Path, _live_hook_mcp_server: tuple[str, Path, Path]
+) -> None:
+    mod = _load_hook_module()
+    sample_fresh = [
+        {
+            "chunk_id": 11,
+            "score": 0.91,
+            "source": {"rel_posix_path": "apollo.md", "start_line": 1, "end_line": 4},
+            "text": "Neil Armstrong commanded Apollo 11.",
+        }
+    ]
+    sat_msg, sat_ids = mod._format_pre_invocation_message(
+        sample_fresh, structured_content={"log_bf": 3.2, "alpha_rem_sq": 0.04, "lex_cov_frac": 0.95}
+    )
+    assert sat_ids == [11]
+    assert "Pursuit telemetry: alpha_rem_sq=0.040, lex_cov_frac=0.950 (saturated" in sat_msg
+    assert len(sat_msg) <= mod._MAX_PREINVOCATION_CHARS
+
+    unsat_msg, _ = mod._format_pre_invocation_message(
+        sample_fresh, structured_content={"log_bf": 1.8, "alpha_rem_sq": 0.62, "lex_cov_frac": 0.40}
+    )
+    assert "Pursuit telemetry: alpha_rem_sq=0.620, lex_cov_frac=0.400 (unsaturated" in unsat_msg
+
+    plain_msg, _ = mod._format_pre_invocation_message(sample_fresh, structured_content={"log_bf": 2.0})
+    assert "Pursuit telemetry:" not in plain_msg
+
+    mcp_url, _, _ = _live_hook_mcp_server
+    out = _run_hook_in_proc(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "sat-live-1",
+            "invocationNum": 0,
+            "lastUserInput": "Check Apollo 11 orbital booster calibration",
+        },
+        env_extra={"YAW_MCP_URL": mcp_url, "PLUGIN_DATA": str(tmp_path / "plugin_data")},
+    )
+    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Pursuit telemetry: alpha_rem_sq=" in msg and "lex_cov_frac=" in msg
+    assert len(msg) <= mod._MAX_PREINVOCATION_CHARS

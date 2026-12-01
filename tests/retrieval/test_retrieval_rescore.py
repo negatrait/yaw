@@ -223,7 +223,7 @@ def test_sharpen_hop0_frontier_breaks_argpartition_ties_by_chunk_id(tmp_path: Pa
         a0[0] = 0.05
         a0[5] = 0.05
         m_f = math.ceil(2.0 * math.log(11.0))  # 5 < 8 remaining ties at cut == 0.1
-        chosen = retrieval_search._select_frontier_positions(idx, a0, elig_reversed, m_f)
+        chosen = retrieval_search._select_frontier_positions(idx, a0, elig_reversed, m_f, all_elig=False)
         tied_expected = sorted(
             (p for p in range(10) if float(a0[p]) == float(a0[1])),
             key=lambda p: int(idx.chunk_ids[p]),
@@ -578,18 +578,18 @@ def test_kf1a_lex_uncov_rerank_and_keff_plan_isolation(tmp_path: Path, monkeypat
         assert len(res_empty_q.ranked) == 3
         assert all(math.isfinite(sc) for _, sc in res_empty_q.ranked)
 
-        # Spy on rerank_twospace_orth for fast/pre-Keff mode
+        # Spy on rerank_twospace_orth_with_telemetry for fast/pre-Keff mode
         fast_lex_calls: list[tuple[tuple[int, ...], list[float]]] = []
-        orig_rerank = retrieval_ranking.rerank_twospace_orth
+        orig_rerank = retrieval_ranking.rerank_twospace_orth_with_telemetry
 
-        def spy_rerank(*args: Any, **kwargs: Any) -> list[int]:
+        def spy_rerank(*args: Any, **kwargs: Any) -> tuple[list[int], float, float | None]:
             lm = kwargs.get("lex_mask")
             lw = kwargs.get("lex_weights")
             if lm is not None and lw is not None:
                 fast_lex_calls.append((lm.shape, lw.tolist()))
             return orig_rerank(*args, **kwargs)
 
-        monkeypatch.setattr(retrieval_ranking, "rerank_twospace_orth", spy_rerank)
+        monkeypatch.setattr(retrieval_ranking, "rerank_twospace_orth_with_telemetry", spy_rerank)
         res_fast = search_index(idx, q_vec, query_text="orbital zyxbridge", conn=ro_conn, top_k=3, pool_k=4)
         assert len(res_fast.ranked) == 4
         assert len(fast_lex_calls) == 1 and len(fast_lex_calls[0][1]) >= 1
@@ -923,3 +923,204 @@ def test_apply_tangent_steer_ops_zero_t_path_and_rerank_incremental_parity_and_n
             lex_weights=bad_lex_weights,
         )
     assert exc_nan.value.code == "CONSISTENCY_ERROR"
+
+
+def _reference_double_gs_rerank(
+    idx: Any,
+    post: np.ndarray,
+    pool: list[int],
+    *,
+    q_hat: np.ndarray,
+    v_pool: np.ndarray,
+    top_k: int,
+    t_path: float,
+    lex_mask: np.ndarray | None,
+    lex_weights: np.ndarray | None,
+) -> list[int]:
+    m = len(pool)
+    k_sel = min(top_k, m)
+    if k_sel <= 1:
+        return list(pool[:k_sel])
+    pool_arr = np.asarray(pool, dtype=np.intp)
+    v_64 = v_pool.astype(np.float64)
+    q64 = q_hat.astype(np.float64).ravel()
+    dim = idx.dim
+    x_bar = retrieval_rabitq.unpack_1bit_signed(idx.codes, pool, dim).astype(np.float64)
+    gram = x_bar @ x_bar.T
+    diags = np.ones(m, dtype=np.float64)
+    chol = np.zeros((m, k_sel), dtype=np.float64)
+    n_cols = 0
+    v_til = transform_vectors(v_pool, np.mean(v_pool, axis=0))
+    d_pool = retrieval_rabitq.compute_shannon_d_eff(v_til)
+    v_til64 = v_til.astype(np.float64)
+    i_cor = retrieval_rabitq.parametric_null_nats_vec(np.maximum(0.0, np.clip(v_til64 @ v_til64[0], -1.0, 1.0)), d_pool)
+    i_cor[0] = 0.0
+    log_p = np.log(np.maximum(post[pool_arr].astype(np.float64), 1e-30))
+    q_basis = np.zeros((dim, k_sel), dtype=np.float64)
+    n_q = 0
+    avail = np.ones(m, dtype=bool)
+    cov = np.zeros(lex_weights.size, dtype=np.bool_) if lex_weights is not None and lex_weights.size > 0 else None
+    sel_ref: list[int] = []
+    for step in range(k_sel):
+        if step == 0:
+            best = 0
+        else:
+            if n_q > 0:
+                q_cur = q_basis[:, :n_q]
+                q_perp = q64 - q_cur @ (q_cur.T @ q64)
+                v_perp = v_64 - (v_64 @ q_cur) @ q_cur.T
+            else:
+                q_perp, v_perp = q64, v_64
+            r_i = np.sqrt(np.clip(np.sum(v_perp * v_perp, axis=1), 0.0, 1.0))
+            alpha2 = float(q_perp @ q_perp)
+            alpha = math.sqrt(max(0.0, alpha2))
+            d_rem = max(2.0, float(idx.d_eff) - float(n_q))
+            rho_p = np.zeros(m, dtype=np.float64)
+            if alpha > 1e-8:
+                valid = r_i > 1e-6
+                if np.any(valid):
+                    rho_p[valid] = np.clip((v_perp[valid] @ q_perp) / (np.maximum(r_i[valid], 1e-12) * alpha), 0.0, 1.0)
+            i_part = alpha2 * retrieval_rabitq.parametric_null_nats_vec(rho_p, d_rem)
+            if lex_mask is not None and lex_weights is not None and cov is not None and bool((uncov := ~cov).any()):
+                i_part = i_part + (lex_mask[:, uncov].astype(np.float64) @ lex_weights[uncov])
+            gains = np.where(avail, log_p + np.maximum(np.clip(diags, 0.0, 1.0) * i_cor, i_part) / t_path, -np.inf)
+            cands = np.flatnonzero(gains == gains.max())
+            best = int(cands[0]) if cands.size == 1 else int(cands[np.argmin(idx.chunk_ids[pool_arr[cands]])])
+        avail[best] = False
+        sel_ref.append(pool[best])
+        if step + 1 >= k_sel:
+            break
+        diags, n_cols = retrieval_diffusion._update_1bit_chol(gram, chol, diags, n_cols, best)
+        n_q = retrieval_diffusion._update_orth_basis(q_basis, n_q, v_64[best])
+        if cov is not None and lex_mask is not None:
+            cov |= lex_mask[best]
+    return sel_ref
+
+
+def test_schur_complement_bitmask_parity_and_saturation_telemetry() -> None:
+    rng = np.random.default_rng(123)
+    dim = 64
+    rot = retrieval_rabitq.build_rotator(dim)
+    m, k_sel = 20, 10
+    for mode in ("collinear", "near_dup_1e7", "near_dup_1e4", "rank3", "zero_vecs"):
+        if mode == "collinear":
+            base = rng.standard_normal((3, dim)).astype(np.float32)
+            v_raw = rng.standard_normal((m, 3)).astype(np.float32) @ base
+            v_raw[1], v_raw[2] = v_raw[0], -v_raw[0]
+        elif mode == "near_dup_1e7":
+            base = rng.standard_normal((4, dim)).astype(np.float32)
+            v_raw = np.repeat(base, 5, axis=0) + 1e-7 * rng.standard_normal((m, dim)).astype(np.float32)
+        elif mode == "near_dup_1e4":
+            base = rng.standard_normal((4, dim)).astype(np.float32)
+            v_raw = np.repeat(base, 5, axis=0) + 1e-4 * rng.standard_normal((m, dim)).astype(np.float32)
+        elif mode == "rank3":
+            base = rng.standard_normal((3, dim)).astype(np.float32)
+            v_raw = (rng.standard_normal((m, 3)) @ base).astype(np.float32)
+        else:
+            v_raw = rng.standard_normal((m, dim)).astype(np.float32)
+            v_raw[1] = 0.0
+            v_raw[4] = 0.0
+        norms = np.linalg.norm(v_raw, axis=1, keepdims=True)
+        v_pool = np.where(norms > 1e-12, v_raw / np.maximum(norms, 1e-12), 0.0).astype(np.float32)
+        q_raw = rng.standard_normal(dim).astype(np.float32)
+        q_hat = (q_raw / np.linalg.norm(q_raw)).astype(np.float32)
+        codes, _ = retrieval_rabitq.pack_rabitq_soa(v_pool, rot)
+        idx = replace(
+            empty_retrieval_index(),
+            chunk_ids=np.arange(100, 100 + m, dtype=np.int64),
+            path_idx=np.arange(m, dtype=np.uint32),
+            distinct_paths=tuple(f"d_{i}.md" for i in range(m)),
+            dim=dim,
+            d_eff=16.0,
+            codes=codes,
+            ip_norm=np.ones(m, dtype=np.float32),
+            rotator=rot,
+        )
+        post = np.sort(rng.uniform(0.01, 0.3, size=m))[::-1].astype(np.float32)
+        pool = list(range(m))
+        for n_feat in (0, 8, 64, 72):
+            lex_mask = rng.random((m, n_feat)) > 0.7 if n_feat > 0 else None
+            lex_weights = rng.uniform(0.5, 4.0, size=n_feat) if n_feat > 0 else None
+            ref = _reference_double_gs_rerank(
+                idx,
+                post,
+                pool,
+                q_hat=q_hat,
+                v_pool=v_pool,
+                top_k=k_sel,
+                t_path=1.5,
+                lex_mask=lex_mask,
+                lex_weights=lex_weights,
+            )
+            got, a2, lcf = retrieval_diffusion.rerank_twospace_orth_with_telemetry(
+                idx,
+                post,
+                pool,
+                q_hat=q_hat,
+                v_pool=v_pool,
+                top_k=k_sel,
+                t_path=1.5,
+                lex_mask=lex_mask,
+                lex_weights=lex_weights,
+            )
+            assert got == ref, f"Mismatch on mode={mode} n_feat={n_feat}"
+            assert 0.0 <= a2 <= 1.0 + 1e-6
+            if n_feat == 0:
+                assert lcf is None
+            else:
+                assert lcf is not None and 0.0 <= lcf <= 1.0
+
+    # k_sel == 1 telemetry edge cases: exact span -> alpha_rem_sq ~ 0.0, partial lex_cov_frac
+    e0 = np.zeros(dim, dtype=np.float32)
+    e0[0] = 1.0
+    e1 = np.zeros(dim, dtype=np.float32)
+    e1[1] = 1.0
+    v_k1 = np.stack([e0, e1], axis=0)
+    codes_k1, _ = retrieval_rabitq.pack_rabitq_soa(v_k1, rot)
+    idx_k1 = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.array([10, 20], dtype=np.int64),
+        path_idx=np.array([0, 1], dtype=np.uint32),
+        distinct_paths=("a.md", "b.md"),
+        dim=dim,
+        d_eff=8.0,
+        codes=codes_k1,
+        ip_norm=np.ones(2, dtype=np.float32),
+        rotator=rot,
+    )
+    sel_k1, a2_k1, lcf_k1 = retrieval_diffusion.rerank_twospace_orth_with_telemetry(
+        idx_k1,
+        np.array([0.7, 0.3], dtype=np.float32),
+        [0, 1],
+        q_hat=e0,
+        v_pool=v_k1,
+        top_k=1,
+        t_path=1.0,
+        lex_mask=np.array([[True, False], [False, True]], dtype=bool),
+        lex_weights=np.array([3.0, 1.0], dtype=np.float64),
+    )
+    assert sel_k1 == [0]
+    assert a2_k1 == pytest.approx(0.0, abs=1e-12)
+    assert lcf_k1 == pytest.approx(0.75, abs=1e-12)
+    sel_k0, a2_k0, lcf_k0 = retrieval_diffusion.rerank_twospace_orth_with_telemetry(
+        idx_k1, np.array([0.7, 0.3], dtype=np.float32), [], q_hat=e0, v_pool=v_k1[:0], top_k=2, t_path=1.0
+    )
+    assert sel_k0 == [] and a2_k0 == pytest.approx(1.0) and lcf_k0 is None
+
+    # Non-finite q_hat or v_pool fails fast with CONSISTENCY_ERROR (never swallowed to 0.0 or raw LinAlgError)
+    bad_q = e0.copy()
+    bad_q[1] = np.nan
+    bad_v = v_k1.copy()
+    bad_v[1, 2] = np.nan
+    for bad_args in (
+        (bad_q, v_k1, [0, 1], 2),
+        (e0, bad_v, [0, 1], 2),
+        (bad_q, v_k1[:1], [0], 1),
+        (e0, bad_v[1:2], [0], 1),
+    ):
+        q_in, v_in, p_in, tk_in = bad_args
+        with pytest.raises(YawRuntimeError) as exc_nf:
+            retrieval_diffusion.rerank_twospace_orth_with_telemetry(
+                idx_k1, np.array([0.7, 0.3], dtype=np.float32), p_in, q_hat=q_in, v_pool=v_in, top_k=tk_in, t_path=1.0
+            )
+        assert exc_nf.value.code == "CONSISTENCY_ERROR"

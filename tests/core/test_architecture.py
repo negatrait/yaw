@@ -1,11 +1,17 @@
 """AST-enforced architecture containment and zero-cross-domain import boundary tests."""
 
 import ast
+import json
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from tests.core.arch_checks import (
     _ALLOWED_DOMAIN_IMPORTS,
@@ -859,6 +865,86 @@ class ArchitectureTests(unittest.TestCase):
                 if m := forbidden_re.search(line):
                     leaks.append(f"{rel}:{lineno}: matched {m.group(0)!r}")
         self.assertEqual(leaks, [], "Personal paths or vendor tokens leaked:\n" + "\n".join(leaks))
+
+
+_SENTRUX_MIN_REPO_QUALITY = 7018
+_SENTRUX_MIN_YAW_QUALITY = 7216
+
+
+def _sentrux_mcp_health(sentrux_bin: str, target_path: str) -> dict[str, Any]:
+    reqs = [
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "yaw-arch-test", "version": "1.0"},
+                },
+            }
+        ),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "scan", "arguments": {"path": target_path}},
+            }
+        ),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "health", "arguments": {}}}),
+    ]
+    proc = subprocess.run(
+        [sentrux_bin, "mcp"],
+        cwd=PROJECT_ROOT,
+        input="\n".join(reqs) + "\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"sentrux mcp failed ({proc.returncode}): {proc.stderr}"
+    by_id: dict[int, dict[str, Any]] = {}
+    for line in proc.stdout.splitlines():
+        if stripped := line.strip():
+            msg = json.loads(stripped)
+            if isinstance(msg, dict) and isinstance(msg.get("id"), int):
+                by_id[msg["id"]] = msg
+    health_resp = by_id[3]
+    assert "error" not in health_resp, health_resp
+    return json.loads(health_resp["result"]["content"][0]["text"])
+
+
+def test_sentrux_quality_ratchet() -> None:
+    """Enforce monotonic Sentrux structural quality ratchet and zero-cycle/god-file gate."""
+    sentrux_bin = shutil.which("sentrux")
+    if sentrux_bin is None:
+        pytest.skip("sentrux binary not on PATH")
+
+    repo_health = _sentrux_mcp_health(sentrux_bin, ".")
+    yaw_health = _sentrux_mcp_health(sentrux_bin, "yaw")
+    assert int(repo_health["quality_signal"]) >= _SENTRUX_MIN_REPO_QUALITY, repo_health
+    assert int(yaw_health["quality_signal"]) >= _SENTRUX_MIN_YAW_QUALITY, yaw_health
+    assert repo_health["root_causes"]["acyclicity"]["raw"] == 0, repo_health
+    assert yaw_health["root_causes"]["acyclicity"]["raw"] == 0, yaw_health
+
+    if (PROJECT_ROOT / ".sentrux" / "baseline.json").is_file():
+        gate = subprocess.run(
+            [sentrux_bin, "gate", "."],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+        assert gate.returncode == 0, gate.stdout + gate.stderr
+        assert "No degradation detected" in gate.stdout, gate.stdout
+        assert "Cycles:       0" in gate.stdout, gate.stdout
+        assert "God files:    0" in gate.stdout, gate.stdout
 
 
 if __name__ == "__main__":

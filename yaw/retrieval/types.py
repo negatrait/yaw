@@ -186,6 +186,8 @@ class SearchResult:
     coverage: float = 0.0
     next_candidates: tuple[tuple[int, float], ...] = ()
     links: tuple[tuple[Literal["cite", "pmi"], int, int, str], ...] = ()
+    alpha_rem_sq: float | None = None
+    lex_cov_frac: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -24,8 +24,10 @@ if TYPE_CHECKING:
     from yaw.retrieval.lexical import lexical_search
     from yaw.retrieval.neighbors import (
         CounterfactualPass1,
+        PmiCitationBlindspot,
         eval_counterfactual_rerank,
         expand_citation_neighbors,
+        find_pmi_citation_blindspots,
         prepare_counterfactual_pass1,
     )
     from yaw.retrieval.pointers import (
@@ -76,6 +78,7 @@ _PUBLIC_API: dict[str, str] = {
     "CounterfactualPass1": ".neighbors",
     "DiffusionOperators": ".types",
     "IndexArtifacts": ".types",
+    "PmiCitationBlindspot": ".neighbors",
     "RetrievalIndex": ".types",
     "SearchResult": ".types",
     "SentenceRescorePlan": ".types",
@@ -98,6 +101,7 @@ _PUBLIC_API: dict[str, str] = {
     "fetch_point_vectors": ".diffusion",
     "fetch_vocab_docs": ".fts_query",
     "finalize_search_rescore": ".search",
+    "find_pmi_citation_blindspots": ".neighbors",
     "format_passages_text": ".slip",
     "format_recall_text": ".slip",
     "hydrate_chunk_ids": ".hydration",
@@ -131,6 +135,7 @@ __all__ = [
     "DiffusionOperators",
     "IndexArtifacts",
     "NO_MATCHES_TEXT",
+    "PmiCitationBlindspot",
     "RetrievalIndex",
     "SearchResult",
     "SentenceRescorePlan",
@@ -153,6 +158,7 @@ __all__ = [
     "fetch_point_vectors",
     "fetch_vocab_docs",
     "finalize_search_rescore",
+    "find_pmi_citation_blindspots",
     "format_passages_text",
     "format_recall_text",
     "hydrate_chunk_ids",

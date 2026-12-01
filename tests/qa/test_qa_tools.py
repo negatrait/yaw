@@ -41,6 +41,7 @@ from yaw.core import (
     YawRuntimeError,
 )
 from yaw.qa import (
+    QASignature,
     aask_runtime,
     build_qa_agent,
     collect_tool_history,
@@ -612,3 +613,43 @@ def test_read_chunk_tool_bounds_giant_passage_while_aread_chunk_payload_stays_un
             assert seen_max_chars == [max(max(cfg.chunk_size * 2, 2000) * 4, 8000), 12000]
 
     asyncio.run(_run())
+
+
+def test_qa_surfaces_pursuit_saturation_telemetry_and_prompt_hints(qa_readonly_cfg: YawConfig) -> None:
+    sig_doc = str(QASignature.__doc__ or "")
+    assert "alpha_rem_sq" in sig_doc and "lex_cov_frac" in sig_doc and "saturation" in sig_doc.lower()
+
+    observed_certainty_lines: list[str] = []
+
+    def responder(turn_idx: int, body: dict[str, Any]) -> tuple[int, str]:
+        msgs = body.get("messages", [])
+        if turn_idx == 0:
+            return 200, _xml_tool_reply(
+                "Found query", [{"name": "search_passages", "args": {"query": "Apollo 11 commander", "top_k": 3}}]
+            )
+        tool_obs = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "tool")
+        observed_certainty_lines.extend(line.strip() for line in tool_obs.splitlines() if "certainty:" in line)
+        m = re.search(r"\[chunk_id=(\d+)\]", tool_obs)
+        cid = int(m.group(1)) if m else 1
+        return 200, _xml_tool_reply(
+            "Certainty telemetry observed", [{"name": "submit", "args": {"answer": f"Neil Armstrong [chunk_id={cid}]"}}]
+        )
+
+    with _wire_qa_server(responder) as (lm, _):
+        lm_sem = threading.Semaphore(1)
+
+        async def _check() -> QAResult:
+            async with _open_qa_runtime(qa_readonly_cfg, lm=lm) as rt:
+                tools = make_qa_tools(rt, allow_scout=False)
+                search_tool = next(t for t in tools if t.name == "search_passages")
+                search_desc = str(search_tool.desc or "")
+                assert "alpha_rem_sq" in search_desc and "lex_cov_frac" in search_desc
+                agent = build_qa_agent(tools, max_iters=4)
+                return await asyncio.to_thread(
+                    lambda: _ask_sync(agent, "Who commanded Apollo 11?", rt=rt, lm=lm, lm_sem=lm_sem)
+                )
+
+        res = asyncio.run(_check())
+    assert "Armstrong" in res.answer and len(res.citations) == 1
+    assert observed_certainty_lines
+    assert any("alpha_rem_sq=" in line and "lex_cov_frac=" in line for line in observed_certainty_lines)

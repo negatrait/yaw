@@ -55,7 +55,7 @@ if TYPE_CHECKING:
         make_runtime_tools,
         scoped_tool_session,
     )
-    from yaw.runtime.wiki_heal import aheal_stale_wiki
+    from yaw.runtime.wiki_heal import aconsolidate_graph_blindspots, aheal_stale_wiki
     from yaw.runtime.wiki_ops import (
         list_wiki_entries,
         read_wiki_entry,
@@ -69,6 +69,7 @@ _PUBLIC_API: dict[str, str] = {
     "ScoutQueueItem": ".state",
     "YawRuntime": ".state",
     "acquire_daemon_control": ".state",
+    "aconsolidate_graph_blindspots": ".wiki_heal",
     "admit_qa_run": ".status",
     "aexpand_neighbors_payload": ".queries",
     "aheal_stale_wiki": ".wiki_heal",
@@ -115,6 +116,7 @@ __all__ = [
     "SearchResult",
     "YawRuntime",
     "acquire_daemon_control",
+    "aconsolidate_graph_blindspots",
     "admit_qa_run",
     "aexpand_neighbors_payload",
     "aheal_stale_wiki",

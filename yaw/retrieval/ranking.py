@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 import numpy as np
 from numpy.typing import NDArray
 
-from yaw.retrieval.diffusion import rerank_twospace_orth
+from yaw.retrieval.diffusion import rerank_twospace_orth_with_telemetry
 from yaw.retrieval.pointers import dedup_ranked_positions
 from yaw.retrieval.rescore import build_lex_incidence, extract_candidate_links, stack_cached_or_1bit_vecs
 from yaw.retrieval.types import RetrievalIndex, SearchResult
@@ -69,6 +69,74 @@ def distinct_pool(
     return order, min(n_distinct_found, m_law)
 
 
+def _resolve_total_lex_cov_frac(
+    selected_pos: Sequence[int],
+    reranked_count: int,
+    pool_lex_cov: float | None,
+    pool_lex_weights: NDArray[np.float64],
+    lex_features: Sequence[tuple[NDArray[np.int32], float]],
+) -> float | None:
+    if not lex_features:
+        return None
+    total_lex_nats = sum(w for pts, w in lex_features if pts.size > 0)
+    if total_lex_nats <= 0.0:
+        return None
+    if len(selected_pos) > reranked_count:
+        _, sel_weights = build_lex_incidence(selected_pos, lex_features)
+        covered_nats = float(sel_weights.sum())
+    elif pool_lex_weights.size > 0 and pool_lex_cov is not None:
+        covered_nats = pool_lex_cov * float(pool_lex_weights.sum())
+    else:
+        covered_nats = 0.0
+    return min(1.0, max(0.0, covered_nats / total_lex_nats))
+
+
+def select_ranked_positions_with_telemetry(
+    idx: RetrievalIndex,
+    post: NDArray[np.float32],
+    order: Sequence[int],
+    m_pool: int,
+    dpp_k: int,
+    *,
+    q_hat: NDArray[np.float32],
+    t_path: float,
+    vec_map: Mapping[int, NDArray[np.float32]] | None = None,
+    lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
+) -> tuple[tuple[tuple[int, float], ...], int, float | None, float | None]:
+    """Run two-space orthogonal-residual pursuit, returning ranked pairs, count, and saturation telemetry."""
+    if not order or dpp_k <= 0:
+        return (), 0, None, None
+    pool_n = max(1, m_pool) if len(order) > 1 else 1
+    pool = list(order[:pool_n])
+    v_pool = stack_cached_or_1bit_vecs(idx, pool, vec_map)
+    lex_mask, lex_weights = build_lex_incidence(pool, lex_features)
+    reranked, alpha_rem_sq, pool_lex_cov = rerank_twospace_orth_with_telemetry(
+        idx,
+        post,
+        pool,
+        q_hat=q_hat,
+        v_pool=v_pool,
+        top_k=dpp_k,
+        t_path=t_path,
+        lex_mask=lex_mask,
+        lex_weights=lex_weights,
+    )
+    target = min(dpp_k, len(order))
+    selected_pos = (
+        reranked + list(order[pool_n : pool_n + (target - len(reranked))]) if len(reranked) < target else reranked
+    )
+    lex_cov_frac = _resolve_total_lex_cov_frac(selected_pos, len(reranked), pool_lex_cov, lex_weights, lex_features)
+
+    ranked_list: list[tuple[int, float]] = []
+    prev_sc = math.inf
+    for p in selected_pos:
+        raw_sc = float(post[p])
+        sc = raw_sc if not ranked_list else min(prev_sc - 1e-9, raw_sc)
+        prev_sc = sc
+        ranked_list.append((int(idx.chunk_ids[p]), sc))
+    return tuple(ranked_list), len(selected_pos), alpha_rem_sq, lex_cov_frac
+
+
 def select_ranked_positions(
     idx: RetrievalIndex,
     post: NDArray[np.float32],
@@ -82,39 +150,18 @@ def select_ranked_positions(
     lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
 ) -> tuple[tuple[tuple[int, float], ...], int]:
     """Run two-space orthogonal-residual DPP reranking and emit monotonic `(chunk_id, score)` pairs."""
-    if len(order) > 1:
-        pool = list(order[:m_pool])
-        if len(pool) <= 1 or dpp_k <= 1:
-            reranked = pool[: min(dpp_k, len(pool))]
-        else:
-            v_pool = stack_cached_or_1bit_vecs(idx, pool, vec_map)
-            lex_mask, lex_weights = build_lex_incidence(pool, lex_features)
-            reranked = rerank_twospace_orth(
-                idx,
-                post,
-                pool,
-                q_hat=q_hat,
-                v_pool=v_pool,
-                top_k=dpp_k,
-                t_path=t_path,
-                lex_mask=lex_mask,
-                lex_weights=lex_weights,
-            )
-        target = min(dpp_k, len(order))
-        if len(reranked) < target:
-            reranked = reranked + list(order[m_pool : m_pool + (target - len(reranked))])
-        selected_pos = reranked
-    else:
-        selected_pos = list(order[: min(dpp_k, len(order))])
-
-    ranked_list: list[tuple[int, float]] = []
-    prev_sc = math.inf
-    for p in selected_pos:
-        raw_sc = float(post[p])
-        sc = raw_sc if not ranked_list else min(prev_sc - 1e-9, raw_sc)
-        prev_sc = sc
-        ranked_list.append((int(idx.chunk_ids[p]), sc))
-    return tuple(ranked_list), len(selected_pos)
+    ranked_out, n_candidates, _, _ = select_ranked_positions_with_telemetry(
+        idx,
+        post,
+        order,
+        m_pool,
+        dpp_k,
+        q_hat=q_hat,
+        t_path=t_path,
+        vec_map=vec_map,
+        lex_features=lex_features,
+    )
+    return ranked_out, n_candidates
 
 
 def build_search_result(
@@ -133,9 +180,11 @@ def build_search_result(
     t_path: float,
     vec_map: Mapping[int, NDArray[np.float32]] | None = None,
     lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
+    alpha_rem_sq: float | None = None,
+    lex_cov_frac: float | None = None,
 ) -> SearchResult:
-    """Assemble the final `SearchResult` with MaxP island dedup, coverage, next cues, and links."""
-    ranked_out, n_candidates = select_ranked_positions(
+    """Assemble the final `SearchResult` with MaxP island dedup, coverage, next cues, links, and saturation."""
+    ranked_out, n_candidates, computed_alpha_rem_sq, computed_lex_cov_frac = select_ranked_positions_with_telemetry(
         idx,
         post,
         order,
@@ -167,4 +216,6 @@ def build_search_result(
         coverage=coverage,
         next_candidates=next_candidates,
         links=links,
+        alpha_rem_sq=computed_alpha_rem_sq if alpha_rem_sq is None else alpha_rem_sq,
+        lex_cov_frac=computed_lex_cov_frac if lex_cov_frac is None else lex_cov_frac,
     )

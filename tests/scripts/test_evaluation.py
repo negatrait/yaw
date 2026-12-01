@@ -8,6 +8,7 @@ from scripts.evaluation import (
     evaluate_pareto_promotion_gate,
     holm_bonferroni,
     paired_bootstrap_ci,
+    paired_bootstrap_test,
     run_b5_random_controls,
 )
 from yaw.core import format_doc_for_embedding, format_query_for_embedding
@@ -303,3 +304,44 @@ def test_run_b5_random_controls_without_replacement_and_empirical_span() -> None
         run_b5_random_controls([["d0"]], [], doc_lookup)
     with pytest.raises(KeyError):
         run_b5_random_controls([["missing"]], [[doc_lookup["d0"]]], doc_lookup)
+
+
+def test_paired_bootstrap_test_contracts_and_edge_cases() -> None:
+    baseline = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] * 3
+    candidate = [1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0] * 3
+    res = paired_bootstrap_test(baseline, candidate, n_resamples=2000, seed=0)
+    assert res["mean_delta"] == pytest.approx(0.5)
+    assert res["delta_mean"] == pytest.approx(0.5)
+    assert 0.0 < res["ci_low"] <= res["mean_delta"] <= res["ci_high"] <= 1.0
+    assert 0.0 < res["p_value"] < 0.01
+    assert res == paired_bootstrap_test(baseline, candidate, n_resamples=2000, seed=0)
+
+    # Reversed direction (candidate worse than baseline): negative delta, one-sided p_value near 1.0
+    worse = paired_bootstrap_test(candidate, baseline, n_resamples=2000, seed=0)
+    assert worse["mean_delta"] == pytest.approx(-0.5)
+    assert worse["p_value"] > 0.99
+
+    # Tied / identical scores
+    tied = paired_bootstrap_test(baseline, baseline, n_resamples=500, seed=0)
+    assert tied == {"mean_delta": 0.0, "delta_mean": 0.0, "ci_low": 0.0, "ci_high": 0.0, "p_value": 1.0}
+
+    # All-equal non-zero positive deltas across n=20
+    const_pos = paired_bootstrap_test([0.0] * 20, [0.5] * 20, n_resamples=2000, seed=0)
+    assert const_pos["mean_delta"] == pytest.approx(0.5)
+    assert const_pos["ci_low"] == pytest.approx(0.5)
+    assert const_pos["ci_high"] == pytest.approx(0.5)
+    assert const_pos["p_value"] < 0.01
+
+    # Single-sample sanity check: n=1 cannot claim p < 0.01
+    single = paired_bootstrap_test([0.0], [0.5], n_resamples=1000, seed=0)
+    assert single["mean_delta"] == pytest.approx(0.5)
+    assert single["p_value"] >= 0.4
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        paired_bootstrap_test([], [])
+    with pytest.raises(ValueError, match="same length"):
+        paired_bootstrap_test([1.0], [1.0, 0.0])
+    with pytest.raises(ValueError, match="finite"):
+        paired_bootstrap_test([0.0], [float("nan")])
+    with pytest.raises(ValueError, match="positive integer"):
+        paired_bootstrap_test([0.0], [1.0], n_resamples=0)

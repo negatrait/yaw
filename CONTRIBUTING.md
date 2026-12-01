@@ -14,7 +14,7 @@ uv sync --locked
 
 Read [FOUNDATIONAL.md](FOUNDATIONAL.md) and [AGENTS.md](AGENTS.md) before modifying code:
 
-- **Layer Containment (`L0`–`L7`):** All production imports under `yaw/` follow the strict monotonic DAG enforced by `tests/core/test_architecture.py` (`yaw/core/` is stdlib-only; `yaw/retrieval/` has zero LLM/HTTP/CocoIndex-flow dependencies). Keep focused modules (`<= 550` LOC), explicit absolute intra-package imports (`from yaw.<pkg>.<submod> import ...`), and public `_PUBLIC_API` cross-package facade imports.
+- **Layer Containment (`L0`–`L7`):** All production imports under `yaw/` follow the strict monotonic DAG enforced by `tests/core/test_architecture.py` (`yaw/core/` is stdlib-only; `yaw/retrieval/` has zero LLM/HTTP/CocoIndex-flow dependencies). Keep cohesive single-responsibility modules governed by `C901 <= 15` and Sentrux (`0` cycles, `0` god files; never code-golf for arbitrary line counts), explicit absolute intra-package imports (`from yaw.<pkg>.<submod> import ...`), and public `_PUBLIC_API` cross-package facade imports.
 - **Zero Corporate Boilerplate or Silent Fallbacks:** Prefer flat functions, `frozen=True, slots=True` dataclasses, idiomatic native `dspy`/`cocoindex`/`fastmcp` primitives, and vectorized NumPy/SciPy over wrapper hierarchies, custom retry loops, broad `except`, or `# noqa` / `# type: ignore` suppressions (`C901 <= 15` is enforced across `yaw/` and `scripts/`).
 - **Real-Substrate Testing Only:** Tests under `tests/<domain>/` mirror production packages and exercise real SQLite (`tmp_path`), real filesystem bytes, real CocoIndex targets, and loopback HTTP servers—never mock SQLite or filesystem layers.
 

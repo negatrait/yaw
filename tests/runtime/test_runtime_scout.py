@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -28,6 +29,8 @@ from tests.runtime.runtime_helpers import (
 from tests.wire_replay import DEFAULT_TOPICS, start_wire_replay_server, tool_reply, topic_embed
 from yaw.core import YawRuntimeError, make_raw_rel_path
 from yaw.retrieval import (
+    empty_retrieval_index,
+    find_pmi_citation_blindspots,
     hydrate_chunk_ids,
 )
 from yaw.runtime import (
@@ -1325,6 +1328,166 @@ def test_duplicate_h1_heal_cards_and_recall_do_not_collide_or_hijack(tmp_path: P
                 assert (wiki_root / "drifted-slug.md").is_file()
 
         asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_find_pmi_citation_blindspots_excludes_cited_wiki_and_raw_and_is_deterministic(tmp_path: Path) -> None:
+    cfg = _cfg(
+        tmp_path / "pmi_miner",
+        qa_model="",
+        wiki_root=tmp_path / "pmi_miner" / "wiki",
+        raw_root=tmp_path / "pmi_miner" / "raw",
+    )
+    assert cfg.corpus_root is not None and cfg.wiki_root is not None and cfg.raw_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    cfg.wiki_root.mkdir(parents=True)
+    cfg.raw_root.mkdir(parents=True)
+
+    # Uncited primary pair sharing rare bigram "cryogenic manifold"
+    (cfg.corpus_root / "alpha.md").write_text(
+        "# Alpha Cryostat\nPrimary system uses a cryogenic manifold for helium purge.\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "beta.md").write_text(
+        "# Beta Valve\nBackup loop routes cryogenic manifold exhaust to tank.\n", encoding="utf-8"
+    )
+    # Cited primary pair sharing rare bigram "orbital telemetry" (gamma cites Delta Spec title)
+    (cfg.corpus_root / "gamma.md").write_text(
+        "# Gamma Sensor\nSee Delta Spec for orbital telemetry calibration details.\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "delta.md").write_text(
+        "# Delta Spec\nDownlink transmits orbital telemetry frames every second.\n", encoding="utf-8"
+    )
+    # Wiki and raw docs sharing the same bigrams must be excluded cleanly
+    (cfg.wiki_root / "wiki-note.md").write_text(
+        "---\nstale: false\nsources: []\n---\n\n# Wiki Note\nSummary of cryogenic manifold and orbital telemetry.\n",
+        encoding="utf-8",
+    )
+    (cfg.raw_root / "raw-note.md").write_text(
+        "# Raw Scratch\nRaw capture of cryogenic manifold and orbital telemetry.\n", encoding="utf-8"
+    )
+    for idx in range(6):
+        (cfg.corpus_root / f"bg_{idx}.md").write_text(
+            f"# Archive {idx}\nGeology basalt limestone survey entry {idx}.\n", encoding="utf-8"
+        )
+
+    async def _run() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
+            assert hasattr(yaw_runtime, "recall") is False
+            idx = get_retrieval_index(rt)
+            blindspots = find_pmi_citation_blindspots(idx, max_pairs=10)
+            assert blindspots == find_pmi_citation_blindspots(idx, max_pairs=10)
+            assert len(blindspots) == 1
+            b = blindspots[0]
+            assert (b.doc_a, b.doc_b) == ("alpha.md", "beta.md")
+            assert b.title_a == "Alpha Cryostat" and b.title_b == "Beta Valve"
+            assert b.pmi_score > 0.0
+            assert len(b.seed_chunk_ids) == 2
+            seed_rels = {idx.rel_path_at(pos) for cid in b.seed_chunk_ids if (pos := idx.pos_of(cid)) is not None}
+            assert seed_rels == {"alpha.md", "beta.md"}
+
+            assert find_pmi_citation_blindspots(empty_retrieval_index(), max_pairs=5) == ()
+            with pytest.raises(YawRuntimeError) as exc_bad:
+                find_pmi_citation_blindspots(idx, max_pairs=0)
+            assert exc_bad.value.code == "INVALID_INPUT"
+
+    asyncio.run(_run())
+
+
+def test_aconsolidate_graph_blindspots_bounds_tier0_and_reserved_capacity(tmp_path: Path) -> None:
+    def _consolidate_chat(_turn: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        blob = json.dumps(req.get("messages", []))
+        cids = list(dict.fromkeys(int(x) for x in re.findall(r"\[chunk_id=(\d+)\]", blob)))
+        assert len(cids) >= 2
+        return 200, tool_reply(
+            "Submit",
+            [
+                {
+                    "name": "submit",
+                    "args": {
+                        "slug": "cryo-manifold-bridge",
+                        "pref_label": "Cryogenic Manifold Bridge",
+                        "alt_labels": "cryo bridge, helium purge loop",
+                        "related_titles": "Alpha Cryostat, Beta Valve",
+                        "kind": "synthesis",
+                        "body": f"Connects [chunk_id={cids[0]}] and [chunk_id={cids[1]}].",
+                    },
+                }
+            ],
+        )
+
+    srv, state = start_wire_replay_server(chat_responder=_consolidate_chat)
+    try:
+        # 1. Tier-0 (qa_model="") and wiki_root=None no-op safely on apply=True
+        for name, extra in (("tier0", {"qa_model": "", "wiki_root": tmp_path / "tier0" / "wiki"}), ("nowiki", {})):
+            ws = tmp_path / name
+            cfg_noop = _cfg(ws, base_url=state["base_url"], corpus_root=ws / "corpus", **extra)
+            if extra.get("wiki_root") is not None:
+                Path(extra["wiki_root"]).mkdir(parents=True)
+            assert cfg_noop.corpus_root is not None
+            cfg_noop.corpus_root.mkdir(parents=True)
+            (cfg_noop.corpus_root / "a.md").write_text("# Doc A\nCryogenic manifold purge alpha.\n", encoding="utf-8")
+            (cfg_noop.corpus_root / "b.md").write_text("# Doc B\nCryogenic manifold valve beta.\n", encoding="utf-8")
+            for idx in range(3):
+                (cfg_noop.corpus_root / f"bg_{idx}.md").write_text(
+                    f"# Archive {idx}\nGeology basalt survey {idx}.\n", encoding="utf-8"
+                )
+
+            async def _run_noop(c: Any = cfg_noop) -> None:
+                async with runtime_lifespan(c, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
+                    dry = await yaw_runtime.aconsolidate_graph_blindspots(rt, max_cards=5, apply=False)
+                    assert len(dry["blindspots"]) == 1 and dry["queued"] == [] and dry["skipped"] == []
+                    applied = await yaw_runtime.aconsolidate_graph_blindspots(rt, max_cards=5, apply=True)
+                    assert applied["queued"] == [] and applied["skipped"] == ["a.md <-> b.md"]
+
+            asyncio.run(_run_noop())
+
+        # 2. Live Scout respects scout_queue_reserved and persists bridge card when slot is free
+        ws_live = tmp_path / "live"
+        cfg_live = _cfg(
+            ws_live,
+            base_url=state["base_url"],
+            corpus_root=ws_live / "corpus",
+            wiki_root=ws_live / "wiki",
+        )
+        assert cfg_live.corpus_root is not None and cfg_live.wiki_root is not None
+        cfg_live.corpus_root.mkdir(parents=True)
+        cfg_live.wiki_root.mkdir(parents=True)
+        (cfg_live.corpus_root / "alpha.md").write_text(
+            "# Alpha Cryostat\nCryogenic manifold feeds helium purge.\n", encoding="utf-8"
+        )
+        (cfg_live.corpus_root / "beta.md").write_text(
+            "# Beta Valve\nCryogenic manifold connects exhaust tank.\n", encoding="utf-8"
+        )
+        for idx in range(3):
+            (cfg_live.corpus_root / f"bg_{idx}.md").write_text(
+                f"# Archive {idx}\nGeology basalt survey {idx}.\n", encoding="utf-8"
+            )
+
+        async def _run_live() -> None:
+            async with runtime_lifespan(cfg_live, live=True, wait_for_ready=True, embed_fn=topic_embed) as rt:
+                rt.scout_queue = asyncio.Queue(maxsize=1)
+                if rt.scout_task is not None:
+                    rt.scout_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await rt.scout_task
+                assert rt.lm is not None
+                rt.scout_task = asyncio.create_task(rt_scout.run_scout_worker(rt, rt.scout_queue, rt.lm))
+
+                with rt.state_lock:
+                    rt.scout_queue_reserved = 1
+                blocked = await yaw_runtime.aconsolidate_graph_blindspots(rt, max_cards=5, apply=True)
+                assert blocked["queued"] == [] and blocked["skipped"] == ["alpha.md <-> beta.md"]
+
+                with rt.state_lock:
+                    rt.scout_queue_reserved = 0
+                queued = await yaw_runtime.aconsolidate_graph_blindspots(rt, max_cards=5, apply=True)
+                assert queued["queued"] == ["alpha.md <-> beta.md"] and queued["skipped"] == []
+                assert await wait_for_scout_idle(rt, timeout=15.0)
+                assert any(e["slug"] == "cryo-manifold-bridge" for e in list_wiki_entries(rt))
+
+        asyncio.run(_run_live())
     finally:
         srv.shutdown()
         srv.server_close()

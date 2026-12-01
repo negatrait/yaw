@@ -1,4 +1,4 @@
-"""Stale wiki card healing orchestration (`aheal_stale_wiki`) and bounded batch enqueue."""
+"""Stale wiki card healing and PMI blind-spot consolidation orchestration."""
 
 from __future__ import annotations
 
@@ -13,11 +13,12 @@ from numpy.typing import NDArray
 
 import yaw.retrieval as yr
 import yaw.wiki as yw
-from yaw.core import format_query_for_embedding, get_logger, make_wiki_rel_path, require_strict_int
+from yaw.core import YawRuntimeError, format_query_for_embedding, get_logger, make_wiki_rel_path, require_strict_int
 from yaw.runtime.state import (
     ScoutQueueItem,
     YawRuntime,
     aembed_texts,
+    get_retrieval_index,
     get_ro_conn,
     is_scout_active,
     resolve_raw_root,
@@ -154,10 +155,8 @@ async def _enqueue_heal_items(
     corpus_root: Path,
     wiki_root: Path,
 ) -> tuple[list[str], list[str]]:
-    queued: list[str] = []
-    skipped: list[str] = []
     if (q := rt.scout_queue) is None or not is_scout_active(rt):
-        return queued, list(to_heal)
+        return [], list(to_heal)
     raw_root = resolve_raw_root(rt.config)
     task_mode = rt.config.embedding_task_mode
     cards = await asyncio.to_thread(_parse_heal_cards_sync, wiki_root, to_heal)
@@ -182,9 +181,21 @@ async def _enqueue_heal_items(
         cards,
         q_embs,
     )
-    for card_rel, item in built:
+    return _enqueue_bounded_scout_items(rt, q, built, action_label="healing")
+
+
+def _enqueue_bounded_scout_items(
+    rt: YawRuntime,
+    q: asyncio.Queue[ScoutQueueItem],
+    built: Sequence[tuple[str, ScoutQueueItem | None]],
+    *,
+    action_label: str,
+) -> tuple[list[str], list[str]]:
+    queued: list[str] = []
+    skipped: list[str] = []
+    for label, item in built:
         if item is None:
-            skipped.append(card_rel)
+            skipped.append(label)
             continue
         enqueued = False
         with rt.state_lock:
@@ -195,11 +206,65 @@ async def _enqueue_heal_items(
                 except asyncio.QueueFull:
                     pass
         if enqueued:
-            queued.append(card_rel)
+            queued.append(label)
         else:
-            get_logger("yaw.runtime").warning("Scout queue full (maxsize=%d); skipped healing %s.", q.maxsize, card_rel)
-            skipped.append(card_rel)
+            get_logger("yaw.runtime").warning(
+                "Scout queue full (maxsize=%d); skipped %s %s.", q.maxsize, action_label, label
+            )
+            skipped.append(label)
     return queued, skipped
+
+
+def _build_consolidation_items_sync(
+    rt: YawRuntime,
+    index: RetrievalIndex,
+    gen: int,
+    db_path: Path,
+    corpus_root: Path,
+    wiki_root: Path,
+    raw_root: Path | None,
+    blindspots: Sequence[yr.PmiCitationBlindspot],
+) -> list[tuple[str, ScoutQueueItem | None]]:
+    all_seed_ids = list(dict.fromkeys(cid for b in blindspots for cid in b.seed_chunk_ids))
+    ranked = [(cid, 1.0) for cid in all_seed_ids if index.pos_of(cid) is not None]
+    if not ranked:
+        return [(f"{b.doc_a} <-> {b.doc_b}", None) for b in blindspots]
+    conn = get_ro_conn(rt, db_path)
+    with yr.snapshot_tx(conn, require_fts=False):
+        raw = yr.hydrate_chunk_ids(
+            index,
+            ranked,
+            corpus_root,
+            conn=conn,
+            include_island=True,
+            strict=False,
+            wiki_root=wiki_root,
+            raw_root=raw_root,
+        )
+    fresh_by_cid = {
+        hp.pointer.chunk_id: hp
+        for hp in yw.verify_wiki_passages_freshness(raw, corpus_root, wiki_root, raw_root=raw_root)
+        if yw.is_fresh_passage(hp)
+    }
+    items: list[tuple[str, ScoutQueueItem | None]] = []
+    for b in blindspots:
+        label = f"{b.doc_a} <-> {b.doc_b}"
+        fresh_seeds = [fresh_by_cid[cid] for cid in b.seed_chunk_ids if cid in fresh_by_cid]
+        if len(fresh_seeds) < 2:
+            items.append((label, None))
+            continue
+        title_a = _sanitize_heal_query_heading(b.title_a, b.doc_a)
+        title_b = _sanitize_heal_query_heading(b.title_b, b.doc_b)
+        query = f"Bridge {title_a} ({b.doc_a}) and {title_b} ({b.doc_b})"
+        item: ScoutQueueItem = (
+            query,
+            tuple(fresh_seeds[:5]),
+            tuple((hp.pointer.chunk_id, 1.0) for hp in fresh_seeds[5:]),
+            gen,
+            None,
+        )
+        items.append((label, item))
+    return items
 
 
 async def aheal_stale_wiki(rt: YawRuntime, *, max_cards: int = 10) -> dict[str, Any]:
@@ -238,3 +303,57 @@ async def aheal_stale_wiki(rt: YawRuntime, *, max_cards: int = 10) -> dict[str, 
         "skipped": skipped,
         "ok": report.ok,
     }
+
+
+async def aconsolidate_graph_blindspots(
+    rt: YawRuntime,
+    *,
+    max_cards: int = 5,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Mine PMI-vs-citation blind spots and optionally queue bounded cross-document Scout synthesis cards."""
+    require_strict_int(max_cards, "aconsolidate_graph_blindspots(): max_cards", min_value=1)
+    if not isinstance(apply, bool):
+        raise YawRuntimeError("INVALID_INPUT", "aconsolidate_graph_blindspots(): apply must be a bool.")
+    ensure_ready(rt)
+    db_path, corpus_root, wiki_root = resolve_rt_paths(rt)
+    with rt.index_lock:
+        index = get_retrieval_index(rt)
+        gen = rt.index_generation
+    blindspots = await asyncio.to_thread(yr.find_pmi_citation_blindspots, index, max_pairs=max_cards)
+    blindspot_rows = [
+        {
+            "doc_a": b.doc_a,
+            "doc_b": b.doc_b,
+            "title_a": b.title_a,
+            "title_b": b.title_b,
+            "pmi_score": float(b.pmi_score),
+            "seed_chunk_ids": list(b.seed_chunk_ids),
+        }
+        for b in blindspots
+    ]
+    base_report: dict[str, Any] = {
+        "wiki_root": str(wiki_root) if wiki_root is not None else None,
+        "apply": apply,
+        "blindspots": blindspot_rows,
+        "queued": [],
+        "skipped": [],
+        "ok": True,
+    }
+    if not apply or not blindspots:
+        return base_report
+    q = rt.scout_queue
+    if wiki_root is None or not rt.config.qa_model.strip() or q is None or not is_scout_active(rt):
+        base_report["skipped"] = [f"{b.doc_a} <-> {b.doc_b}" for b in blindspots]
+        return base_report
+    raw_root = resolve_raw_root(rt.config)
+    built = await asyncio.to_thread(
+        _build_consolidation_items_sync, rt, index, gen, db_path, corpus_root, wiki_root, raw_root, blindspots
+    )
+    if not is_scout_active(rt, expected_gen=gen):
+        base_report["skipped"] = [label for label, _ in built]
+        return base_report
+    queued, skipped = _enqueue_bounded_scout_items(rt, q, built, action_label="consolidating")
+    base_report["queued"] = queued
+    base_report["skipped"] = skipped
+    return base_report
