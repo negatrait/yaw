@@ -98,9 +98,9 @@ Swarm red-teaming established that the following persistent-memory additions add
 - Re-run full multi-corpus benchmark parity and latency profiling on freshly rebuilt `1.0.0-rc1` SQLite indexes (`2-element` `YCG1` metadata).
 - **Benchmark-Gated `apply_tangent_steer_ops` `c_qd` Normalization Experiment (`yaw/retrieval/diffusion.py`):** `pack_doc_1bit_codes` (`yaw/retrieval/rabitq.py`) computes unit hypercube centroids whereas `d_own.T @ all_q_cos` in `apply_tangent_steer_ops` computes sub-unit arithmetic means (`mean_vec_d`) across multi-chunk documents; normalizing `c_qd` by `1 / ||mean_vec_d||` must be benchmark-gated on the multi-corpus parity suite before modifying calibrated ranking math.
 
-### 10. Sub-20ms `2M+` Recall Kernel & Full-Corpus ERB Verification — **Open / Deferred (Awaiting Compiler Toolchain & ERB Run)**
-- Pure Python/NumPy hits a `~237–251 ms` GIL wall at `N = 2,083,651, D = 768`.
-- Next performance gear (deferred): evaluate a zero-sidecar SIMD 4-bit nibble FastScan (`vpshufb`) or C/Rust extension over the existing SQLite `codes_blob` to push `2M+` dense scoring under `< 20 ms`, followed by full `512k`-doc / `5,755`-query Enterprise RAG Benchmark verification.
+### 10. Sub-20ms `2M+` Recall Kernel & Full-Corpus ERB Verification — **Open / Deferred (Pure Python + NumPy/BLAS Only; Zero C/Rust Extensions)**
+- Single-thread NumPy LUT scanning hits a `~237–251 ms` wall at `N = 2,083,651, D = 768`.
+- Next performance gear (no C/Rust compiler dependency): optimize purely in Python + NumPy/SciPy/BLAS via preallocated `np.take(..., out=tmp)` + `32k` L2 blocks + `ThreadPoolExecutor` over bucket slices, contiguous `np.bitwise_count` Hamming pre-filtering, document-level `doc_codes` coarse filtering (`pack_doc_1bit_codes`), and bucket-ordered coarse-to-fine IVF-RaBitQ (single multi-core BLAS `centroids @ q_hat` over $K \approx \sqrt{N}$ centroids + exact `rabitq_dot_lut` over contiguous top-$p$ bucket slices, calibrated parameter-free on Beta-tail surprisal, projecting `~16 ms` at `2M` from `4.0 ms` measured at `N = 500,000, D = 768`), followed by full `512k`-doc / `5,755`-query Enterprise RAG Benchmark verification.
 
 ### 11. Harness-Driven DSPy Optimization & Sleep-Time Graph Consolidation
 - **Implemented (`dev`, Offline Consolidation & Harness Diagnostics):**
