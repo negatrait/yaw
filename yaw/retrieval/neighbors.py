@@ -16,7 +16,8 @@ from yaw.core import YawRuntimeError, is_raw_rel_path, is_wiki_rel_path, require
 from yaw.retrieval.db import norm_entity_text, snapshot_tx
 from yaw.retrieval.diffusion import (
     apply_tangent_steer_ops,
-    compute_all_query_cosines,
+    backfill_probed_cosines,
+    compute_query_cosines_with_probed,
     diffuse_citation,
     fetch_point_vectors,
     prepare_query_vector,
@@ -90,8 +91,9 @@ def expand_citation_neighbors(
     n_elig_total = int(elig_pos.size) + 1
     lex_cap = min(int(elig_pos.size), max(top_k, math.ceil(2.0 * math.log(float(n_elig_total) + 1.0))))
     with snapshot_tx(conn, require_fts=True):
-        all_u_cos = compute_all_query_cosines(idx, vec_cache[pos])
-        cos_scores = all_u_cos[elig_pos].astype(np.float64)
+        all_u_cos, probed_ids = compute_query_cosines_with_probed(
+            idx, vec_cache[pos], elig=eligible, n_eff=int(elig_pos.size)
+        )
         lex_hits = lexical_search(
             idx,
             src_hp.text,
@@ -101,6 +103,11 @@ def expand_citation_neighbors(
             masked_rel_paths=masked_rel_paths,
             max_df_filter=max(8, n_elig_total // 2),
         )
+    lex_items = [(p, float(lv)) for cid, lv in lex_hits if (p := idx.pos_of(cid)) is not None and eligible[p]]
+    if probed_ids is not None and lex_items:
+        lex_pos_arr = np.asarray([p for p, _ in lex_items], dtype=np.int32)
+        backfill_probed_cosines(idx, vec_cache[pos], all_u_cos, probed_ids, ((lex_pos_arr, 1.0),))
+    cos_scores = all_u_cos[elig_pos].astype(np.float64)
 
     sem_nats = eval_pos_beta_nats_lut(
         np.clip(cos_scores.astype(np.float64), 0.0, TANGENT_COS_CLIP),
@@ -111,9 +118,8 @@ def expand_citation_neighbors(
     )
     scores = np.zeros(idx.size, dtype=np.float64)
     scores[elig_pos] = sem_nats
-    for cid, lv in lex_hits:
-        if (p := idx.pos_of(cid)) is not None and eligible[p]:
-            scores[p] += float(lv)
+    for p, lv in lex_items:
+        scores[p] += lv
 
     elig_with_src = eligible.copy()
     elig_with_src[pos] = True
@@ -131,6 +137,14 @@ def expand_citation_neighbors(
             base_ops=idx.diffusion_ops,
         )
     )
+    if idx.ivf_index is not None:
+        backfill_probed_cosines(
+            idx,
+            vec_cache[pos],
+            all_u_cos,
+            np.zeros(0, dtype=np.intp),
+            ((np.array([pos], dtype=np.int32), 1.0),),
+        )
     ops = apply_tangent_steer_ops(ops, np.where(elig_with_src, all_u_cos, np.float32(0.0)), idx.d_eff, idx.size, t_path)
     sem_full = np.zeros(idx.size, dtype=np.float64)
     sem_full[elig_pos] = sem_nats
@@ -189,15 +203,8 @@ def prepare_counterfactual_pass1(
         raise YawRuntimeError("CONSISTENCY_ERROR", "Counterfactual re-rank requires a non-empty diffusion index.")
     n = idx.size
     q_hat = prepare_query_vector(idx, query_embedding)
-    all_q_cos = compute_all_query_cosines(idx, q_hat)
+    all_q_cos, probed_ids = compute_query_cosines_with_probed(idx, q_hat)
     t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n) + 1.0)))
-    sem_n = eval_pos_beta_nats_lut(
-        np.clip(all_q_cos.astype(np.float64), 0.0, TANGENT_COS_CLIP),
-        idx.d_eff,
-        idx.sem_beta_lut,
-        idx.sem_beta_lut_diff,
-        idx.sem_beta_scale,
-    )
     eligible = np.ones(n, dtype=bool)
     d_query, d_bridge = max(8, n // 2), max(4, math.ceil(math.sqrt(n)))
     with snapshot_tx(conn, require_fts=True):
@@ -206,7 +213,17 @@ def prepare_counterfactual_pass1(
             conn, idx, eligible, q_eff, max_df_filter=d_query, all_eligible=True, n_eff=n
         )
         q_trefs = extract_title_references(q_eff, idx, conn, eligible, n, d_query, d_bridge, all_eligible=True)
-    lex_n = accumulate_lexical_nats(n, extract_lexical_features(n, q_anchors, q_trefs))
+    lex_feats = extract_lexical_features(n, q_anchors, q_trefs)
+    if probed_ids is not None and lex_feats:
+        backfill_probed_cosines(idx, q_hat, all_q_cos, probed_ids, lex_feats)
+    sem_n = eval_pos_beta_nats_lut(
+        np.clip(all_q_cos.astype(np.float64), 0.0, TANGENT_COS_CLIP),
+        idx.d_eff,
+        idx.sem_beta_lut,
+        idx.sem_beta_lut_diff,
+        idx.sem_beta_scale,
+    )
+    lex_n = accumulate_lexical_nats(n, lex_feats)
     ev = (sem_n + lex_n) / t_path
     ev_max = float(ev.max())
     ex = np.exp(ev - ev_max)

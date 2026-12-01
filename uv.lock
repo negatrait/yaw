@@ -1808,6 +1808,28 @@ wheels = [
 ]
 
 [[package]]
+name = "rabitqlib"
+version = "0.9.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e3/fb/5f7234abb488c93d0d7a5dc2a01b54bfaddd97cd0ea1fdd97e5eb4cd600b/rabitqlib-0.9.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:cbfbb8405e4dfc443b4e6c27d9e28b2691c2d0657b647e9cd254900f6cbd59e4", size = 3669051, upload-time = "2026-11-23T12:50:15.23Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/83/c7f9c6b48e64ce1d621f9732f8c594a997f6773fcade121e0384d8113eb0/rabitqlib-0.9.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3c0fe7decb6fef21c41bfc4e370bbd385cf155dd562bb2288150ea285e59bd07", size = 3811961, upload-time = "2026-11-23T12:50:16.794Z" },
+    { url = "https://files.pythonhosted.org/packages/62/f4/000370d9abb0ec8166f4ecb1ba12b21ad7ec68bf50fe61222cd9abc7097b/rabitqlib-0.9.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:bddb278538be6b8252378f6d0cc9f0f2623f2d0c665632584bea05d17698cc22", size = 4288978, upload-time = "2026-11-23T12:50:18.4Z" },
+    { url = "https://files.pythonhosted.org/packages/c9/cf/1d909ba8ddc63090c28eed6ef24c58765b3aa6199542973b2d37b1c2103f/rabitqlib-0.9.0-cp312-cp312-win_amd64.whl", hash = "sha256:6e624b030d985990b67222652e2e3e4d9dd29a066ade1dde03e75fd078c0f8fd", size = 7246711, upload-time = "2026-11-23T12:50:20.081Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/a4/f290b3e63e985dbf6f02f8f4444cde4042b36c25aededd78a02b9dd0025c/rabitqlib-0.9.0-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:7c56e4f1d4f9a19afd176b2cd97cb74dfabd3a6a08fc207dcb0c7dc48bef1642", size = 3669090, upload-time = "2026-11-23T12:50:21.696Z" },
+    { url = "https://files.pythonhosted.org/packages/79/c4/c6a0acf6645a07c5e42b45d6dd9d163b479f89b1b7023db206b728e31a34/rabitqlib-0.9.0-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2e5797a35280fe82ace31ca00be05322dbddf30f5d01485b986458a52207b9c1", size = 3812093, upload-time = "2026-11-23T12:50:23.228Z" },
+    { url = "https://files.pythonhosted.org/packages/36/26/fb31105d4d6f4d3273d5fc6fdce5ac17570672549e899f70794c2abee2ca/rabitqlib-0.9.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:132b276b1fdb77827ec6f94593ce21ad022f817a7bbb9a0143f5f3efbee76043", size = 4288841, upload-time = "2026-11-23T12:50:25.042Z" },
+    { url = "https://files.pythonhosted.org/packages/11/bd/5223279b12bb2cc591603b9248b272bded92dedf256a5d96fd26b77b6a50/rabitqlib-0.9.0-cp313-cp313-win_amd64.whl", hash = "sha256:59d01518e62918de81b6bb9f7c3981723bd89143e161efb7acda261f3d97174c", size = 7246687, upload-time = "2026-11-23T12:50:26.561Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/85/e9a7eb99806888c2f7e8b287eeb3e8b4c8b4c6b05ca4e80ae53ac6f87bd2/rabitqlib-0.9.0-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:8c572f90fdfe86ee69adde91dea0edaeacd193e8cfb3d3bfdd41ff9844b3ad7f", size = 3670164, upload-time = "2026-11-23T12:50:28.073Z" },
+    { url = "https://files.pythonhosted.org/packages/71/71/d5dfad1f94bfcee3ba5edb302c39ea55297dc4a2dc2415909c96c889775e/rabitqlib-0.9.0-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:d72d38265697fc3909e5771adf1e2de456d6c98c681e91fedab4e033a7009460", size = 3814147, upload-time = "2026-11-23T12:50:29.717Z" },
+    { url = "https://files.pythonhosted.org/packages/00/05/0636188fdbfbdb88857def4e5c23ed14412f9535934b6c40374ea907b36d/rabitqlib-0.9.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:546789748830ede970387b36ae50946d8600ee162cfebdc09ddf44d814da9add", size = 4289260, upload-time = "2026-11-23T12:50:31.216Z" },
+    { url = "https://files.pythonhosted.org/packages/9b/fe/190b636658487f79156e1fe88b6cb21f97ffa249d9589cb7950974efbc58/rabitqlib-0.9.0-cp314-cp314-win_amd64.whl", hash = "sha256:867afc93055d8bbc1d6cd8d560500be4878a1ead78c88b674e40e4df1ed67ecc", size = 7311467, upload-time = "2026-11-23T12:50:32.805Z" },
+]
+
+[[package]]
 name = "referencing"
 version = "0.37.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2416,6 +2438,7 @@ dependencies = [
     { name = "filelock" },
     { name = "numpy" },
     { name = "pyyaml" },
+    { name = "rabitqlib" },
     { name = "scipy" },
 ]
 
@@ -2440,6 +2463,7 @@ requires-dist = [
     { name = "filelock", specifier = ">=3.13.0,<5.0" },
     { name = "numpy", specifier = ">=2.0.0,<3.0" },
     { name = "pyyaml", specifier = ">=6.0.1,<7.0" },
+    { name = "rabitqlib", specifier = ">=0.9.0,<1.0" },
     { name = "scipy", specifier = ">=1.15.0,<2.0" },
 ]
 

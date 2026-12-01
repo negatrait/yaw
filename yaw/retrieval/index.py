@@ -12,6 +12,7 @@ from numpy.typing import NDArray
 from yaw.core import YawRuntimeError
 from yaw.retrieval.blob import unpack_citation_graph_blob
 from yaw.retrieval.db import compute_db_fingerprints_and_mean, snapshot_tx
+from yaw.retrieval.ivf import load_or_build_coarse_ivf
 from yaw.retrieval.operators import build_diffusion_operators
 from yaw.retrieval.pointers import unpack_doc_titles_blob
 from yaw.retrieval.rabitq import build_beta_nats_lut, build_rotator
@@ -108,34 +109,36 @@ def build_retrieval_index(
     expected_task_mode: str | None = None,
 ) -> RetrievalIndex:
     """Load persisted 1-bit SoA RaBitQ codes and CitationGraph from SQLite into a columnar RetrievalIndex."""
-    fetched = _fetch_index_rows(conn)
-    if fetched is None:
-        return empty_retrieval_index()
-    n, dim, vec_sha, src_sha, cols, r_row, g_row = fetched
+    with snapshot_tx(conn, require_fts=False):
+        fetched = _fetch_index_rows(conn)
+        if fetched is None:
+            return empty_retrieval_index()
+        n, dim, vec_sha, src_sha, cols, r_row, g_row = fetched
 
-    codes, ip_norm, mean_vec, d_eff = _validate_rabitq_blobs(
-        r_row, n, dim, vec_sha, src_sha, expected_embedding_model, expected_task_mode
-    )
-    g_n, g_vsha, g_ssha = g_row[:3]
-    if (int(g_n), str(g_vsha), str(g_ssha)) != (n, vec_sha, src_sha):
-        raise YawRuntimeError("INDEX_NOT_READY", "Stale citation_graph fingerprint against chunks table.")
-    doc_titles = unpack_doc_titles_blob(bytes(g_row[3] or b""))
-    doc_titles_tup = tuple(doc_titles.get(dp, "") for dp in cols.distinct_paths)
-    cg = unpack_citation_graph_blob(
-        bytes(g_row[4]),
-        cols.path_idx,
-        len(cols.distinct_paths),
-        doc_titles=doc_titles_tup,
-    )
-    title_idx = build_title_index(
-        cols.path_idx,
-        cols.distinct_paths,
-        doc_titles,
-        prop_nouns=cg.prop_nouns,
-        dc_csr=(cg.dc_indptr, cg.dc_indices),
-    )
-    diffusion_ops = build_diffusion_operators(cg, cols.path_idx, codes=codes, dim=dim, d_eff=d_eff)
-    sem_beta_lut, sem_beta_lut_diff, sem_beta_scale = build_beta_nats_lut(d_eff)
+        codes, ip_norm, mean_vec, d_eff = _validate_rabitq_blobs(
+            r_row, n, dim, vec_sha, src_sha, expected_embedding_model, expected_task_mode
+        )
+        g_n, g_vsha, g_ssha = g_row[:3]
+        if (int(g_n), str(g_vsha), str(g_ssha)) != (n, vec_sha, src_sha):
+            raise YawRuntimeError("INDEX_NOT_READY", "Stale citation_graph fingerprint against chunks table.")
+        doc_titles = unpack_doc_titles_blob(bytes(g_row[3] or b""))
+        doc_titles_tup = tuple(doc_titles.get(dp, "") for dp in cols.distinct_paths)
+        cg = unpack_citation_graph_blob(
+            bytes(g_row[4]),
+            cols.path_idx,
+            len(cols.distinct_paths),
+            doc_titles=doc_titles_tup,
+        )
+        title_idx = build_title_index(
+            cols.path_idx,
+            cols.distinct_paths,
+            doc_titles,
+            prop_nouns=cg.prop_nouns,
+            dc_csr=(cg.dc_indptr, cg.dc_indices),
+        )
+        diffusion_ops = build_diffusion_operators(cg, cols.path_idx, codes=codes, dim=dim, d_eff=d_eff)
+        sem_beta_lut, sem_beta_lut_diff, sem_beta_scale = build_beta_nats_lut(d_eff)
+        ivf_index = load_or_build_coarse_ivf(conn, n, dim, mean_vec, cols.chunk_ids, vec_sha)
 
     return RetrievalIndex(
         chunk_ids=cols.chunk_ids,
@@ -160,4 +163,5 @@ def build_retrieval_index(
         sem_beta_lut=sem_beta_lut,
         sem_beta_lut_diff=sem_beta_lut_diff,
         sem_beta_scale=sem_beta_scale,
+        ivf_index=ivf_index,
     )

@@ -14,7 +14,8 @@ from yaw.core import ChunkPointer, EmbedFn, YawRuntimeError, require_strict_int
 from yaw.retrieval.db import norm_entity_text, snapshot_tx
 from yaw.retrieval.diffusion import (
     apply_tangent_steer_ops,
-    compute_all_query_cosines,
+    backfill_probed_cosines,
+    compute_query_cosines_with_probed,
     diffuse_citation,
     fetch_point_vectors,
     prepare_query_vector,
@@ -180,7 +181,9 @@ def _score_query_evidence(
     t_path: float,
     ops: DiffusionOperators,
     strict: bool = True,
-) -> tuple[_F32, _F32, _F32, _F32, float, float, dict[int, _F32], tuple[tuple[NDArray[np.int32], float], ...]]:
+) -> tuple[
+    _F32, _F32, _F32, _F32, float, float, dict[int, _F32], tuple[tuple[NDArray[np.int32], float], ...], float | None
+]:
     all_elig, d_b, d_q, cache = n_eff == idx.size, max(4, math.ceil(math.sqrt(n_eff))), max(8, n_eff // 2), {}
     with snapshot_tx(conn, require_fts=True):
         excl_mat = None
@@ -189,16 +192,22 @@ def _score_query_evidence(
             if kept_excl := [p for p in excl_pos if p in cache]:
                 excl_mat = np.vstack([cache[p] for p in kept_excl])
         q_hat = prepare_query_vector(idx, q_emb, exclude_vecs=excl_mat)
-        all_q_cos, q_eff = compute_all_query_cosines(idx, q_hat), norm_entity_text(q_text)
+        all_q_cos, probed_ids = compute_query_cosines_with_probed(idx, q_hat, elig=elig, n_eff=n_eff)
+        q_eff = norm_entity_text(q_text)
         q_anch = extract_multilingual_anchors(
             conn, idx, elig, q_eff, max_df_filter=d_q, all_eligible=all_elig, n_eff=n_eff
         )
-        q_trefs = extract_title_references(q_eff, idx, conn, elig, n_eff, d_q, d_b, all_eligible=all_elig)
+        q_trefs = extract_title_references(q_eff, idx, conn, elig, n_eff, d_q, d_bridge=d_b, all_eligible=all_elig)
+        lex_feats = extract_lexical_features(n_eff, q_anch, q_trefs)
+        if probed_ids is not None and lex_feats:
+            probed_ids = backfill_probed_cosines(idx, q_hat, all_q_cos, probed_ids, lex_feats)
+        top1_cos = (
+            (float(all_q_cos[probed_ids].max()) if probed_ids.size > 0 else 0.0) if probed_ids is not None else None
+        )
         pos_cos = np.clip(all_q_cos.astype(np.float64), 0.0, TANGENT_COS_CLIP)
         if not all_elig:
             pos_cos[~elig] = 0.0
         sem_n = eval_pos_beta_nats_lut(pos_cos, idx.d_eff, idx.sem_beta_lut, idx.sem_beta_lut_diff, idx.sem_beta_scale)
-        lex_feats = extract_lexical_features(n_eff, q_anch, q_trefs)
         lex_n = accumulate_lexical_nats(idx.size, lex_feats)
         ev = (sem_n + lex_n) / t_path
         ev_max = float(ev.max()) if all_elig else float(ev[elig].max())
@@ -217,7 +226,7 @@ def _score_query_evidence(
     l_vec = sem_scaled.astype(np.float32)
     diffused = diffuse_citation(steered, a0, l_vec, el_f, n_eff)
     post = _apply_title_ref_noisy_or(steered, diffused, q_trefs, sem_n, l_vec, el_f, elig, n_eff, t_path)
-    return q_hat, a0, post, all_q_cos, ev_max, ex_sum, cache, lex_feats
+    return q_hat, a0, post, all_q_cos, ev_max, ex_sum, cache, lex_feats, top1_cos
 
 
 def _empty_keff(cand: list[int]) -> tuple[list[int], list[int], _F64, dict[int, ChunkPointer]]:
@@ -320,7 +329,7 @@ def prepare_search_rescore(
     t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n_eff) + 1.0)))
     dpp_k = pool_k if pool_k is not None else top_k
     with snapshot_tx(conn, require_fts=True):
-        q_hat, a0, post, all_q_cos, ev_max, ex_sum, vec_cache, lex_features = _score_query_evidence(
+        q_hat, a0, post, all_q_cos, ev_max, ex_sum, vec_cache, lex_features, top1_cos = _score_query_evidence(
             idx, query_embedding, query_text, conn, eligible, excl_pos, n_eff, t_path, ops, strict=strict
         )
         log_bf = float(ev_max + math.log(ex_sum) - math.log(float(n_eff)))
@@ -353,6 +362,7 @@ def prepare_search_rescore(
             t_path,
             log_bf,
             lex_features,
+            top1_cosine=top1_cos,
         )
         if plan is not None:
             if plan.formatted_sentences:
@@ -373,6 +383,7 @@ def prepare_search_rescore(
         t_path=t_path,
         vec_map=vec_cache,
         lex_features=lex_features,
+        top1_cosine=top1_cos,
     )
 
 
@@ -398,6 +409,7 @@ def finalize_search_rescore(
         t_path=plan.t_path,
         vec_map=plan_vec_map(plan),
         lex_features=plan.lex_features,
+        top1_cosine=plan.top1_cosine,
     )
 
 

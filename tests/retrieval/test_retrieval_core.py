@@ -45,10 +45,13 @@ from yaw.retrieval import (
     lexical_search,
     normalize_fts_unicode61,
     open_readonly_db,
+    rabitq_cosine_lut_positions,
+    rabitq_dot_lut,
     search_index,
     snapshot_tx,
     transform_vectors,
 )
+from yaw.retrieval.rabitq import build_rabitq_lut, build_rotator, pack_rabitq_soa, rotate_vectors
 
 
 def test_retrieval_module_isolation_and_unicode61_normalization() -> None:
@@ -572,3 +575,47 @@ def test_format_passages_text_parity_and_readonly_uri_escaping(tmp_path: Path) -
     c.close()
     with contextlib.closing(open_readonly_db(db_file)) as ro:
         assert ro.execute("SELECT COUNT(*) FROM t").fetchone() == (0,)
+
+
+def test_rabitq_dot_lut_bit_exact_boundaries_and_positions() -> None:
+    rng = np.random.default_rng(7)
+    dims = (1, 7, 8, 13, 63, 64, 65, 128, 768)
+    counts = (0, 1, 8191, 8192, 16384, 32768, 35000)
+    max_n = counts[-1]
+
+    for dim in dims:
+        rot = build_rotator(dim)
+        vecs = rng.standard_normal((max_n, dim)).astype(np.float32)
+        vecs /= np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), np.float32(1e-12))
+        codes_full, ip_norm_full = pack_rabitq_soa(vecs, rot)
+        q = rng.standard_normal(dim).astype(np.float32)
+        q /= max(1e-12, float(np.linalg.norm(q)))
+        q_rot = rotate_vectors(rot, q)
+
+        active_bytes, lut = build_rabitq_lut(q_rot, dim)
+        assert active_bytes == (dim + 7) // 8 and lut.shape == (active_bytes, 256) and lut.dtype == np.float32
+
+        ref_full = np.zeros(max_n, dtype=np.float32)
+        for b in range(active_bytes):
+            ref_full += lut[b, codes_full[b]]
+
+        for n in counts:
+            codes_n = codes_full[:, :n]
+            dots = rabitq_dot_lut(codes_n, q_rot, dim)
+            assert dots.shape == (n,) and dots.dtype == np.float32
+            assert np.array_equal(dots, ref_full[:n])
+
+        expected_cos = (ref_full / np.maximum(ip_norm_full, 1e-6)).astype(np.float32)
+        assert rabitq_cosine_lut_positions(codes_full, ip_norm_full, q_rot, dim, np.zeros(0, dtype=np.intp)).size == 0
+
+        singleton_pos = np.array([16384], dtype=np.intp)
+        assert np.array_equal(
+            rabitq_cosine_lut_positions(codes_full, ip_norm_full, q_rot, dim, singleton_pos),
+            expected_cos[singleton_pos],
+        )
+
+        subset_pos = np.array([max_n - 1, 0, 8192, 8191, 16384, 32768, 77], dtype=np.intp)
+        assert np.array_equal(
+            rabitq_cosine_lut_positions(codes_full, ip_norm_full, q_rot, dim, subset_pos),
+            expected_cos[subset_pos],
+        )

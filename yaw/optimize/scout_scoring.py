@@ -137,7 +137,7 @@ def _get_query_capture_ref(
     if corpus_pos.size == 0:
         topk_nats = np.zeros(0, dtype=np.float64)
     else:
-        all_cos = yret.compute_all_query_cosines(index, q_hat)
+        all_cos, _ = yret.compute_query_cosines_with_probed(index, q_hat, elig=corpus_mask, n_eff=int(corpus_pos.size))
         m_cand = min(20, int(corpus_pos.size))
         cand_pos = corpus_pos[np.argsort(-all_cos[corpus_pos], kind="stable")[:m_cand]].tolist()
         vec_cache: dict[int, NDArray[np.float32]] = {}

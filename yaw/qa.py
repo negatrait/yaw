@@ -20,13 +20,9 @@ from yaw.core import (
     require_path,
     strip_inline_citations,
 )
-from yaw.wiki import iter_tool_observations
 
 if TYPE_CHECKING:
     import dspy
-
-    from yaw.retrieval import RetrievalIndex
-    from yaw.runtime import YawRuntime
 
 PASSAGE_HEAD_RE = re.compile(r"^\[chunk_id=(\d+)\]\s+\([^)\n]+\)\s+score=([-+]?\d+(?:\.\d+)?):$", re.MULTILINE)
 
@@ -63,7 +59,7 @@ def _field(obj: Any, key: str, default: Any = None) -> Any:
 
 
 def make_qa_tools(
-    rt: YawRuntime,
+    rt: yrt.YawRuntime,
     *,
     allow_scout: bool = True,
     max_chars: int | None = None,
@@ -86,7 +82,7 @@ def make_qa_tools(
 def collect_tool_history(pred: Any) -> tuple[list[str], int, dict[int, tuple[float, int]]]:
     """Extract tool observations, non-submit call count, and seen chunk scores from `pred.history`."""
     history_msgs = _field(_field(pred, "history"), "messages") or ()
-    obs_blocks = list(iter_tool_observations(history_msgs))
+    obs_blocks = list(yw.iter_tool_observations(history_msgs))
     tool_calls = 0
     for msg in history_msgs:
         if (tc := _field(msg, "tool_calls")) is not None:
@@ -134,7 +130,7 @@ def build_qa_agent(
 
 def validate_qa_prediction(
     pred: Any,
-    index: RetrievalIndex,
+    index: yret.RetrievalIndex,
     *,
     require_citations: bool = False,
 ) -> tuple[str, list[int], dict[int, tuple[float, int]], int]:
@@ -163,10 +159,10 @@ def validate_qa_prediction(
 def ask_question(
     question: str,
     *,
-    rt: YawRuntime,
+    rt: yrt.YawRuntime,
     agent: dspy.Module,
     max_citations: int = 5,
-    index_snapshot: RetrievalIndex | None = None,
+    index_snapshot: yret.RetrievalIndex | None = None,
 ) -> QAResult:
     """Execute one ReAct QA episode over live `YawRuntime` (or `index_snapshot`) and disk-verify citations."""
     from dspy.utils.exceptions import AdapterParseError, ContextWindowExceededError
@@ -229,7 +225,7 @@ def ask_question(
 
 
 def _get_or_build_qa_agent(
-    rt: YawRuntime, resolved_artifact: Path | None, allow_scout: bool, *, explicit_artifact: bool = False
+    rt: yrt.YawRuntime, resolved_artifact: Path | None, allow_scout: bool, *, explicit_artifact: bool = False
 ) -> dspy.ReAct:
     stat_sig: tuple[int, int] | None = None
     if resolved_artifact is not None:
@@ -263,7 +259,7 @@ def _get_or_build_qa_agent(
 
 
 async def aask_runtime(
-    rt: YawRuntime,
+    rt: yrt.YawRuntime,
     question: str,
     *,
     artifact_path: Path | None = None,

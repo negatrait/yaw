@@ -16,17 +16,19 @@ from scipy.linalg import get_blas_funcs
 
 from yaw.core import YawRuntimeError
 from yaw.retrieval.db import decode_f16_batch, iter_sql_in_batches, validate_chunk_embedding_bytes
+from yaw.retrieval.ivf import ivf_query_cosines
 from yaw.retrieval.rabitq import (
     build_beta_nats_lut,
     compute_shannon_d_eff_from_gram,
     eval_signed_beta_nats_lut,
     grouped_softmax,
     parametric_null_nats_vec,
+    rabitq_cosine_lut_positions,
     rabitq_dot_lut,
     rotate_vectors,
     transform_vectors,
 )
-from yaw.retrieval.types import TANGENT_COS_CLIP, TANGENT_RHO_CLIP, DiffusionOperators, RetrievalIndex
+from yaw.retrieval.types import IVF_MIN_CHUNKS, TANGENT_COS_CLIP, TANGENT_RHO_CLIP, DiffusionOperators, RetrievalIndex
 
 _DGER: Any = get_blas_funcs("ger", dtype=np.float64)
 _BETAINC: Any = special.betainc
@@ -109,10 +111,73 @@ def prepare_query_vector(
 
 
 def compute_all_query_cosines(idx: RetrievalIndex, q_hat: NDArray[np.float32]) -> NDArray[np.float32]:
-    """Compute unbiased 1-bit SoA RaBitQ cosines against all indexed chunks."""
+    """Compute unbiased 1-bit SoA RaBitQ cosines against all indexed chunks (or coarse IVF probes)."""
+    if idx.ivf_index is not None:
+        return ivf_query_cosines(idx.ivf_index, q_hat)[0]
     assert idx.rotator is not None
     q_rot = rotate_vectors(idx.rotator, q_hat)
     return (rabitq_dot_lut(idx.codes, q_rot, idx.dim) / np.maximum(idx.ip_norm, 1e-6)).astype(np.float32)
+
+
+def _score_eligible_into(
+    idx: RetrievalIndex,
+    q_hat: NDArray[np.float32],
+    elig: NDArray[np.bool_],
+    out: NDArray[np.float32],
+) -> None:
+    assert idx.rotator is not None
+    elig_pos = np.flatnonzero(elig)
+    q_rot = rotate_vectors(idx.rotator, q_hat)
+    out[elig_pos] = rabitq_cosine_lut_positions(idx.codes, idx.ip_norm, q_rot, idx.dim, elig_pos)
+
+
+def compute_query_cosines_with_probed(
+    idx: RetrievalIndex,
+    q_hat: NDArray[np.float32],
+    *,
+    elig: NDArray[np.bool_] | None = None,
+    n_eff: int | None = None,
+) -> tuple[NDArray[np.float32], NDArray[np.intp] | None]:
+    """Compute dense cosines using coarse IVF when active, with exact filtered-subset fallback."""
+    if idx.ivf_index is None:
+        return compute_all_query_cosines(idx, q_hat), None
+    n_eff_val = int(np.count_nonzero(elig)) if (elig is not None and n_eff is None) else n_eff
+    if elig is not None and n_eff_val is not None and n_eff_val < idx.size:
+        if n_eff_val < IVF_MIN_CHUNKS:
+            out = np.zeros(idx.size, dtype=np.float32)
+            _score_eligible_into(idx, q_hat, elig, out)
+            return out, None
+        out, valid_ids = ivf_query_cosines(idx.ivf_index, q_hat)
+        elig_valid = valid_ids[elig[valid_ids]]
+        if int(elig_valid.size) < min(50, n_eff_val):
+            out.fill(0.0)
+            _score_eligible_into(idx, q_hat, elig, out)
+            return out, None
+        out[~elig] = 0.0
+        return out, elig_valid
+    return ivf_query_cosines(idx.ivf_index, q_hat)
+
+
+def backfill_probed_cosines(
+    idx: RetrievalIndex,
+    q_hat: NDArray[np.float32],
+    all_q_cos: NDArray[np.float32],
+    probed_ids: NDArray[np.intp],
+    lex_feats: tuple[tuple[NDArray[np.int32], float], ...],
+) -> NDArray[np.intp]:
+    """Backfill exact 1-bit RaBitQ cosines for lexical/title-hit positions outside IVF probes."""
+    if idx.rotator is None or not lex_feats:
+        return probed_ids
+    arrs = [arr.astype(np.intp, copy=False) for arr, _ in lex_feats if arr.size]
+    if not arrs:
+        return probed_ids
+    lex_pos = np.unique(np.concatenate(arrs))
+    missing = np.setdiff1d(lex_pos, probed_ids)
+    if missing.size == 0:
+        return probed_ids
+    q_rot = rotate_vectors(idx.rotator, q_hat)
+    all_q_cos[missing] = rabitq_cosine_lut_positions(idx.codes, idx.ip_norm, q_rot, idx.dim, missing)
+    return np.concatenate((probed_ids, missing))
 
 
 def apply_tangent_steer_ops(

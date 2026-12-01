@@ -35,6 +35,7 @@ SENT_SPLIT_RE = re.compile(r"(?:(?<=[.!?;:\n])\s+|(?<=[。！？；])\s*)")
 TANGENT_COS_CLIP = 0.9999
 TANGENT_RHO_CLIP = 0.999
 RECALL_POOL_MIN = 50
+IVF_MIN_CHUNKS = 65_536
 
 
 def recall_pool_k(top_k: int) -> int:
@@ -115,6 +116,19 @@ class ChunkColumns:
     ast_island_end: NDArray[np.int32]
 
 
+@dataclass(frozen=True, slots=True)
+class CoarseIvfIndex:
+    """Coarse 4-bit IVF ANN index over centered-unit chunk embeddings."""
+
+    index: Any
+    n_chunks: int
+    dim: int
+    num_clusters: int
+    default_nprobe: int
+    default_k: int
+    point_to_pos: NDArray[np.int32] | None = None
+
+
 @dataclass(slots=True)
 class RetrievalIndex:
     """Read-only M_EPIC4_KEFF retrieval index with columnar pointers, 1-bit SoA RaBitQ codes, and caches."""
@@ -141,6 +155,7 @@ class RetrievalIndex:
     sem_beta_lut: NDArray[np.float64] | None = None
     sem_beta_lut_diff: NDArray[np.float64] | None = None
     sem_beta_scale: float = 0.0
+    ivf_index: CoarseIvfIndex | None = None
     vocab_doc_cache: dict[str, int] = field(default_factory=dict)
     resolved_path_cache: dict[tuple[Path, str], Path] = field(default_factory=dict)
     sent_vec_cache: dict[tuple[int, str], NDArray[np.float16]] = field(default_factory=dict)
@@ -216,6 +231,7 @@ class SentenceRescorePlan:
     hydrated_files: dict[str, tuple[Path, str, list[str]] | None] = field(default_factory=dict)
     cached_sent_vecs: Mapping[int, NDArray[np.float16]] = field(default_factory=dict)
     lex_features: tuple[tuple[NDArray[np.int32], float], ...] = ()
+    top1_cosine: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

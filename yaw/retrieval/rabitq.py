@@ -169,25 +169,52 @@ def pack_rabitq_soa(unit_vecs: NDArray[np.float32], rot: Rotator) -> tuple[NDArr
     return codes, ip_norm
 
 
-def rabitq_dot_lut(codes: NDArray[np.uint8], rotated_q: NDArray[np.float32], dim: int) -> NDArray[np.float32]:
-    """Compute <x_bar_i, rotated_q> using L1-blocked zero-2D-allocation byte-LUT accumulation."""
-    n = codes.shape[1]
-    if n == 0:
-        return np.zeros(0, dtype=np.float32)
+def build_rabitq_lut(rotated_q: NDArray[np.float32], dim: int) -> tuple[int, NDArray[np.float32]]:
+    """Build `(active_bytes, lut)` of shape `(active_bytes, 256)` (`float32`) for 1-bit byte-LUT scoring."""
     active_bytes = (dim + 7) // 8
     q_scaled = np.zeros(active_bytes * 8, dtype=np.float32)
     q_scaled[:dim] = rotated_q * np.float32(1.0 / math.sqrt(dim))
     lut = (q_scaled.reshape(active_bytes, 8) @ _BYTE_BITS_TBL.T).astype(np.float32, copy=False)
+    return active_bytes, lut
+
+
+def rabitq_dot_lut(codes: NDArray[np.uint8], rotated_q: NDArray[np.float32], dim: int) -> NDArray[np.float32]:
+    """Compute <x_bar_i, rotated_q> using L1/L2-blocked zero-2D-allocation byte-LUT accumulation."""
+    n = codes.shape[1]
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    active_bytes, lut = build_rabitq_lut(rotated_q, dim)
     acc = np.zeros(n, dtype=np.float32)
     codes_act = codes[:active_bytes]
     row_range = range(active_bytes)
-    for s in range(0, n, 8192):
-        e = min(n, s + 8192)
+    block_size = 8_192 if n <= 16_384 else 32_768
+    for s in range(0, n, block_size):
+        e = min(n, s + block_size)
         buf = acc[s:e]
         blk = codes_act[:, s:e]
         for b in row_range:
             buf += lut[b, blk[b]]
     return acc
+
+
+def rabitq_cosine_lut_positions(
+    codes: NDArray[np.uint8],
+    ip_norm: NDArray[np.float32],
+    rotated_q: NDArray[np.float32],
+    dim: int,
+    positions: NDArray[np.intp],
+) -> NDArray[np.float32]:
+    """Score arbitrary selected column indices `positions` via exact 1-bit RaBitQ cosine LUT."""
+    pos = np.asarray(positions, dtype=np.intp)
+    m = int(pos.size)
+    if m == 0:
+        return np.zeros(0, dtype=np.float32)
+    active_bytes, lut = build_rabitq_lut(rotated_q, dim)
+    sub = np.ascontiguousarray(codes[:active_bytes, pos], dtype=np.uint8)
+    acc = np.zeros(m, dtype=np.float32)
+    for b in range(active_bytes):
+        acc += lut[b, sub[b]]
+    return (acc / np.maximum(ip_norm[pos], 1e-6)).astype(np.float32, copy=False)
 
 
 def unpack_1bit_signed(codes: NDArray[np.uint8], indices: Sequence[int], dim: int) -> NDArray[np.float32]:

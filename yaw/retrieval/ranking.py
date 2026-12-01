@@ -182,6 +182,7 @@ def build_search_result(
     lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
     alpha_rem_sq: float | None = None,
     lex_cov_frac: float | None = None,
+    top1_cosine: float | None = None,
 ) -> SearchResult:
     """Assemble the final `SearchResult` with MaxP island dedup, coverage, next cues, links, and saturation."""
     ranked_out, n_candidates, computed_alpha_rem_sq, computed_lex_cov_frac = select_ranked_positions_with_telemetry(
@@ -205,7 +206,11 @@ def build_search_result(
     coverage = min(1.0, max(0.0, float(post[top_k_pos].sum() / max(post_sum, 1e-12)))) if top_k_pos else 0.0
     next_candidates = tuple((cid, sc) for _, cid, sc in next_entries)
     links = extract_candidate_links(idx, top_k_pos, next_pos)
-    top1_cos = float(all_q_cos.max()) if all_elig else float(all_q_cos[eligible].max())
+    top1_cos = (
+        top1_cosine
+        if top1_cosine is not None
+        else (float(all_q_cos.max()) if all_elig else float(all_q_cos[eligible].max()))
+    )
     return SearchResult(
         ranked=ranked_out,
         log_bf=log_bf,

@@ -63,6 +63,7 @@ YAW's core retrieval math, streaming SQLite/FTS5 store, CocoIndex `1.2.0` ingest
 | `scipy` | `>=1.15.0,<2.0` | `>=1.15.0` | `<2.0` | Requires `sp.csr_array` 1D/2D indexing, `get_blas_funcs`, `special.betainc`/`betaln`, NumPy `2.x`, and Python `3.13` wheels (`1.14.0` bare minimum) |
 | `filelock` | `>=3.13.0,<5.0` | `>=3.13.0` | `<5.0` | Uses only basic `FileLock`/`Timeout`; `4.3.0` already verified (Python `>=3.11`) |
 | `pyyaml` | `>=6.0.1,<7.0` | `>=6.0.1` | `<7.0` | Uses only `safe_load`/`YAMLError`; `6.0.1` matches `dspy`'s floor (Python `>=3.10`) |
+| `rabitqlib` | `>=0.9.0,<1.0` | `>=0.9.0` | `<1.0` | `L1 yaw/retrieval/` only: C++17 AVX2/AVX-512/NEON `IvfIndex` (`dim >= 64`, Apache-2.0 prebuilt wheels for CPython `3.11–3.14`) |
 
 ### 6. Multi-Harness Hook & Plugin Distribution — **Implemented (`dev`)**
 - `yaw/runtime/session_hook.py` (invoked lazily via `yaw.runtime.run_session_hook` in `yaw hooks run`) and `.agents/plugins/yaw/hooks/yaw_session_hook.py` implement the stdlib fail-open JSON-RPC `2.0` Streamable HTTP MCP client (`SessionStart`, `PreInvocation`, `Stop`).
@@ -98,9 +99,12 @@ Swarm red-teaming established that the following persistent-memory additions add
 - Re-run full multi-corpus benchmark parity and latency profiling on freshly rebuilt `1.0.0-rc1` SQLite indexes (`2-element` `YCG1` metadata).
 - **Benchmark-Gated `apply_tangent_steer_ops` `c_qd` Normalization Experiment (`yaw/retrieval/diffusion.py`):** `pack_doc_1bit_codes` (`yaw/retrieval/rabitq.py`) computes unit hypercube centroids whereas `d_own.T @ all_q_cos` in `apply_tangent_steer_ops` computes sub-unit arithmetic means (`mean_vec_d`) across multi-chunk documents; normalizing `c_qd` by `1 / ||mean_vec_d||` must be benchmark-gated on the multi-corpus parity suite before modifying calibrated ranking math.
 
-### 10. Sub-20ms `2M+` Recall Kernel & Full-Corpus ERB Verification — **Open / Deferred (Pure Python + NumPy/BLAS Only; Zero C/Rust Extensions)**
-- Single-thread NumPy LUT scanning hits a `~237–251 ms` wall at `N = 2,083,651, D = 768`.
-- Next performance gear (no C/Rust compiler dependency): optimize purely in Python + NumPy/SciPy/BLAS via preallocated `np.take(..., out=tmp)` + `32k` L2 blocks + `ThreadPoolExecutor` over bucket slices, contiguous `np.bitwise_count` Hamming pre-filtering, document-level `doc_codes` coarse filtering (`pack_doc_1bit_codes`), and bucket-ordered coarse-to-fine IVF-RaBitQ (single multi-core BLAS `centroids @ q_hat` over $K \approx \sqrt{N}$ centroids + exact `rabitq_dot_lut` over contiguous top-$p$ bucket slices, calibrated parameter-free on Beta-tail surprisal, projecting `~16 ms` at `2M` from `4.0 ms` measured at `N = 500,000, D = 768`), followed by full `512k`-doc / `5,755`-query Enterprise RAG Benchmark verification.
+### 10. Sub-20ms `2M+` Recall Kernel & Full-Corpus ERB Verification — **Kernel Implemented (`dev`); `512k`-Doc ERB Shootout Open**
+- **Implemented (`dev`, `yaw/retrieval/{rabitq,ivf,diffusion,search,index}.py`, `yaw/pipeline/targets.py`):**
+  - `rabitq_dot_lut` uses `8,192`/`32,768`-column L1/L2-blocked LUT accumulation for `< 65,536` chunks (`17.65 ms` p50 at `93,142 × 768`), citation-edge ops, exact lexical/title backfill (`rabitq_cosine_lut_positions`), and filtered (`elig`) subsets.
+  - At `N >= 65,536` and `dim >= 64`, `yaw/retrieval/ivf.py` enables 4-bit exact-quantized `rabitqlib.IvfIndex` (`num_clusters = clip(floor(sqrt(N)), 16, 4096)`, delivering **`1.11 ms`** p50 / **`93.4%` R@20** vs. float32 on `93,142` real `embeddinggemma-2` chunks, **`3.16 ms`** at `500k`, and **`8.68 ms`** p50 / `10.26 ms` p95 at **`2,000,000 × 768`** — verified in [benchmarks.md](benchmarks.md)).
+  - `reconcile_index_tables` synchronizes write-once `<stem>.ivf.<gen>.{rabitq,meta}` + `<stem>.ivf.current` cache files beside `yaw.db` incrementally (`IvfIndex.remove`/`add` on chunk deltas with parameter-free compaction triggers; `0` cache files below `65,536` chunks), while preserving `.yaw/yaw.db` as the 5-table SQLite SSOT and keeping `load_or_build_coarse_ivf` strictly read-only.
+- **Remaining Open Live Gate:** End-to-end `512k`-doc / `5,755`-query Enterprise RAG Benchmark verification once live inference endpoints are authenticated.
 
 ### 11. Harness-Driven DSPy Optimization & Sleep-Time Graph Consolidation
 - **Implemented (`dev`, Offline Consolidation & Harness Diagnostics):**

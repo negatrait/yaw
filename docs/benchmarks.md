@@ -70,11 +70,16 @@ Macro mean across `2wikimultihopqa`, `hotpotqa`, `popqa`, `nq`, and `musique` (`
   - `2wikimultihopqa`: Uncompiled `EM 0.3800 / F1 0.4983 / R@5 0.9600` (`389,657` tokens, `2.88` turns) -> Compiled `EM 0.3600 / F1 0.4506 / R@5 0.9600` (`424,719` tokens, `3.04` turns; `-0.0200 EM / -0.0477 F1`).
 - **Known Scope Limits (`Zero-Theater Disclosure`):** Full-scale `512k`-doc ERB (`P8-4`) indexing & `5,755`-query shootout have not yet been run end-to-end on local hardware, and `0.9.0` Scout Pass-1 -> Pass-2 retrieval/QA lift leaves substantial headroom vs. `R@20` (`0.9382`); `1.0.0-rc1` Gates 1–3 in [roadmap.md](roadmap.md) target full-stack end-to-end Scout training, closed-loop recall telemetry, and `<= 125 ms` full-`Keff` latency.
 
-### Synthetic `N = 2,083,651, D = 768` SoA Scale Probe (`2026-11-26`)
-Measured in-process on Windows Python 3.14 / NumPy against packed `codes: uint8[96, 2_083_651]` (`190.76 MiB`):
-- Baseline 2D fancy gather (`lut[row_idx, codes[:, s:e]].sum(axis=0)`, `block=4096`): `1,017.9 ms` p50 (`908.4 ms` min).
-- L1-blocked 1-thread `rabitq_dot_lut` (`block=8192`): **`250.8 ms`** p50 (`250.1 ms` min, `4.06×` speedup, RSS `264.9 -> 296.9 MiB`); `eval_pos_beta_nats_lut` `46.1 ms` p50 (`total = 307.3 ms` p50).
-- Rejected alternatives on the same hardware: `np.take(..., out=tmp_view); np.add(...)` (`425.5 ms` p50, `+69.7%`), `lut_rows[b].take` (`785.1 ms` p50), and `4T`/`8T` `ThreadPoolExecutor` (`236.9–408.8 ms` p50, GIL-bound on Python indexing loop).
+### Coarse 4-Bit IVF & Blocked `rabitq_dot_lut` Scale Probe (`2026-12-01`)
+Measured in-process on Windows Python 3.14 (`D = 768`) against `rabitqlib 0.9.0` (`IvfIndex`, `nbits=4`, exact quantization) and `32,768`-blocked single-thread `rabitq_dot_lut`:
+
+| Workload (`D = 768`) | Exact `rabitq_dot_lut` `p50` | `CoarseIvfIndex` (`nbits=4`) Config | IVF Build | IVF `p50` / `p95` | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Real `93,142` (`embeddinggemma-2`, 7 DBs) | `17.65 ms` (`24.24 ms` p95) | `K=305, nprobe=35, k=610` | `1.08 s` | **`1.11 / 1.46 ms`** | **`R@20 = 0.9335`**, **`R@50 = 0.9376`** vs. exact `f32`; SQLite `sync_full = 4.07 s` (`39.1 MiB`), `cold_load = 98.9 ms`, `10`-chunk delta `920.3 ms` |
+| Scaled `500,000` (from `93,142` manifold) | `88.23 ms` | `K=707, nprobe=54, k=1414` | `8.69 s` | **`3.16 / 4.04 ms`** | `+206.6 MiB` RSS |
+| Scaled `2,000,000` (from `93,142` manifold) | `405.22 ms` | `K=1414, nprobe=76, k=2828` | `84.03 s` | **`8.68 / 10.26 ms`** | `+1,056.9 MiB` incremental IVF RAM (`220 MiB` at `nbits=1` / `785 MiB` disk at `nbits=4`) |
+
+- Earlier synthetic `N = 2,083,651, D = 768` SoA `1`-bit baseline (`2026-11-26`): `rabitq_dot_lut` `250.8 ms` p50 (`1,017.9 ms` naive 2D gather), `eval_pos_beta_nats_lut` `46.1 ms` p50.
 
 ## 4. External Literature References
 

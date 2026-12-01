@@ -819,14 +819,14 @@ def test_rabitq_cosine_overshoot_clamped_before_beta_lut_and_preserves_citation_
         pos_target = next(i for i in range(idx.size) if idx.rel_path_at(i) == "target.md")
         cid_target = int(idx.chunk_ids[pos_target])
 
-        def _overshoot_cosines(cur_idx: Any, q_hat: Any) -> NDArray[np.float32]:
+        def _overshoot_cosines(cur_idx: Any, q_hat: Any, **_kwargs: Any) -> tuple[NDArray[np.float32], None]:
             _ = q_hat
             cos = np.zeros(cur_idx.size, dtype=np.float32)
             cos[pos_decoy] = 1.05
             cos[pos_bridge] = 0.85
-            return cos
+            return cos, None
 
-        monkeypatch.setattr(retrieval_search, "compute_all_query_cosines", _overshoot_cosines)
+        monkeypatch.setattr(retrieval_search, "compute_query_cosines_with_probed", _overshoot_cosines)
         res = search_index(
             idx,
             topic_embed(["Bridge Entry query"], dim=idx.dim)[0],

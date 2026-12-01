@@ -26,7 +26,6 @@ from yaw.optimize.scout_scoring import (
     scout_feedback_notes,
     scout_graph_edge_and_targets,
 )
-from yaw.wiki import extract_observed_chunk_ids
 
 if TYPE_CHECKING:
     import dspy
@@ -92,7 +91,7 @@ def _merge_scout_observed_passages(
     merged = list(fresh_passages)
     seen = {hp.pointer.chunk_id for hp in merged}
     st: dict[int, str] = dict(source_titles) if source_titles is not None else {}
-    for cid in extract_observed_chunk_ids(pred):
+    for cid in ywiki.extract_observed_chunk_ids(pred):
         if cid in seen:
             continue
         seen.add(cid)

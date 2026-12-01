@@ -570,7 +570,7 @@ def _build_rule12_specs(
             {"dspy", "cocoindex", "sqlite3", "scripts"} | http_mods,
         ),
         "retrieval": _Rule12Spec(
-            stdlib | {"numpy", "scipy", "sqlite3", "yaw"},
+            stdlib | {"numpy", "rabitqlib", "scipy", "sqlite3", "yaw"},
             {"yaw.core", "yaw.retrieval"},
             {"dspy", "cocoindex", "yaml", "markdown_it", "scripts"} | http_mods,
             # Narrow L1 carve-out: pure Rust BLAKE2b string hashing with zero Tokio/Env/App state.

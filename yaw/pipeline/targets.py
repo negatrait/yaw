@@ -11,12 +11,20 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple, override
 
 import cocoindex as coco
+import numpy as np
 from cocoindex.connectorkits import statediff
 from cocoindex.connectorkits.fingerprint import fingerprint_object
 from cocoindex.connectors import sqlite
 
 from yaw.core import require_corpus_dir
-from yaw.retrieval import compute_db_fingerprints_and_mean, compute_index_artifacts, snapshot_tx
+from yaw.retrieval import (
+    IVF_MIN_CHUNKS,
+    clear_ivf_cache_for_conn,
+    compute_db_fingerprints_and_mean,
+    compute_index_artifacts,
+    snapshot_tx,
+    sync_ivf_cache_from_conn,
+)
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 FTS_MODE = "chunk_fts_u61_vocab"
@@ -440,6 +448,21 @@ def _write_reconciled_tables(
     )
 
 
+def _heal_noop_ivf_cache(conn_mgr: sqlite.ManagedConnection, n: int) -> None:
+    if n < IVF_MIN_CHUNKS:
+        with conn_mgr.readonly() as ro_conn:
+            clear_ivf_cache_for_conn(ro_conn)
+        return
+    with conn_mgr.readonly() as ro_conn, snapshot_tx(ro_conn, require_fts=False):
+        row = ro_conn.execute(
+            'SELECT n_chunks, dim, vec_sha256, mean_blob, d_eff_shannon FROM "rabitq_index" WHERE id = 1'
+        ).fetchone()
+        if row is not None:
+            sync_ivf_cache_from_conn(
+                ro_conn, int(row[0]), int(row[1]), np.frombuffer(row[3], dtype="<f4"), str(row[2]), float(row[4])
+            )
+
+
 def reconcile_index_tables(
     conn_mgr: sqlite.ManagedConnection,
     *,
@@ -458,20 +481,35 @@ def reconcile_index_tables(
         conn_mgr, embedding_model, task_mode, resolved_root, resolved_wiki, resolved_raw, optimize_fts
     )
     if action == "noop":
+        _heal_noop_ivf_cache(conn_mgr, n)
         return False
     if action == "optimize_only":
         with conn_mgr.transaction() as conn:
-            return _optimize_chunk_fts(conn)
+            optimized = _optimize_chunk_fts(conn)
+        _heal_noop_ivf_cache(conn_mgr, n)
+        return optimized
     if action == "clear":
         with conn_mgr.transaction() as conn:
             _create_index_tables(conn)
             r_del = conn.execute('DELETE FROM "rabitq_index" WHERE id = 1').rowcount
             g_del = conn.execute('DELETE FROM "citation_graph" WHERE id = 1').rowcount
+        with conn_mgr.readonly() as ro_conn:
+            clear_ivf_cache_for_conn(ro_conn)
         return bool((r_del or 0) + (g_del or 0))
     assert artifacts is not None
     with conn_mgr.transaction() as conn:
         _write_reconciled_tables(
             conn, artifacts, embedding_model, task_mode, optimize_fts=_should_optimize_fts(n, prev_n, optimize_fts)
+        )
+    mean_vec = np.frombuffer(artifacts.mean_blob, dtype="<f4")
+    with conn_mgr.readonly() as ro_conn:
+        sync_ivf_cache_from_conn(
+            ro_conn,
+            artifacts.n_chunks,
+            artifacts.dim,
+            mean_vec,
+            artifacts.vec_sha256,
+            artifacts.d_eff_shannon,
         )
     return True
 
