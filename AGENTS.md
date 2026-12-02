@@ -30,13 +30,13 @@ Verify `git branch` and `git status` before editing, and check [architecture.md]
 
 ## Mandatory Quality Gates & CLI
 
-Run **all** gates before every commit (`-o addopts=""` bypasses `--testmon` so SQLite/schema/config changes are never skipped), plus `sentrux gate .` locally when installed (`0` cycles, `0` god files, zero structural degradation, target `>= 7000` quality signal):
+Run plain `uv run --locked pytest` (`--testmon` enabled) during iterative development and targeted runs; run **all** gates before every commit (reserving `-o addopts=""` strictly for that final pre-commit/critic gate so SQLite/schema/config changes are never skipped), plus `sentrux gate .` locally when installed (`0` cycles, `0` god files, zero structural degradation, target `>= 7000` quality signal):
 
 ```bash
 uv run --locked ty check
 uv run --locked ruff check --fix
 uv run --locked ruff format
-uv run --locked pytest -o addopts=""
+uv run --locked pytest -o addopts=""  # final pre-commit/critic gate only; use plain `uv run --locked pytest` (--testmon) when iterating
 git diff --check
 ```
 
