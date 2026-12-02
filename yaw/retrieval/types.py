@@ -222,17 +222,17 @@ class SentenceRescorePlan:
     formatted_sentences: tuple[str, ...]
     m_pool: int
     top_k: int
-    dpp_k: int
+    rerank_k: int
     n_eff: int
     t_path: float
     log_bf: float
-    cand_vecs: NDArray[np.float32] | None = None
     ptr_by_pos: Mapping[int, ChunkPointer] = field(default_factory=dict)
     hydrated_files: dict[str, tuple[Path, str, list[str]] | None] = field(default_factory=dict)
     cached_sent_vecs: Mapping[int, NDArray[np.float16]] = field(default_factory=dict)
     lex_features: tuple[tuple[NDArray[np.int32], float], ...] = ()
     top1_cosine: float | None = None
     include_wiki: bool = True
+    d1_injected: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

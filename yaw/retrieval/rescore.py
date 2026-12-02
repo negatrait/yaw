@@ -12,13 +12,13 @@ import numpy as np
 from numpy.typing import NDArray
 
 from yaw.core import ChunkPointer, EmbedFn, format_doc_for_embedding
+from yaw.retrieval.diffusion import compute_lattice_bern_kl_nats, unpack_1bit_bool
 from yaw.retrieval.hydration import hydrate_passage
 from yaw.retrieval.rabitq import (
-    compute_shannon_d_eff,
     normalize_embedding_batch,
     parametric_null_nats_vec,
+    rotate_vectors,
     transform_vectors,
-    unpack_1bit_signed,
 )
 from yaw.retrieval.slip import sanitize_slip_label
 from yaw.retrieval.types import (
@@ -154,21 +154,6 @@ def build_lex_incidence(
     if not cols:
         return np.zeros((len(pool), 0), dtype=np.bool_), np.zeros(0, dtype=np.float64)
     return np.column_stack(cols).astype(np.bool_, copy=False), np.asarray(weights, dtype=np.float64)
-
-
-def stack_cached_or_1bit_vecs(
-    idx: RetrievalIndex, positions: Sequence[int], vec_map: Mapping[int, NDArray[np.float32]] | None
-) -> NDArray[np.float32]:
-    """Stack exact `<f2>` cached vectors for `positions`, unpacking 1-bit codes for uncached entries."""
-    if not positions:
-        return np.zeros((0, idx.dim), dtype=np.float32)
-    if vec_map is None:
-        return unpack_1bit_signed(idx.codes, list(positions), idx.dim)
-    missing = [p for p in positions if p not in vec_map]
-    if not missing:
-        return np.vstack([vec_map[p] for p in positions]).astype(np.float32, copy=False)
-    fallback = dict(zip(missing, unpack_1bit_signed(idx.codes, missing, idx.dim), strict=True))
-    return np.vstack([vec_map[p] if p in vec_map else fallback[p] for p in positions]).astype(np.float32, copy=False)
 
 
 def hydrate_keff_sentences(
@@ -312,6 +297,7 @@ def _inert_keff_mask(
     d_lo: NDArray[np.float64],
     d_hi: NDArray[np.float64],
     k_win: int,
+    d1_injected: Collection[int] = (),
 ) -> NDArray[np.bool_]:
     m_a0 = float(a0[np.asarray(sub, dtype=np.intp)].sum())
     if m_a0 <= 1e-12:
@@ -328,7 +314,11 @@ def _inert_keff_mask(
     if len(doc_best) < k_eff:
         return np.zeros(len(sub), dtype=bool)
     doc_cut = sorted(doc_best.values(), reverse=True)[k_eff - 1]
-    return (a_ub <= 1e-7 * m_a0) & (p_ub < doc_cut)
+    inert = (a_ub <= 1e-7 * m_a0) & (p_ub < doc_cut)
+    if d1_injected:
+        d1_set = frozenset(d1_injected)
+        inert &= np.array([u not in d1_set for u in sub], dtype=bool)
+    return inert
 
 
 def prepare_keff_plan(
@@ -343,20 +333,20 @@ def prepare_keff_plan(
     kept_sub: list[int],
     i_chunk: NDArray[np.float64],
     ptr_by_pos: Mapping[int, ChunkPointer],
-    vec_cache: dict[int, NDArray[np.float32]],
     corpus_root: Path | str,
     wiki_root: Path | str | None,
     raw_root: Path | str | None,
     embedding_task_mode: str,
     m_pool: int,
     top_k: int,
-    dpp_k: int,
+    rerank_k: int,
     n_eff: int,
     t_path: float,
     log_bf: float,
     lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
     top1_cosine: float | None = None,
     include_wiki: bool = True,
+    d1_injected: tuple[int, ...] = (),
 ) -> SentenceRescorePlan | None:
     """Hydrate uncached multi-sentence candidates, prune inert sentences, and assemble `SentenceRescorePlan`."""
     cached_sent_vecs = _lookup_cached_sentences(idx, kept_sub, ptr_by_pos)
@@ -375,7 +365,9 @@ def prepare_keff_plan(
     if not formatted_sentences and not cached_sent_vecs:
         return None
     d_lo, d_hi = compute_keff_delta_bounds(idx, kept_sub, i_chunk, sent_offsets, cached_sent_vecs, q_hat)
-    inert = _inert_keff_mask(idx, post, a0, cand, kept_sub, t_path, d_lo, d_hi, max(top_k + 3, m_pool, dpp_k))
+    inert = _inert_keff_mask(
+        idx, post, a0, cand, kept_sub, t_path, d_lo, d_hi, max(top_k + 3, m_pool, rerank_k), d1_injected
+    )
     skip_k = {
         k for k in range(len(kept_sub)) if sent_offsets[k + 1] > sent_offsets[k] and (d_hi[k] <= 1e-12 or inert[k])
     }
@@ -396,17 +388,17 @@ def prepare_keff_plan(
         formatted_sentences=formatted_sentences,
         m_pool=m_pool,
         top_k=top_k,
-        dpp_k=dpp_k,
+        rerank_k=rerank_k,
         n_eff=n_eff,
         t_path=t_path,
         log_bf=log_bf,
-        cand_vecs=stack_cached_or_1bit_vecs(idx, cand, vec_cache),
         ptr_by_pos=ptr_by_pos,
         hydrated_files=hydrated_files,
         cached_sent_vecs=cached_sent_vecs,
         lex_features=restrict_lex_features(cand, lex_features),
         top1_cosine=top1_cosine,
         include_wiki=include_wiki,
+        d1_injected=d1_injected,
     )
 
 
@@ -420,13 +412,14 @@ def prune_inert_keff_candidates(
     i_chunk: NDArray[np.float64],
     t_path: float,
     k_win: int,
+    d1_injected: Collection[int] = (),
 ) -> list[int]:
     """Prune provably rank-inert low-a0_sub candidates via exact Hop-0 mass conservation bounds."""
     if len(sub) <= 1 or float(a0[np.asarray(sub, dtype=np.intp)].sum()) <= 1e-12:
         return []
     i_max = float(parametric_null_nats_vec(np.array([1.0], dtype=np.float64), idx.d_eff)[0])
     d_lo, d_hi = np.zeros(len(sub), dtype=np.float64), np.maximum(0.0, i_max - i_chunk)
-    inert = _inert_keff_mask(idx, post, a0, cand, sub, t_path, d_lo, d_hi, k_win)
+    inert = _inert_keff_mask(idx, post, a0, cand, sub, t_path, d_lo, d_hi, k_win, d1_injected)
     kept = [u for k, u in enumerate(sub) if not inert[k]]
     return kept if len(kept) > 1 else []
 
@@ -563,13 +556,6 @@ def extract_candidate_links(
     if (pmi_link := find_rarest_pmi_link(idx.citation_graph, cand_pos, pos_to_cid, pos_to_doc)) is not None:
         links.append(pmi_link)
     return tuple(links)
-
-
-def plan_vec_map(plan: SentenceRescorePlan) -> dict[int, NDArray[np.float32]] | None:
-    """Return cached candidate vector map `{pos: vec}` when `plan.cand_vecs` aligns with `plan.cand`."""
-    if plan.cand_vecs is not None and len(plan.cand) == plan.cand_vecs.shape[0]:
-        return {p: plan.cand_vecs[i] for i, p in enumerate(plan.cand)}
-    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -757,6 +743,37 @@ def _tail_order_locked(
     return _all_pairs_locked(cand_ord[pool_n:target], cand_ord[target:], sub_set, lb, ub, box)
 
 
+def _d1_pool_order_locked(
+    idx: RetrievalIndex,
+    plan: SentenceRescorePlan,
+    cand_ord: Sequence[int],
+    pool_n: int,
+    target: int,
+    by_doc: Mapping[int, list[int]],
+    sub_set: set[int],
+    lb: Mapping[int, float] | None,
+    ub: Mapping[int, float] | None,
+    box: _KeffCoupledBox | None,
+) -> bool:
+    d1_set = frozenset(plan.d1_injected)
+    winners = [p for p in cand_ord[1:pool_n] if p not in d1_set]
+    if not _all_pairs_locked(winners, cand_ord[pool_n:], sub_set, lb, ub, box):
+        return False
+    active_set = set(cand_ord[: max(pool_n, target)])
+    pos_ord = {p: i for i, p in enumerate(cand_ord)}
+    for doc_chunks in by_doc.values():
+        if len(doc_chunks) <= 1 or not (active_set & set(doc_chunks)):
+            continue
+        leader = (
+            max(doc_chunks, key=lambda c: (float(box.post_cur[c]), float(plan.all_q_cos[c]), -int(idx.chunk_ids[c])))
+            if box is not None
+            else min(doc_chunks, key=lambda c: pos_ord[c])
+        )
+        if not _all_pairs_locked((leader,), [q for q in doc_chunks if q != leader], sub_set, lb, ub, box):
+            return False
+    return True
+
+
 def _pool_order_locked(
     idx: RetrievalIndex,
     cand_ord: Sequence[int],
@@ -798,38 +815,20 @@ def is_cand_order_locked(
     sub_set = set(plan.sub)
     if not _all_pairs_locked((cand_ord[0],), cand_ord[1:], sub_set, lb, ub, box):
         return False
-    if plan.dpp_k <= 1:
+    if plan.rerank_k <= 1:
         return True
     by_doc: dict[int, list[int]] = {}
     for p in plan.cand:
         by_doc.setdefault(int(idx.path_idx[p]), []).append(p)
-    pool_n, target = min(len(cand_ord), max(1, plan.m_pool)), min(len(cand_ord), plan.dpp_k)
-    if not _pool_order_locked(idx, cand_ord, n_dist, pool_n, target, by_doc, sub_set, lb, ub, box):
+    pool_n, target = min(len(cand_ord), max(1, plan.m_pool)), min(len(cand_ord), plan.rerank_k)
+    pool_locked = (
+        _d1_pool_order_locked(idx, plan, cand_ord, pool_n, target, by_doc, sub_set, lb, ub, box)
+        if plan.d1_injected
+        else _pool_order_locked(idx, cand_ord, n_dist, pool_n, target, by_doc, sub_set, lb, ub, box)
+    )
+    if not pool_locked:
         return False
     return _tail_order_locked(cand_ord, pool_n, target, sub_set, lb, ub, box)
-
-
-def _step_orth_gains(
-    g_mat: NDArray[np.float64],
-    c_vec: NDArray[np.float64],
-    alpha2: float,
-    diags: NDArray[np.float64],
-    i_cor: NDArray[np.float64],
-    lex_b: NDArray[np.bool_],
-    lex_w: NDArray[np.float64],
-    cov: NDArray[np.bool_] | None,
-    d_eff: float,
-    n_q: int,
-    inv_t: float,
-) -> NDArray[np.float64]:
-    r_i, alpha = np.sqrt(np.clip(np.diag(g_mat), 0.0, 1.0)), math.sqrt(max(0.0, alpha2))
-    rho_p = np.zeros(r_i.size, dtype=np.float64)
-    if alpha > 1e-8 and np.any(valid := r_i > 1e-6):
-        rho_p[valid] = np.clip(c_vec[valid] / (np.maximum(r_i[valid], 1e-12) * alpha), 0.0, 1.0)
-    i_part = alpha2 * parametric_null_nats_vec(rho_p, max(2.0, d_eff - float(n_q)))
-    if cov is not None and bool((uncov := ~cov).any()):
-        i_part = i_part + (lex_b[:, uncov].astype(np.float64) @ lex_w[uncov])
-    return np.maximum(np.clip(diags, 0.0, 1.0) * i_cor, i_part) * inv_t
 
 
 def _pick_locked_rerank_candidate(
@@ -856,66 +855,38 @@ def _pick_locked_rerank_candidate(
     return best
 
 
-def _advance_rerank_state(
-    best: int,
-    gram: NDArray[np.float64],
-    chol: NDArray[np.float64],
-    diags: NDArray[np.float64],
-    n_cols: int,
-    g_mat: NDArray[np.float64],
-    c_vec: NDArray[np.float64],
-    alpha2: float,
-    n_q: int,
-    lex_b: NDArray[np.bool_],
-    cov: NDArray[np.bool_] | None,
-) -> tuple[NDArray[np.float64], int, NDArray[np.float64], NDArray[np.float64], float, int]:
-    if diags[best] > 1e-14:
-        proj = chol[:, :n_cols] @ chol[best, :n_cols] if n_cols > 0 else 0.0
-        col = (gram[:, best] - proj) / math.sqrt(float(diags[best]))
-        chol[:, n_cols], diags, n_cols = col, np.maximum(0.0, diags - col * col), n_cols + 1
-    if (r_best := math.sqrt(max(0.0, float(g_mat[best, best])))) > 1e-8:
-        u, gamma = g_mat[:, best] / r_best, float(c_vec[best]) / r_best
-        g_mat, c_vec = g_mat - np.outer(u, u), c_vec - gamma * u
-        alpha2, n_q = max(0.0, alpha2 - gamma * gamma), n_q + 1
-    if cov is not None:
-        cov |= lex_b[best]
-    return diags, n_cols, g_mat, c_vec, alpha2, n_q
-
-
 def _certify_rerank_box(
     idx: RetrievalIndex, plan: SentenceRescorePlan, pool: Sequence[int], box: _KeffCoupledBox
 ) -> bool:
-    if (k_sel := min(plan.dpp_k, len(pool))) <= 1:
+    if (k_sel := min(plan.rerank_k, len(pool))) <= 1 or idx.rotator is None:
         return True
     m, pool_arr = len(pool), np.asarray(pool, dtype=np.intp)
-    v_f32 = stack_cached_or_1bit_vecs(idx, pool, plan_vec_map(plan))
-    v_64, q64 = v_f32.astype(np.float64), np.asarray(plan.q_hat, dtype=np.float64).ravel()
-    g_mat, c_vec, alpha2, n_q = v_64 @ v_64.T, v_64 @ q64, float(q64 @ q64), 0
-    x_bar = unpack_1bit_signed(idx.codes, pool, idx.dim).astype(np.float64)
-    gram, diags, chol, n_cols = x_bar @ x_bar.T, np.ones(m, dtype=np.float64), np.zeros((m, k_sel), dtype=np.float64), 0
-    v_til = transform_vectors(v_f32, np.mean(v_f32, axis=0))
-    cor_c = np.maximum(0.0, np.clip(v_til.astype(np.float64) @ v_til[0].astype(np.float64), -1.0, 1.0))
-    i_cor = parametric_null_nats_vec(cor_c, compute_shannon_d_eff(v_til))
-    i_cor[0] = 0.0
+    q_rot = rotate_vectors(idx.rotator, np.asarray(plan.q_hat, dtype=np.float32).ravel())
+    b_q, s_vec = q_rot >= 0.0, np.abs(q_rot).astype(np.float64)
+    m_bool = unpack_1bit_bool(idx.codes, pool_arr, idx.dim) == b_q[None, :]
+    m_signed, cov_sem = m_bool.astype(np.float64) - 0.5, np.zeros(idx.dim, dtype=bool)
     lex_b, lex_w = build_lex_incidence(pool, plan.lex_features)
     cov = np.zeros(lex_w.size, dtype=bool) if lex_w.size > 0 else None
     inv_t, cids, avail = 1.0 / max(float(plan.t_path), 1e-12), idx.chunk_ids[pool_arr], np.ones(m, dtype=bool)
     log_cur = np.log(np.maximum(box.post_cur[pool_arr].astype(np.float64), 1e-30))
+    d_eff_f = float(idx.d_eff)
     for step in range(k_sel):
         if step == 0:
             best = 0
         else:
-            orth = _step_orth_gains(g_mat, c_vec, alpha2, diags, i_cor, lex_b, lex_w, cov, float(idx.d_eff), n_q, inv_t)
-            picked = _pick_locked_rerank_candidate(avail, orth, log_cur, pool, box, cids)
+            i_part = compute_lattice_bern_kl_nats(m_signed, s_vec, cov_sem, d_eff_f, idx.dim)
+            if cov is not None and bool((uncov := ~cov).any()):
+                i_part = i_part + (lex_b[:, uncov].astype(np.float64) @ lex_w[uncov])
+            picked = _pick_locked_rerank_candidate(avail, i_part * inv_t, log_cur, pool, box, cids)
             if picked is None:
                 return False
             best = picked
         avail[best] = False
         if step + 1 >= k_sel:
             break
-        diags, n_cols, g_mat, c_vec, alpha2, n_q = _advance_rerank_state(
-            best, gram, chol, diags, n_cols, g_mat, c_vec, alpha2, n_q, lex_b, cov
-        )
+        cov_sem |= m_bool[best]
+        if cov is not None:
+            cov |= lex_b[best]
     return True
 
 
@@ -925,13 +896,14 @@ def _certify_keff_skip_box(
     delta_lo: NDArray[np.float64],
     delta_hi: NDArray[np.float64],
     order_fn: Callable[
-        [RetrievalIndex, NDArray[np.float32], NDArray[np.float32], Sequence[int]], tuple[list[int], int]
+        [RetrievalIndex, NDArray[np.float32], NDArray[np.float32], Sequence[int], int, Sequence[int]],
+        tuple[list[int], int],
     ],
 ) -> bool:
     if not bool(np.any(delta_hi > delta_lo + 1e-12)):
         return True
     box = _build_keff_coupled_box(plan, delta_lo, delta_hi)
-    cand_ord, n_dist = order_fn(idx, box.post_cur, plan.all_q_cos, plan.cand)
+    cand_ord, n_dist = order_fn(idx, box.post_cur, plan.all_q_cos, plan.cand, plan.m_pool, plan.d1_injected)
     return is_cand_order_locked(idx, plan, cand_ord, n_dist, box=box) and _certify_rerank_box(
         idx, plan, cand_ord[: min(plan.m_pool, len(cand_ord))], box
     )
@@ -944,7 +916,8 @@ def _find_lazy_batch(
     d_lo: NDArray[np.float64],
     d_hi: NDArray[np.float64],
     order_fn: Callable[
-        [RetrievalIndex, NDArray[np.float32], NDArray[np.float32], Sequence[int]], tuple[list[int], int]
+        [RetrievalIndex, NDArray[np.float32], NDArray[np.float32], Sequence[int], int, Sequence[int]],
+        tuple[list[int], int],
     ],
 ) -> list[int]:
     for b in range(1, len(rem)):
@@ -952,7 +925,7 @@ def _find_lazy_batch(
         opt_hi[rem[:b]] = d_lo[rem[:b]]
         if _certify_keff_skip_box(idx, plan, d_lo, opt_hi, order_fn):
             return rem[:b]
-    return rem if plan.dpp_k >= len(plan.cand) else rem[: max(1, min(len(rem) // 2, plan.dpp_k))]
+    return rem if plan.rerank_k >= len(plan.cand) else rem[: max(1, min(len(rem) // 2, plan.rerank_k))]
 
 
 def resolve_lazy_keff_embeddings(
@@ -960,7 +933,8 @@ def resolve_lazy_keff_embeddings(
     plan: SentenceRescorePlan,
     embed_fn: EmbedFn,
     order_fn: Callable[
-        [RetrievalIndex, NDArray[np.float32], NDArray[np.float32], Sequence[int]], tuple[list[int], int]
+        [RetrievalIndex, NDArray[np.float32], NDArray[np.float32], Sequence[int], int, Sequence[int]],
+        tuple[list[int], int],
     ],
 ) -> tuple[SentenceRescorePlan, NDArray[np.float32]]:
     """Incrementally embed priority Keff candidates until remaining unembedded box is rank-invariant."""

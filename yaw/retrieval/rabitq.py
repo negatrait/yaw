@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -215,18 +214,6 @@ def rabitq_cosine_lut_positions(
     for b in range(active_bytes):
         acc += lut[b, sub[b]]
     return (acc / np.maximum(ip_norm[pos], 1e-6)).astype(np.float32, copy=False)
-
-
-def unpack_1bit_signed(codes: NDArray[np.uint8], indices: Sequence[int], dim: int) -> NDArray[np.float32]:
-    """Unpack 1-bit SoA codes into signed +/- 1/sqrt(dim) float32 vectors."""
-    idx_arr = np.asarray(indices, dtype=np.intp).ravel()
-    if idx_arr.size == 0:
-        return np.zeros((0, dim), dtype=np.float32)
-    active_bytes = (dim + 7) // 8
-    sub = np.ascontiguousarray(codes[:active_bytes, idx_arr].T, dtype=np.uint8)
-    bits = np.unpackbits(sub, axis=1, bitorder="little")[:, :dim]
-    inv_sqrt_d = np.float32(1.0 / math.sqrt(dim))
-    return ((bits.astype(np.float32) * np.float32(2.0) - np.float32(1.0)) * inv_sqrt_d).astype(np.float32, copy=False)
 
 
 def pack_doc_1bit_codes(

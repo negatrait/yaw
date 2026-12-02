@@ -1,17 +1,17 @@
-"""Post-diffusion distinct-first candidate pooling, two-space DPP reranking, and SearchResult assembly."""
+"""Post-diffusion distinct-first pooling, Bernoulli-KL Boolean-lattice reranking, and SearchResult assembly."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
 import numpy as np
 from numpy.typing import NDArray
 
 from yaw.core import is_wiki_rel_path
-from yaw.retrieval.diffusion import rerank_twospace_orth_with_telemetry
+from yaw.retrieval.diffusion import rerank_boolean_lattice_with_telemetry
 from yaw.retrieval.pointers import dedup_ranked_positions
-from yaw.retrieval.rescore import build_lex_incidence, extract_candidate_links, stack_cached_or_1bit_vecs
+from yaw.retrieval.rescore import build_lex_incidence, extract_candidate_links
 from yaw.retrieval.types import RetrievalIndex, SearchResult
 
 
@@ -41,12 +41,45 @@ def order_candidates_distinct_first(
     return first_pass + rest_pass, len(first_pass)
 
 
+def order_rescore_candidates(
+    idx: RetrievalIndex,
+    post: NDArray[np.float32],
+    all_q_cos: NDArray[np.float32],
+    pos_list: NDArray[np.intp] | Sequence[int],
+    m_pool: int = 0,
+    d1_injected: Sequence[int] = (),
+) -> tuple[list[int], int]:
+    """Order `pos_list` distinct-first while keeping `d1_injected` inside the top `m_pool` window."""
+    full_ord, n_dist = order_candidates_distinct_first(idx, post, all_q_cos, pos_list)
+    if not d1_injected or m_pool <= 0 or m_pool >= len(full_ord):
+        return full_ord, n_dist
+    d1_set = frozenset(d1_injected)
+    evicted = [p for p in full_ord[m_pool:] if p in d1_set]
+    if not evicted:
+        return full_ord, n_dist
+    prefix_d1 = [p for p in full_ord[:m_pool] if p in d1_set]
+    non_d1_keep = max(0, m_pool - len(prefix_d1) - len(evicted))
+    kept_prefix: list[int] = []
+    bumped: list[int] = []
+    non_d1_seen = 0
+    for p in full_ord[:m_pool]:
+        if p in d1_set:
+            kept_prefix.append(p)
+        elif non_d1_seen < non_d1_keep:
+            kept_prefix.append(p)
+            non_d1_seen += 1
+        else:
+            bumped.append(p)
+    tail = bumped + [p for p in full_ord[m_pool:] if p not in d1_set]
+    return kept_prefix + evicted + tail, n_dist
+
+
 def distinct_pool(
     idx: RetrievalIndex,
     post: NDArray[np.float32],
     all_q_cos: NDArray[np.float32],
     eligible: NDArray[np.bool_],
-    dpp_k: int,
+    rerank_k: int,
     n_eff: int,
 ) -> tuple[list[int], int]:
     """Select an over-fetched distinct-first candidate pool and diversification pool size `m_pool`."""
@@ -54,7 +87,7 @@ def distinct_pool(
     elig_pos = np.arange(idx.size, dtype=np.intp) if all_elig else np.flatnonzero(eligible)
     n_elig_int = int(elig_pos.size)
     m_law = math.ceil(2.0 * math.log(float(n_eff) + 1.0))
-    m_target = max(dpp_k, m_law)
+    m_target = max(rerank_k, m_law)
     k_pool = min(n_elig_int, max(m_target * 8, 256))
     need_n = min(m_target, n_elig_int)
     post_e = post if all_elig else post[elig_pos]
@@ -97,32 +130,29 @@ def select_ranked_positions_with_telemetry(
     post: NDArray[np.float32],
     order: Sequence[int],
     m_pool: int,
-    dpp_k: int,
+    rerank_k: int,
     *,
     q_hat: NDArray[np.float32],
     t_path: float,
-    vec_map: Mapping[int, NDArray[np.float32]] | None = None,
     lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
 ) -> tuple[tuple[tuple[int, float], ...], int, float | None, float | None]:
-    """Run two-space orthogonal-residual pursuit, returning ranked pairs, count, and saturation telemetry."""
-    if not order or dpp_k <= 0:
+    """Run Boolean-lattice 1-bit + lexical set-cover pursuit, returning ranked pairs, count, and telemetry."""
+    if not order or rerank_k <= 0:
         return (), 0, None, None
     pool_n = max(1, m_pool) if len(order) > 1 else 1
     pool = list(order[:pool_n])
-    v_pool = stack_cached_or_1bit_vecs(idx, pool, vec_map)
     lex_mask, lex_weights = build_lex_incidence(pool, lex_features)
-    reranked, alpha_rem_sq, pool_lex_cov = rerank_twospace_orth_with_telemetry(
+    reranked, alpha_rem_sq, pool_lex_cov = rerank_boolean_lattice_with_telemetry(
         idx,
         post,
         pool,
         q_hat=q_hat,
-        v_pool=v_pool,
-        top_k=dpp_k,
+        top_k=rerank_k,
         t_path=t_path,
         lex_mask=lex_mask,
         lex_weights=lex_weights,
     )
-    target = min(dpp_k, len(order))
+    target = min(rerank_k, len(order))
     selected_pos = (
         reranked + list(order[pool_n : pool_n + (target - len(reranked))]) if len(reranked) < target else reranked
     )
@@ -136,33 +166,6 @@ def select_ranked_positions_with_telemetry(
         prev_sc = sc
         ranked_list.append((int(idx.chunk_ids[p]), sc))
     return tuple(ranked_list), len(selected_pos), alpha_rem_sq, lex_cov_frac
-
-
-def select_ranked_positions(
-    idx: RetrievalIndex,
-    post: NDArray[np.float32],
-    order: Sequence[int],
-    m_pool: int,
-    dpp_k: int,
-    *,
-    q_hat: NDArray[np.float32],
-    t_path: float,
-    vec_map: Mapping[int, NDArray[np.float32]] | None = None,
-    lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
-) -> tuple[tuple[tuple[int, float], ...], int]:
-    """Run two-space orthogonal-residual DPP reranking and emit monotonic `(chunk_id, score)` pairs."""
-    ranked_out, n_candidates, _, _ = select_ranked_positions_with_telemetry(
-        idx,
-        post,
-        order,
-        m_pool,
-        dpp_k,
-        q_hat=q_hat,
-        t_path=t_path,
-        vec_map=vec_map,
-        lex_features=lex_features,
-    )
-    return ranked_out, n_candidates
 
 
 def _filter_and_backfill_ranked(
@@ -233,12 +236,11 @@ def build_search_result(
     m_pool: int,
     *,
     top_k: int,
-    dpp_k: int,
+    rerank_k: int,
     n_eff: int,
     log_bf: float,
     q_hat: NDArray[np.float32],
     t_path: float,
-    vec_map: Mapping[int, NDArray[np.float32]] | None = None,
     lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
     alpha_rem_sq: float | None = None,
     lex_cov_frac: float | None = None,
@@ -251,10 +253,9 @@ def build_search_result(
         post,
         order,
         m_pool,
-        dpp_k,
+        rerank_k,
         q_hat=q_hat,
         t_path=t_path,
-        vec_map=vec_map,
         lex_features=lex_features,
     )
     effective_ranked, deduped = _filter_and_backfill_ranked(

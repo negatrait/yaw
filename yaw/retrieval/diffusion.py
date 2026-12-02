@@ -1,4 +1,4 @@
-"""1-bit SoA RaBitQ query preparation, tangent-steered cyclic diffusion, and greedy DPP reranking."""
+"""1-bit SoA RaBitQ query preparation, tangent-steered cyclic diffusion, and Boolean-lattice set-cover reranking."""
 
 from __future__ import annotations
 
@@ -6,33 +6,24 @@ import math
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
-from scipy import special
-from scipy.linalg import get_blas_funcs
 
 from yaw.core import YawRuntimeError
 from yaw.retrieval.db import decode_f16_batch, iter_sql_in_batches, validate_chunk_embedding_bytes
 from yaw.retrieval.ivf import ivf_query_cosines
 from yaw.retrieval.rabitq import (
     build_beta_nats_lut,
-    compute_shannon_d_eff_from_gram,
     eval_signed_beta_nats_lut,
     grouped_softmax,
-    parametric_null_nats_vec,
     rabitq_cosine_lut_positions,
     rabitq_dot_lut,
     rotate_vectors,
     transform_vectors,
 )
 from yaw.retrieval.types import IVF_MIN_CHUNKS, TANGENT_COS_CLIP, TANGENT_RHO_CLIP, DiffusionOperators, RetrievalIndex
-
-_DGER: Any = get_blas_funcs("ger", dtype=np.float64)
-_BETAINC: Any = special.betainc
-_BETALN: Any = special.betaln
 
 
 def fetch_point_vectors(
@@ -289,33 +280,31 @@ def diffuse_citation(
     return (acc / st).astype(np.float32, copy=False) if st > 1e-15 else acc.astype(np.float32)
 
 
-def _update_1bit_chol(
-    gram: NDArray[np.float64],
-    chol: NDArray[np.float64],
-    diags: NDArray[np.float64],
-    n_cols: int,
-    best: int,
-) -> tuple[NDArray[np.float64], int]:
-    if diags[best] <= 1e-14:
-        return diags, n_cols
-    d_val = math.sqrt(float(diags[best]))
-    proj = chol[:, :n_cols] @ chol[best, :n_cols] if n_cols > 0 else 0.0
-    col = (gram[:, best] - proj) / d_val
-    chol[:, n_cols] = col
-    return np.maximum(0.0, diags - col * col), n_cols + 1
+def unpack_1bit_bool(codes: NDArray[np.uint8], positions: NDArray[np.intp], dim: int) -> NDArray[np.bool_]:
+    """Unpack SoA 1-bit codes for `positions` into `(len(positions), dim)` boolean half-space signs."""
+    active_bytes = (dim + 7) // 8
+    sub = np.ascontiguousarray(codes[:active_bytes, positions].T, dtype=np.uint8)
+    bits = np.unpackbits(sub, axis=1, bitorder="little")
+    return (bits if bits.shape[1] == dim else bits[:, :dim]).astype(bool, copy=False)
 
 
-def _update_orth_basis(q_basis: NDArray[np.float64], n_q: int, vec: NDArray[np.float64]) -> int:
-    u = vec.copy()
-    if n_q > 0:
-        q_cur = q_basis[:, :n_q]
-        u = u - q_cur @ (q_cur.T @ u)
-        u = u - q_cur @ (q_cur.T @ u)
-    u_norm = math.sqrt(float(u @ u))
-    if u_norm > 1e-8:
-        q_basis[:, n_q] = u / u_norm
-        return n_q + 1
-    return n_q
+def compute_lattice_bern_kl_nats(
+    m_signed: NDArray[np.float64],
+    s_vec: NDArray[np.float64],
+    cov_sem: NDArray[np.bool_],
+    d_eff: float,
+    dim: int,
+) -> NDArray[np.float64]:
+    """Evaluate uncovered 1-bit RaBitQ half-space surprisal via Bernoulli p=0.5 Hoeffding KL null."""
+    uncov = ~cov_sem
+    if not bool(uncov.any()):
+        return np.zeros(m_signed.shape[0], dtype=np.float64)
+    w_uncov = np.where(uncov, s_vec, 0.0)
+    e_rem = float(w_uncov @ w_uncov)
+    if e_rem <= 1e-12:
+        return np.zeros(m_signed.shape[0], dtype=np.float64)
+    pos_ex = np.maximum(0.0, m_signed @ w_uncov)
+    return (2.0 * (pos_ex * pos_ex) / e_rem) * (d_eff / float(dim))
 
 
 @dataclass(slots=True)
@@ -332,34 +321,6 @@ class _LexPursuitState:
     cov_nats: float = 0.0
 
 
-def _compute_1bit_gram(codes: NDArray[np.uint8], pool_arr: NDArray[np.intp], dim: int) -> NDArray[np.float64]:
-    active_bytes = (dim + 7) // 8
-    sub = np.ascontiguousarray(codes[:active_bytes, pool_arr].T, dtype=np.uint8)
-    if (rem := dim % 8) != 0:
-        sub[:, -1] &= np.uint8((1 << rem) - 1)
-    s_b = np.bitwise_count(sub).sum(axis=1, dtype=np.float32) * np.float32(2.0)
-    bits = np.unpackbits(sub, axis=1, bitorder="little")
-    bits_f = (bits if bits.shape[1] == dim else bits[:, :dim]).astype(np.float32)
-    bb = bits_f @ bits_f.T
-    bb *= np.float32(4.0)
-    bb -= s_b[:, None]
-    bb -= s_b[None, :]
-    bb += np.float32(dim)
-    inv_sq = np.float32(1.0 / math.sqrt(dim))
-    bb *= inv_sq * inv_sq
-    return bb.astype(np.float64)
-
-
-def _compute_pool_corroboration(v_f32: NDArray[np.float32], m: int, dim: int) -> NDArray[np.float64]:
-    v_til = transform_vectors(v_f32, v_f32.mean(axis=0))
-    v_til64 = v_til.astype(np.float64)
-    g_til = v_til64 @ v_til64.T
-    d_pool = compute_shannon_d_eff_from_gram(g_til, m, dim)
-    i_cor = parametric_null_nats_vec(np.maximum(0.0, g_til[:, 0].clip(-1.0, 1.0)), d_pool)
-    i_cor[0] = 0.0
-    return i_cor
-
-
 def _init_lex_pursuit(
     lex_mask: NDArray[np.bool_] | None, lex_weights: NDArray[np.float64] | None
 ) -> _LexPursuitState | None:
@@ -367,7 +328,7 @@ def _init_lex_pursuit(
         return None
     lex_b, lex_w = np.asarray(lex_mask, dtype=np.bool_), np.asarray(lex_weights, dtype=np.float64)
     if not np.all(np.isfinite(lex_w)):
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite gain during rerank_twospace_orth.")
+        raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite gain during rerank_boolean_lattice.")
     total_lex, n_feat = float(lex_w.sum()), lex_w.size
     uncov_nats = lex_b.astype(np.float64) @ lex_w
     if n_feat <= 64:
@@ -412,137 +373,61 @@ def _advance_lex_pursuit(state: _LexPursuitState, best: int, *, update_uncov: bo
         state.uncov_nats = state.lex_b[:, uncov].astype(np.float64) @ state.lex_w[uncov]
 
 
-def _add_ortho_surprisal(
-    c_vec: NDArray[np.float64],
-    g_diag: NDArray[np.float64],
-    alpha2: float,
-    d_eff_f: float,
-    n_q: int,
-    i_part: NDArray[np.float64],
-) -> None:
-    if (alpha := math.sqrt(max(0.0, alpha2))) <= 1e-8:
-        return
-    cand_mask = (c_vec > 0.0) & (g_diag > 1e-12)
-    if not cand_mask.any():
-        return
-    rho_sub = c_vec[cand_mask] / (np.sqrt(np.minimum(g_diag[cand_mask], 1.0)) * alpha)
-    np.minimum(rho_sub, 1.0 - 1e-15, out=rho_sub)
-    rho_sub *= rho_sub
-    np.subtract(1.0, rho_sub, out=rho_sub)
-    np.maximum(rho_sub, 1e-30, out=rho_sub)
-    a_p = max(0.5, 0.5 * (max(2.0, d_eff_f - float(n_q)) - 1.0))
-    p_two = _BETAINC(a_p, 0.5, rho_sub)
-    if float(p_two.min()) <= 1e-300:
-        low = p_two <= 1e-300
-        vals = -np.log(np.maximum(p_two, 1e-300))
-        vals[low] = -(a_p * np.log(rho_sub[low]) - math.log(a_p) - float(_BETALN(a_p, 0.5)))
-        i_part[cand_mask] += alpha2 * vals
-    else:
-        np.log(p_two, out=p_two)
-        p_two *= -alpha2
-        np.maximum(p_two, 0.0, out=p_two)
-        i_part[cand_mask] += p_two
-
-
-def _rerank_k1_telemetry(
-    pool: Sequence[int],
-    k_sel: int,
-    q64: NDArray[np.float64],
-    alpha2: float,
-    v_pool: NDArray[np.float32],
-    lex_state: _LexPursuitState | None,
-) -> tuple[list[int], float, float | None]:
-    if k_sel <= 0:
-        return [], alpha2, (0.0 if lex_state is not None and lex_state.total_lex > 0.0 else None)
-    v0 = np.asarray(v_pool[0], dtype=np.float64).ravel()
-    if (r0 := math.sqrt(max(0.0, float(v0 @ v0)))) > 1e-8:
-        gamma = float(v0 @ q64) / r0
-        alpha2 = max(0.0, alpha2 - gamma * gamma)
-    cov_frac = (
-        min(1.0, max(0.0, float(lex_state.lex_w[lex_state.lex_b[0]].sum()) / lex_state.total_lex))
-        if lex_state is not None and lex_state.total_lex > 0.0
-        else None
-    )
-    return [int(pool[0])], alpha2, cov_frac
-
-
-def _step_1bit_chol_t(
-    gram_1bit: NDArray[np.float64],
-    chol_t: NDArray[np.float64],
-    diags: NDArray[np.float64],
-    col_1b: NDArray[np.float64],
-    n_cols: int,
-    best: int,
-) -> int:
-    if diags[best] <= 1e-14:
-        return n_cols
-    if n_cols > 0:
-        np.dot(chol_t[:n_cols, best], chol_t[:n_cols], out=col_1b)
-        np.subtract(gram_1bit[:, best], col_1b, out=col_1b)
-    else:
-        col_1b[:] = gram_1bit[:, best]
-    col_1b *= 1.0 / math.sqrt(float(diags[best]))
-    chol_t[n_cols] = col_1b
-    col_1b *= col_1b
-    diags -= col_1b
-    np.maximum(0.0, diags, out=diags)
-    return n_cols + 1
-
-
 def _select_best_candidate(gains: NDArray[np.float64], cids: NDArray[np.int64]) -> int:
     best = int(gains.argmax())
     max_gain = float(gains[best])
     if not math.isfinite(max_gain):
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite gain during rerank_twospace_orth.")
+        raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite gain during rerank_boolean_lattice.")
     if int(np.count_nonzero(gains == max_gain)) > 1:
         cands = np.flatnonzero(gains == max_gain)
         return int(cands[np.argmin(cids[cands])])
     return best
 
 
-def rerank_twospace_orth_with_telemetry(
+def _lattice_terminal_telemetry(
+    s_vec: NDArray[np.float64], cov_sem: NDArray[np.bool_], lex_state: _LexPursuitState | None
+) -> tuple[float, float | None]:
+    w_rem = s_vec[~cov_sem]
+    alpha_rem_sq = float(w_rem @ w_rem)
+    has_lex = lex_state is not None and lex_state.total_lex > 0.0
+    cov_frac = min(1.0, max(0.0, lex_state.cov_nats / lex_state.total_lex)) if has_lex and lex_state else None
+    return alpha_rem_sq, cov_frac
+
+
+def rerank_boolean_lattice_with_telemetry(
     idx: RetrievalIndex,
     post: NDArray[np.float32],
     pool: Sequence[int],
     *,
     q_hat: NDArray[np.float32],
-    v_pool: NDArray[np.float32],
     top_k: int,
     t_path: float,
     lex_mask: NDArray[np.bool_] | None = None,
     lex_weights: NDArray[np.float64] | None = None,
 ) -> tuple[list[int], float, float | None]:
-    """Run Schur-complement + uint64 bitmask two-space pursuit, returning `(selected, alpha_rem_sq, lex_cov_frac)`."""
+    """Run Boolean-lattice 1-bit + lexical set-cover pursuit, returning `(selected, alpha_rem_sq, lex_cov_frac)`."""
+    q32 = np.asarray(q_hat, dtype=np.float32).ravel()
+    if idx.rotator is None or q32.shape[0] != idx.dim or not bool(np.all(np.isfinite(q32))):
+        raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite vector input during rerank_boolean_lattice.")
     m = len(pool)
     k_sel = min(top_k, m)
-    q64 = np.asarray(q_hat, dtype=np.float64).ravel()
-    alpha2 = float(q64 @ q64)
-    if not math.isfinite(alpha2) or (k_sel >= 1 and not np.all(np.isfinite(v_pool))):
-        raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite vector input during rerank_twospace_orth.")
+    q_rot = rotate_vectors(idx.rotator, q32)
+    b_q, s_vec = q_rot >= 0.0, np.abs(q_rot).astype(np.float64)
     lex_state = _init_lex_pursuit(lex_mask, lex_weights)
-    if k_sel <= 1:
-        return _rerank_k1_telemetry(pool, k_sel, q64, alpha2, v_pool, lex_state)
+    cov_sem = np.zeros(idx.dim, dtype=bool)
+    if k_sel <= 0:
+        has_lex = lex_state is not None and lex_state.total_lex > 0.0
+        return [], float(s_vec @ s_vec), (0.0 if has_lex else None)
 
     pool_arr = np.asarray(pool, dtype=np.intp)
-    v_f32 = np.asarray(v_pool, dtype=np.float32)
-    v_64 = v_f32.astype(np.float64)
-    g_mat = np.empty((m, m), dtype=np.float64, order="F")
-    np.matmul(v_64, v_64.T, out=g_mat)
-    g_diag = g_mat.diagonal().copy()
-    c_vec = v_64 @ q64
-
-    gram_1bit = _compute_1bit_gram(idx.codes, pool_arr, idx.dim)
-    diags = np.ones(m, dtype=np.float64)
-    chol_t = np.empty((k_sel, m), dtype=np.float64)
-    i_cor = _compute_pool_corroboration(v_f32, m, idx.dim)
+    m_bool = unpack_1bit_bool(idx.codes, pool_arr, idx.dim) == b_q[None, :]
+    m_signed = m_bool.astype(np.float64) - 0.5
     log_p_avail = np.log(np.maximum(post[pool_arr].astype(np.float64), 1e-30))
     inv_t, cids, d_eff_f = 1.0 / max(float(t_path), 1e-12), idx.chunk_ids[pool_arr], float(idx.d_eff)
 
-    n_cols = n_q = 0
     selected: list[int] = []
-    i_part, gains = np.empty(m, dtype=np.float64), np.empty(m, dtype=np.float64)
-    col_buf, col_1b = np.empty(m, dtype=np.float64), np.empty(m, dtype=np.float64)
-
+    i_part = np.empty(m, dtype=np.float64)
+    gains = np.empty(m, dtype=np.float64)
     for step in range(k_sel):
         if step == 0:
             best = 0
@@ -551,63 +436,19 @@ def rerank_twospace_orth_with_telemetry(
                 i_part[:] = lex_state.uncov_nats
             else:
                 i_part.fill(0.0)
-            _add_ortho_surprisal(c_vec, g_diag, alpha2, d_eff_f, n_q, i_part)
-            np.multiply(diags, i_cor, out=gains)
-            np.maximum(gains, i_part, out=gains)
-            gains *= inv_t
+            i_part += compute_lattice_bern_kl_nats(m_signed, s_vec, cov_sem, d_eff_f, idx.dim)
+            np.multiply(i_part, inv_t, out=gains)
             gains += log_p_avail
             best = _select_best_candidate(gains, cids)
 
-        g_diag[best] = -1.0
         log_p_avail[best] = -math.inf
         selected.append(int(pool[best]))
-
+        cov_sem |= m_bool[best]
         more_steps = step + 1 < k_sel
-        r_best = math.sqrt(max(0.0, float(g_mat[best, best])))
-        if r_best > 1e-8:
-            gamma = float(c_vec[best]) / r_best
-            alpha2 = max(0.0, alpha2 - gamma * gamma)
-            n_q += 1
-            if more_steps:
-                np.multiply(g_mat[:, best], 1.0 / r_best, out=col_buf)
-                _DGER(-1.0, col_buf, col_buf, a=g_mat, overwrite_a=1)
-                c_vec -= gamma * col_buf
-                col_buf *= col_buf
-                g_diag -= col_buf
-
         if lex_state is not None:
             _advance_lex_pursuit(lex_state, best, update_uncov=more_steps)
         if not more_steps:
             break
-        n_cols = _step_1bit_chol_t(gram_1bit, chol_t, diags, col_1b, n_cols, best)
 
-    has_lex = lex_state is not None and lex_state.total_lex > 0.0
-    cov_frac = min(1.0, max(0.0, lex_state.cov_nats / lex_state.total_lex)) if has_lex and lex_state else None
-    return selected, alpha2, cov_frac
-
-
-def rerank_twospace_orth(
-    idx: RetrievalIndex,
-    post: NDArray[np.float32],
-    pool: Sequence[int],
-    *,
-    q_hat: NDArray[np.float32],
-    v_pool: NDArray[np.float32],
-    top_k: int,
-    t_path: float,
-    lex_mask: NDArray[np.bool_] | None = None,
-    lex_weights: NDArray[np.float64] | None = None,
-) -> list[int]:
-    """Greedy C6a_ALPHA2 + KF1a_LEX_UNCOV two-space orthogonal-residual and uncovered-RSJ reranking."""
-    res = rerank_twospace_orth_with_telemetry(
-        idx,
-        post,
-        pool,
-        q_hat=q_hat,
-        v_pool=v_pool,
-        top_k=top_k,
-        t_path=t_path,
-        lex_mask=lex_mask,
-        lex_weights=lex_weights,
-    )
-    return res[0]
+    alpha_rem_sq, cov_frac = _lattice_terminal_telemetry(s_vec, cov_sem, lex_state)
+    return selected, alpha_rem_sq, cov_frac

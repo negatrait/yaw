@@ -31,12 +31,11 @@ from yaw.retrieval.rabitq import (
     sigmoid,
     transform_vectors,
 )
-from yaw.retrieval.ranking import build_search_result, distinct_pool, order_candidates_distinct_first
+from yaw.retrieval.ranking import build_search_result, distinct_pool, order_rescore_candidates
 from yaw.retrieval.rescore import (
     accumulate_lexical_nats,
     apply_keff_rescore_mass,
     extract_lexical_features,
-    plan_vec_map,
     prepare_keff_plan,
     prune_inert_keff_candidates,
     resolve_lazy_keff_embeddings,
@@ -116,7 +115,7 @@ def _sharpen_hop0_frontier(
 ) -> _F32:
     all_elig = n_eff == idx.size
     elig_pos = np.arange(idx.size, dtype=np.intp) if all_elig else np.flatnonzero(elig)
-    if (m_f := min(20, max(5, math.ceil(2.0 * math.log(n_eff + 1.0))), int(elig_pos.size))) <= 1:
+    if (m_f := min(64, max(5, math.ceil(math.sqrt(n_eff))), int(elig_pos.size))) <= 1:
         return a0
     f_pos = _select_frontier_positions(idx, a0, elig_pos, m_f, all_elig=all_elig)
     fetch_point_vectors(conn, idx, f_pos, cache, strict=strict)
@@ -239,6 +238,141 @@ def _score_query_evidence(
     return q_hat, a0, post, all_q_cos, ev_max, ex_sum, cache, lex_feats, top1_cos
 
 
+def _compute_step1_residual(q_hat: _F32, basis_unit: _F32) -> tuple[_F32 | None, float]:
+    q64 = np.asarray(q_hat, dtype=np.float64).ravel()
+    b64 = np.asarray(basis_unit, dtype=np.float64).ravel()
+    if (bn := float(np.linalg.norm(b64))) <= 1e-12:
+        return None, 0.0
+    b64 = b64 / bn
+    q_res = q64 - float(np.dot(b64, q64)) * b64
+    alpha1_sq = float(np.dot(q_res, q_res))
+    if (rn := math.sqrt(max(0.0, alpha1_sq))) <= 1e-8:
+        return None, 0.0
+    return (q_res / rn).astype(np.float32), min(1.0, alpha1_sq)
+
+
+def _top_k_step1_mask(
+    idx: RetrievalIndex, post: _F32, values: _F64, avail_pos: NDArray[np.intp], k_take: int
+) -> list[int]:
+    vals = values[avail_pos]
+    if k_take >= int(avail_pos.size):
+        return list(map(int, avail_pos))
+    cut = float(vals[np.argpartition(-vals, k_take - 1)[:k_take]].min())
+    above = avail_pos[vals > cut]
+    tied = avail_pos[vals == cut]
+    tie_ord = np.lexsort((idx.chunk_ids[tied], -post[tied]))
+    return list(map(int, np.concatenate((above, tied[tie_ord[: k_take - int(above.size)]]))))
+
+
+def _select_step1_candidate_indices(
+    idx: RetrievalIndex, post: _F32, r_cos: _F32, uncov_lex: _F64, avail: _Bool, n_avail: int
+) -> NDArray[np.intp]:
+    avail_pos = np.flatnonzero(avail)
+    k_take = min(64, n_avail)
+    cand_set: set[int] = set(_top_k_step1_mask(idx, post, r_cos.astype(np.float64), avail_pos, k_take))
+    if float(uncov_lex[avail_pos].max()) > 0.0:
+        cand_set.update(p for p in _top_k_step1_mask(idx, post, uncov_lex, avail_pos, k_take) if uncov_lex[p] > 0.0)
+    return np.asarray(sorted(cand_set), dtype=np.intp)
+
+
+def _inject_distinct_step1_cands(
+    idx: RetrievalIndex,
+    order: list[int],
+    m_pool: int,
+    cand_arr: NDArray[np.intp],
+    sc: _F64,
+    info_nats: _F64,
+    score_floor: float,
+    info_floor: float,
+) -> tuple[list[int], int, tuple[int, ...]]:
+    pool_prefix = order[:m_pool]
+    seen_pos = set(pool_prefix)
+    seen_docs = {int(idx.path_idx[p]) for p in pool_prefix}
+    max_inject = max(1, m_pool)
+    injected: list[int] = []
+    for idx_i in np.lexsort((idx.chunk_ids[cand_arr], -sc)).tolist():
+        if float(sc[idx_i]) < score_floor:
+            break
+        if float(info_nats[idx_i]) <= info_floor:
+            continue
+        p = int(cand_arr[idx_i])
+        d_id = int(idx.path_idx[p])
+        if p in seen_pos or d_id in seen_docs:
+            continue
+        seen_pos.add(p)
+        seen_docs.add(d_id)
+        injected.append(p)
+        if len(injected) >= max_inject:
+            break
+    if not injected:
+        return order, m_pool, ()
+    inj_set = set(injected)
+    aug_pool = pool_prefix + injected
+    return aug_pool + [p for p in order[m_pool:] if p not in inj_set], len(aug_pool), tuple(injected)
+
+
+def _uncovered_lex_vector(
+    idx_size: int, p0: int, lex_features: Sequence[tuple[NDArray[np.int32], float]], eligible: _Bool, n_eff: int
+) -> _F64:
+    uncov = np.zeros(idx_size, dtype=np.float64)
+    for pts, w in lex_features:
+        if pts.size > 0 and not bool(np.any(pts == p0)):
+            uncov[pts] += float(w)
+    if n_eff < idx_size:
+        uncov[~eligible] = 0.0
+    return uncov
+
+
+def _augment_pool_with_step1_residual(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    a0: _F32,
+    post: _F32,
+    q_hat: _F32,
+    eligible: _Bool,
+    n_eff: int,
+    order: list[int],
+    m_pool: int,
+    t_path: float,
+    cache: dict[int, _F32],
+    lex_features: Sequence[tuple[NDArray[np.int32], float]],
+    *,
+    strict: bool,
+) -> tuple[list[int], int, tuple[int, ...]]:
+    """Run D1 `tv_diff_shift`-modulated State-1 residual transition over unseen distinct docs."""
+    if m_pool <= 0 or not order or n_eff <= m_pool:
+        return order, m_pool, ()
+    a0_s, p_s = max(float(a0.sum()), 1e-12), max(float(post.sum()), 1e-12)
+    tv_scale = min(1.0, float(np.abs(post.astype(np.float64) / p_s - a0.astype(np.float64) / a0_s).sum()))
+    if tv_scale <= 1e-12:
+        return order, m_pool, ()
+    p0 = int(order[0])
+    if p0 not in cache:
+        fetch_point_vectors(conn, idx, [p0], cache, strict=strict)
+    if (v0 := cache.get(p0)) is None:
+        return order, m_pool, ()
+    q_perp, alpha1_sq = _compute_step1_residual(q_hat, v0)
+    alpha1_mod_sq = tv_scale * alpha1_sq
+    if q_perp is None or alpha1_mod_sq <= 1e-12:
+        return order, m_pool, ()
+    avail = eligible.copy()
+    avail[order[:m_pool]] = False
+    if (n_avail := int(np.count_nonzero(avail))) == 0:
+        return order, m_pool, ()
+    r_cos, r_probed = compute_query_cosines_with_probed(idx, q_perp, elig=eligible, n_eff=n_eff)
+    uncov_lex = _uncovered_lex_vector(idx.size, p0, lex_features, eligible, n_eff)
+    cand_arr = _select_step1_candidate_indices(idx, post, r_cos, uncov_lex, avail, n_avail)
+    if r_probed is not None and cand_arr.size > 0:
+        backfill_probed_cosines(idx, q_perp, r_cos, r_probed, ((cand_arr.astype(np.int32), 1.0),))
+    r_clip = np.clip(r_cos[cand_arr].astype(np.float64), 0.0, TANGENT_COS_CLIP)
+    info_nats = uncov_lex[cand_arr] + alpha1_mod_sq * parametric_null_nats_vec(r_clip, max(2.0, idx.d_eff - 1.0))
+    sc = np.log(np.maximum(post[cand_arr].astype(np.float64), 1e-30)) + info_nats / max(float(t_path), 1e-12)
+    score_floor = math.log(max(float(post[order[m_pool - 1]]), 1e-30))
+    return _inject_distinct_step1_cands(
+        idx, order, m_pool, cand_arr, sc, info_nats, score_floor, math.log(float(n_eff))
+    )
+
+
 def _empty_keff(cand: list[int]) -> tuple[list[int], list[int], _F64, dict[int, ChunkPointer]]:
     return cand, [], np.zeros(0, dtype=np.float64), {}
 
@@ -269,20 +403,19 @@ def _select_keff_candidates(
     order: list[int],
     m_pool: int,
     top_k: int,
-    dpp_k: int,
+    rerank_k: int,
     t_path: float,
     cache: dict[int, _F32],
     has_corpus: bool,
     strict: bool,
+    d1_injected: Collection[int] = (),
 ) -> tuple[list[int], list[int], _F64, dict[int, ChunkPointer]]:
     cand = order[: min(max(top_k, m_pool), len(order))] if has_corpus and len(order) > 1 else []
     k_eff = shannon_keff(post, cand) if cand else 0
     sub = cand[:k_eff] if k_eff > 1 else []
     if not sub:
-        if len(order) > 1 and m_pool > 1:
-            fetch_point_vectors(conn, idx, order[:m_pool], cache, strict=strict)
         return _empty_keff(cand)
-    fetch_point_vectors(conn, idx, cand, cache, strict=strict)
+    fetch_point_vectors(conn, idx, sub, cache, strict=strict)
     if not strict:
         sub = [p for p in sub if p in cache]
         if len(sub) <= 1:
@@ -291,7 +424,15 @@ def _select_keff_candidates(
     cos_sub = np.maximum(0.0, np.clip(v_sub.astype(np.float64) @ q_hat.astype(np.float64), -1.0, 1.0))
     i_sub = parametric_null_nats_vec(cos_sub, idx.d_eff)
     kept_sub = prune_inert_keff_candidates(
-        idx, post=post, a0=a0, cand=cand, sub=sub, i_chunk=i_sub, t_path=t_path, k_win=max(top_k + 3, m_pool, dpp_k)
+        idx,
+        post=post,
+        a0=a0,
+        cand=cand,
+        sub=sub,
+        i_chunk=i_sub,
+        t_path=t_path,
+        k_win=max(top_k + 3, m_pool, rerank_k),
+        d1_injected=d1_injected,
     )
     if not kept_sub:
         return _empty_keff(cand)
@@ -338,7 +479,7 @@ def prepare_search_rescore(
         )
     )
     t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n_eff) + 1.0)))
-    dpp_k = pool_k if pool_k is not None else top_k
+    rerank_k = pool_k if pool_k is not None else top_k
     with snapshot_tx(conn, require_fts=True):
         q_hat, a0, post, all_q_cos, ev_max, ex_sum, vec_cache, lex_features, top1_cos = _score_query_evidence(
             idx,
@@ -354,9 +495,25 @@ def prepare_search_rescore(
             include_wiki=include_wiki,
         )
         log_bf = float(ev_max + math.log(ex_sum) - math.log(float(n_eff)))
-        order, m_pool = distinct_pool(idx, post, all_q_cos, eligible, dpp_k, n_eff)
+        order, m_pool = distinct_pool(idx, post, all_q_cos, eligible, rerank_k, n_eff)
+        order, m_pool, d1_injected = _augment_pool_with_step1_residual(
+            conn, idx, a0, post, q_hat, eligible, n_eff, order, m_pool, t_path, vec_cache, lex_features, strict=strict
+        )
         cand, kept_sub, i_chunk, ptr_by_pos = _select_keff_candidates(
-            conn, idx, q_hat, a0, post, order, m_pool, top_k, dpp_k, t_path, vec_cache, corpus_root is not None, strict
+            conn,
+            idx,
+            q_hat,
+            a0,
+            post,
+            order,
+            m_pool,
+            top_k,
+            rerank_k,
+            t_path,
+            vec_cache,
+            corpus_root is not None,
+            strict,
+            d1_injected=d1_injected,
         )
     if kept_sub and corpus_root is not None:
         plan = prepare_keff_plan(
@@ -371,20 +528,20 @@ def prepare_search_rescore(
             kept_sub,
             i_chunk,
             ptr_by_pos,
-            vec_cache,
             corpus_root,
             wiki_root,
             raw_root,
             embedding_task_mode,
             m_pool,
             top_k,
-            dpp_k,
+            rerank_k,
             n_eff,
             t_path,
             log_bf,
             lex_features,
             top1_cosine=top1_cos,
             include_wiki=include_wiki,
+            d1_injected=d1_injected,
         )
         if plan is not None:
             if plan.formatted_sentences:
@@ -398,12 +555,11 @@ def prepare_search_rescore(
         order,
         m_pool,
         top_k=top_k,
-        dpp_k=dpp_k,
+        rerank_k=rerank_k,
         n_eff=n_eff,
         log_bf=log_bf,
         q_hat=q_hat,
         t_path=t_path,
-        vec_map=vec_cache,
         lex_features=lex_features,
         top1_cosine=top1_cos,
         include_wiki=include_wiki,
@@ -413,9 +569,9 @@ def prepare_search_rescore(
 def finalize_search_rescore(
     idx: RetrievalIndex, plan: SentenceRescorePlan, sentence_embeddings: NDArray[np.float32] | Sequence[Sequence[float]]
 ) -> SearchResult:
-    """Apply Bonferroni sentence MaxSim mass-conserving Hop-0 update and two-space orth rerank over `plan`."""
+    """Apply Bonferroni sentence MaxSim mass-conserving Hop-0 update and Boolean-lattice Bernoulli-KL rerank."""
     post_s = apply_keff_rescore_mass(idx, plan, sentence_embeddings)
-    cand_ord, _ = order_candidates_distinct_first(idx, post_s, plan.all_q_cos, plan.cand)
+    cand_ord, _ = order_rescore_candidates(idx, post_s, plan.all_q_cos, plan.cand, plan.m_pool, plan.d1_injected)
     new_order = cand_ord + list(plan.order[len(plan.cand) :])
     return build_search_result(
         idx,
@@ -425,12 +581,11 @@ def finalize_search_rescore(
         new_order,
         min(plan.m_pool, len(cand_ord)),
         top_k=plan.top_k,
-        dpp_k=plan.dpp_k,
+        rerank_k=plan.rerank_k,
         n_eff=plan.n_eff,
         log_bf=plan.log_bf,
         q_hat=plan.q_hat,
         t_path=plan.t_path,
-        vec_map=plan_vec_map(plan),
         lex_features=plan.lex_features,
         top1_cosine=plan.top1_cosine,
         include_wiki=plan.include_wiki,
@@ -456,7 +611,7 @@ def search_index(
     strict: bool = True,
     include_wiki: bool = True,
 ) -> SearchResult:
-    """Run M_EPIC4_KEFF retrieval: L4f <f2> frontier sharpening, L4c diffusion, Keff sentence MaxSim, and DPP."""
+    """Run M_EPIC4_KEFF retrieval with L4f sharpening, D1 residual augmentation, Keff MaxSim, and E1e rerank."""
     prepared = prepare_search_rescore(
         idx,
         query_embedding,
@@ -477,5 +632,5 @@ def search_index(
     if isinstance(prepared, SearchResult):
         return prepared
     assert embed_fn is not None
-    shrunk_plan, sent_vecs = resolve_lazy_keff_embeddings(idx, prepared, embed_fn, order_candidates_distinct_first)
+    shrunk_plan, sent_vecs = resolve_lazy_keff_embeddings(idx, prepared, embed_fn, order_rescore_candidates)
     return finalize_search_rescore(idx, shrunk_plan, sent_vecs)

@@ -13,6 +13,7 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+from cocoindex.connectorkits.fingerprint import fingerprint_str
 from numpy.typing import NDArray
 
 import yaw.retrieval.diffusion as retrieval_diffusion
@@ -20,6 +21,7 @@ import yaw.retrieval.fts_query as retrieval_fts_query
 import yaw.retrieval.neighbors as retrieval_neighbors
 import yaw.retrieval.operators as retrieval_operators
 import yaw.retrieval.rabitq as retrieval_rabitq
+import yaw.retrieval.ranking as retrieval_ranking
 import yaw.retrieval.rescore as retrieval_rescore
 import yaw.retrieval.search as retrieval_search
 from tests.retrieval.retrieval_helpers import (
@@ -29,7 +31,7 @@ from tests.retrieval.retrieval_helpers import (
     _index_corpus,
 )
 from tests.wire_replay import make_test_config, topic_embed
-from yaw.core import YawConfig, YawRuntimeError
+from yaw.core import ChunkPointer, YawConfig, YawRuntimeError
 from yaw.pipeline import (
     open_managed_db,
     reconcile_index_tables,
@@ -191,7 +193,7 @@ def test_multihop_cyclic_diffusion_noisyor_dpp_maxp_and_staleness(tmp_path: Path
         nor_paths = [idx.rel_path_at(p) for cid, _ in res_nor.ranked if (p := idx.pos_of(cid)) is not None]
         assert {"doc_a.md", "doc_d.md"}.issubset(set(nor_paths))
 
-        # Rank-1 Cholesky DPP + MaxP deferral: multi-chunk doc must not starve backup.md
+        # E1e Boolean-lattice reranking + MaxP deferral: multi-chunk doc must not starve backup.md
         q_boost = _EMBED_64(["orbital booster"])[0]
         res_boost = search_index(idx, q_boost, query_text="orbital booster", conn=ro_conn, top_k=50)
         top2 = hydrate_ranked_passages(idx, res_boost.ranked, cfg.corpus_root, conn=ro_conn, top_k=2)
@@ -641,25 +643,25 @@ def test_diffusion_operators_lut_rebuild_and_symmetric_cycle_convergence(tmp_pat
     assert np.allclose(conv, np.array([0.5, 0.5], dtype=np.float32), atol=1e-5)
 
     assert not hasattr(retrieval_diffusion, "rerank_dpp_1bit")
-    assert retrieval_diffusion.rerank_twospace_orth(
+    assert not hasattr(retrieval_diffusion, "rerank_twospace_orth")
+    assert not hasattr(retrieval_diffusion, "rerank_boolean_lattice")
+    assert retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
         idx,
         np.ones(idx.size, dtype=np.float32),
         [0, 1],
         q_hat=q1d,
-        v_pool=np.ones((2, idx.dim), dtype=np.float32),
         top_k=1,
         t_path=1.0,
-    ) == [0]
+    )[0] == [0]
     assert (
-        retrieval_diffusion.rerank_twospace_orth(
+        retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
             idx,
             np.ones(idx.size, dtype=np.float32),
             [],
             q_hat=q1d,
-            v_pool=np.zeros((0, idx.dim), dtype=np.float32),
             top_k=2,
             t_path=1.0,
-        )
+        )[0]
         == []
     )
     assert split_chunk_sentences("This first sentence is long enough to keep. Tail.") == [
@@ -713,7 +715,7 @@ def test_rescore_frontier_blank_pmi_missing_files_and_null_blob_guard(tmp_path: 
             formatted_sentences=("title: x",),
             m_pool=min(2, idx.size),
             top_k=2,
-            dpp_k=2,
+            rerank_k=2,
             n_eff=idx.size,
             t_path=1.0,
             log_bf=0.0,
@@ -937,10 +939,370 @@ def test_search_result_and_slip_saturation_telemetry(tmp_path: Path) -> None:
         [],
         0,
         top_k=3,
-        dpp_k=3,
+        rerank_k=3,
         n_eff=idx.size,
         log_bf=-math.inf,
         q_hat=q1d,
         t_path=1.0,
     )
     assert empty_sr.alpha_rem_sq is None and empty_sr.lex_cov_frac is None
+
+
+def test_h0a64_frontier_and_d1_step1_residual_bridge_and_eligible_mask(tmp_path: Path) -> None:
+    cfg, idx, q1d = _build_hub_corpus(tmp_path / "d1_bridge")
+    assert cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        # 1. H0a64 handles N < 64 cleanly and D1 respects path_glob / masked_rel_paths exclusions
+        res_full = search_index(idx, q1d, query_text="telemetry", conn=ro, top_k=4, pool_k=4)
+        assert len(res_full.ranked) == 4
+        assert all(math.isfinite(sc) for _, sc in res_full.ranked)
+
+        masked = search_index(idx, q1d, query_text="telemetry", conn=ro, top_k=3, path_glob="hub*.md")
+        masked_paths = {idx.rel_path_at(p) for cid, _ in masked.ranked if (p := idx.pos_of(cid)) is not None}
+        assert masked_paths <= {"hub.md"}
+
+        # 2. Direct _augment_pool_with_step1_residual respects eligible mask AND positively injects unseen bridges
+        a0 = np.zeros(idx.size, dtype=np.float32)
+        post = np.zeros(idx.size, dtype=np.float32)
+        p0 = 0
+        p_bridge = next(i for i in range(idx.size) if idx.path_idx[i] != idx.path_idx[p0])
+        a0[p0] = 0.90
+        post[p0] = 0.55
+        post[p_bridge] = 0.45
+        elig = np.ones(idx.size, dtype=bool)
+        elig[p_bridge] = False
+        q_perp, _ = retrieval_search._compute_step1_residual(q1d, np.eye(idx.dim, dtype=np.float32)[0])
+        assert q_perp is not None
+        order_in = [p0, *(i for i in range(idx.size) if i not in (p0, p_bridge)), p_bridge]
+        aug_ord, _, inj_masked = retrieval_search._augment_pool_with_step1_residual(
+            ro, idx, a0, post, q1d, elig, int(np.count_nonzero(elig)), order_in, 1, 1.0, {}, (), strict=True
+        )
+        assert p_bridge not in aug_ord[:2] and inj_masked == ()
+
+        # Unmask p_bridge with uncovered lexical feature > log(n_eff) -> positive D1 injection into pool
+        elig_open = np.ones(idx.size, dtype=bool)
+        lex_bridge = ((np.array([p_bridge], dtype=np.int32), math.log(float(idx.size)) + 2.0),)
+        aug_pos, aug_m, inj_pos = retrieval_search._augment_pool_with_step1_residual(
+            ro, idx, a0, post, q1d, elig_open, idx.size, order_in, 1, 1.0, {}, lex_bridge, strict=True
+        )
+        assert aug_m == 2 and aug_pos[:2] == [p0, p_bridge] and inj_pos == (p_bridge,)
+
+        # 3. H0a64 sublinear frontier widens above legacy 20 cap when n_eff > 400 (500 -> 23)
+        n_500 = 500
+        m_f_500 = min(64, max(5, math.ceil(math.sqrt(n_500))), n_500)
+        assert m_f_500 == 23 and m_f_500 > 20
+
+
+def test_step1_candidate_selection_tiebreak_and_keff_d1_lockstep() -> None:
+    # 1. Deterministic argpartition boundary tie-breaking across > 64 equal-uncov_lex candidates
+    n_tot, dim = 80, 64
+    idx_big = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.arange(1000, 1000 + n_tot, dtype=np.int64),
+        path_idx=np.arange(n_tot, dtype=np.uint32),
+        distinct_paths=tuple(f"d_{i}.md" for i in range(n_tot)),
+        dim=dim,
+        mean_vec=np.zeros(dim, dtype=np.float32),
+        d_eff=16.0,
+        codes=np.zeros((8, n_tot), dtype=np.uint8),
+        ip_norm=np.ones(n_tot, dtype=np.float32),
+        rotator=retrieval_rabitq.build_rotator(dim),
+    )
+    post = np.full(n_tot, 0.01, dtype=np.float32)
+    # Give pos 75 the highest post among tied uncov_lex items; pos 0 is excluded by avail[0]=False
+    post[75] = 0.05
+    avail = np.ones(n_tot, dtype=bool)
+    avail[0] = False
+    r_cos = np.zeros(n_tot, dtype=np.float32)
+    r_cos[1:10] = 0.5
+    uncov_lex = np.full(n_tot, 4.0, dtype=np.float64)
+    uncov_lex[0] = 9.0
+    uncov_lex[1:10] = 0.0
+    selected = retrieval_search._select_step1_candidate_indices(idx_big, post, r_cos, uncov_lex, avail, n_tot - 1)
+    assert 75 in selected.tolist() and 0 not in selected.tolist()
+    # Gate skips uncov_lex partition cleanly when all avail entries have zero uncov_lex
+    no_avail_lex = retrieval_search._select_step1_candidate_indices(
+        idx_big, post, r_cos, np.where(np.arange(n_tot) == 0, 5.0, 0.0), avail, n_tot - 1
+    )
+    assert set(no_avail_lex.tolist()).issubset(set(range(1, n_tot)))
+
+    # 2. order_rescore_candidates + finalize_search_rescore + _certify_keff_skip_box preserve D1 injections
+    rot64 = idx_big.rotator
+    assert rot64 is not None
+    vecs = np.eye(6, dim, dtype=np.float32)
+    codes6, _ = retrieval_rabitq.pack_rabitq_soa(vecs, rot64)
+    idx6 = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.array([10, 20, 30, 40, 50, 60], dtype=np.int64),
+        path_idx=np.arange(6, dtype=np.uint32),
+        distinct_paths=tuple(f"p_{i}.md" for i in range(6)),
+        start_line=np.ones(6, dtype=np.int32),
+        end_line=np.full(6, 5, dtype=np.int32),
+        char_start=np.zeros(6, dtype=np.int32),
+        char_end=np.full(6, 40, dtype=np.int32),
+        ast_island_start=np.ones(6, dtype=np.int32),
+        ast_island_end=np.full(6, 5, dtype=np.int32),
+        dim=dim,
+        mean_vec=np.zeros(dim, dtype=np.float32),
+        d_eff=16.0,
+        codes=codes6,
+        ip_norm=np.ones(6, dtype=np.float32),
+        rotator=rot64,
+    )
+    all_cos = np.array([0.8, 0.7, 0.6, 0.5, 0.4, 0.2], dtype=np.float32)
+    post6 = np.array([0.40, 0.25, 0.15, 0.10, 0.08, 0.02], dtype=np.float32)
+    a0_6 = np.array([0.50, 0.20, 0.15, 0.10, 0.04, 0.01], dtype=np.float32)
+    # m_pool=3 < top_k=5: already-in-pool early return, mixed in-pool + evicted, and finalize preservation
+    order_base = [0, 1, 5, 2, 3, 4]
+    already_in, _ = retrieval_ranking.order_rescore_candidates(
+        idx6, post6, all_cos, [0, 1, 2, 3, 4], m_pool=3, d1_injected=(1,)
+    )
+    assert already_in == [0, 1, 2, 3, 4]
+    mixed_ord, _ = retrieval_ranking.order_rescore_candidates(
+        idx6, post6, all_cos, order_base[:5], m_pool=3, d1_injected=(1, 5)
+    )
+    assert mixed_ord[:3] == [0, 1, 5] and mixed_ord[3:] == [2, 3]
+    cand_ord, _ = retrieval_ranking.order_rescore_candidates(
+        idx6, post6, all_cos, order_base[:5], m_pool=3, d1_injected=(5,)
+    )
+    assert set(cand_ord[:3]) == {0, 1, 5}
+    lex_plan = ((np.array([0, 5], dtype=np.int32), 1.5), (np.array([1, 2], dtype=np.int32), 1.2))
+    plan = SentenceRescorePlan(
+        q_hat=vecs[0],
+        a0=a0_6,
+        post=post6,
+        all_q_cos=all_cos,
+        eligible=np.ones(6, dtype=bool),
+        order=tuple(order_base),
+        cand=tuple(order_base[:5]),
+        sub=(0, 1),
+        i_chunk=np.array([1.0, 0.8], dtype=np.float64),
+        sent_offsets=(0, 0, 0),
+        formatted_sentences=(),
+        m_pool=3,
+        top_k=5,
+        rerank_k=5,
+        n_eff=6,
+        t_path=1.0,
+        log_bf=1.0,
+        lex_features=lex_plan,
+        d1_injected=(5,),
+    )
+    res_fin = finalize_search_rescore(idx6, plan, np.zeros((0, dim), dtype=np.float32))
+    pos_fin = [idx6.pos_of(cid) for cid, _ in res_fin.ranked]
+    assert 5 in pos_fin[:3]
+    # Zero-span delta box passes, small positive delta_hi with lex_features passes, and large flip box rejects
+    assert retrieval_rescore._certify_keff_skip_box(
+        idx6,
+        plan,
+        np.zeros(2, dtype=np.float64),
+        np.zeros(2, dtype=np.float64),
+        retrieval_ranking.order_rescore_candidates,
+    )
+    assert retrieval_rescore._certify_keff_skip_box(
+        idx6,
+        plan,
+        np.zeros(2, dtype=np.float64),
+        np.array([0.05, 0.05], dtype=np.float64),
+        retrieval_ranking.order_rescore_candidates,
+    )
+    plan_flip = replace(
+        plan,
+        a0=np.array([0.40, 0.20, 0.10, 0.06, 0.04, 0.20], dtype=np.float32),
+        post=np.array([0.40, 0.25, 0.15, 0.05, 0.04, 0.20], dtype=np.float32),
+        sub=(0, 1, 5),
+        i_chunk=np.array([1.0, 0.8, 0.1], dtype=np.float64),
+        sent_offsets=(0, 0, 0, 0),
+        lex_features=((np.array([1, 5], dtype=np.int32), 1.2),),
+    )
+    box_flip = retrieval_rescore._build_keff_coupled_box(
+        plan_flip, np.zeros(3, dtype=np.float64), np.array([0.0, 0.5, 4.0], dtype=np.float64)
+    )
+    assert retrieval_rescore._certify_rerank_box(idx6, plan_flip, [0, 1, 5], box_flip) is False
+
+    # 3. Same-doc sibling of d1_injected with top_k > m_pool == n_dist keeps 0-diff lazy B&B vs exhaustive parity
+    idx_sib = replace(
+        idx6,
+        path_idx=np.array([0, 1, 2, 2, 3], dtype=np.uint32)[:5],
+        chunk_ids=np.array([10, 20, 30, 50, 40], dtype=np.int64),
+        distinct_paths=("d0.md", "d1.md", "d2.md", "d3.md"),
+        start_line=np.ones(5, dtype=np.int32),
+        end_line=np.full(5, 5, dtype=np.int32),
+        char_start=np.zeros(5, dtype=np.int32),
+        char_end=np.full(5, 40, dtype=np.int32),
+        ast_island_start=np.ones(5, dtype=np.int32),
+        ast_island_end=np.full(5, 5, dtype=np.int32),
+        codes=codes6[:, :5],
+        ip_norm=np.ones(5, dtype=np.float32),
+    )
+    vecs_sent = np.vstack([vecs[0], vecs[0], vecs[2], vecs[2], vecs[1], vecs[1], vecs[0], vecs[4]]).astype(np.float32)
+    plan_sib = SentenceRescorePlan(
+        q_hat=vecs[0],
+        a0=np.array([0.60, 0.25, 0.05, 0.02, 0.08], dtype=np.float32),
+        post=np.array([0.70, 0.25, 0.15, 0.02, 0.08], dtype=np.float32),
+        all_q_cos=np.array([0.9, 0.7, 0.6, 0.2, 0.5], dtype=np.float32),
+        eligible=np.ones(5, dtype=bool),
+        order=(0, 1, 3, 2, 4),
+        cand=(0, 1, 3, 2, 4),
+        sub=(0, 1, 2, 4),
+        i_chunk=np.array([1.0, 0.8, 0.2, 0.1], dtype=np.float64),
+        sent_offsets=(0, 2, 4, 6, 8),
+        formatted_sentences=("s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"),
+        m_pool=3,
+        top_k=5,
+        rerank_k=5,
+        n_eff=5,
+        t_path=1.0,
+        log_bf=1.0,
+        d1_injected=(3,),
+    )
+    exh_sib = finalize_search_rescore(idx_sib, plan_sib, vecs_sent)
+    embed_map = {s: vecs_sent[k : k + 1] for k, s in enumerate(plan_sib.formatted_sentences)}
+    shrunk_sib, sent_sib = retrieval_rescore.resolve_lazy_keff_embeddings(
+        idx_sib,
+        plan_sib,
+        lambda texts: np.vstack([embed_map[t] for t in texts]),
+        retrieval_ranking.order_rescore_candidates,
+    )
+    lazy_sib = finalize_search_rescore(idx_sib, shrunk_sib, sent_sib)
+    assert lazy_sib.ranked == exh_sib.ranked
+
+
+def test_d1_ivf_unprobed_lexical_candidate_backfills_cosine(monkeypatch: pytest.MonkeyPatch) -> None:
+    dim = 64
+    rot = retrieval_rabitq.build_rotator(dim)
+    vecs = np.eye(4, dim, dtype=np.float32)
+    codes, ip_norm = retrieval_rabitq.pack_rabitq_soa(vecs, rot)
+    idx_bf = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.array([10, 20, 30, 40], dtype=np.int64),
+        path_idx=np.array([0, 1, 2, 3], dtype=np.uint32),
+        distinct_paths=("d0.md", "d1.md", "d2.md", "d3.md"),
+        dim=dim,
+        mean_vec=np.zeros(dim, dtype=np.float32),
+        d_eff=20.0,
+        codes=codes,
+        ip_norm=ip_norm,
+        rotator=rot,
+    )
+    q_both = ((vecs[0] + vecs[1]) / math.sqrt(2.0)).astype(np.float32)
+    a0 = np.array([0.85, 0.05, 0.05, 0.05], dtype=np.float32)
+    post = np.array([0.50, 0.25, 0.15, 0.10], dtype=np.float32)
+    monkeypatch.setattr(
+        retrieval_search,
+        "compute_query_cosines_with_probed",
+        lambda idx, *_args, **_kwargs: (
+            np.zeros(idx.size, dtype=np.float32),
+            np.array([0], dtype=np.intp),
+        ),
+    )
+    # lex_w=1.0 < ln(4)=1.386 alone cannot clear info_floor; backfilling p_bridge=1 cosine clears it cleanly
+    with contextlib.closing(sqlite3.connect(":memory:")) as mem_conn:
+        aug_ord, aug_m, inj = retrieval_search._augment_pool_with_step1_residual(
+            mem_conn,
+            idx_bf,
+            a0,
+            post,
+            q_both,
+            np.ones(4, dtype=bool),
+            4,
+            [0, 2, 3, 1],
+            1,
+            1.0,
+            {0: vecs[0]},
+            ((np.array([1], dtype=np.int32), 1.0),),
+            strict=True,
+        )
+    assert aug_m == 2 and aug_ord[:2] == [0, 1] and inj == (1,)
+
+
+def test_d1_injected_low_post_candidate_not_pruned_by_keff(tmp_path: Path) -> None:
+    content = "Alpha sentence number one here. Alpha sentence number two here.\n"
+    doc = tmp_path / "corpus.md"
+    doc.write_text(content, encoding="utf-8")
+    src_hash = fingerprint_str(content.rstrip("\n")).hex()
+    idx_d1 = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.array([10, 20, 30, 40, 50], dtype=np.int64),
+        path_idx=np.array([0, 1, 2, 3, 4], dtype=np.uint32),
+        distinct_paths=("d0.md", "d1.md", "d2.md", "d3.md", "corpus.md"),
+        dim=64,
+        mean_vec=np.zeros(64, dtype=np.float32),
+        d_eff=20.0,
+    )
+    a0 = np.array([0.45, 0.30, 0.15, 0.10, 1e-9], dtype=np.float32)
+    post = np.array([0.45, 0.30, 0.15, 0.10, 1e-9], dtype=np.float32)
+    cand = [0, 1, 2, 3, 4]
+    i_max = float(retrieval_rabitq.parametric_null_nats_vec(np.array([1.0], dtype=np.float64), 20.0)[0])
+    i_chunk = np.full(5, i_max - 2.0, dtype=np.float64)
+    without_pin = retrieval_rescore.prune_inert_keff_candidates(
+        idx_d1, post=post, a0=a0, cand=cand, sub=cand, i_chunk=i_chunk, t_path=1.0, k_win=4
+    )
+    with_pin = retrieval_rescore.prune_inert_keff_candidates(
+        idx_d1, post=post, a0=a0, cand=cand, sub=cand, i_chunk=i_chunk, t_path=1.0, k_win=4, d1_injected=(4,)
+    )
+    assert without_pin == [0, 1, 2, 3]
+    assert with_pin == [0, 1, 2, 3, 4]
+
+    ptr_by_pos = {
+        4: ChunkPointer(
+            chunk_id=50,
+            rel_path="corpus.md",
+            source_hash=src_hash,
+            start_line=1,
+            end_line=1,
+            char_start=0,
+            char_end=len(content) - 1,
+        )
+    }
+    q_hat = np.eye(1, 64, dtype=np.float32)[0]
+    plan_unpinned = retrieval_rescore.prepare_keff_plan(
+        idx_d1,
+        q_hat,
+        a0,
+        post,
+        np.zeros(5, dtype=np.float32),
+        np.ones(5, dtype=bool),
+        cand,
+        cand,
+        cand,
+        i_chunk,
+        ptr_by_pos,
+        tmp_path,
+        None,
+        None,
+        "distinct-titled",
+        3,
+        1,
+        4,
+        5,
+        1.0,
+        1.0,
+        d1_injected=(),
+    )
+    plan_pinned = retrieval_rescore.prepare_keff_plan(
+        idx_d1,
+        q_hat,
+        a0,
+        post,
+        np.zeros(5, dtype=np.float32),
+        np.ones(5, dtype=bool),
+        cand,
+        cand,
+        cand,
+        i_chunk,
+        ptr_by_pos,
+        tmp_path,
+        None,
+        None,
+        "distinct-titled",
+        3,
+        1,
+        4,
+        5,
+        1.0,
+        1.0,
+        d1_injected=(4,),
+    )
+    assert plan_unpinned is None
+    assert plan_pinned is not None and plan_pinned.sent_offsets[-1] == 2

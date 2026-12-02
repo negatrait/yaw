@@ -85,6 +85,21 @@ Rebuilt all 5 disjoint SQLite indexes (`994` gold-doc-disjoint queries each = `4
 - **300-Q (`60`/DS) Latency Breakdown (`embed_batch_size=16`, sync):** `Search CPU = 17.56 / 28.95 ms`, `Query Embed HTTP = 32.10 ms`, `Keff B&B HTTP = 142.37 / 316.43 ms` (`6845/6879` sents = `-0.5%`), `Cold Total = 191.50 / 368.15 ms` (`158.17 ms` search-only), `Warm Total = 47.64 / 63.71 ms` (`15.95 ms` search-only), **`fast=True (k=5)` = `45.96 / 61.10 ms`** (`14.97 ms` search-only, clearing `< 50 ms` hook target).
 - **150-Q (`30`/DS) Async Production-Path (`acall`) Probe:** `b=16` (`top_k=20`) = `167.96 / 288.65 ms` (`135.60 ms` search-only, `117.54 ms` `keff_http`); `b=64` (`top_k=20`) = `155.18 / 242.68 ms` (**`123.84 ms` search-only**, `107.25 ms` `keff_http`); `b=64` (`top_k=5`, `12c` B&B) = `151.47 / 243.17 ms` (**`120.39 ms` search-only**, `3392/3416 = -0.7%` sents).
 
+### Post-1.0 Phase 2 FSM Factorial (`H0a64_E1e_D1` Lock-In, `4,970` Disjoint Qs, CPU Retrieval Path)
+Measured across all `4,970` gold-doc-disjoint queries (`994`/DS, no `embed_fn`, `n_resamples = 2000` paired bootstrap vs. `e07f391` baseline, `0/250` production parity mismatches vs. `yaw.retrieval.search_index`):
+
+| Arm | `Recall@1` | `Recall@2` | `Recall@5` | `Recall@10` | `Recall@20` | `MRR` | Step / Total `p50` (`p95`) ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `baseline` (`e07f391`) | `0.3561` | `0.5993` | `0.7972` | `0.9016` | `0.9286` | `0.8825` | `1.55 / 22.62` (`38.39`) |
+| `D1` (`tv_diff_shift` State-1) | `0.3561` | `0.5995` | `0.7990` (`p=0.0015`) | `0.9044` (`p=0.0005`) | `0.9346` (`p=0.0005`) | `0.8825` | `4.46 / 25.73` (`41.94`) |
+| `E1e` (Bernoulli-KL lattice) | `0.3561` | `0.6082` (`p=0.0005`) | `0.7977` | `0.9007` | `0.9286` | `0.8832` (`p=0.0450`) | **`0.66 / 21.72`** (`37.35`) |
+| `E1e_D1` | `0.3561` | `0.6085` (`p=0.0005`) | `0.7991` | `0.9024` | `0.9342` (`p=0.0005`) | `0.8833` (`p=0.0190`) | `3.55 / 24.82` (`40.78`) |
+| `H0a64_D1` | `0.3619` (`p=0.0005`) | `0.6020` (`p=0.0125`) | `0.7997` (`p=0.0030`) | `0.9047` (`p=0.0005`) | `0.9340` (`p=0.0005`) | `0.8890` (`p=0.0005`) | `4.26 / 25.99` (`42.21`) |
+| **`H0a64_E1e_D1` (Locked)** | **`0.3619`** (`+0.0058, p=0.0005`) | **`0.6092`** (`+0.0099, p=0.0005`) | **`0.7996`** (`+0.0024, p=0.0515`) | **`0.9023`** (`+0.0007`) | **`0.9337`** (`+0.0050, p=0.0005`) | **`0.8893`** (`+0.0068, p=0.0005`) | `3.49 / 25.20` (`41.30`) |
+| `E1e_D1_E2a` (+2-hop closure) | `0.3561` | `0.6085` | `0.7991` | `0.9023` | `0.9327` | `0.8833` | `9.76 / 31.09` (`47.95`) |
+| `H0a64_E1e_D1_B1` (+`s_0*` mask) | `0.3619` | `0.6101` | `0.7994` | `0.9024` | `0.9332` | `0.8895` | `3.65 / 25.44` (`41.37`) |
+| `H0a64_E1e_D1_C2` (`mean_k=16.0`) | `0.3619` | `0.6092` | `0.7996` | `0.9020` | `0.9257` | `0.8892` | `3.48 / 25.18` (`41.20`) |
+
 ### Coarse 4-Bit IVF & Blocked `rabitq_dot_lut` Scale Probe (`2026-12-01`)
 Measured in-process on Windows Python 3.14 (`D = 768`) against `rabitqlib 0.9.0` (`IvfIndex`, `nbits=4`, exact quantization) and `32,768`-blocked single-thread `rabitq_dot_lut`:
 
