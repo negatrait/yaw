@@ -20,6 +20,7 @@ from cocoindex.resources.file import FileLike, PatternFilePathMatcher
 from yaw.core import (
     RAW_REL_PREFIX,
     WIKI_REL_PREFIX,
+    YawRuntimeError,
     compute_chunk_int_id,
     format_doc_for_embedding,
     inclusive_end_line,
@@ -45,7 +46,7 @@ _CONTROL_FLOW_FRAME_RE = re.compile(
     r"^(?:async\s+(?:for|with)|else\s+if|if|elif|else|for|while|try|except|finally|"
     r"with|match|case|switch|do|catch|loop)\b"
 )
-_MAX_ISLAND_LINES = 9_999
+_MAX_ISLAND_LINES = 60
 
 
 def _compute_line_positions(lines: Sequence[str]) -> list[tuple[TextPosition, TextPosition] | None]:
@@ -76,7 +77,6 @@ def _compute_line_positions(lines: Sequence[str]) -> list[tuple[TextPosition, Te
 def _resolve_chunk_anchor(
     lines: Sequence[str],
     frames: Sequence[int],
-    sl: int,
     *,
     is_markdown: bool,
     frontmatter_end: int | None = None,
@@ -89,8 +89,7 @@ def _resolve_chunk_anchor(
         ]
         if not headings:
             return None
-        use_sub = len(headings) >= 2 and headings[0][1] == 1 and headings[0][0] < sl
-        chosen_ln = headings[1][0] if use_sub else headings[0][0]
+        chosen_ln = headings[-1][0]
         title = normalize_ast_heading(lines[chosen_ln - 1])
         return (chosen_ln, title) if title else None
     for ln in reversed(frames):
@@ -242,7 +241,7 @@ def _probe_chunk_anchor(
         and (title := normalize_ast_heading(lines[non_empty[0] - 1]))
     ):
         return non_empty[0], title
-    return _resolve_chunk_anchor(lines, picked, sl, is_markdown=is_markdown, frontmatter_end=frontmatter_end)
+    return _resolve_chunk_anchor(lines, picked, is_markdown=is_markdown, frontmatter_end=frontmatter_end)
 
 
 def _emit_bounded_island(
@@ -359,7 +358,7 @@ def chunk_file_content(
     return tuple(out)
 
 
-@coco.fn(memo=True, version=9)
+@coco.fn(memo=True, version=10)
 async def _process_file(
     file: FileLike[Any],
     chunks_target: sqlite.TableTarget[ChunkRow],
@@ -431,6 +430,44 @@ def build_wiki_path_matcher(excluded_patterns: Sequence[str] = ()) -> PatternFil
     )
 
 
+def _build_corpus_mounts(
+    corpus_base: Path,
+    corpus_subpaths: tuple[str, ...],
+    matcher: PatternFilePathMatcher,
+) -> list[tuple[coco.ComponentSubpath, localfs.FilePath | coco.ContextKey[Path], bool, PatternFilePathMatcher, str]]:
+    if not corpus_subpaths:
+        return [(coco.ComponentSubpath("corpus"), CORPUS_ROOT, True, matcher, "")]
+    mounts: list[
+        tuple[coco.ComponentSubpath, localfs.FilePath | coco.ContextKey[Path], bool, PatternFilePathMatcher, str]
+    ] = []
+    files_by_parent: dict[str, list[str]] = {}
+    for sub in corpus_subpaths:
+        target = corpus_base / sub
+        if not target.exists():
+            raise YawRuntimeError("CONSISTENCY_ERROR", f"corpus_root entry does not exist: {target}")
+        if target.is_dir():
+            mounts.append(
+                (coco.ComponentSubpath("corpus", sub), localfs.FilePath(sub, base_dir=CORPUS_ROOT), True, matcher, "")
+            )
+            continue
+        if not target.is_file():
+            raise YawRuntimeError("CONSISTENCY_ERROR", f"corpus_root entry is not a directory or file: {target}")
+        rel_parent = Path(sub).parent.as_posix()
+        parent = "" if rel_parent == "." else rel_parent
+        files_by_parent.setdefault(parent, []).append(Path(sub).name)
+    for parent, names in sorted(files_by_parent.items()):
+        mounts.append(
+            (
+                coco.ComponentSubpath("corpus_files", parent or "."),
+                localfs.FilePath(parent or ".", base_dir=CORPUS_ROOT),
+                False,
+                PatternFilePathMatcher(included_patterns=sorted(names), excluded_patterns=[]),
+                "",
+            )
+        )
+    return mounts
+
+
 @coco.fn
 async def indexing_main(
     included_patterns: tuple[str, ...],
@@ -442,9 +479,11 @@ async def indexing_main(
     live: bool,
     has_wiki: bool = False,
     has_raw: bool = False,
+    corpus_subpaths: tuple[str, ...] = (),
 ) -> None:
     """Declarative CocoIndex main flow mounting SQLite chunks and FTS5 targets."""
     embedder = coco.use_context(EMBEDDER)
+    corpus_base = coco.use_context(CORPUS_ROOT)
     schema = await sqlite.TableSchema[ChunkRow].from_class(ChunkRow, primary_key=["chunk_id"])
     chunks_target = await sqlite.mount_table_target(SQLITE_DB, "chunks", schema)
     fts_target = await coco.mount_target(FTS_TABLES.target_state(FtsTableKey(SQLITE_DB.key, "chunk_fts"), FTS_MODE))
@@ -453,20 +492,18 @@ async def indexing_main(
         excluded_patterns=list(excluded_patterns),
     )
     extra_matcher = build_wiki_path_matcher(excluded_patterns) if (has_wiki or has_raw) else None
-    roots: list[tuple[coco.ComponentSubpath, coco.ContextKey[Path], PatternFilePathMatcher, str]] = [
-        (coco.ComponentSubpath("corpus"), CORPUS_ROOT, matcher, "")
-    ]
+    roots = _build_corpus_mounts(corpus_base, corpus_subpaths, matcher)
     if has_wiki:
         assert extra_matcher is not None
-        roots.append((coco.ComponentSubpath("wiki"), WIKI_ROOT, extra_matcher, WIKI_REL_PREFIX))
+        roots.append((coco.ComponentSubpath("wiki"), WIKI_ROOT, True, extra_matcher, WIKI_REL_PREFIX))
     if has_raw:
         assert extra_matcher is not None
-        roots.append((coco.ComponentSubpath("raw"), RAW_ROOT, extra_matcher, RAW_REL_PREFIX))
+        roots.append((coco.ComponentSubpath("raw"), RAW_ROOT, True, extra_matcher, RAW_REL_PREFIX))
     mounts = [
         await coco.mount_each(
             subpath,
             _process_file,
-            localfs.walk_dir(root_key, recursive=True, path_matcher=path_matcher, live=live).items(),
+            localfs.walk_dir(root_arg, recursive=recursive, path_matcher=path_matcher, live=live).items(),
             chunks_target,
             fts_target,
             embedder,
@@ -476,7 +513,7 @@ async def indexing_main(
             task_mode,
             prefix,
         )
-        for subpath, root_key, path_matcher, prefix in roots
+        for subpath, root_arg, recursive, path_matcher, prefix in roots
     ]
     if not live:
         for mh in mounts:

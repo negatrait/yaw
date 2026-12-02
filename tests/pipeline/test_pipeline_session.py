@@ -27,6 +27,8 @@ from tests.pipeline.pipeline_helpers import (
 from yaw.core import (
     YawConfig,
     YawRuntimeError,
+    load_config,
+    resolve_source_path,
 )
 from yaw.pipeline import (
     SinkMutationTracker,
@@ -768,3 +770,122 @@ def test_aupdate_pipeline_once_catchup_runs_on_active_loop_without_nested_asynci
         asyncio.run(_run())
     finally:
         close_pipeline(sess)
+
+
+def test_array_corpus_root_indexes_exact_subpaths_without_double_indexing_wiki_or_raw(tmp_path: Path) -> None:
+    ws = tmp_path / "repo_ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / ".agents").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    (ws / ".yaw" / "wiki").mkdir(parents=True)
+    (ws / ".yaw" / "raw").mkdir(parents=True)
+
+    (ws / "src" / "mod.py").write_text("def alpha_kernel() -> int:\n    return 7\n", encoding="utf-8")
+    (ws / ".agents" / "plugin.json").write_text('{"name": "yaw", "disabled": false}\n', encoding="utf-8")
+    (ws / "README.md").write_text("# Workspace Title\nRoot architecture guide.\n", encoding="utf-8")
+    (ws / "tests" / "ignored.py").write_text("def test_noop() -> None:\n    pass\n", encoding="utf-8")
+    (ws / "UNWANTED.md").write_text("# Unwanted\nMust not be indexed.\n", encoding="utf-8")
+    (ws / ".yaw" / "wiki" / "card.md").write_text(
+        "---\ntitle: Card\nsources:\n  - rel_path: src/mod.py\n    start_line: 1\n    end_line: 2\n---\nCard body.\n",
+        encoding="utf-8",
+    )
+    (ws / ".yaw" / "raw" / "note.md").write_text("# Raw Note\nSession digest entry.\n", encoding="utf-8")
+
+    toml_path = ws / "yaw.toml"
+    toml_path.write_text(
+        '[paths]\ncorpus_root = ["src", ".agents", "README.md"]\n'
+        'wiki_root = ".yaw/wiki"\nraw_root = ".yaw/raw"\n'
+        "[ingestion]\nmin_chunk_size = 10\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(toml_path)
+    assert cfg.corpus_root == ws.resolve() and cfg.corpus_subpaths == ("src", ".agents", "README.md")
+
+    sess = start_pipeline(cfg, embed_fn=lambda ts: _hash_embed(ts, dim=8), live=False)
+    try:
+        update_pipeline_once(sess)
+        assert cfg.db_path is not None
+        with _open_ro(cfg.db_path) as ro:
+            rel_paths = sorted(r[0] for r in ro.execute("SELECT DISTINCT rel_path FROM chunks").fetchall())
+        assert rel_paths == [".agents/plugin.json", "README.md", "raw:note.md", "src/mod.py", "wiki:card.md"]
+        for rel in rel_paths:
+            resolved = resolve_source_path(rel, cfg.corpus_root, wiki_root=cfg.wiki_root, raw_root=cfg.raw_root)
+            assert resolved.is_file()
+    finally:
+        close_pipeline(sess)
+
+    missing_toml = ws / "missing.toml"
+    missing_toml.write_text('[paths]\ncorpus_root = ["src", "does_not_exist"]\n', encoding="utf-8")
+    missing_cfg = load_config(missing_toml)
+    with pytest.raises(YawRuntimeError, match="does not exist") as exc_missing:
+        start_pipeline(missing_cfg, embed_fn=lambda ts: _hash_embed(ts, dim=8), live=False)
+    assert exc_missing.value.code == "CONSISTENCY_ERROR"
+
+
+def test_live_watch_defers_reconcile_on_concurrent_disk_drift_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path / "live_drift")
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    doc_a = cfg.corpus_root / "a.md"
+    doc_b = cfg.corpus_root / "b.md"
+    doc_a.write_text("# Alpha\nInitial Alpha line.\n", encoding="utf-8")
+    doc_b.write_text("# Beta\nInitial Beta line.\n", encoding="utf-8")
+
+    orig_reconcile = pipeline_watch.reconcile_session
+    initial_ready = asyncio.Event()
+    drift_seen = asyncio.Event()
+    recovered_done = asyncio.Event()
+    state = {"booted": False, "drifted": False}
+
+    def _spy_reconcile(sess: pipeline_session.PipelineSession) -> bool:
+        if state["booted"] and not state["drifted"]:
+            state["drifted"] = True
+            doc_b.write_text("# Beta\nConcurrent Beta line 2.\nConcurrent Beta line 3.\n", encoding="utf-8")
+            try:
+                return orig_reconcile(sess)
+            except YawRuntimeError:
+                drift_seen.set()
+                raise
+        return orig_reconcile(sess)
+
+    monkeypatch.setattr(pipeline_watch, "reconcile_session", _spy_reconcile)
+
+    async def _on_reconciled(_changed: bool, is_initial: bool) -> None:
+        if is_initial:
+            state["booted"] = True
+            initial_ready.set()
+        elif drift_seen.is_set():
+            recovered_done.set()
+
+    async def _run() -> None:
+        async with open_pipeline_lifespan(
+            cfg,
+            embed_fn=lambda ts: _hash_embed(ts, dim=8),
+            live=True,
+            on_reconciled=_on_reconciled,
+        ) as sess:
+            await asyncio.wait_for(initial_ready.wait(), timeout=15.0)
+            doc_a.write_text("# Alpha\nEdited Alpha triggering reconcile race.\n", encoding="utf-8")
+            await asyncio.wait_for(drift_seen.wait(), timeout=15.0)
+            await asyncio.wait_for(recovered_done.wait(), timeout=15.0)
+            assert sess.error is None
+
+            tracker = SinkMutationTracker()
+            tracker.bump()
+            monkeypatch.setattr(
+                pipeline_watch,
+                "reconcile_session",
+                lambda _s: (_ for _ in ()).throw(YawRuntimeError("CONSISTENCY_ERROR", "Corrupt graph_blob")),
+            )
+            with pytest.raises(YawRuntimeError, match="Corrupt graph_blob") as exc_non_drift:
+                await pipeline_watch._reconcile_snapshot_step(
+                    sess, tracker, 0, is_initial=False, stop_requested=[False], on_reconciled=None
+                )
+            assert exc_non_drift.value.code == "CONSISTENCY_ERROR"
+
+    asyncio.run(_run())
+    with _open_ro(cfg.db_path) as ro:
+        rows = ro.execute("SELECT end_line FROM chunks WHERE rel_path = 'b.md'").fetchall()
+    assert rows and max(int(r[0]) for r in rows) >= 3

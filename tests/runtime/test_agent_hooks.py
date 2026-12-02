@@ -282,7 +282,7 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
     assert "3 chunks indexed" in start_msg and "0 wiki cards" in start_msg and "0 raw docs" in start_msg
     assert "recall/expand_neighbors/read_chunk/write" in start_msg
 
-    # 2. PreInvocation runs continuously (invocationNum >= 0), deduplicating seen chunk_ids in SQLite WAL
+    # 2. PreInvocation runs on user turns only (invocationNum == 0), deduplicating seen chunk_ids in SQLite WAL
     out_pre0 = _run_hook_subprocess(
         {
             "hookEventName": "PreInvocation",
@@ -294,13 +294,14 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
     )
     pre_msg = out_pre0["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[chunk_id=" in pre_msg
+    assert "log_bf=" in pre_msg
     assert "apollo.md" in pre_msg
     assert "sk-secret-99999999" not in pre_msg
-    assert len(pre_msg) <= 2400
+    assert len(pre_msg) <= 1800
     db_path = plugin_data / "hook_state.db"
     assert db_path.is_file()
 
-    # Repeating same query on invocationNum=0 or invocationNum=1 for same conversationId yields {} via SQLite dedup
+    # Repeating same query on invocationNum=0 yields {} via SQLite dedup
     assert (
         _run_hook_in_proc(
             {
@@ -313,21 +314,8 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
         )
         == {}
     )
-    assert (
-        _run_hook_in_proc(
-            {
-                "hookEventName": "PreInvocation",
-                "conversationId": "conv-dedup",
-                "invocationNum": 1,
-                "transcriptPath": str(transcript),
-                "lastUserInput": "Apollo 11 lunar descent",
-            },
-            env_extra=env_live,
-        )
-        == {}
-    )
 
-    # Updating assistant reasoning/thinking/tool intent in transcript triggers fresh unseen injection on turn > 0
+    # Intermediate agent tool rounds (invocationNum >= 1) stay silent even with new assistant transcript entries
     with transcript.open("a", encoding="utf-8") as fh:
         fh.write(
             json.dumps(
@@ -339,34 +327,34 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
             )
             + "\n"
         )
-    out_pre1 = _run_hook_in_proc(
+    for mid_inv in (1, 2):
+        assert (
+            _run_hook_in_proc(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "conv-dedup",
+                    "invocationNum": mid_inv,
+                    "transcriptPath": str(transcript),
+                    "lastUserInput": "Apollo 11 lunar descent",
+                },
+                env_extra=env_live,
+            )
+            == {}
+        )
+
+    # New unseen topic on user turn (invocationNum=0) injects cryo.md without repeating seen apollo.md
+    out_pre_user2 = _run_hook_in_proc(
         {
             "hookEventName": "PreInvocation",
             "conversationId": "conv-dedup",
-            "invocationNum": 1,
-            "transcriptPath": str(transcript),
-            "lastUserInput": "Apollo 11 lunar descent",
+            "invocationNum": 0,
+            "lastUserInput": "Need specs for Quantum Cryo Valve superfluid helium operating temperature",
         },
         env_extra=env_live,
     )
-    pre1_msg = out_pre1["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "cryo.md" in pre1_msg
-    assert "apollo.md" not in pre1_msg
-
-    # Same transcript turn repeated yields {} once cryo chunk is recorded
-    assert (
-        _run_hook_in_proc(
-            {
-                "hookEventName": "PreInvocation",
-                "conversationId": "conv-dedup",
-                "invocationNum": 2,
-                "transcriptPath": str(transcript),
-                "lastUserInput": "Apollo 11 lunar descent",
-            },
-            env_extra=env_live,
-        )
-        == {}
-    )
+    pre_user2_msg = out_pre_user2["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "cryo.md" in pre_user2_msg
+    assert "apollo.md" not in pre_user2_msg
 
     # Fresh conversationId receives Apollo chunks cleanly
     out_pre_omitted = _run_hook_in_proc(
@@ -403,14 +391,29 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
     assert out_stop == {"decision": "allow"}
     assert not (container_cwd / "wiki").exists()
     assert not (container_cwd / "raw").exists()
-    assert not (server_wiki_root / "sessions" / "conv-abc-123.md").exists()
-    note_path = server_raw_root / "sessions" / "conv-abc-123.md"
-    assert note_path.is_file()
-    note_text = note_path.read_text(encoding="utf-8")
+    assert not list((server_wiki_root / "sessions").glob("conv-abc-123*.md"))
+    note_paths = list((server_raw_root / "sessions").glob("conv-abc-123-*.md"))
+    assert len(note_paths) == 1
+    note_text = note_paths[0].read_text(encoding="utf-8")
     for leaked in ("sk-secret-1234567890", "custom-secret-123", "toml secret 456", "hunter2", "tok-xyz-999"):
         assert leaked not in note_text
     assert "[REDACTED]" in note_text
     assert "# Session Note: conv/abc-123" in note_text
+
+    # Empty subagent Stop with assistant-only transcript writes nothing
+    sub_transcript = tmp_path / "sub_transcript.jsonl"
+    sub_transcript.write_text(json.dumps({"role": "assistant", "content": "critic done"}) + "\n", encoding="utf-8")
+    assert _run_hook_in_proc(
+        {
+            "hookEventName": "Stop",
+            "conversationId": "sub-empty",
+            "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": False,
+            "transcriptPath": str(sub_transcript),
+        },
+        env_extra=env_live,
+    ) == {"decision": "allow"}
+    assert not list((server_raw_root / "sessions").glob("sub-empty*"))
 
     # Non-terminal or continuationActive stops do not write
     assert _run_hook_in_proc(
@@ -707,12 +710,15 @@ def test_transcript_tail_seek_large_jsonl_and_utf8_boundary(tmp_path: Path, monk
         return _SpyFile(fh) if self == transcript else fh
 
     monkeypatch.setattr(Path, "open", _spy_open)
-    query = mod._extract_invocation_query(
-        {"invocationNum": 3, "transcriptPath": str(transcript), "lastUserInput": "fallback query text"}
+    assert (
+        mod._extract_invocation_query(
+            {"invocationNum": 3, "transcriptPath": str(transcript), "lastUserInput": "fallback query text"}
+        )
+        == ""
     )
-    assert "Inspecting Quantum Cryo Valve telemetry" in query
-    assert "recall Quantum Cryo Valve" in query
-    assert "OLD_ASSISTANT_INTENT_SHOULD_BE_SKIPPED" not in query
+    assert (
+        mod._extract_invocation_query({"invocationNum": 0, "lastUserInput": "User prompt text"}) == "User prompt text"
+    )
 
     goal = mod._extract_goal_summary(transcript, "fallback goal")
     assert goal == "LATEST_USER_GOAL_PROMPT"
@@ -751,7 +757,12 @@ def test_keepalive_http_connection_reuse_and_fast_recall_flag(tmp_path: Path, mo
             assert recorded_calls[0]["method"] == "tools/call"
             assert recorded_calls[0]["params"] == {
                 "name": "recall",
-                "arguments": {"query": "Check Apollo 11 orbital booster", "top_k": 2, "fast": True},
+                "arguments": {
+                    "query": "Check Apollo 11 orbital booster",
+                    "top_k": 2,
+                    "fast": False,
+                    "max_chars": 800,
+                },
             }
         finally:
             srv.shutdown()
@@ -761,14 +772,19 @@ def test_keepalive_http_connection_reuse_and_fast_recall_flag(tmp_path: Path, mo
     assert not hasattr(mod, "_is_unsupported_fast_arg")
     call_args: list[dict[str, Any]] = []
 
-    def _error_mcp_call(_url: str, _method: str, params: dict[str, Any], *, timeout: float = 2.0) -> dict[str, Any]:
+    def _error_mcp_call(_url: str, _method: str, params: dict[str, Any], *, timeout: float = 5.0) -> dict[str, Any]:
         _ = timeout
         call_args.append(params)
         return {"isError": True, "content": [{"type": "text", "text": "fast: unexpected keyword argument"}]}
 
     monkeypatch.setattr(mod, "_mcp_call", _error_mcp_call)
     assert mod._handle_pre_invocation({"hookEventName": "PreInvocation", "lastUserInput": "Check Apollo 11"}) == {}
-    assert call_args == [{"name": "recall", "arguments": {"query": "Check Apollo 11", "top_k": 2, "fast": True}}]
+    assert call_args == [
+        {
+            "name": "recall",
+            "arguments": {"query": "Check Apollo 11", "top_k": 2, "fast": False, "max_chars": 800},
+        }
+    ]
 
 
 def test_hook_db_single_connection_and_read_fast_path(tmp_path: Path, monkeypatch: Any) -> None:
@@ -985,9 +1001,9 @@ def test_yaw_hooks_run_cli_and_claude_cursor_harnesses_e2e(
         env_extra=env_live,
     )
     assert cursor_stop == {"decision": "allow"}
-    note_path = server_raw_root / "sessions" / "cursor-conv-1.md"
-    assert note_path.is_file()
-    assert "Summarize Apollo 11 orbital booster telemetry" in note_path.read_text(encoding="utf-8")
+    cursor_notes = list((server_raw_root / "sessions").glob("cursor-conv-1-*.md"))
+    assert len(cursor_notes) == 1
+    assert "Summarize Apollo 11 orbital booster telemetry" in cursor_notes[0].read_text(encoding="utf-8")
 
     # Offline fail-open preserves allow on lowercase stop
     closed_port = free_port()
@@ -1137,19 +1153,19 @@ def test_pre_invocation_surfaces_pursuit_saturation_telemetry(
             "text": "Neil Armstrong commanded Apollo 11.",
         }
     ]
-    sat_msg, sat_ids = mod._format_pre_invocation_message(
+    sat_msg, sat_ids, _ = mod._format_pre_invocation_payload(
         sample_fresh, structured_content={"log_bf": 3.2, "alpha_rem_sq": 0.04, "lex_cov_frac": 0.95}
     )
     assert sat_ids == [11]
     assert "Pursuit telemetry: alpha_rem_sq=0.040, lex_cov_frac=0.950 (saturated" in sat_msg
     assert len(sat_msg) <= mod._MAX_PREINVOCATION_CHARS
 
-    unsat_msg, _ = mod._format_pre_invocation_message(
+    unsat_msg, _, _ = mod._format_pre_invocation_payload(
         sample_fresh, structured_content={"log_bf": 1.8, "alpha_rem_sq": 0.62, "lex_cov_frac": 0.40}
     )
-    assert "Pursuit telemetry: alpha_rem_sq=0.620, lex_cov_frac=0.400 (unsaturated" in unsat_msg
+    assert "Pursuit telemetry:" not in unsat_msg
 
-    plain_msg, _ = mod._format_pre_invocation_message(sample_fresh, structured_content={"log_bf": 2.0})
+    plain_msg, _, _ = mod._format_pre_invocation_payload(sample_fresh, structured_content={"log_bf": 2.0})
     assert "Pursuit telemetry:" not in plain_msg
 
     mcp_url, _, _ = _live_hook_mcp_server
@@ -1163,5 +1179,158 @@ def test_pre_invocation_surfaces_pursuit_saturation_telemetry(
         env_extra={"YAW_MCP_URL": mcp_url, "PLUGIN_DATA": str(tmp_path / "plugin_data")},
     )
     msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "Pursuit telemetry: alpha_rem_sq=" in msg and "lex_cov_frac=" in msg
+    assert "apollo.md" in msg and "log_bf=" in msg
     assert len(msg) <= mod._MAX_PREINVOCATION_CHARS
+
+
+def test_hook_noise_filters_utf8_span_overlap_self_echo_and_chronological_stop(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    mod = _load_hook_module()
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path / "plugin_data"))
+
+    # 1. Sub-threshold log_bf (< ln(2)) is suppressed even when score > 0
+    monkeypatch.setattr(
+        mod,
+        "_mcp_call",
+        lambda *_a, **_kw: {
+            "structuredContent": {
+                "log_bf": 0.25,
+                "results": [
+                    {
+                        "chunk_id": 101,
+                        "score": 0.88,
+                        "text": "weak noise",
+                        "source": {"rel_posix_path": "x.md", "start_line": 1, "end_line": 2},
+                    }
+                ],
+            }
+        },
+    )
+    assert (
+        mod._handle_pre_invocation({"hookEventName": "PreInvocation", "lastUserInput": "Query over eight chars"}) == {}
+    )
+
+    # 2. Span-overlap dedup blocks overlapping rel_path line spans even with new chunk_id,
+    #    and raw:sessions/ self-echo blocks active prompt while preserving older session notes
+    monkeypatch.setattr(
+        mod,
+        "_mcp_call",
+        lambda *_a, **_kw: {
+            "structuredContent": {
+                "log_bf": 2.1,
+                "results": [
+                    {
+                        "chunk_id": 201,
+                        "score": 0.90,
+                        "text": "Older pre-compaction decision: use WAL snapshot tx",
+                        "source": {"rel_posix_path": "raw:sessions/old.md", "start_line": 1, "end_line": 5},
+                    },
+                    {
+                        "chunk_id": 202,
+                        "score": 0.85,
+                        "text": "- **Summary:** Check current user prompt self echo detection",
+                        "source": {"rel_posix_path": "raw:sessions/conv-self.md", "start_line": 1, "end_line": 5},
+                    },
+                ],
+            }
+        },
+    )
+    first_out = mod._handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-span",
+            "invocationNum": 0,
+            "lastUserInput": "Check current user prompt self echo detection",
+        }
+    )
+    first_msg = first_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "raw:sessions/old.md" in first_msg
+    assert "raw:sessions/conv-self.md" not in first_msg
+
+    # Same file + overlapping line span under a different chunk_id (re-indexed file) is deduplicated
+    monkeypatch.setattr(
+        mod,
+        "_mcp_call",
+        lambda *_a, **_kw: {
+            "structuredContent": {
+                "log_bf": 2.1,
+                "results": [
+                    {
+                        "chunk_id": 999,
+                        "score": 0.92,
+                        "text": "Edited pre-compaction note",
+                        "source": {"rel_posix_path": "raw:sessions/old.md", "start_line": 3, "end_line": 8},
+                    }
+                ],
+            }
+        },
+    )
+    assert (
+        mod._handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-span",
+                "invocationNum": 0,
+                "lastUserInput": "Check current user prompt self echo detection again",
+            }
+        )
+        == {}
+    )
+
+    # 3. Dropped 2nd chunk under _MAX_PREINVOCATION_CHARS is NOT marked seen in DB, and UTF-8 stdin decodes cleanly
+    big_chunk_1 = "Alpha chunk body " * 110
+    small_chunk_2 = "Second chunk omitted when first fills budget"
+    fmt_msg, fmt_ids, fmt_spans = mod._format_pre_invocation_payload(
+        [
+            {
+                "chunk_id": 301,
+                "score": 0.9,
+                "text": big_chunk_1,
+                "source": {"rel_posix_path": "a.md", "start_line": 1, "end_line": 5},
+            },
+            {
+                "chunk_id": 302,
+                "score": 0.8,
+                "text": small_chunk_2,
+                "source": {"rel_posix_path": "b.md", "start_line": 1, "end_line": 5},
+            },
+        ],
+        structured_content={"log_bf": 2.5},
+    )
+    assert len(fmt_msg) <= mod._MAX_PREINVOCATION_CHARS
+    assert fmt_ids == [301] and fmt_spans == [("a.md", 1, 5)]
+
+    utf8_payload = json.dumps(
+        {
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "lastUserInput": "Check UTF-8 punctuation \u2026 and apostrophe \u2019",
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    monkeypatch.setattr(mod.sys, "stdin", io.TextIOWrapper(io.BytesIO(utf8_payload), encoding="cp1252"))
+    monkeypatch.setattr(mod.sys, "stdout", io.StringIO())
+    captured_queries: list[str] = []
+
+    def _cap_mcp(_url: str, _method: str, params: dict[str, Any], *, timeout: float = 5.0) -> dict[str, Any]:
+        _ = timeout
+        captured_queries.append(str(params.get("arguments", {}).get("query", "")))
+        return {"structuredContent": {"log_bf": 0.1, "results": []}}
+
+    monkeypatch.setattr(mod, "_mcp_call", _cap_mcp)
+    assert mod.main() == 0
+    assert captured_queries == ["Check UTF-8 punctuation \u2026 and apostrophe \u2019"]
+
+    # 4. Chronological Stop slugs differ cleanly per distinct user prompt
+    written_slugs: list[str] = []
+
+    def _rec_stop(_url: str, _method: str, params: dict[str, Any], *, timeout: float = 5.0) -> dict[str, Any]:
+        _ = timeout
+        written_slugs.append(params["arguments"]["slug"])
+        return {}
+
+    monkeypatch.setattr(mod, "_mcp_call", _rec_stop)
+    for prompt_txt in ("First prompt before compaction", "Second prompt after compaction"):
+        mod._handle_stop({"hookEventName": "Stop", "conversationId": "conv-chrono", "lastUserInput": prompt_txt})
+    assert len(written_slugs) == 2 and len(set(written_slugs)) == 2

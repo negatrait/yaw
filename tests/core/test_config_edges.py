@@ -10,7 +10,6 @@ from typing import Any, cast
 import pytest
 
 from yaw.core import YawConfig, YawRuntimeError, get_config_value, load_config, set_config_value
-from yaw.core.config import DEFAULT_EXCLUDED_PATTERNS
 from yaw.core.toml_io import format_toml_scalar as _format_toml_scalar
 from yaw.core.toml_io import parse_config_scalar as _parse_config_scalar
 
@@ -218,6 +217,7 @@ def test_internal_scalar_parsers_reject_unsupported_field_and_type() -> None:
 
 def test_set_config_value_replaces_multiline_toml_array_cleanly(tmp_path) -> None:
     src_toml = Path(__file__).resolve().parents[2] / "yaw.toml"
+    orig_excluded = load_config(src_toml).excluded_patterns
     copy_path = tmp_path / "yaw.toml"
     shutil.copyfile(src_toml, copy_path)
     assert "included_patterns = [\n" in copy_path.read_text(encoding="utf-8")
@@ -227,7 +227,7 @@ def test_set_config_value_replaces_multiline_toml_array_cleanly(tmp_path) -> Non
     assert updated_val == ["*.md", "*.py"]
     loaded = load_config(copy_path)
     assert loaded.included_patterns == ("*.md", "*.py")
-    assert loaded.excluded_patterns == DEFAULT_EXCLUDED_PATTERNS
+    assert loaded.excluded_patterns == orig_excluded
     assert loaded.chunk_size == 1000
 
     bracket_edge = tmp_path / "edge.toml"

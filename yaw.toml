@@ -1,8 +1,19 @@
 # YAW Vector Search & QA Daemon Configuration
 
 [paths]
-# Directory watched and indexed into SQLite.
-corpus_root = "corpus"
+# Directory or array of workspace-relative directories/files watched and indexed into SQLite.
+corpus_root = [
+    "yaw",
+    "docs",
+    ".agents",
+    "scripts",
+    "README.md",
+    "FOUNDATIONAL.md",
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "pyproject.toml",
+]
 # Optional visible user-editable Librarian wiki directory watched alongside corpus_root.
 wiki_root = ".yaw/wiki"
 # Optional raw notes/documents directory watched alongside corpus_root and wiki_root.
@@ -47,6 +58,7 @@ excluded_patterns = [
     "**/*.egg-info/**",
     "**/node_modules",
     "**/node_modules/**",
+    "**/compiled_scout.json",
 ]
 # Maximum document chunk body size in UTF-8 bytes; not a token count.
 chunk_size = 1000

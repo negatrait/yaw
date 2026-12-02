@@ -177,13 +177,17 @@ def test_qa_abstention_after_stale_view_and_ast_island_budget(tmp_path: Path) ->
                 tools = make_qa_tools(rt, allow_scout=False)
                 assert [inspect.signature(t.func).parameters["top_k"].default for t in tools[:3]] == [5, 6, 5]
                 search_fn, grep_fn, _exp_fn, read_fn = (t.func for t in tools)
+                tight_search, tight_grep, _, _ = (t.func for t in make_qa_tools(rt, max_chars=220, allow_scout=False))
 
                 def _check_budget() -> None:
                     s_out = search_fn("QuantumCalibUnique")
                     g_out = grep_fn("QuantumCalibUnique", top_k=2)
                     r_out = read_fn(island_cid)
-                    assert "[... lines " in s_out and "[... lines " in g_out
+                    assert "QuantumCalibUnique" in s_out and "QuantumCalibUnique" in r_out
+                    assert "[... lines " not in s_out and "[... lines " not in g_out
                     assert "[... lines " not in r_out
+                    assert "[... lines " in tight_search("QuantumCalibUnique")
+                    assert "[... lines " in tight_grep("QuantumCalibUnique", top_k=2)
 
                 await asyncio.to_thread(_check_budget)
 

@@ -20,7 +20,7 @@
 
 | Kind | Name / URI | Contract |
 | --- | --- | --- |
-| Tool | `recall(query, top_k=5, fast=False)` | Zero-LLM `M_EPIC4_KEFF` recall (`fast=True` skips sentence-level `Keff` HTTP rescoring for sub-30ms hook recall) returning verified disk slips, stale drift flags on drifted `wiki:` cards, `card_queued` (`scout: queued`), and `ToolResult` (`structured_content`). |
+| Tool | `recall(query, top_k=5, fast=False, max_chars=None)` | Zero-LLM `M_EPIC4_KEFF` recall (`fast=True` skips sentence-level `Keff` HTTP rescoring for sub-30ms hook recall; optional `max_chars` caps each hydrated passage) returning verified disk slips, stale drift flags on drifted `wiki:` cards, `card_queued` (`scout: queued`), and `ToolResult` (`structured_content`). |
 | Tool | `expand_neighbors(chunk_id, top_k=6)` | Expands citation, PMI, lexical, semantic, and same-AST-island neighbors for `chunk_id`. |
 | Tool | `read_chunk(chunk_id)` | Hydrates exact verified `[start_line, end_line]` slice for `chunk_id`. |
 | Tool | `write(slug, title, body, target="wiki", source_chunk_ids=None, relations=None, kind="note", wait_for_sync=True)` | Atomically writes a Markdown note under `wiki_root` (`target="wiki"`, validating `source_chunk_ids` and typed primary-corpus `relations` fingerprints against disk) or `raw_root` (`target="raw"`, rejecting non-empty `source_chunk_ids` or `relations`), and optionally waits for CocoIndex reload. |
@@ -49,4 +49,4 @@
 1. An external harness `Stop` hook projects completed session logs into clean, redacted Markdown files (`decision` / `dead-end` / `postmortem`, never raw JSONL dumps) inside a watched directory.
 2. CocoIndex's incremental file watcher indexes those projected notes naturally without special-case ingestion code in `yaw/`.
 3. Corpus source files on disk remain authoritative ground truth; historical session notes never override `source_hash`-verified disk code or docs.
-4. `PreInvocation` in `yaw/runtime/session_hook.py` formats bounded (`_MAX_PREINVOCATION_CHARS = 2400`) recall context including concise `Pursuit telemetry:` saturation hints when finite `alpha_rem_sq` / `lex_cov_frac` appear on `structured_content` (mirrored in `yaw/qa.py` `QASignature` / `search_passages` halting guidance).
+4. `PreInvocation` in `yaw/runtime/session_hook.py` fires strictly on user messages (`invocationNum == 0`, calling `recall(..., top_k=2, fast=False, max_chars=800)`), gates on decisive `log_bf >= ln(2)`, deduplicates by `chunk_id` and overlapping line span, suppresses current-prompt `raw:sessions/` self-echoes, and formats bounded (`_MAX_PREINVOCATION_CHARS = 1800`) recall context including concise `Pursuit telemetry:` saturation hints only when saturated (`alpha_rem_sq` / `lex_cov_frac`), mirrored by `yaw/qa.py` halting guidance; `Stop` persists chronological redacted non-empty user prompts without placeholder subagent notes.

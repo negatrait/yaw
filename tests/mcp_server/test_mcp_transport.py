@@ -649,6 +649,12 @@ def test_fast_recall_tool_and_internal_heal_route(tmp_path: Path) -> None:
                     tools = {t.name: t for t in await client.list_tools()}
                     recall_props = tools["recall"].input_schema.get("properties", {})
                     assert "fast" in recall_props and str(recall_props["fast"].get("description", "")).strip()
+                    assert "max_chars" in recall_props and str(recall_props["max_chars"].get("description", "")).strip()
+
+                    capped_res = await client.call_tool(
+                        "recall", {"query": "orbital booster", "top_k": 1, "fast": True, "max_chars": 40}
+                    )
+                    assert capped_res.data["results"] and len(capped_res.data["results"][0]["text"]) <= 40
 
                     # fast=True skips sentence Keff embedding roundtrip (1 embed call for query only)
                     call_counts["embed"] = 0

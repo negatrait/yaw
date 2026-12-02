@@ -38,9 +38,10 @@ _RO_ANN = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": Tru
 _RW_ANN = {**_RO_ANN, "readOnlyHint": False}
 _MCP_INSTRUCTIONS = (
     "YAW Lazy Librarian MCP server (zero-LLM hybrid retrieval + disk-verified Markdown wiki). "
-    "recall(query, top_k=5, fast=False) returns disk-verified slips with log_bf certainty, coverage, "
+    "recall(query, top_k=5, fast=False, max_chars=None) returns disk-verified slips with log_bf certainty, coverage, "
     "next candidates, cite/pmi links, stale drift flags on drifted wiki cards, and card_queued ('scout: queued' "
-    "in text) when background synthesis starts (fast=True skips Keff HTTP rescoring for sub-30ms recall). "
+    "in text) when background synthesis starts (fast=True skips Keff HTTP rescoring for sub-30ms recall; "
+    "max_chars caps each hydrated passage). "
     "Follow next/links with expand_neighbors(chunk_id, top_k=6) or read_chunk(chunk_id), and persist durable "
     "syntheses or raw notes via write(slug, title, body, target='wiki', source_chunk_ids=None, relations=None, "
     "kind='note', wait_for_sync=True). "
@@ -77,12 +78,17 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
         fast: Annotated[
             bool, Field(description="Skip sentence-level Keff HTTP rescoring for sub-30ms fast recall.")
         ] = False,
+        max_chars: Annotated[
+            int | None, Field(ge=1, description="Optional per-passage character cap preserving matched chunk lines.")
+        ] = None,
         ctx: Context | None = None,
     ) -> ToolResult:
         """Retrieve ranked disk-hydrated corpus and wiki passages using zero-LLM RetrievalIndex."""
         active = require_active_rt(ctx, holder, ToolError)
         return _render_tool_result(
-            await yrt.arecall_payload(active, query, top_k=top_k, fast=fast, session_key=_ctx_session_key(ctx))
+            await yrt.arecall_payload(
+                active, query, top_k=top_k, max_chars=max_chars, fast=fast, session_key=_ctx_session_key(ctx)
+            )
         )
 
     @mcp.tool(annotations=_RO_ANN)

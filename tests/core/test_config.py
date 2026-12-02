@@ -43,8 +43,9 @@ def test_yaw_config_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(var, raising=False)
     cfg = YawConfig()
-    assert len(fields(YawConfig)) == 38
+    assert len(fields(YawConfig)) == 39
     assert cfg.corpus_root is not None and cfg.corpus_root.name == "corpus"
+    assert cfg.corpus_subpaths == ()
     assert cfg.wiki_root is None
     assert cfg.raw_root is None
     assert cfg.state_dir is not None and cfg.state_dir.name == "coco_lmdb"
@@ -336,8 +337,27 @@ def test_project_yaw_toml_bijection_with_yaw_config(monkeypatch: pytest.MonkeyPa
     toml_path = PROJECT_ROOT / "yaw.toml"
     loaded = load_config(toml_path)
     expected = YawConfig(workspace_root=PROJECT_ROOT, wiki_root=Path(".yaw/wiki"), raw_root=Path(".yaw/raw"))
-    assert replace(loaded, api_key="") == replace(expected, api_key="")
-    assert loaded == expected
+    assert loaded.corpus_root == PROJECT_ROOT
+    assert loaded.corpus_subpaths == (
+        "yaw",
+        "docs",
+        ".agents",
+        "scripts",
+        "README.md",
+        "FOUNDATIONAL.md",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "SECURITY.md",
+        "pyproject.toml",
+    )
+    assert "**/compiled_scout.json" in loaded.excluded_patterns
+    assert replace(
+        loaded,
+        api_key="",
+        corpus_root=expected.corpus_root,
+        corpus_subpaths=(),
+        excluded_patterns=expected.excluded_patterns,
+    ) == replace(expected, api_key="")
 
     raw_text = toml_path.read_text(encoding="utf-8")
     parsed = tomllib.loads(raw_text)
@@ -662,3 +682,54 @@ def test_optimization_status_path_api_key_strip_and_custom_excluded_patterns(
     assert "**/.*/**" in opt_cfg.excluded_patterns
     assert opt_cfg.wiki_root == (tmp_path / ".yaw" / "opt_wiki").resolve()
     assert opt_cfg.raw_root == (tmp_path / ".yaw" / "opt_raw").resolve()
+
+
+def test_array_corpus_root_validation_serialization_and_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "repo"
+    (ws / "src").mkdir(parents=True)
+    (ws / ".agents").mkdir()
+    (ws / "README.md").write_text("# Readme\n", encoding="utf-8")
+    toml_path = ws / "yaw.toml"
+    toml_path.write_text(
+        '[paths]\ncorpus_root = ["src", ".agents", "README.md"]\nwiki_root = ".yaw/wiki"\nraw_root = ".yaw/raw"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("YAW_QA_MODEL", "custom-qa")
+    cfg = load_config(toml_path)
+    assert cfg.corpus_root == ws.resolve()
+    assert cfg.corpus_subpaths == ("src", ".agents", "README.md")
+    expected_list = [str((ws / p).resolve()) for p in ("src", ".agents", "README.md")]
+    assert get_config_value(toml_path, "corpus_root") == expected_list
+    all_vals = get_config_value(toml_path)
+    assert all_vals["corpus_root"] == expected_list
+    assert "corpus_subpaths" not in all_vals
+
+    opt_cfg = cfg.for_optimization(wiki_root=".yaw/opt_wiki", raw_root=".yaw/opt_raw")
+    assert opt_cfg.corpus_root == ws.resolve()
+    assert opt_cfg.corpus_subpaths == ()
+
+    key, val = set_config_value("paths.corpus_root", '["."]', toml_path)
+    assert key == "paths.corpus_root" and val == ["."]
+    dot_cfg = load_config(toml_path)
+    assert dot_cfg.corpus_root == ws.resolve()
+    assert dot_cfg.corpus_subpaths == ()
+
+    set_config_value("paths.corpus_root", '["src", "README.md"]', toml_path)
+    assert load_config(toml_path).corpus_subpaths == ("src", "README.md")
+
+    for bad_toml in (
+        "[paths]\ncorpus_root = []\n",
+        '[paths]\ncorpus_root = ["../outside"]\n',
+        '[paths]\ncorpus_root = ["src", "src"]\n',
+        '[paths]\ncorpus_root = ["src", "src/nested"]\n',
+        '[paths]\ncorpus_root = [".", "src"]\n',
+        '[paths]\ncorpus_root = [".yaw"]\nwiki_root = ".yaw/wiki"\n',
+    ):
+        bad_path = ws / "bad.toml"
+        bad_path.write_text(bad_toml, encoding="utf-8")
+        with pytest.raises(YawRuntimeError) as exc_info:
+            load_config(bad_path)
+        assert exc_info.value.code == "INVALID_INPUT"

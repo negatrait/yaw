@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import cocoindex as coco
 
-from yaw.core import YawConfig, YawRuntimeError
+from yaw.core import YawConfig, YawRuntimeError, get_logger
 from yaw.pipeline.session import (
     PipelineSession,
     build_coco_env_and_app,
@@ -21,6 +21,7 @@ from yaw.pipeline.session import (
     to_thread_joined,
 )
 from yaw.pipeline.targets import SinkMutationTracker
+from yaw.retrieval import is_source_drift_error
 
 if TYPE_CHECKING:
     import numpy as np
@@ -35,24 +36,35 @@ async def _reconcile_snapshot_step(
     is_initial: bool,
     stop_requested: list[bool],
     on_reconciled: Callable[[bool, bool], Awaitable[None]] | None,
-) -> int:
+) -> tuple[int, bool]:
     while (is_initial or tracker.seq != last_reconciled_seq) and not stop_requested[0]:
         seq_snapshot = tracker.seq
-        changed = await to_thread_joined(reconcile_session, session)
+        try:
+            changed = await to_thread_joined(reconcile_session, session)
+        except YawRuntimeError as exc:
+            if not is_source_drift_error(exc):
+                raise
+            get_logger("yaw.pipeline").warning(
+                "Deferring live index reconcile after concurrent disk edit (%s); awaiting next CocoIndex snapshot.",
+                exc.detail,
+            )
+            if tracker.seq != seq_snapshot:
+                continue
+            return last_reconciled_seq, False
         last_reconciled_seq = seq_snapshot
         if on_reconciled is not None:
             await on_reconciled(changed, is_initial)
         if session.ready_event is not None:
             session.ready_event.set()
         is_initial = False
-    return last_reconciled_seq
+    return last_reconciled_seq, True
 
 
 async def _consume_watch_snapshots(
     session: PipelineSession,
     snaps: AsyncIterator[Any],
     tracker: SinkMutationTracker,
-    inflight_reconcile: list[asyncio.Task[int] | None],
+    inflight_reconcile: list[asyncio.Task[tuple[int, bool]] | None],
     stop_requested: list[bool],
     on_reconciled: Callable[[bool, bool], Awaitable[None]] | None,
 ) -> int:
@@ -82,13 +94,14 @@ async def _consume_watch_snapshots(
                 )
                 inflight_reconcile[0] = task
                 try:
-                    last_reconciled_seq = await asyncio.shield(task)
+                    last_reconciled_seq, reconciled_ok = await asyncio.shield(task)
                     inflight_reconcile[0] = None
                 except BaseException as exc:
                     if not isinstance(exc, asyncio.CancelledError) and task.done():
                         inflight_reconcile[0] = None
                     raise
-                initial_ready_done = True
+                if reconciled_ok:
+                    initial_ready_done = True
     return had_errors
 
 
@@ -104,7 +117,7 @@ async def _watch_pipeline(
     handle: coco.UpdateHandle[Any],
     tracker: SinkMutationTracker,
     *,
-    inflight_reconcile: list[asyncio.Task[int] | None],
+    inflight_reconcile: list[asyncio.Task[tuple[int, bool]] | None],
     stop_requested: list[bool],
     on_reconciled: Callable[[bool, bool], Awaitable[None]] | None,
     on_error: Callable[[Exception], None] | None,
@@ -144,7 +157,7 @@ async def _stop_live_handle(
     loop: asyncio.AbstractEventLoop,
     on_error: Callable[[Exception], None] | None,
     *,
-    inflight_reconcile: list[asyncio.Task[int] | None],
+    inflight_reconcile: list[asyncio.Task[tuple[int, bool]] | None],
     stop_requested: list[bool],
 ) -> None:
     stop_requested[0] = True
@@ -220,7 +233,7 @@ async def open_pipeline_lifespan(
         session.sink_tracker = tracker
         if live:
             handle = app.update(live=True)
-            inflight_reconcile: list[asyncio.Task[int] | None] = [None]
+            inflight_reconcile: list[asyncio.Task[tuple[int, bool]] | None] = [None]
             stop_requested = [False]
             watch_task = asyncio.create_task(
                 _watch_pipeline(

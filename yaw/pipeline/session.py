@@ -200,6 +200,7 @@ def build_coco_env_and_app(
             live,
             wiki_root is not None,
             raw_root is not None,
+            tuple(cfg.corpus_subpaths),
         )
         success = True
         return env, app, tracker
@@ -242,7 +243,17 @@ def init_session(
     assert cfg.db_path is not None and cfg.state_dir is not None and cfg.corpus_root is not None
     db_path = Path(cfg.db_path).resolve()
     corpus_root = Path(cfg.corpus_root).resolve()
-    corpus_root.mkdir(parents=True, exist_ok=True)
+    if cfg.corpus_subpaths:
+        if not corpus_root.is_dir():
+            raise YawRuntimeError(
+                "CONSISTENCY_ERROR", f"corpus_root does not exist or is not a directory: {corpus_root}"
+            )
+        for sub in cfg.corpus_subpaths:
+            entry = corpus_root / sub
+            if not entry.exists():
+                raise YawRuntimeError("CONSISTENCY_ERROR", f"corpus_root entry does not exist: {entry}")
+    else:
+        corpus_root.mkdir(parents=True, exist_ok=True)
     wiki_root = Path(cfg.wiki_root).resolve() if cfg.wiki_root is not None else None
     if wiki_root is not None:
         wiki_root.mkdir(parents=True, exist_ok=True)

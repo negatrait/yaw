@@ -23,6 +23,7 @@ if TYPE_CHECKING:
         hydrate_chunk_ids,
         hydrate_passage,
         hydrate_ranked_passages,
+        is_source_drift_error,
         verify_source_fingerprint,
     )
     from yaw.retrieval.index import build_retrieval_index
@@ -131,6 +132,7 @@ _PUBLIC_API: dict[str, str] = {
     "hydrate_passage": ".hydration",
     "hydrate_ranked_passages": ".hydration",
     "inspect_sqlite_health": ".db",
+    "is_source_drift_error": ".hydration",
     "ivf_query_cosines": ".ivf",
     "lexical_search": ".lexical",
     "load_or_build_coarse_ivf": ".ivf",
@@ -199,6 +201,7 @@ __all__ = [
     "hydrate_passage",
     "hydrate_ranked_passages",
     "inspect_sqlite_health",
+    "is_source_drift_error",
     "ivf_query_cosines",
     "lexical_search",
     "load_or_build_coarse_ivf",

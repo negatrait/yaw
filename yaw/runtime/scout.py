@@ -385,6 +385,50 @@ def _persist_scout_card_sync(
     return None
 
 
+async def _run_scout_synthesis_call(
+    rt: YawRuntime,
+    scout_fn: Callable[..., tuple[str, str, str, str, Sequence[int]] | None],
+    query: str,
+    fresh: Sequence[HydratedPassage],
+    active_lm: dspy.LM,
+    slugs: Sequence[str],
+    titles: dict[int, str],
+    predictor: dspy.ReAct | None,
+    dspy_tools: tuple[Any, ...],
+    resolve_chunk_fn: Callable[[Sequence[int]], tuple[tuple[HydratedPassage, ...], dict[int, str]]],
+    pass1_top5_ids: frozenset[int] | None,
+    pre_index: RetrievalIndex,
+    lm_sem: asyncio.Semaphore,
+) -> tuple[str, str, str, str, Sequence[int]] | None:
+    async with lm_sem:
+        if not is_scout_active(rt):
+            return None
+        try:
+            return await asyncio.to_thread(
+                scout_fn,
+                query,
+                fresh[:5],
+                active_lm,
+                existing_slugs=slugs,
+                source_titles=titles,
+                predictor=predictor,
+                tools=dspy_tools,
+                max_iters=yw.SCOUT_MAX_ITERS,
+                resolve_chunk_fn=resolve_chunk_fn,
+                tail_passages=fresh[5:20],
+                pass1_top5_ids=pass1_top5_ids,
+                index=pre_index,
+            )
+        except YawRuntimeError as exc:
+            if not yr.is_source_drift_error(exc):
+                raise
+            get_logger("yaw.runtime").warning(
+                "Skipping superseded scout synthesis after concurrent disk edit: %s",
+                redact_secrets(str(exc), rt.config.api_key, rt.config.auth_token),
+            )
+            return None
+
+
 async def _synthesize_scout_candidate(
     rt: YawRuntime, item: ScoutQueueItem, active_lm: dspy.LM, roots: tuple[Path, Path, Path, Path | None]
 ) -> tuple[tuple[str, str, str, str, Sequence[int]], frozenset[int] | None, RetrievalIndex, int] | None:
@@ -407,24 +451,21 @@ async def _synthesize_scout_candidate(
             + [cid for cid, _ in next_candidates[: max(0, 5 - len(passages))]]
         )
     )
-    async with lm_sem:
-        if not is_scout_active(rt):
-            return None
-        card = await asyncio.to_thread(
-            scout_fn,
-            query,
-            fresh[:5],
-            active_lm,
-            existing_slugs=slugs,
-            source_titles=titles,
-            predictor=predictor,
-            tools=dspy_tools,
-            max_iters=yw.SCOUT_MAX_ITERS,
-            resolve_chunk_fn=resolve_chunk_fn,
-            tail_passages=fresh[5:20],
-            pass1_top5_ids=pass1_top5_ids,
-            index=pre_index,
-        )
+    card = await _run_scout_synthesis_call(
+        rt,
+        scout_fn,
+        query,
+        fresh,
+        active_lm,
+        slugs,
+        titles,
+        predictor,
+        dspy_tools,
+        resolve_chunk_fn,
+        pass1_top5_ids,
+        pre_index,
+        lm_sem,
+    )
     if card is None or not is_scout_active(rt):
         return None
     slug, title, body, kind, cited_ids = card

@@ -160,9 +160,10 @@ def test_ast_nested_walkup_fences_quotes_and_continuation() -> None:
     assert c_intro.title == "Doc Root"
     assert c_intro.ast_island_start == 1 and c_intro.ast_island_end < 5
     assert c_sec_a.title == "Sec A"
-    assert c_sub_a1.title == "Sec A"
-    assert c_sec_a.ast_island_start == c_sub_a1.ast_island_start == 5
-    assert 11 <= c_sec_a.ast_island_end == c_sub_a1.ast_island_end < 13
+    assert c_sub_a1.title == "Sub A1"
+    assert c_sec_a.ast_island_start == 5
+    assert c_sec_a.ast_island_end < c_sub_a1.ast_island_start
+    assert c_sub_a1.ast_island_start == 9 and c_sub_a1.ast_island_end < 13
     assert c_sec_b.title == "Sec B"
     assert c_sec_b.ast_island_start == 13
 
@@ -583,3 +584,17 @@ def test_render_ranges_probe_bounded_and_binary_search_frontmatter(
     )
     miss_chunks = chunk_file_content("miss.py", miss_py, chunk_size=600, chunk_overlap=0, min_chunk_size=10)
     assert len(miss_chunks) == 1 and miss_chunks[0].title == "def missed_func()"
+
+
+def test_markdown_island_splits_above_60_lines_and_keeps_innermost_heading() -> None:
+    lines = [
+        "## Long Section",
+        "",
+        *(f"Item {idx:02d}: bounded markdown AST island partitioning prose entry {idx:02d}." for idx in range(1, 75)),
+    ]
+    chunks = chunk_file_content("long.md", "\n".join(lines) + "\n", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert len(chunks) >= 3
+    for piece in chunks:
+        assert piece.title == "Long Section"
+        assert (piece.ast_island_end - piece.ast_island_start + 1) <= 60
+    assert len({(c.ast_island_start, c.ast_island_end) for c in chunks}) >= 2

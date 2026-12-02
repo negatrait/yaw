@@ -172,6 +172,45 @@ def _resolve_optional_root(
     return resolved
 
 
+def _normalize_corpus_subpaths(base: Path, raw_entries: object) -> tuple[str, ...]:
+    if not isinstance(raw_entries, (list, tuple)) or not raw_entries:
+        raise invalid_config("Configuration field 'corpus_root' array must contain at least one path entry.")
+    resolved_paths: list[Path] = []
+    rels: list[str] = []
+    for item in raw_entries:
+        rel_arg = _require_path_arg(item, "corpus_root")
+        cand = rel_arg.resolve() if rel_arg.is_absolute() else (base / rel_arg).resolve()
+        if not cand.is_relative_to(base):
+            raise invalid_config(f"Configuration field 'corpus_root' entry escapes workspace_root: {item!r}")
+        for prev in resolved_paths:
+            if cand.is_relative_to(prev) or prev.is_relative_to(cand):
+                raise invalid_config(
+                    f"Configuration field 'corpus_root' entries must not overlap or duplicate: {item!r} ({cand})"
+                )
+        resolved_paths.append(cand)
+        rels.append(cand.relative_to(base).as_posix())
+    return tuple(rels)
+
+
+def _resolve_corpus_root_and_subpaths(
+    ws: Path,
+    raw_root: object,
+    raw_subpaths: object,
+    *,
+    parents: tuple[str, ...],
+) -> tuple[Path, tuple[str, ...]]:
+    if isinstance(raw_root, (list, tuple)):
+        if raw_subpaths:
+            raise invalid_config("Configuration field 'corpus_root' array conflicts with explicit 'corpus_subpaths'.")
+        rels = _normalize_corpus_subpaths(ws, raw_root)
+        return (ws, ()) if rels == (".",) else (ws, rels)
+    base = resolve_path(ws, raw_root, "corpus", field_name="corpus_root", parents=parents)
+    if not raw_subpaths:
+        return base, ()
+    rels = _normalize_corpus_subpaths(base, raw_subpaths)
+    return (base, ()) if rels == (".",) else (base, rels)
+
+
 def _validate_int_fields(cfg: YawConfig) -> None:
     for int_field in INT_FIELDS:
         raw_int = getattr(cfg, int_field)
@@ -246,6 +285,7 @@ class YawConfig:
 
     workspace_root: Path = field(default_factory=Path.cwd)
     corpus_root: Path | None = None
+    corpus_subpaths: tuple[str, ...] = ()
     wiki_root: Path | None = None
     raw_root: Path | None = None
     db_path: Path | None = None
@@ -308,9 +348,16 @@ class YawConfig:
         yaw_exists = os.path.lexists(yaw_dir)
         resolved_yaw_dir = yaw_dir.resolve() if yaw_exists else yaw_dir
         parent_strs = (str(ws), str(resolved_yaw_dir))
+        corpus_base, corpus_subpaths = _resolve_corpus_root_and_subpaths(
+            ws, self.corpus_root, self.corpus_subpaths, parents=parent_strs
+        )
+        object.__setattr__(self, "corpus_root", corpus_base)
+        object.__setattr__(self, "corpus_subpaths", corpus_subpaths)
         for attr, default_rel in _DEFAULT_RELATIVE_PATHS.items():
+            if attr == "corpus_root":
+                continue
             raw = getattr(self, attr)
-            if raw is None and attr != "corpus_root":
+            if raw is None:
                 p = resolved_yaw_dir / default_rel[5:]
                 resolved_p = p.resolve() if (yaw_exists and os.path.lexists(p)) else p
             else:
@@ -332,19 +379,26 @@ class YawConfig:
             raise invalid_config("YawConfig(): optimize_datasets must not be empty")
 
         assert self.corpus_root is not None
-        dot_dirs_excluded = "**/.*" in self.excluded_patterns and "**/.*/**" in self.excluded_patterns
+        if self.corpus_subpaths:
+            corpus_disjoint: tuple[tuple[str, Path | None], ...] = tuple(
+                ("corpus_root", (self.corpus_root / sub).resolve()) for sub in self.corpus_subpaths
+            )
+            dot_dirs_excluded = False
+        else:
+            corpus_disjoint = (("corpus_root", self.corpus_root),)
+            dot_dirs_excluded = "**/.*" in self.excluded_patterns and "**/.*/**" in self.excluded_patterns
         wiki_resolved = _resolve_optional_root(
             ws,
             self.wiki_root,
             "wiki_root",
-            disjoint_from=(("corpus_root", self.corpus_root),),
+            disjoint_from=corpus_disjoint,
             dot_dirs_excluded=dot_dirs_excluded,
         )
         raw_resolved = _resolve_optional_root(
             ws,
             self.raw_root,
             "raw_root",
-            disjoint_from=(("corpus_root", self.corpus_root), ("wiki_root", wiki_resolved)),
+            disjoint_from=(*corpus_disjoint, ("wiki_root", wiki_resolved)),
             dot_dirs_excluded=dot_dirs_excluded,
         )
         object.__setattr__(self, "wiki_root", wiki_resolved)
@@ -385,6 +439,7 @@ class YawConfig:
         return replace(
             self,
             corpus_root=self.workspace_root,
+            corpus_subpaths=(),
             wiki_root=wiki_root,
             raw_root=raw_root,
             excluded_patterns=opt_excluded,

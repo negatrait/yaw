@@ -85,6 +85,13 @@ def parse_config_scalar(val_str: str, field_name: str) -> Any:
             )
         return val
     if field_name in STRING_PATH_FIELDS:
+        if field_name == "corpus_root" and cleaned.startswith("["):
+            val = _strict_toml_value(val_str, cleaned)
+            if not isinstance(val, list) or not val or not all(isinstance(x, str) for x in val):
+                raise invalid_config(
+                    f"parse_config_scalar(): {field_name!r} requires a non-empty string or list of strings, got {val!r}"
+                )
+            return val
         if field_name in OPTIONAL_PATH_FIELDS and cleaned.lower() in ("none", "null"):
             return None
         if len(cleaned) >= 2 and (cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'")):
@@ -240,15 +247,22 @@ def _resolve_config_key(key: str, *, caller: str, allow_workspace_root: bool) ->
     return resolved_sec, prop_name, field_name
 
 
+def _serialized_config_field(cfg: YawConfig, field_name: str) -> Any:
+    if field_name == "corpus_root" and cfg.corpus_subpaths:
+        assert cfg.corpus_root is not None
+        return [str(cfg.corpus_root / sub) for sub in cfg.corpus_subpaths]
+    return _serialize_config_value(getattr(cfg, field_name))
+
+
 def get_config_value(
     path: Path | str | None = None, key: str | None = None, *, workspace_override: Path | str | None = None
 ) -> Any:
     """Read a specific key or all configuration values from yaw.toml with resolved YawConfig defaults."""
     cfg = load_config(path, workspace_override=workspace_override)
     if key is None:
-        return {f.name: _serialize_config_value(getattr(cfg, f.name)) for f in fields(cfg)}
+        return {f.name: _serialized_config_field(cfg, f.name) for f in fields(cfg) if f.name != "corpus_subpaths"}
     _, _, field_name = _resolve_config_key(key, caller="get_config_value", allow_workspace_root=True)
-    return _serialize_config_value(getattr(cfg, field_name))
+    return _serialized_config_field(cfg, field_name)
 
 
 def set_config_value(

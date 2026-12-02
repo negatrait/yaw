@@ -56,6 +56,7 @@ from yaw.retrieval import (
     hydrate_chunk_ids,
     hydrate_passage,
     hydrate_ranked_passages,
+    is_source_drift_error,
     open_readonly_db,
     prepare_search_rescore,
     resolve_hydrated_line_span,
@@ -1091,3 +1092,75 @@ def test_keff_coupled_box_no_underflow_at_high_d_eff() -> None:
     box = _build_keff_coupled_box(plan, d_lo, d_hi)
     assert _min_post_diff(box, 0, 1) > 1e-6
     assert _min_post_diff(box, 0, 2) > 1e-6
+
+
+def test_hydrate_passage_preserves_matched_chunk_when_island_exceeds_max_chars(tmp_path: Path) -> None:
+    cfg = make_test_config(tmp_path, chunk_size=180, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    doc = cfg.corpus_root / "guide.md"
+    doc.write_text(
+        "## Large Roadmap Section\n\n"
+        + "\n\n".join(
+            (
+                f"Paragraph {i}: Avenue G FTS5 token binding ratio details."
+                if i == 6
+                else f"Paragraph {i}: Background preamble block {i} with distinct filler prose."
+            )
+            for i in range(1, 10)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        ptrs = fetch_chunk_pointers(ro_conn, idx, list(range(idx.size)))
+        doc_lines = doc.read_text(encoding="utf-8").splitlines()
+        mid_ptr = next(
+            p
+            for p in ptrs.values()
+            if "Avenue G FTS5 token binding" in "\n".join(doc_lines[p.start_line - 1 : p.end_line])
+        )
+        assert (mid_ptr.ast_island_start, mid_ptr.ast_island_end) != (mid_ptr.start_line, mid_ptr.end_line)
+
+        bounded = hydrate_passage(mid_ptr, cfg.corpus_root, include_island=True, max_chars=260)
+        assert not bounded.stale_on_disk
+        assert len(bounded.text) <= 260
+        assert "Avenue G FTS5 token binding" in bounded.text
+        assert bounded.resolved_start_line == mid_ptr.start_line
+        assert bounded.resolved_end_line == mid_ptr.end_line
+
+
+def test_is_source_drift_error_matches_only_strict_disk_drift_errors(tmp_path: Path) -> None:
+    src = tmp_path / "note.md"
+    src.write_text("# Note\nOriginal line.\n", encoding="utf-8")
+    ptr = ChunkPointer(
+        chunk_id=1,
+        rel_path="note.md",
+        start_line=1,
+        end_line=2,
+        char_start=0,
+        char_end=21,
+        ast_island_start=1,
+        ast_island_end=2,
+        source_hash=fingerprint_str("# Note\nOriginal line.").hex(),
+    )
+    src.write_text("# Note\nDrifted line on disk.\n", encoding="utf-8")
+    with pytest.raises(YawRuntimeError) as exc_drift:
+        hydrate_passage(ptr, tmp_path, strict=True)
+    assert is_source_drift_error(exc_drift.value) is True
+
+    src.unlink()
+    with pytest.raises(YawRuntimeError) as exc_missing:
+        hydrate_passage(ptr, tmp_path, strict=True)
+    assert is_source_drift_error(exc_missing.value) is True
+
+    assert is_source_drift_error(YawRuntimeError("CONSISTENCY_ERROR", "Stale line range [1, 9] in x.md")) is True
+    assert is_source_drift_error(YawRuntimeError("CONSISTENCY_ERROR", "Corrupt graph_blob")) is False
+    bad_utf8 = YawRuntimeError("CONSISTENCY_ERROR", "Invalid UTF-8 or unreadable source file x")
+    wrong_code = YawRuntimeError("NOT_READY", "Source fingerprint drift detected on disk for x")
+    assert is_source_drift_error(bad_utf8) is False
+    assert is_source_drift_error(wrong_code) is False
+    assert is_source_drift_error(RuntimeError("Source fingerprint drift detected on disk for x")) is False

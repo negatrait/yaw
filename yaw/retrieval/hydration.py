@@ -36,8 +36,22 @@ from yaw.retrieval.types import CACHE_LOCK, RetrievalIndex, trim_fifo_cache
 
 _MARKDOWN_SUFFIXES = (".md", ".markdown", ".mdx")
 _MISSING_FILE_ERRORS = (FileNotFoundError, IsADirectoryError, NotADirectoryError)
+_SOURCE_DRIFT_PREFIXES: tuple[str, str, str] = (
+    "Missing corpus source file: ",
+    "Stale line range ",
+    "Source fingerprint drift detected on disk for ",
+)
 
 type FileCache = dict[str, tuple[Path, str, list[str]] | None]
+
+
+def is_source_drift_error(exc: BaseException) -> bool:
+    """Return True when `exc` is a strict disk-hydration drift `CONSISTENCY_ERROR`."""
+    return (
+        isinstance(exc, YawRuntimeError)
+        and exc.code == "CONSISTENCY_ERROR"
+        and exc.detail.startswith(_SOURCE_DRIFT_PREFIXES)
+    )
 
 
 def is_markdown_path(rel_path: str) -> bool:
@@ -170,14 +184,20 @@ def _render_hydrated_slice(
     limit: int | None,
     *,
     prepend_title: bool = True,
-) -> str:
+) -> tuple[str, int, int]:
     sl, el = ptr.start_line, ptr.end_line
+    matched_slice = (
+        text[ptr.char_start : ptr.char_end] if (not full_span and ptr.char_end > ptr.char_start) else raw_slice
+    )
     if (es, ee) != (sl, el):
-        rendered = "\n".join(lines[es - 1 : ee])
-    elif not full_span and ptr.char_end > ptr.char_start:
-        rendered = text[ptr.char_start : ptr.char_end]
+        island_text = "\n".join(lines[es - 1 : ee])
+        if limit is not None and limit > 0 and len(island_text) > limit:
+            es, ee = sl, el
+            rendered = matched_slice
+        else:
+            rendered = island_text
     else:
-        rendered = raw_slice
+        rendered = matched_slice
     if prepend_title and ptr.title:
         head_span = max(1, el - es + 1)
         has_opening = rendered == ptr.title or rendered.startswith(f"{ptr.title}\n")
@@ -190,7 +210,7 @@ def _render_hydrated_slice(
             rendered = f"{ptr.title}\n{rendered}"
     if limit is not None and limit > 0:
         rendered = _crop_text(rendered, limit)
-    return rendered
+    return rendered, es, ee
 
 
 def hydrate_passage(
@@ -241,7 +261,7 @@ def hydrate_passage(
         return HydratedPassage(ptr, "", float(score), stale_on_disk=True)
 
     es, ee = resolve_hydrated_line_span(ptr, include_island=include_island, total_lines=len(lines))
-    rendered = _render_hydrated_slice(
+    rendered, es, ee = _render_hydrated_slice(
         ptr,
         text,
         lines,

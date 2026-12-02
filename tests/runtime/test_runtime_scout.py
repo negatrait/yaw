@@ -32,6 +32,7 @@ from yaw.retrieval import (
     empty_retrieval_index,
     find_pmi_citation_blindspots,
     hydrate_chunk_ids,
+    hydrate_passage,
 )
 from yaw.runtime import (
     YawRuntime,
@@ -1491,3 +1492,77 @@ def test_aconsolidate_graph_blindspots_bounds_tier0_and_reserved_capacity(tmp_pa
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_scout_skips_synthesis_on_concurrent_disk_drift_and_fails_on_non_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    ws = tmp_path / "scout_synth_drift"
+    cfg = replace(_cfg(ws), base_url="http://127.0.0.1:1/v1", wiki_root=ws / "wiki")
+    assert cfg.corpus_root is not None and cfg.wiki_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    cfg.wiki_root.mkdir(parents=True)
+    for idx in range(4):
+        (cfg.corpus_root / f"doc_{idx}.md").write_text(
+            f"# Apollo Note {idx}\nApollo lunar telemetry record {idx} details booster state.\n",
+            encoding="utf-8",
+        )
+    lm = create_lm(cfg)
+    runtime_logger = logging.getLogger("yaw.runtime")
+    runtime_logger.addHandler(caplog.handler)
+    caplog.set_level(logging.WARNING, logger="yaw.runtime")
+    try:
+
+        def _drift_during_scout(_q: Any, passages: Any, *_a: Any, **_kw: Any) -> Any:
+            target_hp = passages[0]
+            assert cfg.corpus_root is not None
+            (cfg.corpus_root / target_hp.pointer.rel_posix_path).write_text(
+                "# Apollo Note Drift\nEdited on disk while scout LLM synthesis ran.\n",
+                encoding="utf-8",
+            )
+            hydrate_passage(target_hp.pointer, cfg.corpus_root, strict=True)
+            return None
+
+        monkeypatch.setattr(rt_scout, "synthesize_scout_card", _drift_during_scout)
+
+        async def _verify_drift_skip() -> None:
+            async with runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=lm) as rt:
+                payload = await arecall_payload(rt, "Apollo lunar telemetry", top_k=1)
+                assert payload["card_queued"] is True
+                assert await wait_for_scout_idle(rt, timeout=15.0) is True
+                assert rt.lifecycle == "ready"
+                assert rt.last_error is None
+
+        asyncio.run(_verify_drift_skip())
+        warnings = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+        assert any("Skipping superseded scout synthesis after concurrent disk edit" in msg for msg in warnings)
+
+        ws_err = tmp_path / "scout_non_drift"
+        cfg_err = replace(_cfg(ws_err), base_url="http://127.0.0.1:1/v1", wiki_root=ws_err / "wiki")
+        assert cfg_err.corpus_root is not None and cfg_err.wiki_root is not None
+        cfg_err.corpus_root.mkdir(parents=True)
+        cfg_err.wiki_root.mkdir(parents=True)
+        for idx in range(4):
+            (cfg_err.corpus_root / f"doc_{idx}.md").write_text(
+                f"# Apollo Note {idx}\nApollo lunar telemetry record {idx} details booster state.\n",
+                encoding="utf-8",
+            )
+        monkeypatch.setattr(
+            rt_scout,
+            "synthesize_scout_card",
+            lambda *_a, **_kw: (_ for _ in ()).throw(YawRuntimeError("CONSISTENCY_ERROR", "Corrupt citation_graph")),
+        )
+
+        async def _verify_non_drift_fail() -> None:
+            async with runtime_lifespan(cfg_err, live=True, wait_for_ready=True, embed_fn=topic_embed, lm=lm) as rt:
+                payload = await arecall_payload(rt, "Apollo lunar telemetry", top_k=1)
+                assert payload["card_queued"] is True
+                with pytest.raises(YawRuntimeError, match="Corrupt citation_graph"):
+                    await wait_for_scout_idle(rt, timeout=10.0)
+                assert rt.lifecycle == "error"
+                assert rt.last_error is not None and "Corrupt citation_graph" in rt.last_error
+
+        with pytest.raises(YawRuntimeError, match="Corrupt citation_graph"):
+            asyncio.run(_verify_non_drift_fail())
+    finally:
+        runtime_logger.removeHandler(caplog.handler)

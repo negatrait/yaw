@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.client
 import json
 import math
@@ -12,7 +13,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,10 @@ from yaw.runtime.hook_mcp import (
 
 _MAX_GOAL_CHARS = 500
 _MAX_QUERY_CHARS = 500
-_MAX_PREINVOCATION_CHARS = 2400
+_MAX_PREINVOCATION_CHARS = 1800
+_MAX_PREINVOCATION_CHUNK_CHARS = 800
+_MIN_PREINVOCATION_LOG_BF = math.log(2.0)
+_SELF_ECHO_PREFIX_CHARS = 80
 _SATURATED_ALPHA_REM_SQ_MAX = 0.15
 _SATURATED_LEX_COV_FRAC_MIN = 0.85
 _TRANSCRIPT_TAIL_BYTES = 65536
@@ -112,10 +116,6 @@ def _handle_session_start(
     return {}
 
 
-def _is_positive_finite(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and float(val) > 0.0
-
-
 def _hook_db_path() -> Path:
     if plugin_data := os.environ.get("PLUGIN_DATA", "").strip():
         return Path(plugin_data) / "hook_state.db"
@@ -161,19 +161,34 @@ def _seen_chunk_ids(conv_id: str, *, conn: sqlite3.Connection | None = None) -> 
                 active_conn.close()
 
 
+def _seen_spans(conv_id: str, *, conn: sqlite3.Connection | None = None) -> set[tuple[str, int, int]]:
+    if not conv_id or conn is None:
+        return set()
+    try:
+        rows = conn.execute(
+            "SELECT rel_path, start_line, end_line FROM seen_spans WHERE conv_id = ? AND seen_at >= ?",
+            (conv_id, time.time() - _RETENTION_SECONDS),
+        ).fetchall()
+        return {(str(r[0]), int(r[1]), int(r[2])) for r in rows}
+    except sqlite3.Error:
+        return set()
+
+
 def _record_seen_chunks(
     conv_id: str,
     chunk_ids: list[int],
     *,
+    spans: Sequence[tuple[str, int, int]] = (),
     conn: sqlite3.Connection | None = None,
 ) -> None:
-    if not conv_id or not chunk_ids:
+    if not conv_id or (not chunk_ids and not spans):
         return
     owns_conn = conn is None
     active_conn = _open_hook_db(create=True) if conn is None else conn
     if active_conn is None:
         return
     now = time.time()
+    cutoff = now - _RETENTION_SECONDS
     try:
         active_conn.execute("PRAGMA journal_mode=WAL;")
         with active_conn:
@@ -182,70 +197,31 @@ def _record_seen_chunks(
                 "conv_id TEXT NOT NULL, chunk_id INTEGER NOT NULL, seen_at REAL NOT NULL, "
                 "PRIMARY KEY (conv_id, chunk_id))"
             )
-            active_conn.execute("DELETE FROM seen_injections WHERE seen_at < ?", (now - _RETENTION_SECONDS,))
-            active_conn.executemany(
-                "INSERT OR REPLACE INTO seen_injections(conv_id, chunk_id, seen_at) VALUES (?, ?, ?)",
-                [(conv_id, cid, now) for cid in chunk_ids],
+            active_conn.execute(
+                "CREATE TABLE IF NOT EXISTS seen_spans("
+                "conv_id TEXT NOT NULL, rel_path TEXT NOT NULL, start_line INTEGER NOT NULL, "
+                "end_line INTEGER NOT NULL, seen_at REAL NOT NULL, "
+                "PRIMARY KEY (conv_id, rel_path, start_line, end_line))"
             )
+            active_conn.execute("DELETE FROM seen_injections WHERE seen_at < ?", (cutoff,))
+            active_conn.execute("DELETE FROM seen_spans WHERE seen_at < ?", (cutoff,))
+            if chunk_ids:
+                active_conn.executemany(
+                    "INSERT OR REPLACE INTO seen_injections(conv_id, chunk_id, seen_at) VALUES (?, ?, ?)",
+                    [(conv_id, cid, now) for cid in chunk_ids],
+                )
+            if spans:
+                active_conn.executemany(
+                    "INSERT OR REPLACE INTO seen_spans(conv_id, rel_path, start_line, end_line, seen_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [(conv_id, rel, sl, el, now) for rel, sl, el in spans],
+                )
     except sqlite3.Error:
         return
     finally:
         if owns_conn:
             with contextlib.suppress(sqlite3.Error):
                 active_conn.close()
-
-
-def _format_tool_call_intent(call: Any) -> str:
-    if not isinstance(call, dict):
-        return ""
-    fn = call.get("function")
-    src = fn if isinstance(fn, dict) else call
-    name = str(src.get("name") or call.get("name") or "").strip()
-    args = src.get("arguments") or call.get("input") or call.get("args") or ""
-    if isinstance(args, dict):
-        args_text = " ".join(str(v) for v in args.values() if isinstance(v, (str, int, float)))
-    else:
-        args_text = str(args) if isinstance(args, str) else ""
-    return f"{name} {args_text}".strip()
-
-
-def _extract_block_intent(block: Any) -> str:
-    if isinstance(block, str):
-        return str(block).strip()
-    if not isinstance(block, dict):
-        return ""
-    for key in ("thinking", "reasoning", "thought", "text"):
-        val = block.get(key)
-        if isinstance(val, str) and val.strip():
-            return str(val).strip()
-    if block.get("type") in {"tool_use", "tool_call"}:
-        return _format_tool_call_intent(block)
-    return ""
-
-
-def _extract_entry_intent(entry: dict[str, Any]) -> str:
-    if isinstance(nested := entry.get("message"), dict) and (inner := _extract_entry_intent(nested)):
-        return inner
-    parts: list[str] = []
-    for key in ("thinking", "reasoning", "thought"):
-        val = entry.get(key)
-        if isinstance(val, str) and val.strip():
-            parts.append(val.strip())
-    for tc_key in ("tool_calls", "toolCalls"):
-        tcs = entry.get(tc_key)
-        if isinstance(tcs, list):
-            parts.extend(s for tc in tcs if (s := _format_tool_call_intent(tc)))
-    role = entry.get("role")
-    entry_type = entry.get("type")
-    if role == "assistant" or entry_type in {"assistant", "thinking", "reasoning", "tool_call"}:
-        content = entry.get("content")
-        if isinstance(content, str) and content.strip():
-            parts.append(content.strip())
-        elif isinstance(content, list):
-            parts.extend(s for b in content if (s := _extract_block_intent(b)))
-        elif isinstance(text := entry.get("text"), str) and text.strip():
-            parts.append(text.strip())
-    return " ".join(parts).strip()
 
 
 def _iter_tail_jsonl_entries(transcript_path: Path | None) -> list[dict[str, Any]]:
@@ -277,32 +253,56 @@ def _extract_invocation_query(payload: dict[str, Any]) -> str:
     raw_inv = payload.get("invocationNum")
     if raw_inv is None:
         raw_inv = payload.get("invocation_num", 0)
-    if raw_inv is not None and (isinstance(raw_inv, bool) or not isinstance(raw_inv, int) or raw_inv < 0):
+    if raw_inv is not None and (isinstance(raw_inv, bool) or not isinstance(raw_inv, int) or raw_inv != 0):
         return ""
-    inv_num = 0 if raw_inv is None else raw_inv
-    fallback = _pick_raw_str(payload, "lastUserInput", "prompt")
-    raw_query = fallback
-    if inv_num > 0:
-        raw_transcript = _pick_str(payload, "transcriptPath", "transcript_path")
-        t_path = Path(raw_transcript) if raw_transcript else None
-        latest_intent = ""
-        for entry in _iter_tail_jsonl_entries(t_path):
-            if snippet := _extract_entry_intent(entry):
-                latest_intent = snippet
-        if len(latest_intent.strip()) >= 8:
-            raw_query = latest_intent
+    raw_query = _pick_raw_str(payload, "lastUserInput", "prompt")
     clean_query = " ".join(_redact_text(raw_query).split())
     return clean_query[:_MAX_QUERY_CHARS] if len(clean_query) >= 8 else ""
 
 
-def _filter_fresh_results(raw_results: list[Any], seen: set[int]) -> list[dict[str, Any]]:
+def _item_span(item: dict[str, Any]) -> tuple[str, int, int] | None:
+    raw_src = item.get("source")
+    src: dict[str, Any] = raw_src if isinstance(raw_src, dict) else {}
+    rel = str(src.get("rel_posix_path") or "")
+    sl = int(src.get("start_line") or 0)
+    el = int(src.get("end_line") or 0)
+    return (rel, sl, el) if (rel and sl > 0 and el >= sl) else None
+
+
+def _overlaps_seen_span(span: tuple[str, int, int] | None, seen_spans: set[tuple[str, int, int]]) -> bool:
+    if span is None or not seen_spans:
+        return False
+    rel, sl, el = span
+    return any(s_rel == rel and s_sl <= el and sl <= s_el for s_rel, s_sl, s_el in seen_spans)
+
+
+def _is_self_echo_session_note(rel: str, text: str, query_prefix: str) -> bool:
+    if not rel.startswith("raw:sessions/") or len(query_prefix) < 8:
+        return False
+    return query_prefix in " ".join(text.split()).casefold()
+
+
+def _filter_fresh_results(
+    raw_results: list[Any],
+    seen: set[int],
+    *,
+    seen_spans: set[tuple[str, int, int]] | None = None,
+    query: str = "",
+) -> list[dict[str, Any]]:
     fresh: list[dict[str, Any]] = []
+    span_set = seen_spans or set()
+    query_prefix = " ".join(query.split()).casefold()[:_SELF_ECHO_PREFIX_CHARS]
     for item in raw_results:
-        if not isinstance(item, dict) or item.get("stale") or not str(item.get("text") or "").strip():
+        if not isinstance(item, dict) or item.get("stale") or not (text := str(item.get("text") or "").strip()):
             continue
         raw_cid = item.get("chunk_id")
         cid = int(raw_cid) if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) else 0
         if cid > 0 and cid in seen:
+            continue
+        span = _item_span(item)
+        if _overlaps_seen_span(span, span_set):
+            continue
+        if span is not None and _is_self_echo_session_note(span[0], text, query_prefix):
             continue
         fresh.append(item)
     return fresh
@@ -319,46 +319,96 @@ def _format_pursuit_saturation_line(structured_content: Mapping[str, Any] | None
         return None
     alpha_rem_sq = _finite_float(structured_content.get("alpha_rem_sq"))
     lex_cov_frac = _finite_float(structured_content.get("lex_cov_frac"))
-    if alpha_rem_sq is None and lex_cov_frac is None:
+    if alpha_rem_sq is None or alpha_rem_sq > _SATURATED_ALPHA_REM_SQ_MAX:
         return None
-    parts: list[str] = []
-    if alpha_rem_sq is not None:
-        parts.append(f"alpha_rem_sq={alpha_rem_sq:.3f}")
+    if lex_cov_frac is not None and lex_cov_frac < _SATURATED_LEX_COV_FRAC_MIN:
+        return None
+    parts = [f"alpha_rem_sq={alpha_rem_sq:.3f}"]
     if lex_cov_frac is not None:
         parts.append(f"lex_cov_frac={lex_cov_frac:.3f}")
-    alpha_sat = alpha_rem_sq is not None and alpha_rem_sq <= _SATURATED_ALPHA_REM_SQ_MAX
-    lex_sat = lex_cov_frac is None or lex_cov_frac >= _SATURATED_LEX_COV_FRAC_MIN
-    status = (
-        "saturated - sufficient evidence retrieved; avoid redundant recall/expand calls"
-        if alpha_sat and lex_sat
-        else "unsaturated - residual energy or lexical anchors remain open"
+    return (
+        f"Pursuit telemetry: {', '.join(parts)} "
+        "(saturated - sufficient evidence retrieved; avoid redundant recall/expand calls)."
     )
-    return f"Pursuit telemetry: {', '.join(parts)} ({status})."
 
 
-def _format_pre_invocation_message(
+def _format_chunk_block(item: dict[str, Any]) -> tuple[str, int, tuple[str, int, int] | None]:
+    raw_src = item.get("source")
+    src: dict[str, Any] = raw_src if isinstance(raw_src, dict) else {}
+    rel = _redact_text(str(src.get("rel_posix_path") or ""))
+    sl = int(src.get("start_line") or 0)
+    el = int(src.get("end_line") or 0)
+    raw_cid = item.get("chunk_id")
+    cid = int(raw_cid) if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) else 0
+    score = float(item.get("score") or 0.0)
+    body = _redact_text(str(item.get("text") or "").strip())
+    block = f"[chunk_id={cid}] ({rel}:{sl}-{el}) score={score:.3f}:\n{body}"
+    return block, cid, _item_span(item)
+
+
+def _format_pre_invocation_payload(
     fresh: list[dict[str, Any]], *, structured_content: Mapping[str, Any] | None = None
-) -> tuple[str, list[int]]:
-    blocks = ["YAW relevant corpus context (verify disk paths/lines before citing):"]
+) -> tuple[str, list[int], list[tuple[str, int, int]]]:
+    log_bf = _finite_float(structured_content.get("log_bf")) if structured_content is not None else None
+    header = (
+        f"YAW relevant corpus context (log_bf={log_bf:.2f}; verify disk paths/lines before citing):"
+        if log_bf is not None
+        else "YAW relevant corpus context (verify disk paths/lines before citing):"
+    )
+    prefix_blocks = [header]
     if (sat_line := _format_pursuit_saturation_line(structured_content)) is not None:
-        blocks.append(sat_line)
+        prefix_blocks.append(sat_line)
+    msg = _redact_text("\n\n".join(prefix_blocks))
     injected_ids: list[int] = []
-    for item in fresh:
-        raw_src = item.get("source")
-        src: dict[str, Any] = raw_src if isinstance(raw_src, dict) else {}
-        rel = str(src.get("rel_posix_path") or "")
-        sl = int(src.get("start_line") or 0)
-        el = int(src.get("end_line") or 0)
-        cid = int(item.get("chunk_id") or 0)
+    injected_spans: list[tuple[str, int, int]] = []
+    for idx, item in enumerate(fresh):
+        block, cid, span = _format_chunk_block(item)
+        candidate = f"{msg}\n\n{block}"
+        if idx > 0 and len(candidate) > _MAX_PREINVOCATION_CHARS:
+            break
+        if idx == 0 and len(candidate) > _MAX_PREINVOCATION_CHARS:
+            candidate = candidate[: _MAX_PREINVOCATION_CHARS - 3].rstrip() + "..."
+        msg = candidate
         if cid > 0:
             injected_ids.append(cid)
-        score = float(item.get("score") or 0.0)
-        body = _redact_text(str(item.get("text") or "").strip())
-        blocks.append(f"[chunk_id={cid}] ({rel}:{sl}-{el}) score={score:.3f}:\n{body}")
-    msg = _redact_text("\n\n".join(blocks))
-    if len(msg) > _MAX_PREINVOCATION_CHARS:
-        msg = msg[: _MAX_PREINVOCATION_CHARS - 3].rstrip() + "..."
-    return msg, injected_ids
+        if span is not None:
+            injected_spans.append(span)
+    return msg, injected_ids, injected_spans
+
+
+def _fetch_recall_structured_content(
+    query: str,
+    *,
+    default_mcp_config_path: Path | None,
+    config_path: Path | None,
+) -> tuple[dict[str, Any], list[Any]] | None:
+    res = _invoke_mcp(
+        "tools/call",
+        {
+            "name": "recall",
+            "arguments": {
+                "query": query,
+                "top_k": 2,
+                "fast": False,
+                "max_chars": _MAX_PREINVOCATION_CHUNK_CHARS,
+            },
+        },
+        default_mcp_config_path=default_mcp_config_path,
+        config_path=config_path,
+        timeout=5.0,
+    )
+    if res is None or res.get("isError"):
+        return None
+    sc = res.get("structuredContent")
+    if not isinstance(sc, dict):
+        return None
+    log_bf = _finite_float(sc.get("log_bf"))
+    if log_bf is None or log_bf < _MIN_PREINVOCATION_LOG_BF:
+        return None
+    raw_results = sc.get("results")
+    if not isinstance(raw_results, list):
+        return None
+    return sc, raw_results
 
 
 def _handle_pre_invocation(
@@ -370,36 +420,28 @@ def _handle_pre_invocation(
     query = _extract_invocation_query(payload)
     if not query:
         return {}
-    res = _invoke_mcp(
-        "tools/call",
-        {"name": "recall", "arguments": {"query": query, "top_k": 2, "fast": True}},
+    fetched = _fetch_recall_structured_content(
+        query,
         default_mcp_config_path=default_mcp_config_path,
         config_path=config_path,
-        timeout=2.0,
     )
-    if res is None or res.get("isError"):
+    if fetched is None:
         return {}
-    sc = res.get("structuredContent")
-    if not isinstance(sc, dict):
-        return {}
-    raw_results = sc.get("results")
-    if not isinstance(raw_results, list):
-        return {}
+    sc, raw_results = fetched
     conv_id = _pick_str(payload, "conversationId", "conversation_id", "session_id")
     db_conn = _open_hook_db(create=False) if conv_id else None
     try:
         seen = _seen_chunk_ids(conv_id, conn=db_conn) if db_conn is not None else set()
-        fresh = _filter_fresh_results(raw_results, seen)
+        seen_spans = _seen_spans(conv_id, conn=db_conn) if db_conn is not None else set()
+        fresh = _filter_fresh_results(raw_results, seen, seen_spans=seen_spans, query=query)
         if not fresh:
             return {}
-        if not (_is_positive_finite(sc.get("log_bf")) or _is_positive_finite(fresh[0].get("score"))):
-            return {}
-        msg, injected_ids = _format_pre_invocation_message(fresh, structured_content=sc)
-        if injected_ids and conv_id:
+        msg, injected_ids, injected_spans = _format_pre_invocation_payload(fresh, structured_content=sc)
+        if (injected_ids or injected_spans) and conv_id:
             if db_conn is None:
                 db_conn = _open_hook_db(create=True)
             if db_conn is not None:
-                _record_seen_chunks(conv_id, injected_ids, conn=db_conn)
+                _record_seen_chunks(conv_id, injected_ids, spans=injected_spans, conn=db_conn)
         return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
     finally:
         if db_conn is not None:
@@ -419,7 +461,9 @@ def _extract_goal_summary(transcript_path: Path | None, fallback_input: str) -> 
             content = entry.get("content")
             if isinstance(content, str) and content.strip():
                 last_user_text = content.strip()
-    chosen = last_user_text or fallback_input.strip() or "Completed workspace session."
+    chosen = last_user_text or fallback_input.strip()
+    if not chosen:
+        return ""
     normalized = " ".join(_redact_text(chosen).split())
     if len(normalized) > _MAX_GOAL_CHARS:
         return normalized[: _MAX_GOAL_CHARS - 3].rstrip() + "..."
@@ -445,10 +489,13 @@ def _handle_stop(
     if not has_transcript and not fallback_input.strip():
         return {"decision": "allow"}
 
+    summary = _extract_goal_summary(transcript_path if has_transcript else None, fallback_input)
+    if not summary:
+        return {"decision": "allow"}
     conv_id = _pick_str(payload, "conversationId", "conversation_id", "session_id") or "session"
     short_id = conv_id[:12] if conv_id else "unknown"
     slug = _safe_session_slug(conv_id)
-    summary = _extract_goal_summary(transcript_path if has_transcript else None, fallback_input)
+    summary_digest = hashlib.sha256(summary.encode("utf-8")).hexdigest()[:8]
     safe_reason = _redact_text(reason or "NO_TOOL_CALL")
     body = f"- **Termination:** `{safe_reason}`\n- **Summary:** {summary}"
     _invoke_mcp(
@@ -456,7 +503,7 @@ def _handle_stop(
         {
             "name": "write",
             "arguments": {
-                "slug": f"sessions/{slug}",
+                "slug": f"sessions/{slug[:48]}-{summary_digest}",
                 "title": f"Session Note: {short_id}",
                 "body": body,
                 "target": "raw",
@@ -493,7 +540,11 @@ def main(default_mcp_config_path: Path | None = None, *, config_path: Path | Non
     """Read camelCase or snake_case JSON hook payload from stdin and write fail-open JSON response to stdout."""
     event_name: str | None = None
     try:
-        raw = sys.stdin.read().strip()
+        raw = (
+            sys.stdin.buffer.read().decode("utf-8", errors="replace").strip()
+            if hasattr(sys.stdin, "buffer")
+            else sys.stdin.read().strip()
+        )
         payload = json.loads(raw) if raw else {}
         if isinstance(payload, dict):
             raw_event = payload.get("hookEventName") or payload.get("hook_event_name")
