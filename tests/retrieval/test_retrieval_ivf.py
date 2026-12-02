@@ -17,7 +17,6 @@ from cocoindex.connectorkits.fingerprint import fingerprint_str
 from numpy.typing import NDArray
 
 import yaw.pipeline.targets as pipeline_targets
-import yaw.retrieval.diffusion as retrieval_diffusion
 import yaw.retrieval.index as retrieval_index
 import yaw.retrieval.ivf as retrieval_ivf
 import yaw.retrieval.search as retrieval_search
@@ -152,27 +151,49 @@ def _mean_recall_at_k(
 
 
 def test_ivf_threshold_guards_and_consistency_errors(tmp_path: Path) -> None:
-    assert build_coarse_ivf_index_from_vectors(np.zeros((100,), dtype=np.float32), min_chunks=64) is None
+    assert IVF_MIN_CHUNKS == 4
+    assert build_coarse_ivf_index_from_vectors(np.zeros((100,), dtype=np.float32), min_chunks=4) is None
+    assert build_coarse_ivf_index_from_vectors(np.zeros((0, 64), dtype=np.float32), min_chunks=4) is None
+    assert build_coarse_ivf_index_from_vectors(np.zeros((3, 64), dtype=np.float32), min_chunks=4) is None
     assert build_coarse_ivf_index_from_vectors(np.zeros((64, 64), dtype=np.float32), min_chunks=128) is None
-    assert build_coarse_ivf_index_from_vectors(np.zeros((32, 64), dtype=np.float32), min_chunks=16) is None
-    assert build_coarse_ivf_index_from_vectors(np.zeros((128, 32), dtype=np.float32), min_chunks=64) is None
+    assert build_coarse_ivf_index_from_vectors(np.zeros((128, 32), dtype=np.float32), min_chunks=4) is None
 
-    small_n_db = tmp_path / "small_n.db"
-    _populate_synthetic_f16_db(small_n_db, 48, 64, seed=3)
-    ns, ds, shas, cidss, means = _db_ivf_state(small_n_db)
-    with contextlib.closing(open_readonly_db(small_n_db)) as ro_s:
-        assert build_coarse_ivf_index_from_conn(ro_s, ns, ds, means, min_chunks=16) is None
-        assert not sync_ivf_cache_from_conn(ro_s, ns, ds, means, shas, 16.0, min_chunks=16)
-        assert load_or_build_coarse_ivf(ro_s, ns, ds, means, cidss, shas, min_chunks=16) is None
-        assert list(tmp_path.glob("small_n.ivf.*")) == []
+    below_min_3_db = tmp_path / "below_min_3.db"
+    _populate_synthetic_f16_db(below_min_3_db, 3, 64, seed=3)
+    n3, d3, sha3, cids3, mean3 = _db_ivf_state(below_min_3_db)
+    with contextlib.closing(open_readonly_db(below_min_3_db)) as ro_3:
+        assert build_coarse_ivf_index_from_conn(ro_3, n3, d3, mean3) is None
+        assert not sync_ivf_cache_from_conn(ro_3, n3, d3, mean3, sha3, 16.0)
+        assert load_or_build_coarse_ivf(ro_3, n3, d3, mean3, cids3, sha3) is None
+        assert list(tmp_path.glob("below_min_3.ivf.*")) == []
+
+    # Small corpora (n in (4, 8, 15, 32), dim=64, including identical vectors) build and persist 4-bit IVF cleanly
+    for small_n in (4, 8, 15, 32):
+        small_db = tmp_path / f"small_{small_n}.db"
+        _populate_synthetic_f16_db(small_db, small_n, 64, seed=10 + small_n)
+        ns, ds, shas, cidss, means = _db_ivf_state(small_db)
+        expected_cl = max(2, int(np.sqrt(small_n)))
+        with contextlib.closing(open_readonly_db(small_db)) as ro_s:
+            ivf_s = build_coarse_ivf_index_from_conn(ro_s, ns, ds, means, min_chunks=4)
+            assert ivf_s is not None and ivf_s.num_clusters == expected_cl and ivf_s.n_chunks == small_n
+            assert sync_ivf_cache_from_conn(ro_s, ns, ds, means, shas, 16.0, min_chunks=4) is True
+            ivf_loaded = load_or_build_coarse_ivf(ro_s, ns, ds, means, cidss, shas, min_chunks=4)
+            assert ivf_loaded is not None and ivf_loaded.num_clusters == expected_cl
+            q_probe = np.eye(1, 64, dtype=np.float32)[0]
+            cos_s, valid_s = ivf_query_cosines(ivf_loaded, q_probe)
+            assert valid_s.size == small_n and np.all(np.isfinite(cos_s))
+
+    ident_vecs = np.full((15, 64), 1.0 / 8.0, dtype=np.float32)
+    ivf_ident = build_coarse_ivf_index_from_vectors(ident_vecs, min_chunks=4)
+    assert ivf_ident is not None and ivf_ident.num_clusters == 3 and int(ivf_ident.index.num_points) == 15
 
     small_d_db = tmp_path / "small_d.db"
     _populate_synthetic_f16_db(small_d_db, 80, 32, seed=5)
     nd, dd, shad, cidsd, meand = _db_ivf_state(small_d_db)
     with contextlib.closing(open_readonly_db(small_d_db)) as ro_d:
-        assert build_coarse_ivf_index_from_conn(ro_d, nd, dd, meand, min_chunks=64) is None
-        assert not sync_ivf_cache_from_conn(ro_d, nd, dd, meand, shad, 16.0, min_chunks=64)
-        assert load_or_build_coarse_ivf(ro_d, nd, dd, meand, cidsd, shad, min_chunks=64) is None
+        assert build_coarse_ivf_index_from_conn(ro_d, nd, dd, meand, min_chunks=4) is None
+        assert not sync_ivf_cache_from_conn(ro_d, nd, dd, meand, shad, 16.0, min_chunks=4)
+        assert load_or_build_coarse_ivf(ro_d, nd, dd, meand, cidsd, shad, min_chunks=4) is None
         assert list(tmp_path.glob("small_d.ivf.*")) == []
 
     below_min_db = tmp_path / "below_min.db"
@@ -181,10 +202,10 @@ def test_ivf_threshold_guards_and_consistency_errors(tmp_path: Path) -> None:
     with contextlib.closing(open_readonly_db(below_min_db)) as ro_b:
         assert build_coarse_ivf_index_from_conn(ro_b, nb, db, meanb, min_chunks=128) is None
         with pytest.raises(YawRuntimeError) as exc_conn:
-            build_coarse_ivf_index_from_conn(ro_b, nb + 5, db, meanb, min_chunks=64)
+            build_coarse_ivf_index_from_conn(ro_b, nb + 5, db, meanb, min_chunks=4)
         assert exc_conn.value.code == "CONSISTENCY_ERROR"
         with pytest.raises(YawRuntimeError) as exc_sync:
-            sync_ivf_cache_from_conn(ro_b, nb + 5, db, meanb, shab, 32.0, min_chunks=64)
+            sync_ivf_cache_from_conn(ro_b, nb + 5, db, meanb, shab, 32.0, min_chunks=4)
         assert exc_sync.value.code == "CONSISTENCY_ERROR"
 
 
@@ -198,7 +219,7 @@ def test_ivf_deterministic_clustered_recall20_and_negative_top1() -> None:
     ivf_b = build_coarse_ivf_index_from_vectors(vecs, min_chunks=64)
     assert ivf_a is not None and ivf_b is not None
     assert ivf_a.n_chunks == n and int(ivf_a.index.num_points) == n
-    assert ivf_a.dim == dim and ivf_a.num_clusters == max(16, int(np.sqrt(n)))
+    assert ivf_a.dim == dim and ivf_a.num_clusters == max(2, int(np.sqrt(n)))
 
     rng = np.random.default_rng(23)
     queries = centers + rng.standard_normal(centers.shape).astype(np.float32) * np.float32(0.05)
@@ -312,14 +333,43 @@ def test_reconcile_index_tables_clears_stale_ivf_cache_on_clear_and_small_db(tmp
                 (vec.astype("<f2").tobytes(), src_hash),
             )
 
+        # n=1 (< IVF_MIN_CHUNKS=4) clears stale yaw.ivf.* sidecars
         assert reconcile_index_tables(mgr, embedding_model="test-model", task_mode="retrieval", corpus_root=corpus)
         assert list(tmp_path.glob("yaw.ivf.*")) == []
 
+        # n=4 (dim=64) builds fresh 4-bit IVF cache with num_clusters=2
+        with mgr.transaction() as conn:
+            for cid in (2, 3, 4):
+                conn.execute(
+                    "INSERT INTO chunks VALUES (?, ?, 'doc.md', ?, 1, 2, 0, 29, 1, 2, 'Doc')",
+                    (cid, vec.astype("<f2").tobytes(), src_hash),
+                )
         stale_ptr.write_text("oldgen\n", encoding="utf-8")
         stale_meta.write_bytes(b"stale")
+        stale_rabitq.write_bytes(b"stale")
+        assert reconcile_index_tables(mgr, embedding_model="test-model", task_mode="retrieval", corpus_root=corpus)
+        assert (tmp_path / "yaw.ivf.current").is_file()
+        assert not (tmp_path / "yaw.ivf.oldgen.meta").exists()
+        assert not (tmp_path / "yaw.ivf.oldgen.rabitq").exists()
+        gen_cur, (_, _, cl_cur, s_cur, t_cur), _, _ = _read_current_ivf_meta(tmp_path, "yaw")
+        assert gen_cur != "oldgen" and cl_cur == 2 and s_cur == 4 and t_cur == 0
+
+        # Emptying chunks (n=0) clears all IVF cache files
         with mgr.transaction() as conn:
             conn.execute("DELETE FROM chunks")
 
+        assert reconcile_index_tables(mgr, embedding_model="test-model", task_mode="retrieval", corpus_root=corpus)
+        assert list(tmp_path.glob("yaw.ivf.*")) == []
+
+        # n=4 below IVF_MIN_DIM (dim=32) clears stale IVF sidecars
+        with mgr.transaction() as conn:
+            for cid in (10, 11, 12, 13):
+                conn.execute(
+                    "INSERT INTO chunks VALUES (?, ?, 'doc.md', ?, 1, 2, 0, 29, 1, 2, 'Doc')",
+                    (cid, (np.ones(32, dtype=np.float32) / 8.0).astype("<f2").tobytes(), src_hash),
+                )
+        stale_ptr.write_text("oldgen\n", encoding="utf-8")
+        stale_meta.write_bytes(b"stale")
         assert reconcile_index_tables(mgr, embedding_model="test-model", task_mode="retrieval", corpus_root=corpus)
         assert list(tmp_path.glob("yaw.ivf.*")) == []
     finally:
@@ -637,13 +687,11 @@ def test_ivf_e2e_search_index_agreement_backfill_and_predicates(tmp_path: Path) 
     cfg, embed_64 = _build_clustered_e2e_corpus(tmp_path)
     assert cfg.db_path is not None
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
-        idx_exact = build_retrieval_index(ro)
-        assert idx_exact.size == 80 and idx_exact.dim == 64
-        assert idx_exact.ivf_index is None and IVF_MIN_CHUNKS == 65_536
-
-        ivf = build_coarse_ivf_index_from_conn(ro, idx_exact.size, idx_exact.dim, idx_exact.mean_vec, min_chunks=64)
-        assert ivf is not None and ivf.n_chunks == 80
-        idx_ivf = replace(idx_exact, ivf_index=ivf)
+        idx_ivf = build_retrieval_index(ro)
+        assert idx_ivf.size == 80 and idx_ivf.dim == 64
+        assert IVF_MIN_CHUNKS == 4 and idx_ivf.ivf_index is not None and idx_ivf.ivf_index.n_chunks == 80
+        ivf = idx_ivf.ivf_index
+        idx_exact = replace(idx_ivf, ivf_index=None)
         idx_small = replace(idx_exact, ivf_index=replace(ivf, default_nprobe=1, default_k=10))
 
         q_a = embed_64(["cobalt rover battery"])[0]
@@ -661,18 +709,16 @@ def test_ivf_e2e_search_index_agreement_backfill_and_predicates(tmp_path: Path) 
         # Filtered fallback when elig_valid < min(50, n_eff) and when elig_valid >= min(50, n_eff)
         elig_sub = np.zeros(idx_exact.size, dtype=bool)
         elig_sub[:60] = True
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(retrieval_diffusion, "IVF_MIN_CHUNKS", 16)
-            out_fb, probed_fb = compute_query_cosines_with_probed(idx_small, q_a, elig=elig_sub, n_eff=60)
-            assert probed_fb is None and np.all(out_fb[~elig_sub] == 0.0)
-            assert np.any(out_fb[elig_sub] != 0.0)
+        out_fb, probed_fb = compute_query_cosines_with_probed(idx_small, q_a, elig=elig_sub, n_eff=60)
+        assert probed_fb is None and np.all(out_fb[~elig_sub] == 0.0)
+        assert np.any(out_fb[elig_sub] != 0.0)
 
-            elig_big = np.ones(idx_exact.size, dtype=bool)
-            elig_big[:5] = False
-            idx_wide = replace(idx_exact, ivf_index=replace(ivf, default_k=80, default_nprobe=16))
-            out_ivf, probed_ivf = compute_query_cosines_with_probed(idx_wide, q_a, elig=elig_big, n_eff=75)
-            assert probed_ivf is not None and probed_ivf.size >= 50
-            assert np.all(out_ivf[~elig_big] == 0.0) and bool(np.all(elig_big[probed_ivf]))
+        elig_big = np.ones(idx_exact.size, dtype=bool)
+        elig_big[:5] = False
+        idx_wide = replace(idx_exact, ivf_index=replace(ivf, default_k=80, default_nprobe=16))
+        out_ivf, probed_ivf = compute_query_cosines_with_probed(idx_wide, q_a, elig=elig_big, n_eff=75)
+        assert probed_ivf is not None and probed_ivf.size >= 50
+        assert np.all(out_ivf[~elig_big] == 0.0) and bool(np.all(elig_big[probed_ivf]))
 
         # expand_citation_neighbors and prepare_counterfactual_pass1 work cleanly with ivf_index attached
         assert cfg.corpus_root is not None
@@ -691,9 +737,7 @@ def test_ivf_e2e_search_index_agreement_backfill_and_predicates(tmp_path: Path) 
         )
 
 
-def test_ivf_e2e_anti_aligned_negative_top1_cosine_and_delta_search(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ivf_e2e_anti_aligned_negative_top1_cosine_and_delta_search(tmp_path: Path) -> None:
     # 1. Anti-aligned corpus with ivf_index attached yields SearchResult.top1_cosine < 0.0
     dim = 64
     anti_dir = tmp_path / "anti"
@@ -732,15 +776,13 @@ def test_ivf_e2e_anti_aligned_negative_top1_cosine_and_delta_search(
     delta_dir = tmp_path / "delta_e2e"
     cfg_d, embed_64 = _build_clustered_e2e_corpus(delta_dir)
     assert cfg_d.corpus_root is not None and cfg_d.db_path is not None
-    monkeypatch.setattr(
-        pipeline_targets, "sync_ivf_cache_from_conn", functools.partial(sync_ivf_cache_from_conn, min_chunks=64)
-    )
+    assert (cfg_d.db_path.parent / "yaw.ivf.current").is_file()
     mgr = open_managed_db(cfg_d.db_path)
     try:
         with mgr.readonly() as ro_d, snapshot_tx(ro_d, require_fts=False):
             n0, d0, sha0, _ssha0, _cols0, mean0 = compute_db_fingerprints_and_mean(ro_d, compute_mean=True)
             assert mean0 is not None
-            assert sync_ivf_cache_from_conn(ro_d, n0, d0, mean0, sha0, 32.0, min_chunks=64) is True
+            assert sync_ivf_cache_from_conn(ro_d, n0, d0, mean0, sha0, 32.0) is False
     finally:
         mgr.close()
 
@@ -751,9 +793,6 @@ def test_ivf_e2e_anti_aligned_negative_top1_cosine_and_delta_search(
     )
     _index_corpus(cfg_d, embed_fn=embed_64)
 
-    monkeypatch.setattr(
-        retrieval_index, "load_or_build_coarse_ivf", functools.partial(load_or_build_coarse_ivf, min_chunks=64)
-    )
     with contextlib.closing(open_readonly_db(cfg_d.db_path)) as ro_d:
         idx_reloaded = build_retrieval_index(ro_d)
         assert idx_reloaded.ivf_index is not None and idx_reloaded.ivf_index.point_to_pos is not None
@@ -763,9 +802,7 @@ def test_ivf_e2e_anti_aligned_negative_top1_cosine_and_delta_search(
         assert int(idx_reloaded.chunk_ids[pos_new]) in [cid for cid, _ in res_delta.ranked]
 
 
-def test_ivf_streaming_batch_size_noop_healing_and_meta_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_ivf_streaming_batch_size_noop_healing_and_meta_validation(tmp_path: Path) -> None:
     dim = 64
     db_path = tmp_path / "stream160.db"
     _populate_synthetic_f16_db(db_path, 160, dim, seed=79)
@@ -871,17 +908,14 @@ def test_ivf_streaming_batch_size_noop_healing_and_meta_validation(
     assert cfg_h.corpus_root is not None and cfg_h.db_path is not None
     mgr = open_managed_db(cfg_h.db_path)
     try:
+        assert (cfg_h.db_path.parent / f"{cfg_h.db_path.stem}.ivf.current").is_file()
         with mgr.readonly() as ro_h, snapshot_tx(ro_h, require_fts=False):
             nh, dh, shah, _sshah, _ch, meanh = compute_db_fingerprints_and_mean(ro_h, compute_mean=True)
             assert meanh is not None
-            assert sync_ivf_cache_from_conn(ro_h, nh, dh, meanh, shah, 32.0, min_chunks=64) is True
+            assert sync_ivf_cache_from_conn(ro_h, nh, dh, meanh, shah, 32.0) is False
         gen_h, _, _, _ = _read_current_ivf_meta(cfg_h.db_path.parent, cfg_h.db_path.stem)
         (cfg_h.db_path.parent / f"{cfg_h.db_path.stem}.ivf.{gen_h}.rabitq").write_bytes(b"corrupt")
 
-        monkeypatch.setattr(pipeline_targets, "IVF_MIN_CHUNKS", 64)
-        monkeypatch.setattr(
-            pipeline_targets, "sync_ivf_cache_from_conn", functools.partial(sync_ivf_cache_from_conn, min_chunks=64)
-        )
         assert (
             reconcile_index_tables(
                 mgr,
@@ -989,17 +1023,16 @@ def test_ivf_single_snapshot_wal_isolation_and_neighbor_self_cosine(
 
     _index_corpus(cfg_e, embed_fn=_edge_embed)
     with contextlib.closing(open_readonly_db(cfg_e.db_path)) as ro_e:
-        idx_exact = build_retrieval_index(ro_e)
-        ivf_e = build_coarse_ivf_index_from_conn(ro_e, idx_exact.size, idx_exact.dim, idx_exact.mean_vec, min_chunks=64)
-        assert ivf_e is not None
-        idx_ivf = replace(idx_exact, ivf_index=ivf_e)
+        idx_ivf = build_retrieval_index(ro_e)
+        assert idx_ivf.ivf_index is not None
+        idx_exact = replace(idx_ivf, ivf_index=None)
         cid0 = int(idx_exact.chunk_ids[0])
         neigh_exact = expand_citation_neighbors(idx_exact, cid0, corpus_root=cfg_e.corpus_root, conn=ro_e, top_k=5)
         neigh_ivf = expand_citation_neighbors(idx_ivf, cid0, corpus_root=cfg_e.corpus_root, conn=ro_e, top_k=5)
         assert [c for c, _ in neigh_exact] == [c for c, _ in neigh_ivf]
         assert np.allclose([s for _, s in neigh_exact], [s for _, s in neigh_ivf], atol=1e-5)
 
-        # elig without n_eff still masks ineligible positions
+        # elig without n_eff still masks ineligible positions and falls back to exact LUT for n_eff < IVF_MIN_CHUNKS
         elig_sub = np.zeros(idx_ivf.size, dtype=bool)
         elig_sub[[0, 1, 2]] = True
         cos_mask, probed_mask = compute_query_cosines_with_probed(idx_ivf, idx_ivf.mean_vec + 1.0, elig=elig_sub)
@@ -1009,7 +1042,8 @@ def test_ivf_single_snapshot_wal_isolation_and_neighbor_self_cosine(
 def test_ivf_r3_noop_small_db_cleanup_and_live_count_mismatch(tmp_path: Path) -> None:
     from rabitqlib import IvfIndex
 
-    # 1. Reconcile "noop" and "optimize_only" on small 0 < n < IVF_MIN_CHUNKS clean stale sidecars
+    # 1. Reconcile "noop" self-heals when n >= 4 and dim >= 64, and "noop"/"optimize_only" clean stale sidecars
+    #    when n < IVF_MIN_CHUNKS or dim < IVF_MIN_DIM.
     sm_dir = tmp_path / "small_noop"
     corpus = sm_dir / "corpus"
     corpus.mkdir(parents=True)
@@ -1017,6 +1051,7 @@ def test_ivf_r3_noop_small_db_cleanup_and_live_count_mismatch(tmp_path: Path) ->
     db_sm = sm_dir / "yaw.db"
     mgr = open_managed_db(db_sm)
     try:
+        src_hash = fingerprint_str("# A\nQuartz alpha sample.").hex()
         with mgr.transaction() as conn:
             conn.execute(
                 "CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY, embedding_f16 BLOB NOT NULL, "
@@ -1025,11 +1060,21 @@ def test_ivf_r3_noop_small_db_cleanup_and_live_count_mismatch(tmp_path: Path) ->
                 "ast_island_start INTEGER NOT NULL, ast_island_end INTEGER NOT NULL, title TEXT NOT NULL)"
             )
             vec = np.ones(64, dtype=np.float32) / 8.0
-            src_hash = fingerprint_str("# A\nQuartz alpha sample.").hex()
-            conn.execute(
-                "INSERT INTO chunks VALUES (1, ?, 'a.md', ?, 1, 2, 0, 29, 1, 2, 'A')",
-                (vec.astype("<f2").tobytes(), src_hash),
-            )
+            for cid in (1, 2, 3, 4):
+                conn.execute(
+                    "INSERT INTO chunks VALUES (?, ?, 'a.md', ?, 1, 2, 0, 29, 1, 2, 'A')",
+                    (cid, vec.astype("<f2").tobytes(), src_hash),
+                )
+        reconcile_index_tables(mgr, embedding_model="m", task_mode="distinct-titled", corpus_root=corpus)
+        for p in sm_dir.glob("yaw.ivf.*"):
+            p.unlink()
+        assert (
+            reconcile_index_tables(mgr, embedding_model="m", task_mode="distinct-titled", corpus_root=corpus) is False
+        )
+        assert (sm_dir / "yaw.ivf.current").is_file()
+
+        with mgr.transaction() as conn:
+            conn.execute("DELETE FROM chunks WHERE chunk_id > 1")
         reconcile_index_tables(mgr, embedding_model="m", task_mode="distinct-titled", corpus_root=corpus)
         for path in ("yaw.ivf.current", "yaw.ivf.stale.meta", "yaw.ivf.stale.rabitq"):
             (sm_dir / path).write_text("stale", encoding="utf-8")
@@ -1038,6 +1083,13 @@ def test_ivf_r3_noop_small_db_cleanup_and_live_count_mismatch(tmp_path: Path) ->
         )
         assert list(sm_dir.glob("yaw.ivf.*")) == []
 
+        with mgr.transaction() as conn:
+            for cid in (1, 2, 3, 4):
+                conn.execute(
+                    "INSERT OR REPLACE INTO chunks VALUES (?, ?, 'a.md', ?, 1, 2, 0, 29, 1, 2, 'A')",
+                    (cid, (np.ones(32, dtype=np.float32) / 8.0).astype("<f2").tobytes(), src_hash),
+                )
+        reconcile_index_tables(mgr, embedding_model="m", task_mode="distinct-titled", corpus_root=corpus)
         (sm_dir / "yaw.ivf.current").write_text("stale", encoding="utf-8")
         (sm_dir / "yaw.ivf.stale.meta").write_text("stale", encoding="utf-8")
         reconcile_index_tables(
@@ -1061,3 +1113,49 @@ def test_ivf_r3_noop_small_db_cleanup_and_live_count_mismatch(tmp_path: Path) ->
         assert sync_ivf_cache_from_conn(ro_f, n_f, d_f, mean_f, sha_f + "-next", 32.0, min_chunks=64) is True
         gen_f2, (_, _, _, s_f2, t_f2), sha_f2, _ = _read_current_ivf_meta(tmp_path, "live_mismatch")
         assert gen_f2 != gen_f and sha_f2 == sha_f + "-next" and s_f2 == n_f and t_f2 == 0
+
+
+def test_reconcile_index_tables_wal_snapshot_isolation_during_concurrent_chunk_insert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    corpus = tmp_path / "wal_race" / "corpus"
+    corpus.mkdir(parents=True)
+    (corpus / "doc.md").write_text("# Doc\nQuartz crystal telemetry.\n", encoding="utf-8")
+    db_path = tmp_path / "wal_race" / "yaw.db"
+    mgr = open_managed_db(db_path)
+    try:
+        src_hash = fingerprint_str("# Doc\nQuartz crystal telemetry.").hex()
+        with mgr.transaction() as conn:
+            conn.execute(
+                "CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY, embedding_f16 BLOB NOT NULL, "
+                "rel_path TEXT NOT NULL, source_hash TEXT NOT NULL, start_line INTEGER NOT NULL, "
+                "end_line INTEGER NOT NULL, char_start INTEGER NOT NULL, char_end INTEGER NOT NULL, "
+                "ast_island_start INTEGER NOT NULL, ast_island_end INTEGER NOT NULL, title TEXT NOT NULL)"
+            )
+            vec0 = (np.ones(64, dtype=np.float32) / 8.0).astype("<f2").tobytes()
+            for cid in (1, 2, 3, 4):
+                conn.execute(
+                    "INSERT INTO chunks VALUES (?, ?, 'doc.md', ?, 1, 2, 0, 32, 1, 2, 'Doc')", (cid, vec0, src_hash)
+                )
+
+        orig_sync = pipeline_targets.sync_ivf_cache_from_conn
+        writer_fired = False
+
+        def _sync_with_concurrent_writer(*args: Any, **kwargs: Any) -> bool:
+            nonlocal writer_fired
+            writer_fired = True
+            with contextlib.closing(sqlite3.connect(db_path, timeout=5.0)) as rw:
+                rw.execute(
+                    "INSERT INTO chunks VALUES (5, ?, 'doc.md', ?, 1, 2, 0, 32, 1, 2, 'Doc')",
+                    (vec0, src_hash),
+                )
+                rw.commit()
+            return orig_sync(*args, **kwargs)
+
+        monkeypatch.setattr(pipeline_targets, "sync_ivf_cache_from_conn", _sync_with_concurrent_writer)
+        assert reconcile_index_tables(mgr, embedding_model="m", task_mode="distinct-titled", corpus_root=corpus) is True
+        assert writer_fired is True
+        _, (_, _, _, n_stored, _), _, _ = _read_current_ivf_meta(tmp_path / "wal_race", "yaw")
+        assert n_stored == 4
+    finally:
+        mgr.close()

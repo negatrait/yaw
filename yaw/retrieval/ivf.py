@@ -207,6 +207,10 @@ def clear_ivf_cache_for_conn(conn: sqlite3.Connection) -> None:
                 path.unlink(missing_ok=True)
 
 
+def _ivf_num_clusters(n: int) -> int:
+    return max(2, min(4096, int(math.sqrt(n))))
+
+
 def _new_ivf_index(dim: int, num_clusters: int, nbits: int) -> IvfIndex:
     idx = IvfIndex(dim=dim, num_clusters=num_clusters, nbits=nbits, metric="ip", seed=_IVF_SEED)
     idx.cp.niter = 10
@@ -289,7 +293,7 @@ def _train_and_add_vectors(
     batch_size: int = _IVF_ADD_BATCH,
 ) -> tuple[IvfIndex, int]:
     n = int(unit_vecs.shape[0])
-    num_clusters = max(16, min(4096, int(math.sqrt(n)), n))
+    num_clusters = _ivf_num_clusters(n)
     idx = _new_ivf_index(dim, num_clusters, nbits)
     if n <= _IVF_TRAIN_SAMPLE:
         train_vecs = np.ascontiguousarray(unit_vecs, dtype=np.float32)
@@ -354,7 +358,7 @@ def _build_full_ivf_from_conn(
             idx, num_clusters = _train_and_add_vectors(unit_vecs, dim, nbits, batch_size=batch_size)
             return idx, num_clusters, cids, crcs
 
-        num_clusters = max(16, min(4096, int(math.sqrt(n_chunks)), n_chunks))
+        num_clusters = _ivf_num_clusters(n_chunks)
         sample_vecs = _sample_training_vectors_from_conn(conn, n_chunks, dim, mean_vec, batch_size=batch_size)
         idx = _new_ivf_index(dim, num_clusters, nbits)
         idx.train(np.ascontiguousarray(sample_vecs, dtype=np.float32))
@@ -425,7 +429,7 @@ def _compute_delta_plan(
         return None
     if (meta.n_tombstones + int(removed_pids.size)) > max(64, n_chunks // 10):
         return None
-    target_clusters = max(16, min(4096, int(math.sqrt(n_chunks)), n_chunks))
+    target_clusters = _ivf_num_clusters(n_chunks)
     if abs(target_clusters - meta.num_clusters) > max(4, meta.num_clusters // 4):
         return None
     if (int(removed_pids.size) + int(added_indices.size)) > max(64, n_chunks // 4):
@@ -619,7 +623,7 @@ def sync_ivf_cache_from_conn(
     db_path = _resolve_db_path(conn)
     if db_path is None:
         return False
-    if n_chunks < max(min_chunks, 64) or dim < IVF_MIN_DIM:
+    if n_chunks < max(min_chunks, IVF_MIN_CHUNKS) or dim < IVF_MIN_DIM:
         clear_ivf_cache_for_conn(conn)
         return False
     mean_f32 = np.asarray(mean_vec, dtype=np.float32).ravel()
@@ -714,7 +718,7 @@ def load_or_build_coarse_ivf(
 ) -> CoarseIvfIndex | None:
     """Strictly read-only load of matching IVF generation cache, falling back to in-memory build."""
     _validate_batch_size(batch_size)
-    if n_chunks < max(min_chunks, 64) or dim < IVF_MIN_DIM:
+    if n_chunks < max(min_chunks, IVF_MIN_CHUNKS) or dim < IVF_MIN_DIM:
         return None
     db_path = _resolve_db_path(conn)
     if (
@@ -739,7 +743,7 @@ def build_coarse_ivf_index_from_vectors(
     if unit_vecs.ndim != 2:
         return None
     n, dim = int(unit_vecs.shape[0]), int(unit_vecs.shape[1])
-    if n < max(min_chunks, 64) or dim < IVF_MIN_DIM:
+    if n < max(min_chunks, IVF_MIN_CHUNKS) or dim < IVF_MIN_DIM:
         return None
     idx, num_clusters = _train_and_add_vectors(unit_vecs, dim, nbits, batch_size=batch_size)
     return _finalize_coarse_ivf(idx, n, dim, num_clusters)
@@ -757,7 +761,7 @@ def build_coarse_ivf_index_from_conn(
 ) -> CoarseIvfIndex | None:
     """Stream chunk embeddings from read-only SQLite and build a coarse 4-bit IVF index above threshold."""
     _validate_batch_size(batch_size)
-    if n_chunks < max(min_chunks, 64) or dim < IVF_MIN_DIM:
+    if n_chunks < max(min_chunks, IVF_MIN_CHUNKS) or dim < IVF_MIN_DIM:
         return None
     idx, num_clusters, _, _ = _build_full_ivf_from_conn(
         conn, n_chunks, dim, mean_vec, nbits=nbits, capture_meta=False, batch_size=batch_size

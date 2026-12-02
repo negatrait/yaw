@@ -100,6 +100,10 @@ Measured across all `4,970` gold-doc-disjoint queries (`994`/DS, no `embed_fn`, 
 | `H0a64_E1e_D1_B1` (+`s_0*` mask) | `0.3619` | `0.6101` | `0.7994` | `0.9024` | `0.9332` | `0.8895` | `3.65 / 25.44` (`41.37`) |
 | `H0a64_E1e_D1_C2` (`mean_k=16.0`) | `0.3619` | `0.6092` | `0.7996` | `0.9020` | `0.9257` | `0.8892` | `3.48 / 25.18` (`41.20`) |
 
+- **4-Bit Hop-0 & Zero-Parameter Rank-1 FSM Follow-Ups (`4,970` Disjoint Qs, `corpus_root=None`, `0/250` Parity):**
+  - *4-Bit Chunk-Level Hop-0 (`vs. base_1bit_h64`, one-sided bootstrap `p`):* `base_1bit_h64` (`R@1=0.3619, R@2=0.6092, R@5=0.7996, R@10=0.9023, R@20=0.9337, MRR=0.8893`, `tot 27.29/43.44 ms`); `rb4_ivf_fast_h64` (`K=sqrt(N)`): `R@1=0.3633` (`+0.0014 [-0.0012, +0.0041], p=0.1554`), `R@2=0.6098` (`+0.0006, p=0.2959`), `R@5=0.7993` (`-0.0003`), `R@10=0.9021`, `R@20=0.9342` (`+0.0005, p=0.1684`), `MRR=0.8902` (`+0.0009, p=0.2584`), `tot 27.49/44.34 ms` (`+0.20 ms` `p50`); `oracle_f16_cor64`: `R@1=0.3648` (`+0.0029 [0.0000, +0.0059], p=0.0200`), `R@2=0.6101`, `R@5=0.7993`, `R@10=0.9026`, `R@20=0.9332`, `MRR=0.8917`, `tot 24.21/40.12 ms`. (`223,617` corpus sentences across `49,790` chunks = `4.49x`, confirming chunk-level 4-bit IVF at `449.5–463.5 B/chunk` avoids sentence-level disk bloat.)
+  - *Zero-Parameter Rank-1 Mixing (`R1_soft_tv` vs. committed `base_h0a64_e1e_d1`, two-sided `p`):* `base` (`R@1=0.3619, R@2=0.6092, MRR=0.8893`, `tot 28.73/45.24 ms`) vs. `R1_soft_tv` ($p_{\text{hop}} = \text{TV}(\text{diff}, a_0)$, `5.47%` doc overrides): `R@1=0.3632` (`+0.0013 [-0.0008, +0.0034], p=0.2254`), `R@2=0.6087` (`-0.0005, p=0.3423`), `R@5=0.7995`, `R@10=0.9023`, `R@20=0.9337`, `MRR=0.8902` (`+0.0009, p=0.4063`), `tot 28.58/45.19 ms` — not adopted into production.
+
 ### Coarse 4-Bit IVF & Blocked `rabitq_dot_lut` Scale Probe (`2026-12-01`)
 Measured in-process on Windows Python 3.14 (`D = 768`) against `rabitqlib 0.9.0` (`IvfIndex`, `nbits=4`, exact quantization) and `32,768`-blocked single-thread `rabitq_dot_lut`:
 

@@ -41,7 +41,7 @@ CocoIndex `sqlite.mount_table_target` + custom `_FtsTableHandler` + `reconcile_i
   - Clean no-op checks verify table schemas, `COUNT(*)`, metadata, and streaming hashes with zero `ChunkColumns` allocation.
   - Dirty builds reuse `pass1` digests across in-place edits so `chunks` is scanned at most twice (`batch_size = 16_384`), building exact Gram `eigvalsh` `d_eff`, SoA `codes_blob`, and 64-way disk-spilled radix PMI + COO `np.lexsort` citation CSRs under a `512 MiB` pre-flight SQLite BLOB guard.
   - Transient runtime and compiled DSPy artifacts stay under ignored `.yaw/` (`db_path`, `lock_path`, `control.token`, `state_dir`, `log_path`, `status_path`, `compiled_program_path`, `compiled_scout_path`).
-  - For corpora reaching `N >= 65,536` (`dim >= 64`), `reconcile_index_tables` maintains an optional derived write-once generation cache (`<stem>.ivf.<gen>.rabitq`, `<stem>.ivf.<gen>.meta` `YIV1`, and `<stem>.ivf.current`) beside `yaw.db` via incremental `IvfIndex.remove`/`add` deltas and parameter-free compaction triggers (`0` files below threshold; read-only `load_or_build_coarse_ivf` never writes on load).
+  - For corpora reaching `N >= 4` and `dim >= 64` (`IVF_MIN_CHUNKS = 4`), `reconcile_index_tables` maintains an optional derived write-once generation cache (`<stem>.ivf.<gen>.rabitq`, `<stem>.ivf.<gen>.meta` `YIV1`, and `<stem>.ivf.current`) beside `yaw.db` via incremental `IvfIndex.remove`/`add` deltas and parameter-free compaction triggers (`0` files below threshold or `dim < 64`; read-only `load_or_build_coarse_ivf` never writes on load).
 
 ## 4. Runtime Snapshot Isolation & CLI Lifecycle
 

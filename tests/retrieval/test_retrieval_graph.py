@@ -19,6 +19,7 @@ import pytest
 from cocoindex.connectorkits.fingerprint import fingerprint_str
 from numpy.typing import NDArray
 
+import yaw.pipeline.targets as pipeline_targets
 import yaw.retrieval.blob as retrieval_blob
 import yaw.retrieval.graph as retrieval_graph
 import yaw.retrieval.pointers as retrieval_pointers
@@ -579,7 +580,9 @@ def test_scaled_reconcile_and_index_load_tracemalloc_budget(tmp_path: Path) -> N
     assert scale_idx.size == 1500 and peak_load < 32 * 1024 * 1024
 
 
-def test_hydrate_doc_chunks_iter_sql_batching_and_reconcile_pass1_reuse(tmp_path: Path) -> None:
+def test_hydrate_doc_chunks_iter_sql_batching_and_reconcile_pass1_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     batch_db = tmp_path / "batch_hydrate.db"
     batch_corp = tmp_path / "batch_corp"
     batch_corp.mkdir()
@@ -623,6 +626,14 @@ def test_hydrate_doc_chunks_iter_sql_batching_and_reconcile_pass1_reuse(tmp_path
     assert len(chunk_selects) == 1
 
     reconcile_sql: list[str] = []
+    orig_open_ro = pipeline_targets.open_readonly_db
+
+    def _traced_open_ro(path: Path | str) -> sqlite3.Connection:
+        conn = orig_open_ro(path)
+        conn.set_trace_callback(reconcile_sql.append)
+        return conn
+
+    monkeypatch.setattr(pipeline_targets, "open_readonly_db", _traced_open_ro)
     with contextlib.closing(open_managed_db(batch_db)) as bm:
         with bm.readonly() as ro_probe:
             ro_probe.set_trace_callback(reconcile_sql.append)
@@ -636,7 +647,7 @@ def test_hydrate_doc_chunks_iter_sql_batching_and_reconcile_pass1_reuse(tmp_path
     assert dirty_built is True
     assert clean_rerun is False
     clean_chunk_scans = [s for s in reconcile_sql if "FROM chunks" in s]
-    assert len(clean_chunk_scans) <= 2
+    assert 1 <= len(clean_chunk_scans) <= 2
 
     with contextlib.closing(sqlite3.connect(batch_db)) as rw:
         new_hash = fingerprint_str("Edited line 2 doc 0").hex()

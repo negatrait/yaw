@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import sqlite3
 import threading
@@ -22,6 +23,7 @@ from yaw.retrieval import (
     clear_ivf_cache_for_conn,
     compute_db_fingerprints_and_mean,
     compute_index_artifacts,
+    open_readonly_db,
     snapshot_tx,
     sync_ivf_cache_from_conn,
 )
@@ -365,8 +367,19 @@ def _optimize_chunk_fts(conn: sqlite3.Connection) -> bool:
     return True
 
 
-def _plan_index_reconcile(
-    conn_mgr: sqlite.ManagedConnection,
+def _managed_wal_db_path(conn_mgr: sqlite.ManagedConnection) -> Path | None:
+    with conn_mgr.readonly() as conn:
+        mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+        if mode_row is None or str(mode_row[0]).casefold() != "wal":
+            return None
+        for _seq, name, file_str in conn.execute("PRAGMA database_list").fetchall():
+            if name == "main" and file_str and file_str != ":memory:":
+                return Path(file_str)
+    return None
+
+
+def _plan_index_reconcile_on_conn(
+    conn: sqlite3.Connection,
     embedding_model: str,
     task_mode: str,
     resolved_root: Path,
@@ -374,7 +387,7 @@ def _plan_index_reconcile(
     resolved_raw: Path | None,
     optimize_fts: bool | None,
 ) -> tuple[str, int, int | None, Any]:
-    with conn_mgr.readonly() as conn, snapshot_tx(conn, require_fts=False):
+    with snapshot_tx(conn, require_fts=False):
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'").fetchone() is None:
             return "noop", 0, None, None
         n = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
@@ -448,19 +461,64 @@ def _write_reconciled_tables(
     )
 
 
-def _heal_noop_ivf_cache(conn_mgr: sqlite.ManagedConnection, n: int) -> None:
+def _heal_noop_ivf_cache_on_conn(conn: sqlite3.Connection, n: int) -> None:
     if n < IVF_MIN_CHUNKS:
-        with conn_mgr.readonly() as ro_conn:
-            clear_ivf_cache_for_conn(ro_conn)
+        clear_ivf_cache_for_conn(conn)
         return
-    with conn_mgr.readonly() as ro_conn, snapshot_tx(ro_conn, require_fts=False):
-        row = ro_conn.execute(
+    with snapshot_tx(conn, require_fts=False):
+        row = conn.execute(
             'SELECT n_chunks, dim, vec_sha256, mean_blob, d_eff_shannon FROM "rabitq_index" WHERE id = 1'
         ).fetchone()
         if row is not None:
             sync_ivf_cache_from_conn(
-                ro_conn, int(row[0]), int(row[1]), np.frombuffer(row[3], dtype="<f4"), str(row[2]), float(row[4])
+                conn, int(row[0]), int(row[1]), np.frombuffer(row[3], dtype="<f4"), str(row[2]), float(row[4])
             )
+
+
+def _apply_reconcile_action(
+    conn_mgr: sqlite.ManagedConnection,
+    ivf_conn: sqlite3.Connection | None,
+    action: str,
+    n: int,
+    prev_n: int | None,
+    artifacts: Any,
+    *,
+    embedding_model: str,
+    task_mode: str,
+    optimize_fts: bool | None,
+) -> bool:
+    if action in ("noop", "optimize_only"):
+        changed = False
+        if action == "optimize_only":
+            with conn_mgr.transaction() as conn:
+                changed = _optimize_chunk_fts(conn)
+        if ivf_conn is not None:
+            _heal_noop_ivf_cache_on_conn(ivf_conn, n)
+        return changed
+    if action == "clear":
+        with conn_mgr.transaction() as conn:
+            _create_index_tables(conn)
+            r_del = conn.execute('DELETE FROM "rabitq_index" WHERE id = 1').rowcount
+            g_del = conn.execute('DELETE FROM "citation_graph" WHERE id = 1').rowcount
+        if ivf_conn is not None:
+            clear_ivf_cache_for_conn(ivf_conn)
+        return bool((r_del or 0) + (g_del or 0))
+    assert artifacts is not None
+    with conn_mgr.transaction() as conn:
+        _write_reconciled_tables(
+            conn, artifacts, embedding_model, task_mode, optimize_fts=_should_optimize_fts(n, prev_n, optimize_fts)
+        )
+    if ivf_conn is not None:
+        mean_vec = np.frombuffer(artifacts.mean_blob, dtype="<f4")
+        sync_ivf_cache_from_conn(
+            ivf_conn,
+            artifacts.n_chunks,
+            artifacts.dim,
+            mean_vec,
+            artifacts.vec_sha256,
+            artifacts.d_eff_shannon,
+        )
+    return True
 
 
 def reconcile_index_tables(
@@ -477,41 +535,39 @@ def reconcile_index_tables(
     resolved_root = require_corpus_dir(corpus_root)
     resolved_wiki = require_corpus_dir(wiki_root) if wiki_root is not None else None
     resolved_raw = require_corpus_dir(raw_root) if raw_root is not None else None
-    action, n, prev_n, artifacts = _plan_index_reconcile(
-        conn_mgr, embedding_model, task_mode, resolved_root, resolved_wiki, resolved_raw, optimize_fts
+    db_path = _managed_wal_db_path(conn_mgr)
+    if db_path is not None:
+        # Hold one independent WAL read snapshot across planning, write commit, and sidecar IVF sync.
+        with contextlib.closing(open_readonly_db(db_path)) as snap_conn, snapshot_tx(snap_conn, require_fts=False):
+            action, n, prev_n, artifacts = _plan_index_reconcile_on_conn(
+                snap_conn, embedding_model, task_mode, resolved_root, resolved_wiki, resolved_raw, optimize_fts
+            )
+            return _apply_reconcile_action(
+                conn_mgr,
+                snap_conn,
+                action,
+                n,
+                prev_n,
+                artifacts,
+                embedding_model=embedding_model,
+                task_mode=task_mode,
+                optimize_fts=optimize_fts,
+            )
+    with conn_mgr.readonly() as conn:
+        action, n, prev_n, artifacts = _plan_index_reconcile_on_conn(
+            conn, embedding_model, task_mode, resolved_root, resolved_wiki, resolved_raw, optimize_fts
+        )
+    return _apply_reconcile_action(
+        conn_mgr,
+        None,
+        action,
+        n,
+        prev_n,
+        artifacts,
+        embedding_model=embedding_model,
+        task_mode=task_mode,
+        optimize_fts=optimize_fts,
     )
-    if action == "noop":
-        _heal_noop_ivf_cache(conn_mgr, n)
-        return False
-    if action == "optimize_only":
-        with conn_mgr.transaction() as conn:
-            optimized = _optimize_chunk_fts(conn)
-        _heal_noop_ivf_cache(conn_mgr, n)
-        return optimized
-    if action == "clear":
-        with conn_mgr.transaction() as conn:
-            _create_index_tables(conn)
-            r_del = conn.execute('DELETE FROM "rabitq_index" WHERE id = 1').rowcount
-            g_del = conn.execute('DELETE FROM "citation_graph" WHERE id = 1').rowcount
-        with conn_mgr.readonly() as ro_conn:
-            clear_ivf_cache_for_conn(ro_conn)
-        return bool((r_del or 0) + (g_del or 0))
-    assert artifacts is not None
-    with conn_mgr.transaction() as conn:
-        _write_reconciled_tables(
-            conn, artifacts, embedding_model, task_mode, optimize_fts=_should_optimize_fts(n, prev_n, optimize_fts)
-        )
-    mean_vec = np.frombuffer(artifacts.mean_blob, dtype="<f4")
-    with conn_mgr.readonly() as ro_conn:
-        sync_ivf_cache_from_conn(
-            ro_conn,
-            artifacts.n_chunks,
-            artifacts.dim,
-            mean_vec,
-            artifacts.vec_sha256,
-            artifacts.d_eff_shannon,
-        )
-    return True
 
 
 def list_user_tables(conn: sqlite3.Connection) -> tuple[str, ...]:

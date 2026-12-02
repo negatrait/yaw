@@ -35,7 +35,7 @@ SENT_SPLIT_RE = re.compile(r"(?:(?<=[.!?;:\n])\s+|(?<=[。！？；])\s*)")
 TANGENT_COS_CLIP = 0.9999
 TANGENT_RHO_CLIP = 0.999
 RECALL_POOL_MIN = 50
-IVF_MIN_CHUNKS = 65_536
+IVF_MIN_CHUNKS = 4
 
 
 def recall_pool_k(top_k: int) -> int:
