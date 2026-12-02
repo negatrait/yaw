@@ -497,7 +497,7 @@ async def _arun_single_query(
     from yaw.runtime import arecall_payload
 
     t_q0 = perf_counter()
-    rec_payload = await arecall_payload(rt, query, top_k=RETRIEVAL_TOP_K, allow_scout=allow_scout)
+    rec_payload = await arecall_payload(rt, query, top_k=RETRIEVAL_TOP_K, allow_scout=allow_scout, include_wiki=False)
     retrieval_elapsed = perf_counter() - t_q0
     results = rec_payload.get("results") or ()
     ret_passages = [

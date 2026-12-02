@@ -232,6 +232,7 @@ class SentenceRescorePlan:
     cached_sent_vecs: Mapping[int, NDArray[np.float16]] = field(default_factory=dict)
     lex_features: tuple[tuple[NDArray[np.int32], float], ...] = ()
     top1_cosine: float | None = None
+    include_wiki: bool = True
 
 
 @dataclass(frozen=True, slots=True)

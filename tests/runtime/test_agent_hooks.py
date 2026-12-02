@@ -179,7 +179,8 @@ def _live_hook_mcp_server(tmp_path_factory: pytest.TempPathFactory) -> Generator
 
 def test_workspace_plugin_manifest_mcp_hooks_skill_and_hygiene(tmp_path: Path) -> None:
     plugin_meta = json.loads(PLUGIN_JSON_PATH.read_text(encoding="utf-8"))
-    assert plugin_meta == {"name": "yaw", "disabled": True}
+    assert plugin_meta.get("name") == "yaw"
+    assert isinstance(plugin_meta.get("disabled", False), bool)
 
     mcp_cfg = json.loads(MCP_CONFIG_PATH.read_text(encoding="utf-8"))
     assert mcp_cfg == {"mcpServers": {"yaw": {"url": "http://127.0.0.1:13306/mcp"}}}

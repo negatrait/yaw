@@ -2,6 +2,13 @@
 
 All notable changes to YAW are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-01
+
+### Added
+- **Bundled Pure-`dspy.GEPA` Gold Digger Scout & Recall-Only Loop (`yaw/compiled_scout.json`, `yaw/wiki/scout.py`, `yaw/optimize/`):** Registered bundled pure-GEPA Scout weights (`package-data`), `load_compiled_scout` override resolution, full Pass-1 -> Pass-2 `Recall@N` + `EM` + `F1` Scout GEPA metric (`SCOUT_MAX_ITERS = 10`), decoupled `reflection_model` support, `include_wiki: bool = True` filtering after pool diffusion/reranking (`yaw/retrieval/ranking.py`, `yaw/runtime/recall_ops.py`, `scripts/benchmark.py`), and surgical YAML/SKOS metadata cleaning in wiki PMI pass-1 (`yaw/retrieval/graph.py`).
+- **Coarse 4-Bit `rabitqlib` IVF & `12a`–`12c` Pursuit Kernels (`yaw/retrieval/`):** Added exact-quantized 4-bit `CoarseIvfIndex` (`N >= 65,536, dim >= 64`) with write-once `<stem>.ivf.<gen>.{rabitq,meta}` + `<stem>.ivf.current` incremental sync, blocked `rabitq_dot_lut`, Fortran BLAS `_DGER` Schur-complement + `uint64` bitmask two-space pursuit (`rerank_twospace_orth_with_telemetry`), coupled log-space B&B `Keff` pruning, and `(alpha_rem_sq, lex_cov_frac)` pursuit telemetry across `SearchResult`, `slip.py`, `qa.py`, and `session_hook.py`.
+- **Container Security, CLI Onboarding, Self-Healing & Consolidation (`yaw/mcp_server/`, `yaw/cli/`, `yaw/runtime/wiki_heal.py`):** Added non-loopback `HttpSecurityMiddleware` (`Host`/`Origin` `403`, constant-time Bearer `401`) + `Dockerfile`/`docker-compose.yml`, `yaw init`, `yaw doctor`, `yaw ingest`, `yaw hooks {install|run}`, `yaw lint --heal`, SKOS provenance relations, `yaw consolidate` (`find_pmi_citation_blindspots`), and verified Gate 2, Gate 3, and Gate 8 A/B benchmarks (`706 passed, 3 skipped`, `>= 95%` coverage).
+
 ## [0.9.0] - 2026-11-30
 
 ### Added
@@ -13,4 +20,5 @@ All notable changes to YAW are documented in this file. Format follows [Keep a C
 - **Bare DSPy 3.2+ QA, 4-Stage `dspy.GEPA` Compilation & Empirical Benchmarks (`yaw/qa.py`, `yaw/optimize.py`):** Native `dspy.lm15` tool calling (`temperature = 1.0`) with strict inline `[chunk_id=<int>]` verification, 4-stage sequential `dspy.GEPA` optimization over singleton-disjoint splits (`165 train + 33 val`), and 5-rung Tier-0 ablation (`4,970` disjoint queries across 5 corpora) plus 7-dataset Pass-1 -> Pass-2 QA and Gold Digger benchmarks.
 - **Public Launch & CI Hygiene:** Cross-platform GitHub Actions CI (`ubuntu-latest` + `windows-latest`), vendor-neutral `YAW_API_KEY` / `OPENAI_API_KEY` env defaults, canonical `docs/` suite, and zero-personal-path ratchet.
 
+[1.0.0]: https://github.com/negatrait/yaw/releases/tag/v1.0.0
 [0.9.0]: https://github.com/negatrait/yaw/releases/tag/v0.9.0

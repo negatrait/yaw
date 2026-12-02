@@ -388,6 +388,7 @@ def _build_reflection_callbacks() -> tuple[Any, Any, Any, dict[str, list[str]]]:
 
     captured: dict[str, list[str]] = {
         "student_models": [],
+        "student_prompts": [],
         "student_turn_budgets": [],
         "reflection_models": [],
         "reflection_prompts": [],
@@ -410,6 +411,7 @@ def _build_reflection_callbacks() -> tuple[Any, Any, Any, dict[str, list[str]]]:
         cur_blob = json.dumps(cur_msgs)
         with lock:
             captured["student_models"].append(str(payload.get("model", "")))
+            captured["student_prompts"].append(json.dumps(msgs))
             if m_tb := re.search(r"Turn \d+ of \d+", cur_blob):
                 captured["student_turn_budgets"].append(m_tb.group(0))
         has_tool_obs = any(m.get("role") == "tool" for m in cur_msgs)
@@ -471,10 +473,10 @@ def _build_reflection_callbacks() -> tuple[Any, Any, Any, dict[str, list[str]]]:
     return _embed, _student_responder, _reflection_responder, captured
 
 
-def test_decoupled_reflection_lm_routes_frontier_model_and_bootstraps_demos(
+def test_decoupled_reflection_lm_routes_frontier_model_without_bloated_demos(
     tmp_path: Path, reflection_bundle: DatasetBundle
 ) -> None:
-    """Gate 2: decoupled reflection_model/reflection_base_url, max_iters 8..12, no brevity bias, and demos."""
+    """Gate 2: decoupled reflection_model/reflection_base_url, max_iters 8..12, no brevity bias, zero demo bloat."""
     _embed, _student_responder, _reflection_responder, captured = _build_reflection_callbacks()
     with (
         wire_opt_server(_student_responder) as (stu_url, _),
@@ -506,13 +508,16 @@ def test_decoupled_reflection_lm_routes_frontier_model_and_bootstraps_demos(
         )
 
     assert captured["student_models"] and all(m == "student-slm-4b" for m in captured["student_models"])
+    assert captured["student_prompts"] and all(
+        "hyper-diligent Research Agent" not in sp for sp in captured["student_prompts"]
+    )
     assert captured["reflection_models"] and all(m == "frontier-reflector" for m in captured["reflection_models"])
     assert captured["student_turn_budgets"]
     budget_max = max(int(tb.split(" of ")[1]) for tb in captured["student_turn_budgets"])
     assert 8 <= budget_max <= 12
     assert captured["reflection_prompts"] and all("be concise" not in p.lower() for p in captured["reflection_prompts"])
     scout_payload = json.loads(Path(audit["scout_program_path"]).read_text(encoding="utf-8"))
-    assert len(scout_payload["react"]["demos"]) >= 1
+    assert scout_payload["react"]["demos"] == []
 
 
 def test_empty_reflection_model_falls_back_to_student_qa_model(

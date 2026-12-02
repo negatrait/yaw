@@ -861,3 +861,86 @@ def test_citation_graph_emits_verified_relations_and_skips_drifted(tmp_path: Pat
         assert target_di in out_docs
         assert drifted_di not in out_docs
         assert other_di not in out_docs
+
+
+def test_wiki_cards_excluded_from_pmi_graph_no_frontmatter_clique(tmp_path: Path) -> None:
+    cfg = make_test_config(
+        tmp_path / "wiki_pmi_clique",
+        wiki_root=tmp_path / "wiki_pmi_clique" / "wiki",
+        chunk_size=600,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    assert cfg.corpus_root is not None and cfg.wiki_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    cfg.wiki_root.mkdir(parents=True)
+
+    primary_docs = {
+        "alpha.md": "# Alpha Core\nAlpha Core couples the cryogenic manifold directly.\n",
+        "beta.md": "# Beta Valve\nBeta Valve regulates the cryogenic manifold pressure.\n",
+        "gamma.md": "# Gamma Sensor\nGamma Sensor logs thermal telemetry.\n",
+        "delta.md": "# Delta Conduit\nDelta Conduit isolates turbine vibration.\n",
+        "epsilon.md": "# Epsilon Relay\nEpsilon Relay monitors grid frequency.\n",
+        "zeta.md": "# Zeta Baffle\nZeta Baffle damps acoustic resonance.\n",
+    }
+    hashes: dict[str, str] = {}
+    for name, body in primary_docs.items():
+        (cfg.corpus_root / name).write_text(body, encoding="utf-8")
+        hashes[name] = fingerprint_str(body.rstrip("\n")).hex()
+
+    cards = (
+        ("card-alpha.md", "Card Alpha", "alpha.md", "Alpha Core"),
+        ("card-beta.md", "Card Beta", "beta.md", "Beta Valve"),
+        ("card-gamma.md", "Card Gamma", "gamma.md", "Gamma Sensor"),
+    )
+    for slug_file, title, src_name, src_title in cards:
+        md = (
+            "---\n"
+            "kind: synthesis\n"
+            "stale: false\n"
+            "updated_at: '2026-12-01T20:00:00Z'\n"
+            "sources:\n"
+            f"- rel_path: {src_name}\n"
+            "  start_line: 1\n"
+            "  end_line: 2\n"
+            f"  source_hash: {hashes[src_name]}\n"
+            "---\n\n"
+            f"# {title}\n\n"
+            f"Grounded synthesis for {src_title} [chunk_id=123].\n\n"
+            "**Aliases (`skos:altLabel`):** none\n"
+            "**Related (`skos:related`):** none\n"
+        )
+        (cfg.wiki_root / slug_file).write_text(md, encoding="utf-8")
+
+    (cfg.corpus_root / "eta.md").write_text("# Eta Null\nDummy none none marker text.\n", encoding="utf-8")
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        assert idx.citation_graph is not None
+        cg = idx.citation_graph
+
+        assert "cryogenic manifold" in cg.pmi_terms
+        for bad_term in (
+            "sources rel_path",
+            "skos altlabel",
+            "skos related",
+            "stale false",
+            "start_line 1",
+            "end_line 2",
+            "kind synthesis",
+            "none none",
+        ):
+            assert bad_term not in cg.pmi_terms
+
+        for tid in range(len(cg.pmi_terms)):
+            s, e = int(cg.pmi_indptr[tid]), int(cg.pmi_indptr[tid + 1])
+            pos_slice = cg.pmi_indices[s:e].tolist()
+            assert any(not idx.rel_path_at(int(p)).startswith("wiki:") for p in pos_slice)
+
+        for slug_file, title, src_name, _ in cards:
+            assert idx.doc_titles.get(f"wiki:{slug_file}") == title
+            card_pos = next(i for i in range(idx.size) if idx.rel_path_at(i) == f"wiki:{slug_file}")
+            out_docs = set(cg.fx[int(cg.fi[card_pos]) : int(cg.fi[card_pos + 1])].tolist())
+            assert idx.distinct_paths.index(src_name) in out_docs
+            assert all(not idx.distinct_paths[d].startswith("wiki:") for d in out_docs)

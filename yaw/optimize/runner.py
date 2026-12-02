@@ -56,11 +56,18 @@ def warm_trainset_wiki(rt: yrt.YawRuntime, trainset: Sequence[dspy.Example], sco
         if gd := getattr(ex, "gold_docs", None):
             pass1_payloads.append((gd, payload))
     yrt.call_on_loop(rt, yrt.wait_for_scout_idle(rt, timeout=None))
-    if not any_queued:
+    has_wiki_in_p1 = any(
+        yc.is_wiki_rel_path(str(r.get("source", {}).get("rel_posix_path", "")))
+        for _, p in pass1_payloads
+        for r in p.get("results", ())
+    )
+    if not any_queued and not has_wiki_in_p1:
         scores = [opt_ds.corpus_recall_5(payload, gd) for gd, payload in pass1_payloads]
         return (sum(scores) / len(scores)) if scores else None
     scores = [
-        opt_ds.corpus_recall_5(yrt.recall_payload_sync(rt, str(ex.question), top_k=20, allow_scout=False), gd)
+        opt_ds.corpus_recall_5(
+            yrt.recall_payload_sync(rt, str(ex.question), top_k=20, allow_scout=False, include_wiki=False), gd
+        )
         for ex in trainset
         if (gd := getattr(ex, "gold_docs", None))
     ]
@@ -223,50 +230,6 @@ def _create_reflection_lm(cfg: yc.YawConfig) -> Any:
     return ywiki.create_lm(replace(cfg, qa_model=r_model, base_url=r_base_url), temperature=1.0)
 
 
-def _select_scout_demo_pool(trainset: Sequence[dspy.Example], limit: int = 12) -> list[dspy.Example]:
-    bridges = [ex for ex in trainset if not getattr(ex, "should_abstain", False)]
-    abstains = [ex for ex in trainset if getattr(ex, "should_abstain", False)]
-    pool: list[dspy.Example] = []
-    idx_b = idx_a = 0
-    while len(pool) < limit and (idx_b < len(bridges) or idx_a < len(abstains)):
-        if idx_b < len(bridges):
-            pool.append(bridges[idx_b])
-            idx_b += 1
-        if len(pool) < limit and idx_a < len(abstains):
-            pool.append(abstains[idx_a])
-            idx_a += 1
-    return pool
-
-
-def _bootstrap_scout_demos(
-    student: dspy.ReAct,
-    trainset: Sequence[dspy.Example],
-    metric: Callable[..., ScoreWithFeedback],
-    s_lm: Any,
-    *,
-    max_bootstrapped_demos: int = 4,
-) -> dspy.ReAct:
-    import dspy
-
-    pool = _select_scout_demo_pool(trainset, limit=max_bootstrapped_demos * 3)
-    if not pool:
-        return student
-
-    def _demo_metric(gold: dspy.Example, pred: dspy.Prediction, trace: Any = None) -> float:
-        return float(metric(gold, pred, trace).score)
-
-    teleprompter = dspy.BootstrapFewShot(
-        metric=_demo_metric,
-        metric_threshold=0.5,
-        max_bootstrapped_demos=max_bootstrapped_demos,
-        max_labeled_demos=0,
-    )
-    with dspy.context(lm=s_lm):
-        compiled = teleprompter.compile(student, trainset=pool)
-    assert isinstance(compiled, dspy.ReAct)
-    return compiled
-
-
 def _execute_4_stage_pipeline(
     rt: yrt.YawRuntime,
     stage: Literal["all", "scout", "qa"],
@@ -301,14 +264,8 @@ def _execute_4_stage_pipeline(
                 qa_max_iters=run_cfg.react_max_iters,
             )
             try:
-                bootstrapped_scout = _bootstrap_scout_demos(
-                    ywiki.build_scout_predictor(tools=scout_tools, max_iters=ywiki.SCOUT_MAX_ITERS),
-                    scout_train,
-                    scout_metric,
-                    opts.s_lm,
-                )
                 best_scout, scout_n, scout_scores, scout_traces = _run_gepa_compile(
-                    bootstrapped_scout,
+                    ywiki.build_scout_predictor(tools=scout_tools, max_iters=ywiki.SCOUT_MAX_ITERS, use_bundled=False),
                     scout_train,
                     scout_val or None,
                     scout_metric,

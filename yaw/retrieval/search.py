@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-from yaw.core import ChunkPointer, EmbedFn, YawRuntimeError, require_strict_int
+from yaw.core import ChunkPointer, EmbedFn, YawRuntimeError, is_wiki_rel_path, require_strict_int
 from yaw.retrieval.db import norm_entity_text, snapshot_tx
 from yaw.retrieval.diffusion import (
     apply_tangent_steer_ops,
@@ -170,6 +170,17 @@ def _apply_title_ref_noisy_or(
     return (1.0 - nrel).astype(np.float32)
 
 
+def _top1_probed_cosine(
+    idx: RetrievalIndex, all_q_cos: _F32, probed_ids: NDArray[np.intp] | None, *, include_wiki: bool
+) -> float | None:
+    if probed_ids is None:
+        return None
+    if include_wiki:
+        return float(all_q_cos[probed_ids].max()) if probed_ids.size > 0 else 0.0
+    prim = [p for p in probed_ids.tolist() if not is_wiki_rel_path(idx.rel_path_at(p))]
+    return float(all_q_cos[prim].max()) if prim else 0.0
+
+
 def _score_query_evidence(
     idx: RetrievalIndex,
     q_emb: _F32,
@@ -181,6 +192,7 @@ def _score_query_evidence(
     t_path: float,
     ops: DiffusionOperators,
     strict: bool = True,
+    include_wiki: bool = True,
 ) -> tuple[
     _F32, _F32, _F32, _F32, float, float, dict[int, _F32], tuple[tuple[NDArray[np.int32], float], ...], float | None
 ]:
@@ -201,9 +213,7 @@ def _score_query_evidence(
         lex_feats = extract_lexical_features(n_eff, q_anch, q_trefs)
         if probed_ids is not None and lex_feats:
             probed_ids = backfill_probed_cosines(idx, q_hat, all_q_cos, probed_ids, lex_feats)
-        top1_cos = (
-            (float(all_q_cos[probed_ids].max()) if probed_ids.size > 0 else 0.0) if probed_ids is not None else None
-        )
+        top1_cos = _top1_probed_cosine(idx, all_q_cos, probed_ids, include_wiki=include_wiki)
         pos_cos = np.clip(all_q_cos.astype(np.float64), 0.0, TANGENT_COS_CLIP)
         if not all_elig:
             pos_cos[~elig] = 0.0
@@ -304,6 +314,7 @@ def prepare_search_rescore(
     raw_root: Path | str | None = None,
     embedding_task_mode: str = "distinct-titled",
     strict: bool = True,
+    include_wiki: bool = True,
 ) -> SearchResult | SentenceRescorePlan:
     """Run L4f + L4c diffusion and return a SentenceRescorePlan when k_eff > 1, else final SearchResult."""
     validated = _validate_search_inputs(
@@ -330,7 +341,17 @@ def prepare_search_rescore(
     dpp_k = pool_k if pool_k is not None else top_k
     with snapshot_tx(conn, require_fts=True):
         q_hat, a0, post, all_q_cos, ev_max, ex_sum, vec_cache, lex_features, top1_cos = _score_query_evidence(
-            idx, query_embedding, query_text, conn, eligible, excl_pos, n_eff, t_path, ops, strict=strict
+            idx,
+            query_embedding,
+            query_text,
+            conn,
+            eligible,
+            excl_pos,
+            n_eff,
+            t_path,
+            ops,
+            strict=strict,
+            include_wiki=include_wiki,
         )
         log_bf = float(ev_max + math.log(ex_sum) - math.log(float(n_eff)))
         order, m_pool = distinct_pool(idx, post, all_q_cos, eligible, dpp_k, n_eff)
@@ -363,6 +384,7 @@ def prepare_search_rescore(
             log_bf,
             lex_features,
             top1_cosine=top1_cos,
+            include_wiki=include_wiki,
         )
         if plan is not None:
             if plan.formatted_sentences:
@@ -384,6 +406,7 @@ def prepare_search_rescore(
         vec_map=vec_cache,
         lex_features=lex_features,
         top1_cosine=top1_cos,
+        include_wiki=include_wiki,
     )
 
 
@@ -410,6 +433,7 @@ def finalize_search_rescore(
         vec_map=plan_vec_map(plan),
         lex_features=plan.lex_features,
         top1_cosine=plan.top1_cosine,
+        include_wiki=plan.include_wiki,
     )
 
 
@@ -430,6 +454,7 @@ def search_index(
     raw_root: Path | str | None = None,
     embedding_task_mode: str = "distinct-titled",
     strict: bool = True,
+    include_wiki: bool = True,
 ) -> SearchResult:
     """Run M_EPIC4_KEFF retrieval: L4f <f2> frontier sharpening, L4c diffusion, Keff sentence MaxSim, and DPP."""
     prepared = prepare_search_rescore(
@@ -447,6 +472,7 @@ def search_index(
         raw_root=raw_root,
         embedding_task_mode=embedding_task_mode,
         strict=strict,
+        include_wiki=include_wiki,
     )
     if isinstance(prepared, SearchResult):
         return prepared

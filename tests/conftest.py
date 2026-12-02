@@ -11,6 +11,28 @@ os.environ.setdefault("COVERAGE_CORE", "ctrace")
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 os.environ.setdefault("LITELLM_TELEMETRY", "False")
 
+_HOST_ENV_KEYS = (
+    "YAW_API_KEY",
+    "OPENAI_API_KEY",
+    "YAW_AUTH_TOKEN",
+    "YAW_BASE_URL",
+    "YAW_EMBEDDING_MODEL",
+    "YAW_QA_MODEL",
+    "YAW_HTTP_HOST",
+    "YAW_HTTP_PORT",
+    "YAW_HTTP_PATH",
+    "YAW_ALLOWED_HOSTS",
+    "YAW_MCP_URL",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_yaw_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    if request.node.get_closest_marker("live") is not None:
+        return
+    for key in _HOST_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(

@@ -73,4 +73,5 @@ jobs:
               assert not bad, f'Leaked repo dirs in wheel: {bad}'
               assert any(n.endswith('yaw/py.typed') for n in names)
               assert any(n.endswith('yaw/baselines.json') for n in names)
+              assert any(n.endswith('yaw/compiled_scout.json') for n in names)
           print('Built cleanly:', whl.name)"

@@ -299,7 +299,7 @@ def scan_split_scout_candidates(
     eff_d = index.d_eff if index.d_eff > 0.0 else 2.0
     cos_floor = 1.0 / math.sqrt(max(2.0, eff_d))
     for ex in examples:
-        payload = yrt.recall_payload_sync(rt, str(ex.question), top_k=20, allow_scout=False)
+        payload = yrt.recall_payload_sync(rt, str(ex.question), top_k=20, allow_scout=False, include_wiki=False)
         gold_docs, gold_answers = getattr(ex, "gold_docs", None), getattr(ex, "gold_answers", ()) or ()
         if (r5 := corpus_recall_5(payload, gold_docs) if gold_docs else None) is not None:
             r5_scores.append(r5)

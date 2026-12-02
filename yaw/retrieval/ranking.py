@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 import numpy as np
 from numpy.typing import NDArray
 
+from yaw.core import is_wiki_rel_path
 from yaw.retrieval.diffusion import rerank_twospace_orth_with_telemetry
 from yaw.retrieval.pointers import dedup_ranked_positions
 from yaw.retrieval.rescore import build_lex_incidence, extract_candidate_links, stack_cached_or_1bit_vecs
@@ -164,6 +165,65 @@ def select_ranked_positions(
     return ranked_out, n_candidates
 
 
+def _filter_and_backfill_ranked(
+    idx: RetrievalIndex,
+    post: NDArray[np.float32],
+    order: Sequence[int],
+    ranked_out: tuple[tuple[int, float], ...],
+    *,
+    limit: int,
+    include_wiki: bool,
+) -> tuple[tuple[tuple[int, float], ...], tuple[tuple[int, int, float], ...]]:
+    if include_wiki:
+        return ranked_out, dedup_ranked_positions(idx, ranked_out, limit=limit, include_island=True)
+    filtered: list[tuple[int, float]] = [
+        (cid, sc)
+        for cid, sc in ranked_out
+        if (pos := idx.pos_of(cid)) is not None and not is_wiki_rel_path(idx.rel_path_at(pos))
+    ]
+    deduped = dedup_ranked_positions(idx, filtered, limit=limit, include_island=True)
+    if len(deduped) < limit and len(order) > len(ranked_out):
+        seen_cids = {cid for cid, _ in filtered}
+        prev_sc = filtered[-1][1] if filtered else 1.0
+        for p in order:
+            if is_wiki_rel_path(idx.rel_path_at(p)):
+                continue
+            cid = int(idx.chunk_ids[p])
+            if cid in seen_cids:
+                continue
+            sc = min(max(0.0, prev_sc - 1e-9), float(post[p]))
+            filtered.append((cid, sc))
+            seen_cids.add(cid)
+            prev_sc = sc
+            if len(filtered) >= limit:
+                deduped = dedup_ranked_positions(idx, filtered, limit=limit, include_island=True)
+                if len(deduped) >= limit:
+                    break
+        deduped = dedup_ranked_positions(idx, filtered, limit=limit, include_island=True)
+    return tuple(filtered), deduped
+
+
+def _resolve_top1_cosine(
+    idx: RetrievalIndex,
+    all_q_cos: NDArray[np.float32],
+    eligible: NDArray[np.bool_],
+    *,
+    all_elig: bool,
+    include_wiki: bool,
+    top1_cosine: float | None,
+) -> float:
+    if top1_cosine is not None:
+        return top1_cosine
+    if include_wiki:
+        return float(all_q_cos.max()) if all_elig else float(all_q_cos[eligible].max())
+    prim = np.fromiter(
+        (not is_wiki_rel_path(idx.rel_path_at(i)) for i in range(idx.size)), dtype=np.bool_, count=idx.size
+    )
+    if not all_elig:
+        prim &= eligible
+    return float(all_q_cos[prim].max()) if bool(prim.any()) else 0.0
+
+
 def build_search_result(
     idx: RetrievalIndex,
     post: NDArray[np.float32],
@@ -183,9 +243,10 @@ def build_search_result(
     alpha_rem_sq: float | None = None,
     lex_cov_frac: float | None = None,
     top1_cosine: float | None = None,
+    include_wiki: bool = True,
 ) -> SearchResult:
-    """Assemble the final `SearchResult` with MaxP island dedup, coverage, next cues, links, and saturation."""
-    ranked_out, n_candidates, computed_alpha_rem_sq, computed_lex_cov_frac = select_ranked_positions_with_telemetry(
+    """Assemble `SearchResult` (`include_wiki=False` filters post-pursuit; `alpha_rem_sq` spans the full pool)."""
+    ranked_out, _n_candidates, computed_alpha_rem_sq, computed_lex_cov_frac = select_ranked_positions_with_telemetry(
         idx,
         post,
         order,
@@ -196,7 +257,14 @@ def build_search_result(
         vec_map=vec_map,
         lex_features=lex_features,
     )
-    deduped = dedup_ranked_positions(idx, ranked_out, limit=top_k + 3, include_island=True)
+    effective_ranked, deduped = _filter_and_backfill_ranked(
+        idx, post, order, ranked_out, limit=top_k + 3, include_wiki=include_wiki
+    )
+    if not include_wiki and lex_cov_frac is None:
+        eff_pos = [p for cid, _ in effective_ranked if (p := idx.pos_of(cid)) is not None]
+        computed_lex_cov_frac = _resolve_total_lex_cov_frac(
+            eff_pos, 0, None, np.zeros(0, dtype=np.float64), lex_features
+        )
     top_entries = deduped[:top_k]
     next_entries = deduped[top_k : top_k + 3]
     top_k_pos = [p for p, _, _ in top_entries]
@@ -206,18 +274,16 @@ def build_search_result(
     coverage = min(1.0, max(0.0, float(post[top_k_pos].sum() / max(post_sum, 1e-12)))) if top_k_pos else 0.0
     next_candidates = tuple((cid, sc) for _, cid, sc in next_entries)
     links = extract_candidate_links(idx, top_k_pos, next_pos)
-    top1_cos = (
-        top1_cosine
-        if top1_cosine is not None
-        else (float(all_q_cos.max()) if all_elig else float(all_q_cos[eligible].max()))
+    top1_cos = _resolve_top1_cosine(
+        idx, all_q_cos, eligible, all_elig=all_elig, include_wiki=include_wiki, top1_cosine=top1_cosine
     )
     return SearchResult(
-        ranked=ranked_out,
+        ranked=effective_ranked,
         log_bf=log_bf,
-        max_chunk_score=ranked_out[0][1] if ranked_out else 0.0,
+        max_chunk_score=effective_ranked[0][1] if effective_ranked else 0.0,
         top1_cosine=top1_cos,
         d_eff=idx.d_eff,
-        n_candidates=n_candidates,
+        n_candidates=len(effective_ranked),
         coverage=coverage,
         next_candidates=next_candidates,
         links=links,

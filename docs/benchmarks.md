@@ -10,9 +10,9 @@
 
 - **Thin `YawRuntime`-Delegated `dspy.ReAct` QA (`yaw/qa.py`):** Zero `dspy.Module` / `dspy.BaseLM` / `dspy.Adapter` subclasses. Declares OpenAI-compatible function calling via `create_lm` (`yaw/wiki/scout.py`, `dspy.lm15.register_provider`), enforces `tool_choice="required"`, samples at `temperature=1.0`, wraps `read_react_dspy_artifact` + `is_abstain_reply`, and builds 4 closure-bound tools (`yrt.build_dspy_tools`: `search_passages` running `recall_payload_sync` directly on worker thread, `lexical_grep`, `expand_neighbors`, `read_chunk`). `aask_runtime` admits runs upfront under `admit_qa_run` (unified `active_queries` under `state_lock` + `async_lm_sem`) with an upfront `EMPTY_INDEX` check, and `ask_question` validates and hydrates every inline `[chunk_id=<int>]` citation against `seen_scores`, the post-episode live `RetrievalIndex` (unless an explicit `index_snapshot` override is passed), and live `wiki:` disk freshness (`CONSISTENCY_ERROR` on drift, `0` SQLite writes during QA).
 - **4-Stage Sequential GEPA (`yaw/optimize/`, `yaw optimize dspy [--stage {all|scout|qa}] [--fresh]`):** Runs inside one isolated canonical `runtime_lifespan(run_cfg, live=True, ready_timeout=None, file_lock=lock)` session (`optimize_yaw.db`, `optimize_scout.json`, `optimize_program.json`, `optimize_coco/coco_lmdb`, default `opt_dir / "optimize_wiki"`):
-  1. **Stage 1 (`collect_split_scout_examples`):** Tier-0 `arecall_payload(..., top_k=20, allow_scout=False)` across `trainset` and `valset`, scoring `corpus_recall_5` over the top 5 non-stale non-`wiki:` passages (`[:5]` after filtering) for parity with `scripts/benchmark.py`, while slicing `passages[:5]` before `should_queue_scout` / `prepare_scout_context` (`trainset` and `valset` strictly separated).
+  1. **Stage 1 (`collect_split_scout_examples`):** Tier-0 `recall_payload_sync(..., top_k=20, allow_scout=False, include_wiki=False)` across `trainset` and `valset`, scoring `corpus_recall_5` over the top 5 non-stale non-`wiki:` passages (`[:5]` after filtering) for parity with `scripts/benchmark.py`, while slicing `passages[:5]` before `should_queue_scout` / `prepare_scout_context` (`trainset` and `valset` strictly separated).
   2. **Stage 2 (`_run_gepa_compile`):** Compiles bare `dspy.ReAct(ScoutCardSignature)` (`build_scout_predictor` over `yrt.build_dspy_tools(..., allow_scout=False, include_title=True)`, `SCOUT_MAX_ITERS = 10`, `tool_choice="required"`) via native `dspy.GEPA` (`InstructionProposalSignature` + `scout_gepa_metric`: `ABSTAIN` gating, `evaluate_scout_prediction`, full-corpus Gold-Document Set F1, `CitationGraph` edge hit, length-invariant Shannon DF vocab bridge, and query capture), saving `.yaw/compiled_scout.json` (`optimize_scout.json`).
-  3. **Stage 3 (`warm_trainset_wiki`):** Calls `reload_scout_predictor`, runs live `arecall_payload(..., top_k=20, allow_scout=True)` on `trainset` only (`valset` never writes cards, keeping Stage 4 order-invariant), awaits `wait_for_scout_idle`, and logs Pass-1 vs Pass-2 `trainset` `corpus_recall_5` (`top_k=20`).
+  3. **Stage 3 (`warm_trainset_wiki`):** Calls `reload_scout_predictor`, runs live `recall_payload_sync(..., top_k=20, allow_scout=True)` on `trainset` only (`valset` never writes cards, keeping Stage 4 order-invariant), awaits `wait_for_scout_idle`, and logs Pass-1 vs Pass-2 `trainset` `corpus_recall_5` (`recall_payload_sync(..., top_k=20, allow_scout=False, include_wiki=False)`).
   4. **Stage 4 (`_run_gepa_compile`):** Compiles bare `dspy.ReAct(QASignature)` (`yrt.build_dspy_tools(..., allow_scout=False)`) via native `dspy.GEPA` over the warmed `RetrievalIndex`, saving `.yaw/compiled_program.json` (`optimize_program.json`) and `dspy_gepa_audit.json` (enriched by `yaw/optimize/runner.py` with compact bounded `failure_traces`: `stage`, `query`, `score`, `abstain_reason`, `pass2_delta_r5`, `kb_cost`, and `missing_gold_docs`).
 - **Singleton `[0, 5+1)` Disjoint GEPA Split (`yaw/datasets/`):** `select_disjoint_dev_indices(bundle, train_count=5, val_count=1)` + `parse_dataset_slice_spec` (`<dataset>@disjoint:<train>:<val>`) select `enterprise_rag_bench_dev` (`135 + 27`), `narrativeqa` Stories `0`/`1` (`5 + 1`, scoping only selected story docs when `full_corpus=False`), and lowest-index singleton components (`0` shared gold docs with `train`, `val`, or remaining `994 / 1,000` queries) on `musique`, `nq`, `popqa`, `hotpotqa`, and `2wikimultihopqa`. The default joined split yields **`165 train + 33 val = 198`** (`<= 35` GEPA val threshold) while leaving **`99.4%` (`994 / 1,000`)** of every full `1,000`-query benchmark 100% gold-doc-disjoint (with `HELD_OUT_DATASETS` guarded unless explicit `@disjoint`).
 
@@ -68,7 +68,22 @@ Macro mean across `2wikimultihopqa`, `hotpotqa`, `popqa`, `nq`, and `musique` (`
 - **Step D (Uncompiled vs. GEPA-Compiled QA, First `50` Qs):**
   - `musique`: Uncompiled `EM 0.2800 / F1 0.3614 / R@5 0.6633` (`674,016` tokens, `3.64` turns) -> Compiled `EM 0.3600 / F1 0.4293 / R@5 0.6683` (`671,507` tokens, `3.54` turns; **`+0.0800 EM / +0.0679 F1`**).
   - `2wikimultihopqa`: Uncompiled `EM 0.3800 / F1 0.4983 / R@5 0.9600` (`389,657` tokens, `2.88` turns) -> Compiled `EM 0.3600 / F1 0.4506 / R@5 0.9600` (`424,719` tokens, `3.04` turns; `-0.0200 EM / -0.0477 F1`).
-- **Known Scope Limits (`Zero-Theater Disclosure`):** Full-scale `512k`-doc ERB (`P8-4`) indexing & `5,755`-query shootout have not yet been run end-to-end on local hardware, and `0.9.0` Scout Pass-1 -> Pass-2 retrieval/QA lift leaves substantial headroom vs. `R@20` (`0.9382`); `1.0.0-rc1` Gates 1–3 in [roadmap.md](roadmap.md) target full-stack end-to-end Scout training, closed-loop recall telemetry, and `<= 125 ms` full-`Keff` latency.
+- **Known Scope Limits (`Zero-Theater Disclosure`):** Full-scale `512k`-doc ERB (`P8-4`) indexing & `5,755`-query shootout remain open post-`1.0` on local hardware; `0.9.0` Scout lift left substantial headroom vs. `R@20` (`0.9382`), while `1.0.0` Gates 2, 3, and 8 are verified in the `1.0.0` benchmark sections below.
+
+### `1.0.0-rc1` (`53ef3b9`) Gate 3 Disjoint 5-Corpus Re-Benchmark (`4,970` Qs) & Latency Breakdown
+Rebuilt all 5 disjoint SQLite indexes (`994` gold-doc-disjoint queries each = `4,970` total, `embeddinggemma-2`, 768-dim, `integrity.passed = true` on all 5 runs):
+
+| Dataset (`docs`) | `Recall@1` | `Recall@2` | `Recall@5` | `Recall@10` | `Recall@20` | `MRR` | Run `p50` / `p95` (ms) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `2wikimultihopqa` (`6,119`) | `0.4369` | `0.7681` | `0.9515` | `0.9874` | `0.9942` | `0.9955` | `142.75 / 230.10` |
+| `hotpotqa` (`9,811`) | `0.4678` | `0.8758` | `0.9562` | `0.9738` | `0.9804` | `0.9635` | `163.15 / 257.90` |
+| `musique` (`11,656`) | `0.3380` | `0.5364` | `0.7029` | `0.7713` | `0.8182` | `0.8961` | `151.30 / 294.00` |
+| `nq` (`9,633`) | `0.2626` | `0.4106` | `0.7016` | `0.9361` | `0.9794` | `0.8211` | `203.55 / 306.80` |
+| `popqa` (`8,676`) | `0.3340` | `0.4447` | `0.6831` | `0.8345` | `0.8717` | `0.8072` | `162.20 / 253.30` |
+| **Macro Mean (`4,970` Qs)** | **`0.3679`** | **`0.6071`** | **`0.7991`** | **`0.9006`** | **`0.9288`** | **`0.8967`** | `164.59` (vs `0.9.0` `169.23`) |
+
+- **300-Q (`60`/DS) Latency Breakdown (`embed_batch_size=16`, sync):** `Search CPU = 17.56 / 28.95 ms`, `Query Embed HTTP = 32.10 ms`, `Keff B&B HTTP = 142.37 / 316.43 ms` (`6845/6879` sents = `-0.5%`), `Cold Total = 191.50 / 368.15 ms` (`158.17 ms` search-only), `Warm Total = 47.64 / 63.71 ms` (`15.95 ms` search-only), **`fast=True (k=5)` = `45.96 / 61.10 ms`** (`14.97 ms` search-only, clearing `< 50 ms` hook target).
+- **150-Q (`30`/DS) Async Production-Path (`acall`) Probe:** `b=16` (`top_k=20`) = `167.96 / 288.65 ms` (`135.60 ms` search-only, `117.54 ms` `keff_http`); `b=64` (`top_k=20`) = `155.18 / 242.68 ms` (**`123.84 ms` search-only**, `107.25 ms` `keff_http`); `b=64` (`top_k=5`, `12c` B&B) = `151.47 / 243.17 ms` (**`120.39 ms` search-only**, `3392/3416 = -0.7%` sents).
 
 ### Coarse 4-Bit IVF & Blocked `rabitq_dot_lut` Scale Probe (`2026-12-01`)
 Measured in-process on Windows Python 3.14 (`D = 768`) against `rabitqlib 0.9.0` (`IvfIndex`, `nbits=4`, exact quantization) and `32,768`-blocked single-thread `rabitq_dot_lut`:
@@ -80,6 +95,42 @@ Measured in-process on Windows Python 3.14 (`D = 768`) against `rabitqlib 0.9.0`
 | Scaled `2,000,000` (from `93,142` manifold) | `405.22 ms` | `K=1414, nprobe=76, k=2828` | `84.03 s` | **`8.68 / 10.26 ms`** | `+1,056.9 MiB` incremental IVF RAM (`220 MiB` at `nbits=1` / `785 MiB` disk at `nbits=4`) |
 
 - Earlier synthetic `N = 2,083,651, D = 768` SoA `1`-bit baseline (`2026-11-26`): `rabitq_dot_lut` `250.8 ms` p50 (`1,017.9 ms` naive 2D gather), `eval_pos_beta_nats_lut` `46.1 ms` p50.
+
+### `1.0.0` Gate 2 5-Dataset Pass-1 -> Pass-2 Retrieval Verification (`250` Disjoint Qs, `82` Wiki Cards)
+Measured after pure-`dspy.GEPA` Gold Digger Scout compilation (`yaw/compiled_scout.json`, `4,648` B, `0` demos), surgical `wiki:` PMI boilerplate cleaning (`yaw/retrieval/graph.py`), and `include_wiki=False` primary top-20 extraction (`yaw/runtime/recall_ops.py`) with `lint_wiki ok=True, issues=0` and `0` boilerplate/pure-wiki PMI terms across all 5 datasets (`50` Qs/DS):
+
+| Dataset | `max_wiki` (`raw[:20]`) | `Recall@5` (`P1 -> P2 pre -> P2 post`) | `ΔR@5` (vs `P1`) | `Recall@20` (`P1 -> P2 post`) | `ΔR@20` (vs `P1`) |
+| --- | --- | --- | --- | --- | --- |
+| `musique` | `1` | `0.7100 -> 0.7383 -> 0.7500` | **`+0.0400`** | `0.8167 -> 0.8467` | **`+0.0300`** |
+| `popqa` | `1` | `0.6200 -> 0.6400 -> 0.6300` | **`+0.0100`** | `0.8900 -> 0.8900` | `+0.0000` |
+| `nq` | `1` | `0.6573 -> 0.6390 -> 0.6390` | `-0.0183` | `0.9943 -> 0.9463` | `-0.0480` |
+| `2wikimultihopqa` | `3` | `0.9700 -> 0.9850 -> 0.9900` | **`+0.0200`** | `0.9950 -> 0.9950` | `+0.0000` |
+| `hotpotqa` | `1` | `0.9900 -> 0.9900 -> 0.9900` | `+0.0000` | `0.9900 -> 0.9900` | `+0.0000` |
+| **Macro Mean (`250` Qs)** | `—` | **`0.7895 -> 0.7985 -> 0.7998`** | **`+0.0103`** | `0.9372 -> 0.9336` | `-0.0036` |
+
+- **Macro `R@1/@2/@10` (`P1 -> P2 post`):** `0.3741 -> 0.3660` (`-0.0081`), `0.6077 -> 0.5966` (`-0.0111`), `0.9012 -> 0.9078` (**`+0.0067`**).
+- **Honest 4B `Zero-Theater` Disclosure (`nq` & QA):** All `nq` Pass-2 misses occurred on `4` queries (`Q0, Q7, Q18, Q24`) where 4B `gemma-4-e4b` Scout wrote query-echoing cards citing valid alternative primary Wikipedia docs (capturing `35%–67%` Hop-0 `p0`); live 2-pass `gemma-4-e4b` QA on `musique` halted via fail-fast `YawRuntimeError` (`[MODEL_ERROR]`, missing `[chunk_id=...]`) rather than masking invalid citations.
+
+### Section 11 Live Consolidation Loop (`musique` Clean Snapshot, `max_cards = 10`)
+- Running `yaw consolidate --apply --max-cards 10` on clean `musique` discovered `10` PMI blind spots (`pmi = 60.06–227.97`), queued `10/10`, and synthesized `7` valid cards (`lint_wiki`: `cards_checked=7, ok=True, issues=()`).
+- **`50` cold disjoint queries:** `Recall@5 = 0.7100 -> 0.7100` (`+0.0000`, `p = 1.0`, `1` blindspot-touching query already `1.0000`); `7/10` top mined pairs linked duplicate `.md` chunks sharing identical H1 titles (`3/10` distinct-title pairs).
+
+### `1.0.0` Gate 8 Cold-Session Agent A/B Proof (`81` Files / `1,561` Chunks Live Index)
+Measured across paired cold-session `research` subagents (`4` non-path-leaking engineering questions over `yaw/`, `docs/`, and `.yaw/gate8_ab/raw/ops-queue-policy.md` updated live via `write_raw_and_sync` `64 -> 256`):
+
+| Metric | Arm OFF (Unindexed Exploration) | Arm ON (YAW `PreInvocation`, `top_k=2, fast=True`) | Delta |
+| --- | --- | --- | --- |
+| Factual accuracy / ungrounded claims | `4/4` (`0` ungrounded) | `4/4` (`0` ungrounded) | Tie (`100%`) |
+| Superseded-edit freshness (`256` vs `64`) | `256` wins | `256` wins | Tie (`100%`) |
+| Planner turns | `9` | `6` | **`-33.3%`** |
+| Tool calls | `28` | `22` | **`-21.4%`** |
+| Uncached `input_tokens` | `147,751` | `76,872` | **`-48.0%`** |
+| Total input tokens (`input + cache_read`) | `732,858` | `306,991` | **`-58.1%`** |
+| Output tokens / tool output bytes | `8,258` / `97,887 B` | `4,456` / `78,714 B` | **`-46.0%`** / **`-19.6%`** |
+| Wall-clock time | `61.00 s` | `28.00 s` | **`-54.1%` (`2.18x`)** |
+| Hook `recall(..., fast=True)` latency | `—` | `45.33–67.40 ms` / slip | `4` live slips |
+
+- **Control Pilot Note (Zero-Theater):** When a separate control pair leaked all `4` exact file paths in the prompt, both arms finished in `4` turns / `6` tool calls and Arm ON added `+12,121` total input tokens (`122,897 -> 135,018`, `20.00 s -> 22.00 s`), confirming YAW's savings come specifically from eliminating unindexed discovery.
 
 ## 4. External Literature References
 

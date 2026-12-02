@@ -124,13 +124,15 @@ def _hydrate_keff_passages(
     return yw.verify_wiki_passages_freshness(raw, corpus_root, wiki_root, raw_root=raw_root), next_titles
 
 
-def _validate_recall_args(query: str, top_k: int, max_chars: int | None, fast: bool) -> str:
+def _validate_recall_args(query: str, top_k: int, max_chars: int | None, fast: bool, include_wiki: bool = True) -> str:
     q = validate_text_input(query, "Query")
     require_strict_int(top_k, "recall(): top_k", min_value=1, max_value=MAX_RECALL_TOP_K)
     if max_chars is not None:
         require_strict_int(max_chars, "recall(): max_chars", min_value=0)
     if not isinstance(fast, bool):
         raise YawRuntimeError("INVALID_INPUT", "recall(): fast must be a bool.")
+    if not isinstance(include_wiki, bool):
+        raise YawRuntimeError("INVALID_INPUT", "recall(): include_wiki must be a bool.")
     return q
 
 
@@ -148,6 +150,7 @@ def _prepare_recall_sync(
     top_k: int,
     max_chars: int | None,
     fast: bool,
+    include_wiki: bool = True,
 ) -> tuple[SearchResult | SentenceRescorePlan, tuple[HydratedPassage, ...] | None, dict[int, str]]:
     conn = get_ro_conn(rt, db_path)
     with yr.snapshot_tx(conn, require_fts=True):
@@ -163,11 +166,19 @@ def _prepare_recall_sync(
             raw_root=raw_root,
             embedding_task_mode=task_mode,
             strict=False,
+            include_wiki=include_wiki,
         )
         if isinstance(prepared, yr.SentenceRescorePlan):
             return prepared, None, {}
         return prepared, *hydrate_result_passages(
-            conn, index, prepared, corpus_root, top_k, wiki_root, raw_root=raw_root, max_chars=max_chars
+            conn,
+            index,
+            prepared,
+            corpus_root,
+            top_k,
+            wiki_root,
+            raw_root=raw_root,
+            max_chars=max_chars,
         )
 
 
@@ -207,8 +218,9 @@ async def _arecall_core(
     max_chars: int | None = None,
     fast: bool = False,
     _admitted: bool = False,
+    include_wiki: bool = True,
 ) -> tuple[RetrievalIndex, SearchResult | None, tuple[HydratedPassage, ...], dict[int, str], int]:
-    q = _validate_recall_args(query, top_k, max_chars, fast)
+    q = _validate_recall_args(query, top_k, max_chars, fast, include_wiki)
     task_mode = rt.config.embedding_task_mode
     raw_root = resolve_raw_root(rt.config)
     async with admit_runtime_read(rt, "recall", _admitted=_admitted) as (_, db_path, corpus_root, wiki_root):
@@ -232,6 +244,7 @@ async def _arecall_core(
             top_k=top_k,
             max_chars=max_chars,
             fast=fast,
+            include_wiki=include_wiki,
         )
         if isinstance(prepared, yr.SentenceRescorePlan):
             sent_vecs = await aembed_texts(rt, list(prepared.formatted_sentences))
@@ -261,9 +274,10 @@ def recall_core_sync(
     max_chars: int | None = None,
     fast: bool = False,
     _admitted: bool = False,
+    include_wiki: bool = True,
 ) -> tuple[RetrievalIndex, SearchResult | None, tuple[HydratedPassage, ...], dict[int, str], int]:
     """Execute synchronous zero-LLM recall on the calling thread and return `(index, res, passages, titles, gen)`."""
-    q = _validate_recall_args(query, top_k, max_chars, fast)
+    q = _validate_recall_args(query, top_k, max_chars, fast, include_wiki)
     task_mode = rt.config.embedding_task_mode
     raw_root = resolve_raw_root(rt.config)
     with admit_sync_read(rt, "recall", _admitted=_admitted) as (_, db_path, corpus_root, wiki_root):
@@ -286,6 +300,7 @@ def recall_core_sync(
             top_k=top_k,
             max_chars=max_chars,
             fast=fast,
+            include_wiki=include_wiki,
         )
         if isinstance(prepared, yr.SentenceRescorePlan):
             sent_vecs = embed_texts_sync(rt, list(prepared.formatted_sentences))
@@ -334,9 +349,12 @@ async def arecall_payload(
     fast: bool = False,
     _admitted: bool = False,
     session_key: str = "default",
+    include_wiki: bool = True,
 ) -> dict[str, Any]:
     """Execute asynchronous zero-LLM recall, queue deduplicated scouting, and build the canonical slip."""
-    core_res = await _arecall_core(rt, query, top_k=top_k, max_chars=max_chars, fast=fast, _admitted=_admitted)
+    core_res = await _arecall_core(
+        rt, query, top_k=top_k, max_chars=max_chars, fast=fast, _admitted=_admitted, include_wiki=include_wiki
+    )
     return _finish_recall_payload(rt, query, core_res, allow_scout=allow_scout, fast=fast, session_key=session_key)
 
 
@@ -350,7 +368,10 @@ def recall_payload_sync(
     fast: bool = False,
     _admitted: bool = False,
     session_key: str = "default",
+    include_wiki: bool = True,
 ) -> dict[str, Any]:
     """Execute synchronous zero-LLM recall on the calling thread and build the canonical slip."""
-    core_res = recall_core_sync(rt, query, top_k=top_k, max_chars=max_chars, fast=fast, _admitted=_admitted)
+    core_res = recall_core_sync(
+        rt, query, top_k=top_k, max_chars=max_chars, fast=fast, _admitted=_admitted, include_wiki=include_wiki
+    )
     return _finish_recall_payload(rt, query, core_res, allow_scout=allow_scout, fast=fast, session_key=session_key)

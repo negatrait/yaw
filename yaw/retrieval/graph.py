@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 import sqlite3
 import struct
 import tempfile
@@ -14,7 +15,7 @@ from typing import BinaryIO
 import numpy as np
 from numpy.typing import NDArray
 
-from yaw.core import DASH_RE, is_wiki_rel_path, require_corpus_dir
+from yaw.core import DASH_RE, is_wiki_rel_path, leading_frontmatter_end, require_corpus_dir
 from yaw.retrieval.db import norm_entity_text, snapshot_tx
 from yaw.retrieval.hydration import FileCache, is_markdown_path
 from yaw.retrieval.operators import build_dc_csr, csr_indptr
@@ -32,6 +33,18 @@ _RADIX_BUF_BYTES = 262_144
 _SPILL_MEM_LIMIT = 8 * 1024 * 1024
 _REC_STRUCT = struct.Struct("<III")
 _REC_DTYPE = np.dtype([("a", "<u4"), ("b", "<u4"), ("u", "<u4")])
+_WIKI_SKOS_LINE_RE = re.compile(r"(?im)^\*\*(?:Aliases|Related)\s*\(`?skos:(?:altLabel|related)`?\):\*\*.*$")
+_WIKI_CHUNK_CITE_RE = re.compile(r"\[chunk_id=\d+\]")
+
+
+def _clean_wiki_pmi_chunk(raw_chunk: str, start_line: int, end_line: int, fm_end: int) -> str:
+    body = raw_chunk
+    if fm_end > 0 and start_line <= fm_end:
+        if end_line <= fm_end:
+            return ""
+        body = "\n".join(raw_chunk.splitlines()[fm_end - start_line + 1 :])
+    body = _WIKI_SKOS_LINE_RE.sub("", body)
+    return _WIKI_CHUNK_CITE_RE.sub("", body)
 
 
 def _intern_token(
@@ -147,6 +160,8 @@ def _aggregate_pmi_recs(
     n64: np.int64,
     db: int,
     surviving: list[tuple[int, str, NDArray[np.int32]]],
+    *,
+    wiki_doc_mask: NDArray[np.bool_] | None = None,
 ) -> None:
     if recs.size < 2:
         return
@@ -169,7 +184,8 @@ def _aggregate_pmi_recs(
         s_i, e_i = int(starts[r_idx]), int(ends[r_idx])
         u_slice = u_col[s_i:e_i].astype(np.int32, copy=False)
         d_slice = path_idx_arr[u_slice]
-        if bool(np.any(d_slice[1:] != d_slice[0])):
+        has_primary = wiki_doc_mask is None or bool(np.any(~wiki_doc_mask[d_slice]))
+        if bool(np.any(d_slice[1:] != d_slice[0])) and has_primary:
             term = f"{id_to_token[int(run_a[r_idx])]} {id_to_token[int(run_b[r_idx])]}"
             surviving.append((int(u_slice.size), term, u_slice.copy()))
 
@@ -182,6 +198,8 @@ def _aggregate_pmi_bucket(
     n64: np.int64,
     db: int,
     surviving: list[tuple[int, str, NDArray[np.int32]]],
+    *,
+    wiki_doc_mask: NDArray[np.bool_] | None = None,
 ) -> None:
     try:
         if bpath.stat().st_size == 0:
@@ -191,7 +209,7 @@ def _aggregate_pmi_bucket(
         return
     recs = np.fromfile(bpath, dtype=_REC_DTYPE)
     bpath.unlink()
-    _aggregate_pmi_recs(recs, id_to_token, w_df_arr, path_idx_arr, n64, db, surviving)
+    _aggregate_pmi_recs(recs, id_to_token, w_df_arr, path_idx_arr, n64, db, surviving, wiki_doc_mask=wiki_doc_mask)
 
 
 def _finalize_pmi_csr(
@@ -366,20 +384,44 @@ def _stream_pass1_chunks(
     cap_cnt: list[int] = []
     w_df: list[int] = []
     buf_bytes = 0
+    wiki_fm_end: dict[int, int] = {}
+    has_wiki = any(is_wiki_rel_path(dp) for dp in cols.distinct_paths)
+
+    def _on_wiki_lines(dp: int, rel: str, lines: Sequence[str]) -> None:
+        if is_wiki_rel_path(rel):
+            wiki_fm_end[dp] = leading_frontmatter_end(lines)
+
     with contextlib.ExitStack() as stack:
 
         def _spill_bucket(k: int) -> None:
             nonlocal buf_bytes
             buf_bytes -= _spill_radix_bucket(k, buckets, writers, bucket_paths, stack)
 
-        for doc_pos, _rel, doc_title, chunk_texts in hydrate_doc_chunks_iter(
-            conn, cols, dc_indptr, dc_indices, c_root, extract_titles_for=md_targets, wiki_root=w_root, raw_root=r_root
+        for doc_pos, rel, doc_title, chunk_texts in hydrate_doc_chunks_iter(
+            conn,
+            cols,
+            dc_indptr,
+            dc_indices,
+            c_root,
+            extract_titles_for=md_targets,
+            wiki_root=w_root,
+            raw_root=r_root,
+            on_doc_lines=_on_wiki_lines if has_wiki else None,
         ):
             if doc_title:
                 doc_titles_list[doc_pos] = DASH_RE.sub("-", doc_title)
+            is_wiki = is_wiki_rel_path(rel)
+            fm_end = wiki_fm_end.get(doc_pos, 0)
             for u, raw_chunk in chunk_texts:
+                chunk_for_pmi = (
+                    _clean_wiki_pmi_chunk(raw_chunk, int(cols.start_line[u]), int(cols.end_line[u]), fm_end)
+                    if is_wiki
+                    else raw_chunk
+                )
+                if is_wiki and not chunk_for_pmi.strip():
+                    continue
                 buf_bytes += _process_pass1_chunk(
-                    u, raw_chunk, token_to_id, id_to_token, tot_cnt, cap_cnt, w_df, buckets, _spill_bucket
+                    u, chunk_for_pmi, token_to_id, id_to_token, tot_cnt, cap_cnt, w_df, buckets, _spill_bucket
                 )
                 if buf_bytes >= _SPILL_MEM_LIMIT:
                     _flush_radix_buckets(_spill_bucket)
@@ -402,6 +444,7 @@ def _run_pmi_pass1(
 ) -> tuple[frozenset[str], tuple[str, ...], list[tuple[int, str, NDArray[np.int32]]]]:
     nd = len(cols.distinct_paths)
     doc_titles_list = [""] * nd
+    wiki_doc_mask = np.fromiter((is_wiki_rel_path(dp) for dp in cols.distinct_paths), dtype=bool, count=nd)
     surviving: list[tuple[int, str, NDArray[np.int32]]] = []
     with tempfile.TemporaryDirectory(prefix="yaw_pmi_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -428,11 +471,29 @@ def _run_pmi_pass1(
         n64 = np.int64(n)
         for k in range(_RADIX_BUCKETS):
             if writers[k] is not None:
-                _aggregate_pmi_bucket(bucket_paths[k], id_to_token, w_df_arr, cols.path_idx, n64, db, surviving)
+                _aggregate_pmi_bucket(
+                    bucket_paths[k],
+                    id_to_token,
+                    w_df_arr,
+                    cols.path_idx,
+                    n64,
+                    db,
+                    surviving,
+                    wiki_doc_mask=wiki_doc_mask,
+                )
             elif buckets[k]:
                 recs = np.frombuffer(buckets[k], dtype=_REC_DTYPE).copy()
                 buckets[k].clear()
-                _aggregate_pmi_recs(recs, id_to_token, w_df_arr, cols.path_idx, n64, db, surviving)
+                _aggregate_pmi_recs(
+                    recs,
+                    id_to_token,
+                    w_df_arr,
+                    cols.path_idx,
+                    n64,
+                    db,
+                    surviving,
+                    wiki_doc_mask=wiki_doc_mask,
+                )
         buckets.clear()
         del id_to_token, w_df, w_df_arr
     return prop_nouns, tuple(doc_titles_list), surviving

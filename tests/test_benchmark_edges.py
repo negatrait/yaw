@@ -1169,3 +1169,117 @@ def test_benchmark_main_isolates_toml_wiki_raw_roots_and_disables_scout_on_final
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_recall_include_wiki_false_pulls_primary_top_k_after_wiki_diffusion(tmp_path: Path) -> None:
+    import asyncio
+    import functools
+    from typing import cast
+
+    from cocoindex.connectorkits.fingerprint import fingerprint_str
+
+    import yaw.runtime as yrt
+    from tests.wire_replay import make_test_config, topic_embed
+
+    topics = (("alpha", "beta"), ("gamma", "delta"))
+    cfg = make_test_config(
+        tmp_path,
+        wiki_root=tmp_path / "wiki",
+        raw_root=tmp_path / "raw",
+        chunk_size=300,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    assert cfg.corpus_root is not None and cfg.wiki_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    cfg.wiki_root.mkdir(parents=True)
+
+    for i in range(6):
+        (cfg.corpus_root / f"d_{i}.md").write_text(f"# Doc {i}\nAlpha beta note {i}.\n", encoding="utf-8")
+    target_txt = "# Bridge Target\nGamma delta resolution fact.\n"
+    (cfg.corpus_root / "target.md").write_text(target_txt, encoding="utf-8")
+    target_hash = fingerprint_str(target_txt.rstrip("\n")).hex()
+    (cfg.wiki_root / "bridge-card.md").write_text(
+        "---\n"
+        "kind: concept\n"
+        "stale: false\n"
+        "updated_at: '2026-12-01T20:00:00Z'\n"
+        "sources:\n"
+        "- rel_path: target.md\n"
+        "  start_line: 1\n"
+        "  end_line: 2\n"
+        f"  source_hash: {target_hash}\n"
+        "---\n\n"
+        "# Alpha Beta Bridge\n\n"
+        "Alpha beta summary linking Bridge Target.\n",
+        encoding="utf-8",
+    )
+    emb = functools.partial(topic_embed, dim=32, topics=topics, weight=3.0, noise_scale=0.002)
+
+    async def _run() -> None:
+        async with yrt.runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=emb, enable_scout=False) as rt:
+            with_wiki = await yrt.arecall_payload(rt, "alpha beta", top_k=5, allow_scout=False, include_wiki=True)
+            with_paths = [r["source"]["rel_posix_path"] for r in with_wiki["results"]]
+            assert "wiki:bridge-card.md" in with_paths
+            assert len(with_paths) == 5
+
+            no_wiki = await yrt.arecall_payload(rt, "alpha beta", top_k=5, allow_scout=False, include_wiki=False)
+            no_paths = [r["source"]["rel_posix_path"] for r in no_wiki["results"]]
+            assert len(no_paths) == 5
+            assert all(not p.startswith("wiki:") for p in no_paths)
+            assert "target.md" in no_paths
+            res_ids = {int(r["chunk_id"]) for r in no_wiki["results"]}
+            next_ids = {int(n["chunk_id"]) for n in no_wiki.get("next", ())}
+            assert res_ids.isdisjoint(next_ids)
+            idx = yrt.get_retrieval_index(rt)
+            assert all(
+                (pos := idx.pos_of(cid)) is not None and not idx.rel_path_at(pos).startswith("wiki:")
+                for cid in next_ids
+            )
+            wiki_cids = {int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i).startswith("wiki:")}
+            assert wiki_cids
+            assert all(
+                int(lk["src"]) not in wiki_cids and int(lk["dst"]) not in wiki_cids for lk in no_wiki.get("links", ())
+            )
+            assert float(no_wiki.get("coverage", 0.0)) <= float(with_wiki.get("coverage", 0.0))
+
+            import contextlib
+
+            import yaw.retrieval as yr
+
+            assert cfg.db_path is not None
+            with contextlib.closing(yr.open_readonly_db(cfg.db_path)) as ro_conn:
+                q_vec = emb(["alpha beta"])[0]
+                sr = yr.search_index(
+                    idx, q_vec, query_text="alpha beta", conn=ro_conn, top_k=5, pool_k=None, include_wiki=False
+                )
+                assert len(sr.ranked) >= 5
+                assert sr.n_candidates == len(sr.ranked)
+                assert all(
+                    (pos := idx.pos_of(cid)) is not None and not idx.rel_path_at(pos).startswith("wiki:")
+                    for cid, _ in sr.ranked
+                )
+
+            from yaw.retrieval.ranking import _filter_and_backfill_ranked
+            from yaw.retrieval.search import _top1_probed_cosine
+
+            tied_q_cos = np.array(
+                [0.99 if idx.rel_path_at(i).startswith("wiki:") else 0.3 for i in range(idx.size)], dtype=np.float32
+            )
+            probed_all = np.arange(idx.size, dtype=np.intp)
+            assert _top1_probed_cosine(idx, tied_q_cos, probed_all, include_wiki=False) == pytest.approx(0.3)
+            flat_post = np.full(idx.size, 0.5, dtype=np.float32)
+            non_wiki_pos = [i for i in range(idx.size) if not idx.rel_path_at(i).startswith("wiki:")]
+            wiki_pos = next(i for i in range(idx.size) if idx.rel_path_at(i).startswith("wiki:"))
+            ranked_seed = ((int(idx.chunk_ids[wiki_pos]), 0.9), (int(idx.chunk_ids[non_wiki_pos[0]]), 0.5))
+            eff_r, _ = _filter_and_backfill_ranked(
+                idx, flat_post, [wiki_pos, *non_wiki_pos], ranked_seed, limit=5, include_wiki=False
+            )
+            assert len(eff_r) >= 5
+            assert all(eff_r[k][1] > eff_r[k + 1][1] for k in range(len(eff_r) - 1))
+
+            with pytest.raises(YawRuntimeError) as exc_info:
+                await yrt.arecall_payload(rt, "alpha beta", top_k=5, allow_scout=False, include_wiki=cast(Any, "bad"))
+            assert exc_info.value.code == "INVALID_INPUT"
+
+    asyncio.run(_run())

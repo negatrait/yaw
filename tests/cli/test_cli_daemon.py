@@ -661,6 +661,39 @@ def test_cli_daemon_stop_failure_paths_over_real_http_and_locks(
         held.release()
 
 
+def _assert_live_zero_timeout_sentinel(
+    tmp_path: Path,
+    err_log: Path,
+    await_listening_sentinel: Any,
+) -> None:
+    ready_flag = tmp_path / "live_zero.ready"
+    proc_live_zero = subprocess.Popen(
+        [
+            sys.executable,
+            "-S",
+            "-c",
+            "import sys, time; sys.stdout.write('YAW_LISTENING\\n'); sys.stdout.flush(); "
+            "open(sys.argv[1], 'w').close(); time.sleep(5)",
+            str(ready_flag),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        wait_until = time.monotonic() + 5.0
+        while not ready_flag.exists() and time.monotonic() < wait_until:
+            time.sleep(0.01)
+        assert ready_flag.exists()
+        assert proc_live_zero.poll() is None
+        await_listening_sentinel(proc_live_zero, err_log, timeout=0.0)
+        assert proc_live_zero.poll() is None
+        assert proc_live_zero.stdout is not None and proc_live_zero.stdout.closed
+    finally:
+        if proc_live_zero.poll() is None:
+            proc_live_zero.kill()
+            proc_live_zero.wait(timeout=5)
+
+
 def test_cli_await_sentinel_rollback_and_readiness_edges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import yaw.cli.daemon as cli_daemon
     from yaw.cli.daemon import (
@@ -725,26 +758,7 @@ def test_cli_await_sentinel_rollback_and_readiness_edges(tmp_path: Path, monkeyp
             proc_open_pipe.wait(timeout=5)
 
     # Live child (poll() is None) with buffered YAW_LISTENING must survive timeout <= 0.0 via brief reader poll
-    proc_live_zero = subprocess.Popen(
-        [
-            sys.executable,
-            "-S",
-            "-c",
-            "import sys, time; sys.stdout.write('YAW_LISTENING\\n'); sys.stdout.flush(); time.sleep(5)",
-        ],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        time.sleep(0.05)
-        assert proc_live_zero.poll() is None
-        await_listening_sentinel(proc_live_zero, err_log, timeout=0.0)
-        assert proc_live_zero.poll() is None
-        assert proc_live_zero.stdout is not None and proc_live_zero.stdout.closed
-    finally:
-        if proc_live_zero.poll() is None:
-            proc_live_zero.kill()
-            proc_live_zero.wait(timeout=5)
+    _assert_live_zero_timeout_sentinel(tmp_path, err_log, await_listening_sentinel)
 
     err_log.write_text("stalled before listen", encoding="utf-8")
     proc_hang = subprocess.Popen(

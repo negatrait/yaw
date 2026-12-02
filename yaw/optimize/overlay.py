@@ -246,11 +246,13 @@ def _eval_retrieval_top20(
         query_text=query,
         conn=conn,
         top_k=20,
+        pool_k=yret.recall_pool_k(20),
         embed_fn=embed_fn,
         corpus_root=corpus_root,
         wiki_root=wiki_root,
         raw_root=raw_root,
         embedding_task_mode=task_mode,
+        include_wiki=False,
     )
     raw = yret.hydrate_ranked_passages(
         index, res.ranked, corpus_root, conn=conn, top_k=20, include_island=True, wiki_root=wiki_root, raw_root=raw_root
