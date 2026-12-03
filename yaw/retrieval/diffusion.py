@@ -384,17 +384,7 @@ def _select_best_candidate(gains: NDArray[np.float64], cids: NDArray[np.int64]) 
     return best
 
 
-def _lattice_terminal_telemetry(
-    s_vec: NDArray[np.float64], cov_sem: NDArray[np.bool_], lex_state: _LexPursuitState | None
-) -> tuple[float, float | None]:
-    w_rem = s_vec[~cov_sem]
-    alpha_rem_sq = float(w_rem @ w_rem)
-    has_lex = lex_state is not None and lex_state.total_lex > 0.0
-    cov_frac = min(1.0, max(0.0, lex_state.cov_nats / lex_state.total_lex)) if has_lex and lex_state else None
-    return alpha_rem_sq, cov_frac
-
-
-def rerank_boolean_lattice_with_telemetry(
+def rerank_boolean_lattice(
     idx: RetrievalIndex,
     post: NDArray[np.float32],
     pool: Sequence[int],
@@ -404,20 +394,19 @@ def rerank_boolean_lattice_with_telemetry(
     t_path: float,
     lex_mask: NDArray[np.bool_] | None = None,
     lex_weights: NDArray[np.float64] | None = None,
-) -> tuple[list[int], float, float | None]:
-    """Run Boolean-lattice 1-bit + lexical set-cover pursuit, returning `(selected, alpha_rem_sq, lex_cov_frac)`."""
+) -> list[int]:
+    """Run Boolean-lattice 1-bit + lexical set-cover pursuit, returning selected pool positions."""
     q32 = np.asarray(q_hat, dtype=np.float32).ravel()
     if idx.rotator is None or q32.shape[0] != idx.dim or not bool(np.all(np.isfinite(q32))):
         raise YawRuntimeError("CONSISTENCY_ERROR", "Non-finite vector input during rerank_boolean_lattice.")
     m = len(pool)
     k_sel = min(top_k, m)
+    if k_sel <= 0:
+        return []
     q_rot = rotate_vectors(idx.rotator, q32)
     b_q, s_vec = q_rot >= 0.0, np.abs(q_rot).astype(np.float64)
     lex_state = _init_lex_pursuit(lex_mask, lex_weights)
     cov_sem = np.zeros(idx.dim, dtype=bool)
-    if k_sel <= 0:
-        has_lex = lex_state is not None and lex_state.total_lex > 0.0
-        return [], float(s_vec @ s_vec), (0.0 if has_lex else None)
 
     pool_arr = np.asarray(pool, dtype=np.intp)
     m_bool = unpack_1bit_bool(idx.codes, pool_arr, idx.dim) == b_q[None, :]
@@ -445,10 +434,9 @@ def rerank_boolean_lattice_with_telemetry(
         selected.append(int(pool[best]))
         cov_sem |= m_bool[best]
         more_steps = step + 1 < k_sel
-        if lex_state is not None:
-            _advance_lex_pursuit(lex_state, best, update_uncov=more_steps)
         if not more_steps:
             break
+        if lex_state is not None:
+            _advance_lex_pursuit(lex_state, best, update_uncov=True)
 
-    alpha_rem_sq, cov_frac = _lattice_terminal_telemetry(s_vec, cov_sem, lex_state)
-    return selected, alpha_rem_sq, cov_frac
+    return selected

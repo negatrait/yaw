@@ -221,6 +221,9 @@ def cmd_init(args: argparse.Namespace, config_path: Path | None) -> tuple[dict[s
     candidate_cfg.corpus_root.mkdir(parents=True, exist_ok=True)
     candidate_cfg.raw_root.mkdir(parents=True, exist_ok=True)
     candidate_cfg.wiki_root.mkdir(parents=True, exist_ok=True)
+    yaw_gitignore = ws / ".yaw" / ".gitignore"
+    if not yaw_gitignore.is_file():
+        write_text_atomic(yaw_gitignore, "*\n", newline="\n")
     write_text_atomic(toml_path, rendered, newline="\n")
     cfg = load_config(toml_path)
     payload = {

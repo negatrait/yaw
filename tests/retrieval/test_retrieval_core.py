@@ -552,10 +552,20 @@ def test_format_passages_text_parity_and_readonly_uri_escaping(tmp_path: Path) -
         coverage=0.5,
         next_candidates=((99, 0.25),),
         links=(("cite", 42, 99, ""), ("pmi", 42, 99, "cryo")),
+        uncovered_terms=("zircaloy",),
+        absent_terms=("quasarzx",),
     )
-    expected = format_recall_text(build_recall_payload([hp], search_result=sr, card_queued=True), include_title=True)
-    direct = format_passages_text([hp], search_result=sr, card_queued=True, include_title=True)
+    next_t = {42: "Alpha Node", 99: "Beta Node"}
+    payload_nt = build_recall_payload([hp], search_result=sr, next_titles=next_t, card_queued=True)
+    assert payload_nt["links"][0]["src_label"] == "Alpha Node"
+    assert payload_nt["links"][0]["dst_label"] == "Beta Node"
+    expected = format_recall_text(payload_nt, include_title=True)
+    direct = format_passages_text([hp], search_result=sr, next_titles=next_t, card_queued=True, include_title=True)
     assert direct == expected
+    assert '42 "Alpha Node" -> 99 "Beta Node"' in direct
+    assert '42 "Alpha Node" ~pmi("cryo")~ 99 "Beta Node"' in direct
+    assert "[chunk_id=" not in direct.split("\nnext:", 1)[1]
+    assert "gaps: in corpus (not shown): zircaloy | not in corpus: quasarzx" in direct
 
     bad_sr = SearchResult(
         ranked=((42, 0.875),),

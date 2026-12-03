@@ -40,13 +40,14 @@ class _AnchorCtx:
     anchors: dict[str, NDArray[np.int32]] = field(default_factory=dict)
 
 
-def _add_anchor(ctx: _AnchorCtx, label: str, postings: NDArray[np.int32]) -> None:
+def _add_anchor(ctx: _AnchorCtx, label: str, postings: NDArray[np.int32]) -> bool:
     if postings.size == 0:
-        return
+        return False
     if ctx.max_df_filter is not None and int(postings.size) > ctx.max_df_filter:
-        return
+        return False
     prev = ctx.anchors.get(label)
     ctx.anchors[label] = postings if prev is None else np.union1d(prev, postings)
+    return True
 
 
 def _lookup_anchor_term(
@@ -155,12 +156,12 @@ def _find_best_decomp_split(
     return best_split
 
 
-def _decomp_word(ctx: _AnchorCtx, w: str, pts: NDArray[np.int32]) -> None:
+def _decomp_word(ctx: _AnchorCtx, w: str, pts: NDArray[np.int32]) -> bool:
     if len(w) < 6 or int(pts.size) >= 2:
-        return
+        return False
     full_df = int(pts.size)
     if (ctx.max_df_filter is not None and full_df > ctx.max_df_filter) or not w.isalnum():
-        return
+        return False
     pref4 = u61_vocab_key(w[:4])
     pref_rows = ctx.conn.execute(
         "SELECT term, doc FROM main.chunk_vocab WHERE term >= ? AND term < ?",
@@ -168,24 +169,28 @@ def _decomp_word(ctx: _AnchorCtx, w: str, pts: NDArray[np.int32]) -> None:
     ).fetchall()
     pref_terms = [(str(r[0]), int(r[1])) for r in pref_rows]
     if not pref_terms:
-        return
+        return False
 
+    matched = False
     min_stem_df = 1 if full_df == 0 else max(2, 2 * full_df)
     if (best_stem := _find_best_stem_anchor(ctx, w, pref_terms, min_stem_df)) is not None:
-        _add_anchor(ctx, best_stem[0], best_stem[1])
+        matched |= _add_anchor(ctx, best_stem[0], best_stem[1])
 
     if len(w) >= 8:
         min_split_df = max(full_df + 1, 1)
         if (best_split := _find_best_decomp_split(ctx, w, pref_terms, min_split_df)) is not None:
-            _add_anchor(ctx, f"decomp:{best_split[1]}", best_split[2])
-            _add_anchor(ctx, f"decomp:{best_split[3]}", best_split[4])
+            matched |= _add_anchor(ctx, f"decomp:{best_split[1]}", best_split[2])
+            matched |= _add_anchor(ctx, f"decomp:{best_split[3]}", best_split[4])
+    return matched
 
 
-def _process_one_word_anchors(ctx: _AnchorCtx, raw_w: str, word_postings: dict[str, NDArray[np.int32]]) -> None:
-    cands = umlaut_primary_variants(raw_w)
-    n_prim = len(cands)
-    if (rev := umlaut_reverse_variant(raw_w)) is not None:
-        cands.append(rev)
+def _match_word_variants(
+    ctx: _AnchorCtx,
+    raw_w: str,
+    cands: list[str],
+    n_prim: int,
+    word_postings: dict[str, NDArray[np.int32]],
+) -> list[tuple[str, NDArray[np.int32]]]:
     decomp_candidates: list[tuple[str, NDArray[np.int32]]] = []
     for idx_v, w in enumerate(cands):
         is_rev = idx_v >= n_prim
@@ -201,12 +206,43 @@ def _process_one_word_anchors(ctx: _AnchorCtx, raw_w: str, word_postings: dict[s
                 decomp_candidates = [(w, pts)]
             elif pts.size > 0 or len(w) >= 6:
                 decomp_candidates.append((w, pts))
+    return decomp_candidates
 
+
+def _process_one_word_anchors(ctx: _AnchorCtx, raw_w: str, word_postings: dict[str, NDArray[np.int32]]) -> bool:
+    cands = umlaut_primary_variants(raw_w)
+    n_prim = len(cands)
+    if (rev := umlaut_reverse_variant(raw_w)) is not None:
+        cands.append(rev)
+    decomp_candidates = _match_word_variants(ctx, raw_w, cands, n_prim, word_postings)
+    decomp_matched = False
     for w, pts in decomp_candidates:
-        _decomp_word(ctx, w, pts)
+        decomp_matched |= _decomp_word(ctx, w, pts)
+    if len(raw_w) < 2 or not any(ch.isalnum() for ch in raw_w):
+        return False
+    wp = word_postings.get(raw_w)
+    if (wp is not None and wp.size > 0) or decomp_matched:
+        return False
+    return not any((v, False, False) in ctx.oversized for v in cands)
 
 
-def _collect_word_anchors(ctx: _AnchorCtx, words: list[str]) -> dict[str, NDArray[np.int32]]:
+def _append_ordered_absent_words(
+    unique_words: list[str],
+    absent_set: set[str],
+    absent_out: list[str] | None,
+) -> None:
+    if absent_out is None or not absent_set:
+        return
+    seen_absent = set(absent_out)
+    for raw_w in unique_words:
+        if raw_w in absent_set and raw_w not in seen_absent:
+            absent_out.append(raw_w)
+            seen_absent.add(raw_w)
+
+
+def _collect_word_anchors(
+    ctx: _AnchorCtx, words: list[str], *, absent_out: list[str] | None = None
+) -> dict[str, NDArray[np.int32]]:
     unique_words = list(dict.fromkeys(words))
     if ctx.vocab_doc_counts is not None and unique_words:
         probe_terms: list[str] = []
@@ -229,8 +265,8 @@ def _collect_word_anchors(ctx: _AnchorCtx, words: list[str]) -> dict[str, NDArra
         else unique_words
     )
     word_postings: dict[str, NDArray[np.int32]] = {}
-    for raw_w in ordered_words:
-        _process_one_word_anchors(ctx, raw_w, word_postings)
+    absent_set = {raw_w for raw_w in ordered_words if _process_one_word_anchors(ctx, raw_w, word_postings)}
+    _append_ordered_absent_words(unique_words, absent_set, absent_out)
     return word_postings
 
 
@@ -303,6 +339,7 @@ def extract_multilingual_anchors(
     max_df_filter: int | None = None,
     all_eligible: bool | None = None,
     n_eff: int | None = None,
+    absent_out: list[str] | None = None,
 ) -> list[tuple[str, NDArray[np.int32]]]:
     """Extract multilingual anchors: unicode61 words, umlauts, decompounds, PMI bigrams, and CJK spans."""
     q_cf = query_text.casefold()
@@ -322,7 +359,7 @@ def extract_multilingual_anchors(
         word_row_limit=max_df_filter + 1 if (max_df_filter is not None and is_all) else None,
         vocab_doc_counts=idx.vocab_doc_cache if (max_df_filter is not None and bool(words)) else None,
     )
-    word_postings = _collect_word_anchors(ctx, words)
+    word_postings = _collect_word_anchors(ctx, words, absent_out=absent_out)
     _collect_word_bigram_pmi_anchors(ctx, words, word_postings)
     for run in CJK_RUN_RE.findall(q_cf):
         _collect_cjk_run_anchors(ctx, run)

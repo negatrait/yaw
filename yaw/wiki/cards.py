@@ -378,6 +378,14 @@ def write_wiki_card(
     return target, True
 
 
+def _ensure_session_gitignore(root: Path, clean_kind: str, clean_slug: str) -> None:
+    if clean_kind == "session" or clean_slug.startswith("sessions/"):
+        sess_gitignore = root / "sessions" / ".gitignore"
+        existing_gi = sess_gitignore.read_text(encoding="utf-8") if sess_gitignore.is_file() else None
+        if existing_gi != "*\n":
+            write_text_atomic(sess_gitignore, "*\n", newline="\n")
+
+
 def write_raw_note(
     raw_root: Path | str,
     slug: str,
@@ -401,6 +409,7 @@ def write_raw_note(
     root = (raw_root if isinstance(raw_root, Path) else Path(raw_root)).resolve()
     rel_path = f"{clean_slug}.md"
     target = resolve_corpus_path(root, rel_path, resolved_root=True)
+    _ensure_session_gitignore(root, clean_kind, clean_slug)
     if target.is_file():
         try:
             meta, md_body = _split_card_frontmatter(read_utf8_lf(target, label="raw note"), rel_path)

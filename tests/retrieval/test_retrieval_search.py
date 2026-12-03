@@ -491,7 +491,15 @@ def test_extract_candidate_links_rarest_global_pmi_and_render(tmp_path: Path) ->
             ]
         }
         rendered_links = format_recall_text(direct_payload)
-        assert f'{int(idx.chunk_ids[p0])}~pmi("rare phrase")~{int(idx.chunk_ids[p2])}' in rendered_links
+        assert f'{int(idx.chunk_ids[p0])} ~pmi("rare phrase")~ {int(idx.chunk_ids[p2])}' in rendered_links
+        labeled_payload = build_recall_payload((), index=idx_pmi, links=links_pmi) | {
+            "results": direct_payload["results"]
+        }
+        assert labeled_payload["links"][0]["src_label"]
+        assert labeled_payload["links"][0]["dst_label"]
+        rendered_labeled = format_recall_text(labeled_payload)
+        src_lbl = labeled_payload["links"][0]["src_label"]
+        assert f'{int(idx.chunk_ids[p0])} "{src_lbl}" ~pmi("rare phrase")~ ' in rendered_labeled
 
 
 def _build_hub_corpus(base: Path) -> tuple[YawConfig, RetrievalIndex, NDArray[np.float32]]:
@@ -644,24 +652,24 @@ def test_diffusion_operators_lut_rebuild_and_symmetric_cycle_convergence(tmp_pat
 
     assert not hasattr(retrieval_diffusion, "rerank_dpp_1bit")
     assert not hasattr(retrieval_diffusion, "rerank_twospace_orth")
-    assert not hasattr(retrieval_diffusion, "rerank_boolean_lattice")
-    assert retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+    assert not hasattr(retrieval_diffusion, "rerank_boolean_lattice_with_telemetry")
+    assert retrieval_diffusion.rerank_boolean_lattice(
         idx,
         np.ones(idx.size, dtype=np.float32),
         [0, 1],
         q_hat=q1d,
         top_k=1,
         t_path=1.0,
-    )[0] == [0]
+    ) == [0]
     assert (
-        retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+        retrieval_diffusion.rerank_boolean_lattice(
             idx,
             np.ones(idx.size, dtype=np.float32),
             [],
             q_hat=q1d,
             top_k=2,
             t_path=1.0,
-        )[0]
+        )
         == []
     )
     assert split_chunk_sentences("This first sentence is long enough to keep. Tail.") == [
@@ -881,37 +889,95 @@ def test_prepare_query_vector_svd_deflation_and_large_float32_norm() -> None:
     assert np.allclose(q_unit[:2], expected_xy, atol=1e-6)
 
 
-def test_search_result_and_slip_saturation_telemetry(tmp_path: Path) -> None:
+def test_search_result_and_slip_query_gaps(tmp_path: Path) -> None:
     import yaw.retrieval.ranking as retrieval_ranking
     from yaw.core import ChunkPointer, HydratedPassage
     from yaw.retrieval import dump_recall_json, format_passages_text
+    from yaw.wiki import WikiCardSource, write_wiki_card
 
-    cfg, idx, q1d = _build_hub_corpus(tmp_path / "telemetry")
-    assert cfg.corpus_root is not None and cfg.db_path is not None
+    gap_root = tmp_path / "query_gaps"
+    cfg = make_test_config(
+        gap_root,
+        wiki_root=gap_root / ".yaw" / "wiki",
+        chunk_size=300,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    assert cfg.corpus_root is not None and cfg.db_path is not None and cfg.wiki_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    cfg.wiki_root.mkdir(parents=True)
+    # 10 primary chunks -> d_q = max(8, n_eff // 2); "commonword" in all 10 chunks is oversized (df > d_q),
+    # while "zircaloy" appears only in doc_09 (outside top_k=1) and "quasarzx" is absent everywhere.
+    (cfg.corpus_root / "doc_00.md").write_text(
+        "# Primary Valve\ncommonword orbital booster calibration valve holds 42 bar.\n",
+        encoding="utf-8",
+    )
+    for k in range(1, 9):
+        (cfg.corpus_root / f"doc_{k:02d}.md").write_text(
+            f"# Aux {k}\ncommonword basalt limestone sample {k} without target terms.\n",
+            encoding="utf-8",
+        )
+    (cfg.corpus_root / "doc_09.md").write_text(
+        "# Zircon Node\ncommonword zircaloy cladding note.\n",
+        encoding="utf-8",
+    )
+    write_wiki_card(
+        cfg.wiki_root,
+        "wiki-only-note",
+        "Wiki Only Synthesis",
+        "commonword wikionlytoken orbital booster calibration summary.",
+        sources=[WikiCardSource(rel_path="doc_00.md", start_line=1, end_line=2, source_hash="0" * 64)],
+    )
+    _index_corpus(cfg)
+
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
-        res = search_index(idx, q1d, query_text="orbital booster telemetry", conn=ro, top_k=3)
-        assert res.alpha_rem_sq is not None and 0.0 <= res.alpha_rem_sq <= 1.0 + 1e-6
-        assert res.lex_cov_frac is not None and 0.0 <= res.lex_cov_frac <= 1.0
+        idx = build_retrieval_index(ro)
+        q1d = _EMBED_64(["orbital booster calibration valve"])[0]
 
-        res_no_lex = search_index(idx, q1d, query_text="", conn=ro, top_k=3)
-        assert res_no_lex.alpha_rem_sq is not None and 0.0 <= res_no_lex.alpha_rem_sq <= 1.0 + 1e-6
-        assert res_no_lex.lex_cov_frac is None
+        # 1. Fully covered query omits query_gaps / gaps: and never emits alpha_rem_sq/lex_cov_frac
+        res_cov = search_index(idx, q1d, query_text="orbital booster", conn=ro, top_k=2)
+        assert not hasattr(res_cov, "alpha_rem_sq") and not hasattr(res_cov, "lex_cov_frac")
+        assert res_cov.uncovered_terms == () and res_cov.absent_terms == ()
+        cov_passages = hydrate_ranked_passages(
+            idx, res_cov.ranked, cfg.corpus_root, conn=ro, top_k=2, wiki_root=cfg.wiki_root
+        )
+        cov_payload = build_recall_payload(cov_passages, index=idx, search_result=res_cov)
+        assert "query_gaps" not in cov_payload
+        assert "alpha_rem_sq" not in cov_payload and "lex_cov_frac" not in cov_payload
+        cov_txt = format_recall_text(cov_payload)
+        assert "gaps:" not in cov_txt and "alpha_rem_sq" not in cov_txt and "lex_cov_frac" not in cov_txt
+        assert format_passages_text(cov_passages, index=idx, search_result=res_cov) == cov_txt
 
-        passages = hydrate_ranked_passages(idx, res.ranked, cfg.corpus_root, conn=ro, top_k=2)
-        payload = build_recall_payload(passages, index=idx, search_result=res)
-        assert payload["alpha_rem_sq"] == pytest.approx(res.alpha_rem_sq)
-        assert payload["lex_cov_frac"] == pytest.approx(res.lex_cov_frac)
-        assert json.loads(dump_recall_json(payload))["alpha_rem_sq"] == pytest.approx(res.alpha_rem_sq)
+        # 2. Uncovered corpus term + absent term + oversized stopword ("commonword" must NOT appear in not_in_corpus)
+        res_gap = search_index(
+            idx, q1d, query_text="commonword orbital zircaloy quasarzx", conn=ro, top_k=1, include_wiki=False
+        )
+        assert "zircaloy" in res_gap.uncovered_terms
+        assert res_gap.absent_terms == ("quasarzx",)
+        assert "commonword" not in res_gap.absent_terms
 
-        txt = format_recall_text(payload)
-        assert f"alpha_rem_sq={res.alpha_rem_sq:.3f}" in txt
-        assert f"lex_cov_frac={res.lex_cov_frac:.3f}" in txt
-        assert format_passages_text(passages, index=idx, search_result=res) == txt
+        gap_passages = hydrate_ranked_passages(idx, res_gap.ranked, cfg.corpus_root, conn=ro, top_k=1)
+        gap_payload = build_recall_payload(gap_passages, index=idx, search_result=res_gap)
+        assert gap_payload["query_gaps"] == {
+            "in_corpus_not_shown": list(res_gap.uncovered_terms),
+            "not_in_corpus": ["quasarzx"],
+        }
+        assert json.loads(dump_recall_json(gap_payload))["query_gaps"] == gap_payload["query_gaps"]
+        gap_txt = format_recall_text(gap_payload)
+        assert gap_txt.splitlines()[1] == (
+            f"gaps: in corpus (not shown): {', '.join(res_gap.uncovered_terms)} | not in corpus: quasarzx"
+        )
+        assert format_passages_text(gap_passages, index=idx, search_result=res_gap) == gap_txt
 
-    # Omitted when None or non-finite, and empty results stays {"results": []}
+        # 3. include_wiki=False marks a term that only hits a filtered-out wiki card as uncovered
+        res_nowiki = search_index(idx, q1d, query_text="orbital wikionlytoken", conn=ro, top_k=2, include_wiki=False)
+        assert "wikionlytoken" in res_nowiki.uncovered_terms
+        assert "wikionlytoken" not in res_nowiki.absent_terms
+
+    # 4. Sparse empty results stays {"results": []} even when SearchResult carries gap tuples
     ptr = ChunkPointer(chunk_id=1, rel_path="a.md", source_hash="0" * 64, start_line=1, end_line=1)
     hp = HydratedPassage(ptr, "text", 0.5)
-    sr_nan = SearchResult(
+    sr_gap = SearchResult(
         ranked=((1, 0.5),),
         log_bf=1.2,
         max_chunk_score=0.5,
@@ -919,18 +985,15 @@ def test_search_result_and_slip_saturation_telemetry(tmp_path: Path) -> None:
         d_eff=4.0,
         n_candidates=1,
         coverage=0.8,
-        alpha_rem_sq=float("nan"),
-        lex_cov_frac=float("inf"),
+        uncovered_terms=("zircaloy",),
+        absent_terms=("quasarzx",),
     )
-    sparse_p = build_recall_payload((hp,), search_result=sr_nan)
-    assert "alpha_rem_sq" not in sparse_p and "lex_cov_frac" not in sparse_p
-    sparse_txt = format_recall_text(sparse_p)
-    assert "alpha_rem_sq=" not in sparse_txt and "lex_cov_frac=" not in sparse_txt
-    assert format_passages_text((hp,), search_result=sr_nan) == sparse_txt
-    empty_sr_fin = SearchResult((), -math.inf, 0.0, 0.0, 2.0, 0, alpha_rem_sq=0.25, lex_cov_frac=0.5)
+    assert format_passages_text((hp,), search_result=sr_gap) == format_recall_text(
+        build_recall_payload((hp,), search_result=sr_gap)
+    )
+    empty_sr_fin = SearchResult((), -math.inf, 0.0, 0.0, 2.0, 0, uncovered_terms=("x",), absent_terms=("y",))
     assert build_recall_payload((), search_result=empty_sr_fin) == {"results": []}
 
-    # build_search_result supports explicit override or empty order gracefully
     empty_sr = retrieval_ranking.build_search_result(
         idx,
         np.zeros(idx.size, dtype=np.float32),
@@ -945,7 +1008,7 @@ def test_search_result_and_slip_saturation_telemetry(tmp_path: Path) -> None:
         q_hat=q1d,
         t_path=1.0,
     )
-    assert empty_sr.alpha_rem_sq is None and empty_sr.lex_cov_frac is None
+    assert empty_sr.uncovered_terms == () and empty_sr.absent_terms == ()
 
 
 def test_h0a64_frontier_and_d1_step1_residual_bridge_and_eligible_mask(tmp_path: Path) -> None:

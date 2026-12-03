@@ -34,6 +34,8 @@ _HOOK_SRV_DOCS: dict[str, str] = {
         "Neil Armstrong commanded the Apollo 11 lunar descent.\n"
     ),
     "booster.md": "# Booster Telemetry\nOrbital booster telemetry verifies stage separation pressure at 42 bar.\n",
+    "apollo_aux1.md": "# Apollo Propellant\nApollo 11 orbital booster propellant manifold nominal purge log.\n",
+    "apollo_aux2.md": "# Apollo Igniter\nApollo 11 orbital booster igniter calibration telemetry check.\n",
     "cryo.md": "# Quantum Cryo Valve\nQuantum Cryo Valve maintains superfluid helium at 1.9 Kelvin.\n",
 }
 
@@ -260,7 +262,15 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
                         ),
                     }
                 ),
-                json.dumps({"role": "assistant", "content": "Checked Apollo 11 orbital booster calibration"}),
+                json.dumps(
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "Checked Apollo 11 orbital booster calibration across all primary telemetry valves "
+                            "and confirmed nominal 42 bar baseline pressure."
+                        ),
+                    }
+                ),
             ]
         )
         + "\n",
@@ -279,7 +289,7 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
         env_extra=env_live,
     )
     start_msg = out_start["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "3 chunks indexed" in start_msg and "0 wiki cards" in start_msg and "0 raw docs" in start_msg
+    assert "5 chunks indexed" in start_msg and "0 wiki cards" in start_msg and "0 raw docs" in start_msg
     assert "recall/expand_neighbors/read_chunk/write" in start_msg
 
     # 2. PreInvocation runs on user turns only (invocationNum == 0), deduplicating seen chunk_ids in SQLite WAL
@@ -294,10 +304,11 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
     )
     pre_msg = out_pre0["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[chunk_id=" in pre_msg
-    assert "log_bf=" in pre_msg
+    assert "log_bf=" not in pre_msg
+    assert "Pursuit telemetry:" not in pre_msg
     assert "apollo.md" in pre_msg
     assert "sk-secret-99999999" not in pre_msg
-    assert len(pre_msg) <= 1800
+    assert len(pre_msg) <= 6000
     db_path = plugin_data / "hook_state.db"
     assert db_path.is_file()
 
@@ -398,7 +409,8 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
     for leaked in ("sk-secret-1234567890", "custom-secret-123", "toml secret 456", "hunter2", "tok-xyz-999"):
         assert leaked not in note_text
     assert "[REDACTED]" in note_text
-    assert "# Session Note: conv/abc-123" in note_text
+    assert "# Session: " in note_text
+    assert "## Request" in note_text and "## Outcome" in note_text
 
     # Empty subagent Stop with assistant-only transcript writes nothing
     sub_transcript = tmp_path / "sub_transcript.jsonl"
@@ -648,33 +660,42 @@ def test_transcript_tail_seek_large_jsonl_and_utf8_boundary(tmp_path: Path, monk
     mod = _load_hook_module()
     transcript = tmp_path / "large_transcript.jsonl"
     old_user = json.dumps({"role": "user", "content": "OLD_USER_PROMPT_SHOULD_BE_SKIPPED"})
-    old_assistant = json.dumps({"role": "assistant", "content": "OLD_ASSISTANT_INTENT_SHOULD_BE_SKIPPED"})
-    # Pad older lines cleanly past 128 KiB and place multi-byte UTF-8 across size - 65536
+    old_assistant = json.dumps({"role": "assistant", "content": "OLD_ASSISTANT_INTENT_SHOULD_BE_SKIPPED " * 4})
+    # Pad older lines cleanly past 256 KiB and place multi-byte UTF-8 across size - 262144
     filler_line = json.dumps({"role": "assistant", "content": "caf\u00e9 " * 60})
     lines: list[str] = [old_user, old_assistant]
     total_bytes = sum(len(line.encode("utf-8")) + 1 for line in lines)
-    while total_bytes < 90_000:
+    while total_bytes < 150_000:
         lines.append(filler_line)
         total_bytes += len(filler_line.encode("utf-8")) + 1
-    # Ensure a multi-byte UTF-8 line straddles the size - 65536 seek boundary and total > 128 KiB
+    # Ensure a multi-byte UTF-8 line straddles the size - 262144 seek boundary and total > 320 KiB
     boundary_utf8 = json.dumps({"role": "assistant", "content": "\U0001f680\u00e9" * 2000})
     boundary_start = total_bytes
     lines.append(boundary_utf8)
     boundary_end = boundary_start + len(boundary_utf8.encode("utf-8")) + 1
-    tail_user = json.dumps({"role": "user", "content": "LATEST_USER_GOAL_PROMPT"})
-    tail_assistant = json.dumps(
+    tail_user = json.dumps({"type": "USER_INPUT", "content": "LATEST_USER_GOAL_PROMPT"})
+    tail_tool_only = json.dumps(
         {
-            "role": "assistant",
+            "type": "PLANNER_RESPONSE",
             "thinking": "Inspecting Quantum Cryo Valve telemetry",
             "tool_calls": [{"name": "recall", "arguments": {"query": "Quantum Cryo Valve"}}],
         }
     )
-    tail_pad = json.dumps({"role": "system", "content": "x" * 29_000})
-    lines.extend([tail_pad, tail_user, tail_pad, tail_assistant])
+    tail_final = json.dumps(
+        {
+            "type": "PLANNER_RESPONSE",
+            "content": (
+                "Verified Quantum Cryo Valve telemetry maintains superfluid helium at 1.9 Kelvin "
+                "with zero pressure drift across all stages."
+            ),
+        }
+    )
+    tail_pad = json.dumps({"role": "system", "content": "x" * 84_500})
+    lines.extend([tail_pad, tail_pad, tail_pad, tail_user, tail_tool_only, tail_final])
     transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
     file_size = transcript.stat().st_size
-    assert file_size > 128 * 1024
-    assert boundary_start < file_size - 65536 < boundary_end
+    assert file_size > 320 * 1024
+    assert boundary_start < file_size - 262144 < boundary_end
 
     seeks: list[tuple[int, int]] = []
     bytes_read: list[int] = []
@@ -720,12 +741,15 @@ def test_transcript_tail_seek_large_jsonl_and_utf8_boundary(tmp_path: Path, monk
         mod._extract_invocation_query({"invocationNum": 0, "lastUserInput": "User prompt text"}) == "User prompt text"
     )
 
-    goal = mod._extract_goal_summary(transcript, "fallback goal")
-    assert goal == "LATEST_USER_GOAL_PROMPT"
+    turn = mod._extract_completed_turn(transcript, {})
+    assert turn is not None
+    req_txt, out_txt = turn
+    assert req_txt == "LATEST_USER_GOAL_PROMPT"
+    assert "superfluid helium at 1.9 Kelvin" in out_txt
 
-    expected_offset = transcript.stat().st_size - 65536
+    expected_offset = transcript.stat().st_size - 262144
     assert any(whence == 0 and offset == expected_offset for offset, whence in seeks)
-    assert all(n <= 65536 for n in bytes_read)
+    assert all(n <= 262144 for n in bytes_read)
 
 
 def test_keepalive_http_connection_reuse_and_fast_recall_flag(tmp_path: Path, monkeypatch: Any) -> None:
@@ -759,9 +783,9 @@ def test_keepalive_http_connection_reuse_and_fast_recall_flag(tmp_path: Path, mo
                 "name": "recall",
                 "arguments": {
                     "query": "Check Apollo 11 orbital booster",
-                    "top_k": 2,
-                    "fast": False,
-                    "max_chars": 800,
+                    "top_k": 4,
+                    "fast": True,
+                    "max_chars": 1600,
                 },
             }
         finally:
@@ -782,7 +806,7 @@ def test_keepalive_http_connection_reuse_and_fast_recall_flag(tmp_path: Path, mo
     assert call_args == [
         {
             "name": "recall",
-            "arguments": {"query": "Check Apollo 11", "top_k": 2, "fast": False, "max_chars": 800},
+            "arguments": {"query": "Check Apollo 11", "top_k": 4, "fast": True, "max_chars": 1600},
         }
     ]
 
@@ -940,6 +964,32 @@ def test_yaw_hooks_run_cli_and_claude_cursor_harnesses_e2e(
 
     mcp_url, _, server_raw_root = _live_hook_mcp_server
     env_live = {"YAW_MCP_URL": mcp_url, "PLUGIN_DATA": str(plugin_data)}
+
+    # Prompt-only transcript (no substantive assistant response) writes zero notes
+    assert _run_hook_in_proc(
+        {
+            "hook_event_name": "stop",
+            "conversation_id": "cursor-prompt-only",
+            "transcript_path": str(transcript),
+            "prompt": "fallback prompt",
+        },
+        env_extra=env_live,
+    ) == {"decision": "allow"}
+    assert not list((server_raw_root / "sessions").glob("cursor-prompt-only-*.md"))
+
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "role": "assistant",
+                    "content": (
+                        "Summarized Apollo 11 orbital booster telemetry: nominal 42 bar calibration pressure "
+                        "and clean stage separation verified."
+                    ),
+                }
+            )
+            + "\n"
+        )
 
     # Portable `yaw hooks run` works from any repo without yaw.toml
     start_out = _run_cli_hook_subprocess(
@@ -1141,46 +1191,230 @@ def test_plugin_mcp_config_precedence_with_yaw_toml_and_env(tmp_path: Path, monk
     assert mod._resolve_mcp_url(MCP_CONFIG_PATH) == "http://127.0.0.1:21111/direct"
 
 
-def test_pre_invocation_surfaces_pursuit_saturation_telemetry(
+def test_pre_invocation_graph_footer_gaps_and_headroom(
     tmp_path: Path, _live_hook_mcp_server: tuple[str, Path, Path]
 ) -> None:
     mod = _load_hook_module()
+    assert mod._PREINVOCATION_TOP_K == 4
+    assert mod._MAX_PREINVOCATION_CHUNK_CHARS == 1600
+    assert mod._MAX_PREINVOCATION_CHARS == 6000
+    assert mod._PREINVOCATION_MAX_NEXT == 3
+    assert mod._PREINVOCATION_MAX_LINKS == 8
+
+    # 1. Clean header, query_gaps, filtered next (max 3), labeled links (max 8), and footer budget reservation
+    big_chunk_1 = "Apollo calibration line. " * 230  # ~5750 chars: would crowd out footer unless reserved
+    chunk_2 = "Second chunk dropped when chunk 1 + footer already fills budget."
     sample_fresh = [
         {
             "chunk_id": 11,
             "score": 0.91,
             "source": {"rel_posix_path": "apollo.md", "start_line": 1, "end_line": 4},
-            "text": "Neil Armstrong commanded Apollo 11.",
-        }
+            "text": big_chunk_1,
+        },
+        {
+            "chunk_id": 12,
+            "score": 0.72,
+            "source": {"rel_posix_path": "extra.md", "start_line": 1, "end_line": 3},
+            "text": chunk_2,
+        },
     ]
-    sat_msg, sat_ids, _ = mod._format_pre_invocation_payload(
-        sample_fresh, structured_content={"log_bf": 3.2, "alpha_rem_sq": 0.04, "lex_cov_frac": 0.95}
+    sc_full = {
+        "log_bf": 3.2,
+        "query_gaps": {"in_corpus_not_shown": ["zircaloy"], "not_in_corpus": ["quasarzx"]},
+        "next": [
+            {"chunk_id": 11, "score": 0.9, "label": "Already Injected"},
+            {"chunk_id": 21, "score": 0.8, "label": "Booster Spec"},
+            {"chunk_id": 22, "score": 0.7, "label": "Cryo Valve"},
+            {"chunk_id": 23, "score": 0.6, "label": "Guidance Bus"},
+            {"chunk_id": 24, "score": 0.5, "label": "Overflow Fourth"},
+        ],
+        "links": [
+            {"kind": "cite", "src": 11, "dst": 21, "src_label": "Apollo", "dst_label": "Booster Spec"},
+            *(
+                {
+                    "kind": "pmi",
+                    "src": 11,
+                    "dst": 30 + k,
+                    "term": f"rare{k}",
+                    "src_label": "Apollo",
+                    "dst_label": f"Doc {k}",
+                }
+                for k in range(9)
+            ),
+        ],
+    }
+    msg, ids, _ = mod._format_pre_invocation_payload(sample_fresh, structured_content=sc_full)
+    assert ids == [11]
+    assert len(msg) <= 6000
+    assert msg.startswith("YAW relevant corpus context (verify disk paths/lines before citing):")
+    assert "log_bf=" not in msg and "Pursuit telemetry:" not in msg
+    assert "gaps: in corpus (not shown): zircaloy | not in corpus: quasarzx" in msg
+    expected_next = (
+        "Related unfetched chunks (use read_chunk/expand_neighbors): "
+        '21 "Booster Spec", 22 "Cryo Valve", 23 "Guidance Bus"'
     )
-    assert sat_ids == [11]
-    assert "Pursuit telemetry: alpha_rem_sq=0.040, lex_cov_frac=0.950 (saturated" in sat_msg
-    assert len(sat_msg) <= mod._MAX_PREINVOCATION_CHARS
+    assert expected_next in msg
+    assert "Already Injected" not in msg and "Overflow Fourth" not in msg
+    assert 'Graph links (citations & shared rare terms): 11 "Apollo" -> 21 "Booster Spec"' in msg
+    assert '~pmi("rare6")~' in msg and '~pmi("rare7")~' not in msg
 
-    unsat_msg, _, _ = mod._format_pre_invocation_payload(
-        sample_fresh, structured_content={"log_bf": 1.8, "alpha_rem_sq": 0.62, "lex_cov_frac": 0.40}
-    )
-    assert "Pursuit telemetry:" not in unsat_msg
-
-    plain_msg, _, _ = mod._format_pre_invocation_payload(sample_fresh, structured_content={"log_bf": 2.0})
-    assert "Pursuit telemetry:" not in plain_msg
-
+    # 2. Live PreInvocation over MCP returns readable corpus context without log_bf / Pursuit telemetry
     mcp_url, _, _ = _live_hook_mcp_server
     out = _run_hook_in_proc(
         {
             "hookEventName": "PreInvocation",
-            "conversationId": "sat-live-1",
+            "conversationId": "graph-live-1",
             "invocationNum": 0,
-            "lastUserInput": "Check Apollo 11 orbital booster calibration",
+            "lastUserInput": "Quantum Cryo Valve superfluid helium operating temperature",
         },
         env_extra={"YAW_MCP_URL": mcp_url, "PLUGIN_DATA": str(tmp_path / "plugin_data")},
     )
-    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "apollo.md" in msg and "log_bf=" in msg
-    assert len(msg) <= mod._MAX_PREINVOCATION_CHARS
+    live_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "cryo.md" in live_msg
+    assert "log_bf=" not in live_msg and "Pursuit telemetry:" not in live_msg
+    assert (
+        mod._extract_invocation_query({"invocationNum": 0, "lastUserInput": "Check @[Quote] session_hook parity"})
+        == "Check session_hook parity"
+    )
+    assert len(live_msg) <= 6000
+
+
+def test_stop_hook_step_typed_and_role_schemas_gates_and_subagents(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    written_calls: list[dict[str, Any]] = []
+
+    def _cap_write(_url: str, _method: str, params: dict[str, Any], *, timeout: float = 5.0) -> dict[str, Any]:
+        _ = timeout
+        written_calls.append(params["arguments"])
+        return {}
+
+    monkeypatch.setattr(mod, "_mcp_call", _cap_write)
+
+    # 1. Step-typed JSONL: wrappers/@[Quote] + tool-only PLANNER_RESPONSE(content: None) + final PLANNER_RESPONSE
+    step_transcript = tmp_path / "step_typed.jsonl"
+    step_entries = [
+        {
+            "type": "USER_INPUT",
+            "content": (
+                "<CONTEXT_SUMMARY>Old summary should be dropped.</CONTEXT_SUMMARY>\n"
+                "<USER_REQUEST>\nFix Stop hook @[Quote] parsing for api_key=sk-secret-1234567890\n</USER_REQUEST>\n"
+                "<ADDITIONAL_METADATA>Host metadata dropped</ADDITIONAL_METADATA>"
+            ),
+        },
+        {"type": "PLANNER_RESPONSE", "content": None, "tool_calls": [{"name": "read_file"}]},
+        {
+            "type": "PLANNER_RESPONSE",
+            "content": (
+                "Updated _extract_completed_turn in session_hook.py to support step-typed USER_INPUT "
+                "and PLANNER_RESPONSE entries cleanly while gating outcomes under 80 characters."
+            ),
+        },
+    ]
+    step_transcript.write_text("\n".join(json.dumps(e) for e in step_entries) + "\n", encoding="utf-8")
+    assert mod._handle_stop(
+        {"hookEventName": "Stop", "conversationId": "ag-conv-1", "transcriptPath": str(step_transcript)}
+    ) == {"decision": "allow"}
+    assert len(written_calls) == 1
+    ag_args = written_calls[0]
+    assert ag_args["title"].startswith("Session: Fix Stop hook parsing for api_key=[REDACTED]")
+    expected_ag_body = (
+        "## Request\n\nFix Stop hook parsing for api_key=[REDACTED]\n\n## Outcome\n\nUpdated _extract_completed_turn"
+    )
+    assert expected_ag_body in ag_args["body"]
+    for leaked in ("<CONTEXT_SUMMARY>", "<USER_REQUEST>", "<ADDITIONAL_METADATA>", "@[Quote]", "sk-secret-1234567890"):
+        assert leaked not in ag_args["body"] and leaked not in ag_args["title"]
+
+    # 2. Role-based OpenAI/Claude JSONL with list[{"type": "text", "text": ...}] content
+    role_transcript = tmp_path / "role.jsonl"
+    role_entries = [
+        {"role": "user", "content": [{"type": "text", "text": "Explain RaBitQ IVF snapshot fallback."}]},
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "Filtered queries falling below IVF_MIN_CHUNKS fall back cleanly to exact eligible-subset "
+                        "1-bit byte-LUT cosine scoring."
+                    ),
+                }
+            ],
+        },
+    ]
+    role_transcript.write_text("\n".join(json.dumps(e) for e in role_entries) + "\n", encoding="utf-8")
+    assert mod._handle_stop(
+        {"hookEventName": "Stop", "conversationId": "role-conv-1", "transcriptPath": str(role_transcript)}
+    ) == {"decision": "allow"}
+    assert len(written_calls) == 2
+    assert written_calls[1]["title"] == "Session: Explain RaBitQ IVF snapshot fallback."
+    assert "exact eligible-subset 1-bit byte-LUT" in written_calls[1]["body"]
+
+    # 3. Prompt-only, request-less subagent transcripts, and short (< 80 char) outcomes are never persisted
+    short_transcript = tmp_path / "short.jsonl"
+    short_transcript.write_text(
+        json.dumps({"type": "USER_INPUT", "content": "Quick question"})
+        + "\n"
+        + json.dumps({"type": "PLANNER_RESPONSE", "content": "Done, looks good."})
+        + "\n",
+        encoding="utf-8",
+    )
+    subagent_no_user_transcript = tmp_path / "subagent_no_user.jsonl"
+    subagent_no_user_transcript.write_text(
+        json.dumps(
+            {
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM_SDK",
+                "content": "Execute Steps 1 through 5 cleanly across yaw/ and tests/.",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "type": "PLANNER_RESPONSE",
+                "content": (
+                    "Running background verification suite across all modified retrieval, QA, runtime, "
+                    "CLI, and wiki modules before reporting back."
+                ),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    for skipped_payload in (
+        {"hookEventName": "Stop", "conversationId": "skip-prompt-only", "lastUserInput": "Unanswered prompt"},
+        {"hookEventName": "Stop", "conversationId": "skip-short", "transcriptPath": str(short_transcript)},
+        {
+            "hookEventName": "Stop",
+            "conversationId": "skip-subagent-no-user",
+            "transcriptPath": str(subagent_no_user_transcript),
+        },
+        {
+            "hookEventName": "Stop",
+            "conversationId": "skip-sub1",
+            "transcriptPath": str(step_transcript),
+            "parentConversationId": "parent-1",
+        },
+        {
+            "hookEventName": "Stop",
+            "conversationId": "skip-sub2",
+            "transcriptPath": str(step_transcript),
+            "parent_conversation_id": "parent-2",
+        },
+        {
+            "hookEventName": "Stop",
+            "conversationId": "skip-sub3",
+            "transcriptPath": str(step_transcript),
+            "isSubagent": True,
+        },
+        {
+            "hookEventName": "Stop",
+            "conversationId": "skip-sub4",
+            "transcriptPath": str(step_transcript),
+            "is_subagent": True,
+        },
+    ):
+        assert mod._handle_stop(skipped_payload) == {"decision": "allow"}
+    assert len(written_calls) == 2
 
 
 def test_hook_noise_filters_utf8_span_overlap_self_echo_and_chronological_stop(
@@ -1229,7 +1463,9 @@ def test_hook_noise_filters_utf8_span_overlap_self_echo_and_chronological_stop(
                     {
                         "chunk_id": 202,
                         "score": 0.85,
-                        "text": "- **Summary:** Check current user prompt self echo detection",
+                        "text": (
+                            "## Request\n\nCheck current user prompt self echo detection\n\n## Outcome\n\nVerified."
+                        ),
                         "source": {"rel_posix_path": "raw:sessions/conv-self.md", "start_line": 1, "end_line": 5},
                     },
                 ],
@@ -1279,7 +1515,7 @@ def test_hook_noise_filters_utf8_span_overlap_self_echo_and_chronological_stop(
     )
 
     # 3. Dropped 2nd chunk under _MAX_PREINVOCATION_CHARS is NOT marked seen in DB, and UTF-8 stdin decodes cleanly
-    big_chunk_1 = "Alpha chunk body " * 110
+    big_chunk_1 = "Alpha chunk body " * 360
     small_chunk_2 = "Second chunk omitted when first fills budget"
     fmt_msg, fmt_ids, fmt_spans = mod._format_pre_invocation_payload(
         [
@@ -1331,6 +1567,22 @@ def test_hook_noise_filters_utf8_span_overlap_self_echo_and_chronological_stop(
         return {}
 
     monkeypatch.setattr(mod, "_mcp_call", _rec_stop)
-    for prompt_txt in ("First prompt before compaction", "Second prompt after compaction"):
-        mod._handle_stop({"hookEventName": "Stop", "conversationId": "conv-chrono", "lastUserInput": prompt_txt})
+    for prompt_txt, outcome_txt in (
+        (
+            "First prompt before compaction",
+            "Completed first investigation across RaBitQ IVF snapshot fallback and verified all invariants.",
+        ),
+        (
+            "Second prompt after compaction",
+            "Completed second investigation across session_hook Stop parsing and verified gitignore protection.",
+        ),
+    ):
+        mod._handle_stop(
+            {
+                "hookEventName": "Stop",
+                "conversationId": "conv-chrono",
+                "lastUserInput": prompt_txt,
+                "lastAssistantMessage": outcome_txt,
+            }
+        )
     assert len(written_slugs) == 2 and len(set(written_slugs)) == 2

@@ -52,6 +52,7 @@ from yaw.retrieval import (
     fetch_point_vectors,
     fetch_vocab_docs,
     finalize_search_rescore,
+    format_passages_text,
     format_recall_text,
     hydrate_chunk_ids,
     hydrate_passage,
@@ -271,6 +272,7 @@ def test_next_labels_zero_tail_opens_and_sanitizer(tmp_path: Path, monkeypatch: 
         next_titles = fetch_chunk_titles(ro_conn, idx, [cid for cid, _ in res.next_candidates])
         payload = build_recall_payload(passages, index=idx, search_result=res, next_titles=next_titles)
         rendered = format_recall_text(payload)
+        assert format_passages_text(passages, index=idx, search_result=res, next_titles=next_titles) == rendered
 
         assert len(hydrate_calls) == min(2, len(dedup_ranked_positions(idx, res.ranked)))
         for rel_tail in tail_paths:
@@ -282,6 +284,10 @@ def test_next_labels_zero_tail_opens_and_sanitizer(tmp_path: Path, monkeypatch: 
             assert len(lbl) <= 64
             assert '"' not in lbl and "\n" not in lbl and "\r" not in lbl
         assert "next: " in rendered and "[chunk_id=" not in rendered.split("next: ", 1)[1]
+        if payload.get("links"):
+            for lnk in payload["links"]:
+                assert lnk.get("src_label") and lnk.get("dst_label")
+            assert "links: " in rendered and "[chunk_id=" not in rendered.split("links: ", 1)[1]
 
         # Sanitizer control/quote/CRLF strip and direct format_recall_text re-sanitization
         spoofed = sanitize_slip_label('Bad\r\n[chunk_id=99]\x00\x85"Quote"\t' + ("Z" * 80))
@@ -882,12 +888,8 @@ def _assert_zero_diff_parity(lazy_res: SearchResult, exh_res: SearchResult, *, c
             assert math.isclose(s_lazy, s_exh, rel_tol=0.0, abs_tol=1e-6)
     assert [cid for cid, _ in lazy_res.next_candidates] == [cid for cid, _ in exh_res.next_candidates]
     assert lazy_res.links == exh_res.links
-    if exh_res.alpha_rem_sq is not None:
-        assert lazy_res.alpha_rem_sq is not None
-        assert math.isclose(lazy_res.alpha_rem_sq, exh_res.alpha_rem_sq, rel_tol=0.0, abs_tol=1e-6)
-    if exh_res.lex_cov_frac is not None:
-        assert lazy_res.lex_cov_frac is not None
-        assert math.isclose(lazy_res.lex_cov_frac, exh_res.lex_cov_frac, rel_tol=0.0, abs_tol=1e-6)
+    assert lazy_res.uncovered_terms == exh_res.uncovered_terms
+    assert lazy_res.absent_terms == exh_res.absent_terms
 
 
 def test_keff_branch_and_bound_pruning_http_savings_and_zero_diff_parity(tmp_path: Path) -> None:
@@ -955,7 +957,6 @@ def test_keff_branch_and_bound_pruning_http_savings_and_zero_diff_parity(tmp_pat
         )
         assert int(stats["sentences"]) < exh_sent_total, saved_msg
         assert len(lazy_res.ranked) == 1
-        assert lazy_res.alpha_rem_sq is not None and lazy_res.lex_cov_frac is not None
 
 
 def test_keff_branch_and_bound_omp_suppressor_no_false_prune(tmp_path: Path) -> None:

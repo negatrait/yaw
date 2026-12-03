@@ -190,7 +190,7 @@ class RetrievalIndex:
 
 @dataclass(frozen=True, slots=True)
 class SearchResult:
-    """Ranked chunk hits, certainty metrics, next candidates, and evidence links."""
+    """Ranked chunk hits, certainty metrics, next candidates, evidence links, and query lexical gaps."""
 
     ranked: tuple[tuple[int, float], ...]
     log_bf: float
@@ -201,8 +201,8 @@ class SearchResult:
     coverage: float = 0.0
     next_candidates: tuple[tuple[int, float], ...] = ()
     links: tuple[tuple[Literal["cite", "pmi"], int, int, str], ...] = ()
-    alpha_rem_sq: float | None = None
-    lex_cov_frac: float | None = None
+    uncovered_terms: tuple[str, ...] = ()
+    absent_terms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +233,8 @@ class SentenceRescorePlan:
     top1_cosine: float | None = None
     include_wiki: bool = True
     d1_injected: tuple[int, ...] = ()
+    anchor_postings: tuple[tuple[str, NDArray[np.int32]], ...] = ()
+    absent_terms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

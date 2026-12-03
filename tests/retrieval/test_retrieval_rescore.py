@@ -244,7 +244,7 @@ def test_sharpen_hop0_frontier_breaks_argpartition_ties_by_chunk_id(tmp_path: Pa
 def test_rerank_boolean_lattice_set_cover_idempotence_bridge_and_degeneracies() -> None:
     assert not hasattr(retrieval_diffusion, "rerank_dpp_1bit")
     assert not hasattr(retrieval_diffusion, "rerank_twospace_orth")
-    assert not hasattr(retrieval_diffusion, "rerank_boolean_lattice")
+    assert not hasattr(retrieval_diffusion, "rerank_boolean_lattice_with_telemetry")
     assert "rerank_dpp_1bit" not in dir(retrieval_mod)
 
     dim = 64
@@ -270,14 +270,14 @@ def test_rerank_boolean_lattice_set_cover_idempotence_bridge_and_degeneracies() 
     )
     q_bridge = ((e0 + e1) / math.sqrt(2.0)).astype(np.float32)
     post_bridge = np.array([0.55, 0.25, 0.20], dtype=np.float32)
-    sel_bridge = retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+    sel_bridge = retrieval_diffusion.rerank_boolean_lattice(
         idx_bridge,
         post_bridge,
         [0, 1, 2],
         q_hat=q_bridge,
         top_k=2,
         t_path=1.5,
-    )[0]
+    )
     assert sel_bridge == [0, 2]
 
     # Case B: Exact idempotence when duplicates share step-0 half-spaces -> zero excess gain, tie-break by chunk_id
@@ -290,18 +290,16 @@ def test_rerank_boolean_lattice_set_cover_idempotence_bridge_and_degeneracies() 
         d_eff=2.0,
     )
     post_tie = np.array([0.34, 0.33, 0.33], dtype=np.float32)
-    sel_tie = retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+    sel_tie = retrieval_diffusion.rerank_boolean_lattice(
         idx_tie,
         post_tie,
         [0, 1, 2],
         q_hat=e0,
         top_k=3,
         t_path=1.0,
-    )[0]
+    )
     assert sel_tie == [0, 2, 1]
-    assert retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
-        idx_tie, post_tie, [1], q_hat=e0, top_k=3, t_path=1.0
-    )[0] == [1]
+    assert retrieval_diffusion.rerank_boolean_lattice(idx_tie, post_tie, [1], q_hat=e0, top_k=3, t_path=1.0) == [1]
 
 
 def test_sentence_rescore_plan_sqlite_free_finalize_cache_and_keff_skip(
@@ -458,7 +456,7 @@ def test_kf1a_lex_uncov_rerank_and_keff_plan_isolation(tmp_path: Path, monkeypat
         dtype=bool,
     )
     lex_weights = np.array([3.0, 2.5], dtype=np.float64)
-    sel_uncov = retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+    sel_uncov = retrieval_diffusion.rerank_boolean_lattice(
         idx_lex,
         post_lex,
         [0, 1, 2, 3],
@@ -467,16 +465,16 @@ def test_kf1a_lex_uncov_rerank_and_keff_plan_isolation(tmp_path: Path, monkeypat
         t_path=1.0,
         lex_mask=lex_mask,
         lex_weights=lex_weights,
-    )[0]
+    )
     # Step 0 picks 0 (covers feat 0); step 1 boosts 2 via uncovered feat 1 over higher-post 1;
     # step 2 sees feat 1 already covered by 2 so higher-post 1 beats 3.
     assert sel_uncov == [0, 2, 1, 3]
 
-    # (c) Degenerate rerank_boolean_lattice_with_telemetry inputs remain deterministic and finite
-    sel_none = retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+    # (c) Degenerate rerank_boolean_lattice inputs remain deterministic and finite
+    sel_none = retrieval_diffusion.rerank_boolean_lattice(
         idx_lex, post_lex, [0, 1, 2, 3], q_hat=e0, top_k=4, t_path=1.0, lex_mask=None, lex_weights=None
-    )[0]
-    sel_empty = retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+    )
+    sel_empty = retrieval_diffusion.rerank_boolean_lattice(
         idx_lex,
         post_lex,
         [0, 1, 2, 3],
@@ -485,10 +483,10 @@ def test_kf1a_lex_uncov_rerank_and_keff_plan_isolation(tmp_path: Path, monkeypat
         t_path=1.0,
         lex_mask=np.zeros((4, 0), dtype=bool),
         lex_weights=np.zeros(0, dtype=np.float64),
-    )[0]
+    )
     assert sel_none == [0, 1, 2, 3]
     assert sel_empty == [0, 1, 2, 3]
-    assert retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+    assert retrieval_diffusion.rerank_boolean_lattice(
         idx_lex,
         post_lex,
         [0, 1],
@@ -497,8 +495,8 @@ def test_kf1a_lex_uncov_rerank_and_keff_plan_isolation(tmp_path: Path, monkeypat
         t_path=1.0,
         lex_mask=lex_mask[:2],
         lex_weights=lex_weights,
-    )[0] == [0]
-    assert retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+    ) == [0]
+    assert retrieval_diffusion.rerank_boolean_lattice(
         idx_lex,
         post_lex,
         [2],
@@ -507,7 +505,7 @@ def test_kf1a_lex_uncov_rerank_and_keff_plan_isolation(tmp_path: Path, monkeypat
         t_path=1.0,
         lex_mask=lex_mask[2:3],
         lex_weights=lex_weights,
-    )[0] == [2]
+    ) == [2]
 
     # Verify extract_lexical_features preserves exact len(pt) for q_trefs while deduping sorted int32
     feats = retrieval_rescore.extract_lexical_features(
@@ -550,18 +548,18 @@ def test_kf1a_lex_uncov_rerank_and_keff_plan_isolation(tmp_path: Path, monkeypat
         assert len(res_empty_q.ranked) == 3
         assert all(math.isfinite(sc) for _, sc in res_empty_q.ranked)
 
-        # Spy on rerank_boolean_lattice_with_telemetry for fast/pre-Keff mode
+        # Spy on rerank_boolean_lattice for fast/pre-Keff mode
         fast_lex_calls: list[tuple[tuple[int, ...], list[float]]] = []
-        orig_rerank = retrieval_ranking.rerank_boolean_lattice_with_telemetry
+        orig_rerank = retrieval_ranking.rerank_boolean_lattice
 
-        def spy_rerank(*args: Any, **kwargs: Any) -> tuple[list[int], float, float | None]:
+        def spy_rerank(*args: Any, **kwargs: Any) -> list[int]:
             lm = kwargs.get("lex_mask")
             lw = kwargs.get("lex_weights")
             if lm is not None and lw is not None:
                 fast_lex_calls.append((lm.shape, lw.tolist()))
             return orig_rerank(*args, **kwargs)
 
-        monkeypatch.setattr(retrieval_ranking, "rerank_boolean_lattice_with_telemetry", spy_rerank)
+        monkeypatch.setattr(retrieval_ranking, "rerank_boolean_lattice", spy_rerank)
         res_fast = search_index(idx, q_vec, query_text="orbital zyxbridge", conn=ro_conn, top_k=3, pool_k=4)
         assert len(res_fast.ranked) == 4
         assert len(fast_lex_calls) == 1 and len(fast_lex_calls[0][1]) >= 1
@@ -812,7 +810,7 @@ def test_apply_tangent_steer_ops_zero_t_path_and_rerank_incremental_parity_and_n
     lex_mask = rng.random((m, 4)) > 0.65
     lex_weights = np.array([1.2, 0.8, 2.0, 0.5], dtype=np.float64)
 
-    sel_inc = retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+    sel_inc = retrieval_diffusion.rerank_boolean_lattice(
         idx_rerank,
         post,
         pool,
@@ -821,7 +819,7 @@ def test_apply_tangent_steer_ops_zero_t_path_and_rerank_incremental_parity_and_n
         t_path=1.25,
         lex_mask=lex_mask,
         lex_weights=lex_weights,
-    )[0]
+    )
     assert sel_inc == _reference_boolean_lattice_rerank(
         idx_rerank, post, pool, q_hat=q_hat, top_k=k_sel, t_path=1.25, lex_mask=lex_mask, lex_weights=lex_weights
     )
@@ -831,7 +829,7 @@ def test_apply_tangent_steer_ops_zero_t_path_and_rerank_incremental_parity_and_n
     bad_lex_mask[1, 0] = True
     bad_lex_weights = np.array([np.nan, 1.0], dtype=np.float64)
     with pytest.raises(YawRuntimeError) as exc_nan:
-        retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+        retrieval_diffusion.rerank_boolean_lattice(
             idx_rerank,
             post,
             pool,
@@ -897,7 +895,7 @@ def _reference_boolean_lattice_rerank(
     return sel_ref
 
 
-def test_boolean_lattice_bitmask_parity_and_saturation_telemetry() -> None:
+def test_boolean_lattice_bitmask_parity() -> None:
     rng = np.random.default_rng(123)
     dim = 64
     rot = retrieval_rabitq.build_rotator(dim)
@@ -951,7 +949,7 @@ def test_boolean_lattice_bitmask_parity_and_saturation_telemetry() -> None:
                 lex_mask=lex_mask,
                 lex_weights=lex_weights,
             )
-            got, a2, lcf = retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+            got = retrieval_diffusion.rerank_boolean_lattice(
                 idx,
                 post,
                 pool,
@@ -962,13 +960,8 @@ def test_boolean_lattice_bitmask_parity_and_saturation_telemetry() -> None:
                 lex_weights=lex_weights,
             )
             assert got == ref, f"Mismatch on mode={mode} n_feat={n_feat}"
-            assert 0.0 <= a2 <= 1.0 + 1e-6
-            if n_feat == 0:
-                assert lcf is None
-            else:
-                assert lcf is not None and 0.0 <= lcf <= 1.0
 
-    # k_sel == 1 telemetry edge cases: partial alpha_rem_sq over uncovered half-spaces & partial lex_cov_frac
+    # k_sel == 1 and k_sel == 0 edge cases
     e0 = np.zeros(dim, dtype=np.float32)
     e0[0] = 1.0
     e1 = np.zeros(dim, dtype=np.float32)
@@ -986,7 +979,7 @@ def test_boolean_lattice_bitmask_parity_and_saturation_telemetry() -> None:
         ip_norm=np.ones(2, dtype=np.float32),
         rotator=rot,
     )
-    sel_k1, a2_k1, lcf_k1 = retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+    sel_k1 = retrieval_diffusion.rerank_boolean_lattice(
         idx_k1,
         np.array([0.7, 0.3], dtype=np.float32),
         [0, 1],
@@ -997,12 +990,10 @@ def test_boolean_lattice_bitmask_parity_and_saturation_telemetry() -> None:
         lex_weights=np.array([3.0, 1.0], dtype=np.float64),
     )
     assert sel_k1 == [0]
-    assert 0.0 <= a2_k1 <= 1.0 + 1e-6
-    assert lcf_k1 == pytest.approx(0.75, abs=1e-12)
-    sel_k0, a2_k0, lcf_k0 = retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+    sel_k0 = retrieval_diffusion.rerank_boolean_lattice(
         idx_k1, np.array([0.7, 0.3], dtype=np.float32), [], q_hat=e0, top_k=2, t_path=1.0
     )
-    assert sel_k0 == [] and a2_k0 == pytest.approx(1.0) and lcf_k0 is None
+    assert sel_k0 == []
 
     # Non-finite q_hat or missing rotator fails fast with CONSISTENCY_ERROR
     bad_q = e0.copy()
@@ -1013,7 +1004,7 @@ def test_boolean_lattice_bitmask_parity_and_saturation_telemetry() -> None:
         (replace(idx_k1, rotator=None), e0, [0, 1], 2),
     ):
         with pytest.raises(YawRuntimeError) as exc_nf:
-            retrieval_diffusion.rerank_boolean_lattice_with_telemetry(
+            retrieval_diffusion.rerank_boolean_lattice(
                 bad_idx, np.array([0.7, 0.3], dtype=np.float32), p_in, q_hat=q_in, top_k=tk_in, t_path=1.0
             )
         assert exc_nf.value.code == "CONSISTENCY_ERROR"

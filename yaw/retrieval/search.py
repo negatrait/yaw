@@ -180,6 +180,19 @@ def _top1_probed_cosine(
     return float(all_q_cos[prim].max()) if prim else 0.0
 
 
+_INTERNAL_ANCHOR_PREFIXES = ("pmi:", "decomp:", "cjk_pmi:", "stem:")
+
+
+def _collect_anchor_postings(
+    q_anch: Sequence[tuple[str, NDArray[np.int32]]],
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+) -> tuple[tuple[str, NDArray[np.int32]], ...]:
+    anchors = [(term, pts) for term, pts in q_anch if pts.size > 0 and not term.startswith(_INTERNAL_ANCHOR_PREFIXES)]
+    anchors.extend((title, np.unique(np.asarray(pt, dtype=np.int32))) for title, pt, _, _ in q_trefs if pt)
+    anchors.sort(key=lambda kv: (int(kv[1].size), kv[0]))
+    return tuple(anchors)
+
+
 def _score_query_evidence(
     idx: RetrievalIndex,
     q_emb: _F32,
@@ -193,7 +206,17 @@ def _score_query_evidence(
     strict: bool = True,
     include_wiki: bool = True,
 ) -> tuple[
-    _F32, _F32, _F32, _F32, float, float, dict[int, _F32], tuple[tuple[NDArray[np.int32], float], ...], float | None
+    _F32,
+    _F32,
+    _F32,
+    _F32,
+    float,
+    float,
+    dict[int, _F32],
+    tuple[tuple[NDArray[np.int32], float], ...],
+    float | None,
+    tuple[tuple[str, NDArray[np.int32]], ...],
+    tuple[str, ...],
 ]:
     all_elig, d_b, d_q, cache = n_eff == idx.size, max(4, math.ceil(math.sqrt(n_eff))), max(8, n_eff // 2), {}
     with snapshot_tx(conn, require_fts=True):
@@ -205,10 +228,19 @@ def _score_query_evidence(
         q_hat = prepare_query_vector(idx, q_emb, exclude_vecs=excl_mat)
         all_q_cos, probed_ids = compute_query_cosines_with_probed(idx, q_hat, elig=elig, n_eff=n_eff)
         q_eff = norm_entity_text(q_text)
+        absent_terms: list[str] = []
         q_anch = extract_multilingual_anchors(
-            conn, idx, elig, q_eff, max_df_filter=d_q, all_eligible=all_elig, n_eff=n_eff
+            conn,
+            idx,
+            elig,
+            q_eff,
+            max_df_filter=d_q,
+            all_eligible=all_elig,
+            n_eff=n_eff,
+            absent_out=absent_terms,
         )
         q_trefs = extract_title_references(q_eff, idx, conn, elig, n_eff, d_q, d_bridge=d_b, all_eligible=all_elig)
+        anchor_postings = _collect_anchor_postings(q_anch, q_trefs)
         lex_feats = extract_lexical_features(n_eff, q_anch, q_trefs)
         if probed_ids is not None and lex_feats:
             probed_ids = backfill_probed_cosines(idx, q_hat, all_q_cos, probed_ids, lex_feats)
@@ -235,7 +267,19 @@ def _score_query_evidence(
     l_vec = sem_scaled.astype(np.float32)
     diffused = diffuse_citation(steered, a0, l_vec, el_f, n_eff)
     post = _apply_title_ref_noisy_or(steered, diffused, q_trefs, sem_n, l_vec, el_f, elig, n_eff, t_path)
-    return q_hat, a0, post, all_q_cos, ev_max, ex_sum, cache, lex_feats, top1_cos
+    return (
+        q_hat,
+        a0,
+        post,
+        all_q_cos,
+        ev_max,
+        ex_sum,
+        cache,
+        lex_feats,
+        top1_cos,
+        anchor_postings,
+        tuple(absent_terms),
+    )
 
 
 def _compute_step1_residual(q_hat: _F32, basis_unit: _F32) -> tuple[_F32 | None, float]:
@@ -481,7 +525,19 @@ def prepare_search_rescore(
     t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n_eff) + 1.0)))
     rerank_k = pool_k if pool_k is not None else top_k
     with snapshot_tx(conn, require_fts=True):
-        q_hat, a0, post, all_q_cos, ev_max, ex_sum, vec_cache, lex_features, top1_cos = _score_query_evidence(
+        (
+            q_hat,
+            a0,
+            post,
+            all_q_cos,
+            ev_max,
+            ex_sum,
+            vec_cache,
+            lex_features,
+            top1_cos,
+            anchor_postings,
+            absent_terms,
+        ) = _score_query_evidence(
             idx,
             query_embedding,
             query_text,
@@ -542,6 +598,8 @@ def prepare_search_rescore(
             top1_cosine=top1_cos,
             include_wiki=include_wiki,
             d1_injected=d1_injected,
+            anchor_postings=anchor_postings,
+            absent_terms=absent_terms,
         )
         if plan is not None:
             if plan.formatted_sentences:
@@ -563,6 +621,8 @@ def prepare_search_rescore(
         lex_features=lex_features,
         top1_cosine=top1_cos,
         include_wiki=include_wiki,
+        anchor_postings=anchor_postings,
+        absent_terms=absent_terms,
     )
 
 
@@ -589,6 +649,8 @@ def finalize_search_rescore(
         lex_features=plan.lex_features,
         top1_cosine=plan.top1_cosine,
         include_wiki=plan.include_wiki,
+        anchor_postings=plan.anchor_postings,
+        absent_terms=plan.absent_terms,
     )
 
 

@@ -60,6 +60,7 @@ def extract_passage_blocks(text: str) -> list[tuple[int, str]]:
     for idx, m in enumerate(matches):
         body = (
             text[m.end() : (matches[idx + 1].start() if idx + 1 < len(matches) else len(text))]
+            .split("\ngaps:", 1)[0]
             .split("\nnext:", 1)[0]
             .split("\nlinks:", 1)[0]
             .split("\nscout:", 1)[0]

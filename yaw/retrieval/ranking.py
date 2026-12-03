@@ -9,10 +9,13 @@ import numpy as np
 from numpy.typing import NDArray
 
 from yaw.core import is_wiki_rel_path
-from yaw.retrieval.diffusion import rerank_boolean_lattice_with_telemetry
+from yaw.retrieval.diffusion import rerank_boolean_lattice
 from yaw.retrieval.pointers import dedup_ranked_positions
 from yaw.retrieval.rescore import build_lex_incidence, extract_candidate_links
+from yaw.retrieval.slip import sanitize_slip_label
 from yaw.retrieval.types import RetrievalIndex, SearchResult
+
+_MAX_QUERY_GAP_TERMS = 6
 
 
 def order_candidates_distinct_first(
@@ -103,29 +106,7 @@ def distinct_pool(
     return order, min(n_distinct_found, m_law)
 
 
-def _resolve_total_lex_cov_frac(
-    selected_pos: Sequence[int],
-    reranked_count: int,
-    pool_lex_cov: float | None,
-    pool_lex_weights: NDArray[np.float64],
-    lex_features: Sequence[tuple[NDArray[np.int32], float]],
-) -> float | None:
-    if not lex_features:
-        return None
-    total_lex_nats = sum(w for pts, w in lex_features if pts.size > 0)
-    if total_lex_nats <= 0.0:
-        return None
-    if len(selected_pos) > reranked_count:
-        _, sel_weights = build_lex_incidence(selected_pos, lex_features)
-        covered_nats = float(sel_weights.sum())
-    elif pool_lex_weights.size > 0 and pool_lex_cov is not None:
-        covered_nats = pool_lex_cov * float(pool_lex_weights.sum())
-    else:
-        covered_nats = 0.0
-    return min(1.0, max(0.0, covered_nats / total_lex_nats))
-
-
-def select_ranked_positions_with_telemetry(
+def select_ranked_positions(
     idx: RetrievalIndex,
     post: NDArray[np.float32],
     order: Sequence[int],
@@ -135,14 +116,14 @@ def select_ranked_positions_with_telemetry(
     q_hat: NDArray[np.float32],
     t_path: float,
     lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
-) -> tuple[tuple[tuple[int, float], ...], int, float | None, float | None]:
-    """Run Boolean-lattice 1-bit + lexical set-cover pursuit, returning ranked pairs, count, and telemetry."""
+) -> tuple[tuple[tuple[int, float], ...], int]:
+    """Run Boolean-lattice 1-bit + lexical set-cover pursuit, returning ranked `(chunk_id, score)` pairs and count."""
     if not order or rerank_k <= 0:
-        return (), 0, None, None
+        return (), 0
     pool_n = max(1, m_pool) if len(order) > 1 else 1
     pool = list(order[:pool_n])
     lex_mask, lex_weights = build_lex_incidence(pool, lex_features)
-    reranked, alpha_rem_sq, pool_lex_cov = rerank_boolean_lattice_with_telemetry(
+    reranked = rerank_boolean_lattice(
         idx,
         post,
         pool,
@@ -156,7 +137,6 @@ def select_ranked_positions_with_telemetry(
     selected_pos = (
         reranked + list(order[pool_n : pool_n + (target - len(reranked))]) if len(reranked) < target else reranked
     )
-    lex_cov_frac = _resolve_total_lex_cov_frac(selected_pos, len(reranked), pool_lex_cov, lex_weights, lex_features)
 
     ranked_list: list[tuple[int, float]] = []
     prev_sc = math.inf
@@ -165,7 +145,7 @@ def select_ranked_positions_with_telemetry(
         sc = raw_sc if not ranked_list else min(prev_sc - 1e-9, raw_sc)
         prev_sc = sc
         ranked_list.append((int(idx.chunk_ids[p]), sc))
-    return tuple(ranked_list), len(selected_pos), alpha_rem_sq, lex_cov_frac
+    return tuple(ranked_list), len(selected_pos)
 
 
 def _filter_and_backfill_ranked(
@@ -227,6 +207,46 @@ def _resolve_top1_cosine(
     return float(all_q_cos[prim].max()) if bool(prim.any()) else 0.0
 
 
+def _partition_anchor_coverage(
+    top_k_set: set[int],
+    anchor_postings: Sequence[tuple[str, NDArray[np.int32]]],
+) -> tuple[set[str], set[str], list[str]]:
+    covered_terms: set[str] = set()
+    covered_tokens: set[str] = set()
+    uncovered_raw: list[str] = []
+    for term, pts in anchor_postings:
+        if pts.size == 0 or not (clean := sanitize_slip_label(term)):
+            continue
+        if any(int(p) in top_k_set for p in pts):
+            covered_terms.add(clean)
+            covered_tokens.update(clean.casefold().split())
+        else:
+            uncovered_raw.append(clean)
+    return covered_terms, covered_tokens, uncovered_raw
+
+
+def _extract_query_gaps(
+    top_k_pos: Sequence[int],
+    anchor_postings: Sequence[tuple[str, NDArray[np.int32]]],
+    absent_terms: Sequence[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    covered_terms, covered_tokens, uncovered_raw = _partition_anchor_coverage(set(top_k_pos), anchor_postings)
+    uncovered_out: list[str] = []
+    for clean in uncovered_raw:
+        if clean not in covered_terms and clean not in uncovered_out:
+            uncovered_out.append(clean)
+            if len(uncovered_out) >= _MAX_QUERY_GAP_TERMS:
+                break
+    absent_out: list[str] = []
+    for term in absent_terms:
+        clean = sanitize_slip_label(term)
+        if clean and clean not in covered_terms and clean.casefold() not in covered_tokens and clean not in absent_out:
+            absent_out.append(clean)
+            if len(absent_out) >= _MAX_QUERY_GAP_TERMS:
+                break
+    return tuple(uncovered_out), tuple(absent_out)
+
+
 def build_search_result(
     idx: RetrievalIndex,
     post: NDArray[np.float32],
@@ -242,13 +262,13 @@ def build_search_result(
     q_hat: NDArray[np.float32],
     t_path: float,
     lex_features: Sequence[tuple[NDArray[np.int32], float]] = (),
-    alpha_rem_sq: float | None = None,
-    lex_cov_frac: float | None = None,
     top1_cosine: float | None = None,
     include_wiki: bool = True,
+    anchor_postings: Sequence[tuple[str, NDArray[np.int32]]] = (),
+    absent_terms: Sequence[str] = (),
 ) -> SearchResult:
-    """Assemble `SearchResult` (`include_wiki=False` filters post-pursuit; `alpha_rem_sq` spans the full pool)."""
-    ranked_out, _n_candidates, computed_alpha_rem_sq, computed_lex_cov_frac = select_ranked_positions_with_telemetry(
+    """Assemble `SearchResult` (`include_wiki=False` filters post-pursuit) with query lexical gaps."""
+    ranked_out, _n_candidates = select_ranked_positions(
         idx,
         post,
         order,
@@ -261,11 +281,6 @@ def build_search_result(
     effective_ranked, deduped = _filter_and_backfill_ranked(
         idx, post, order, ranked_out, limit=top_k + 3, include_wiki=include_wiki
     )
-    if not include_wiki and lex_cov_frac is None:
-        eff_pos = [p for cid, _ in effective_ranked if (p := idx.pos_of(cid)) is not None]
-        computed_lex_cov_frac = _resolve_total_lex_cov_frac(
-            eff_pos, 0, None, np.zeros(0, dtype=np.float64), lex_features
-        )
     top_entries = deduped[:top_k]
     next_entries = deduped[top_k : top_k + 3]
     top_k_pos = [p for p, _, _ in top_entries]
@@ -278,6 +293,7 @@ def build_search_result(
     top1_cos = _resolve_top1_cosine(
         idx, all_q_cos, eligible, all_elig=all_elig, include_wiki=include_wiki, top1_cosine=top1_cosine
     )
+    uncovered_out, absent_out = _extract_query_gaps(top_k_pos, anchor_postings, absent_terms)
     return SearchResult(
         ranked=effective_ranked,
         log_bf=log_bf,
@@ -288,6 +304,6 @@ def build_search_result(
         coverage=coverage,
         next_candidates=next_candidates,
         links=links,
-        alpha_rem_sq=computed_alpha_rem_sq if alpha_rem_sq is None else alpha_rem_sq,
-        lex_cov_frac=computed_lex_cov_frac if lex_cov_frac is None else lex_cov_frac,
+        uncovered_terms=uncovered_out,
+        absent_terms=absent_out,
     )

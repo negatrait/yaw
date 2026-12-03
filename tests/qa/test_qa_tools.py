@@ -312,7 +312,12 @@ def _build_slip_observation(cfg: Any, idx: Any, corpus_root: Path) -> tuple[str,
     seen_headers = {int(c) for c in _CID_IN_PROMPT_RE.findall(slip_obs)}
     next_cids = [int(n) for n in re.findall(r"(?:next:|,)\s*(\d+)\s+\"[^\"]+\"\s+\(", slip_obs)]
     link_cids = [
-        int(m) for pair in re.findall(r'(?:links:|,)\s*(\d+)(?:->|~pmi\("[^"]*"\)~)(\d+)', slip_obs) for m in pair
+        int(m)
+        for pair in re.findall(
+            r'(?:links:|,)\s*(\d+)(?:\s+"[^"]*")?\s*(?:->|~pmi\("[^"]*"\)~)\s*(\d+)(?:\s+"[^"]*")?',
+            slip_obs,
+        )
+        for m in pair
     ]
     bare_only = [cid for cid in (*next_cids, *link_cids) if cid not in seen_headers]
     assert bare_only, f"Expected bare ID in next/links outside headers: {slip_obs}"
@@ -352,7 +357,7 @@ def test_qa_certainty_next_links_bare_ids_rejected(qa_readonly_cfg: YawConfig) -
                     ),
                 )
             )
-            assert f'~pmi("booster")~{extra_cid}' in pmi_obs
+            assert f'~pmi("booster")~ {extra_cid}' in pmi_obs
             pmi_msgs = [
                 {
                     "tool_calls": {
@@ -615,9 +620,9 @@ def test_read_chunk_tool_bounds_giant_passage_while_aread_chunk_payload_stays_un
     asyncio.run(_run())
 
 
-def test_qa_surfaces_pursuit_saturation_telemetry_and_prompt_hints(qa_readonly_cfg: YawConfig) -> None:
+def test_qa_surfaces_certainty_without_saturation_hints(qa_readonly_cfg: YawConfig) -> None:
     sig_doc = str(QASignature.__doc__ or "")
-    assert "alpha_rem_sq" in sig_doc and "lex_cov_frac" in sig_doc and "saturation" in sig_doc.lower()
+    assert "alpha_rem_sq" not in sig_doc and "lex_cov_frac" not in sig_doc and "saturation" not in sig_doc.lower()
 
     observed_certainty_lines: list[str] = []
 
@@ -632,7 +637,7 @@ def test_qa_surfaces_pursuit_saturation_telemetry_and_prompt_hints(qa_readonly_c
         m = re.search(r"\[chunk_id=(\d+)\]", tool_obs)
         cid = int(m.group(1)) if m else 1
         return 200, _xml_tool_reply(
-            "Certainty telemetry observed", [{"name": "submit", "args": {"answer": f"Neil Armstrong [chunk_id={cid}]"}}]
+            "Certainty observed", [{"name": "submit", "args": {"answer": f"Neil Armstrong [chunk_id={cid}]"}}]
         )
 
     with _wire_qa_server(responder) as (lm, _):
@@ -643,7 +648,7 @@ def test_qa_surfaces_pursuit_saturation_telemetry_and_prompt_hints(qa_readonly_c
                 tools = make_qa_tools(rt, allow_scout=False)
                 search_tool = next(t for t in tools if t.name == "search_passages")
                 search_desc = str(search_tool.desc or "")
-                assert "alpha_rem_sq" in search_desc and "lex_cov_frac" in search_desc
+                assert "alpha_rem_sq" not in search_desc and "lex_cov_frac" not in search_desc
                 agent = build_qa_agent(tools, max_iters=4)
                 return await asyncio.to_thread(
                     lambda: _ask_sync(agent, "Who commanded Apollo 11?", rt=rt, lm=lm, lm_sem=lm_sem)
@@ -652,4 +657,5 @@ def test_qa_surfaces_pursuit_saturation_telemetry_and_prompt_hints(qa_readonly_c
         res = asyncio.run(_check())
     assert "Armstrong" in res.answer and len(res.citations) == 1
     assert observed_certainty_lines
-    assert any("alpha_rem_sq=" in line and "lex_cov_frac=" in line for line in observed_certainty_lines)
+    assert any("log_bf=" in line and "coverage=" in line for line in observed_certainty_lines)
+    assert all("alpha_rem_sq=" not in line and "lex_cov_frac=" not in line for line in observed_certainty_lines)

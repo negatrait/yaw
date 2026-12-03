@@ -347,6 +347,8 @@ def prepare_keff_plan(
     top1_cosine: float | None = None,
     include_wiki: bool = True,
     d1_injected: tuple[int, ...] = (),
+    anchor_postings: Sequence[tuple[str, NDArray[np.int32]]] = (),
+    absent_terms: Sequence[str] = (),
 ) -> SentenceRescorePlan | None:
     """Hydrate uncached multi-sentence candidates, prune inert sentences, and assemble `SentenceRescorePlan`."""
     cached_sent_vecs = _lookup_cached_sentences(idx, kept_sub, ptr_by_pos)
@@ -399,6 +401,8 @@ def prepare_keff_plan(
         top1_cosine=top1_cosine,
         include_wiki=include_wiki,
         d1_injected=d1_injected,
+        anchor_postings=tuple(anchor_postings),
+        absent_terms=tuple(absent_terms),
     )
 
 

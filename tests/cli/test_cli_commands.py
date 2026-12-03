@@ -7,6 +7,7 @@ import json
 import os
 import re
 import runpy
+import shutil
 import signal
 import subprocess
 import sys
@@ -651,6 +652,16 @@ def test_cli_init_autodetect_and_no_clobber(
         assert (ws_none / "corpus").is_dir()
         assert (ws_none / ".yaw" / "raw").is_dir()
         assert (ws_none / ".yaw" / "wiki").is_dir()
+        assert (ws_none / ".yaw" / ".gitignore").read_text(encoding="utf-8") == "*\n"
+        git_bin = shutil.which("git")
+        assert git_bin is not None
+        subprocess.run([git_bin, "init", str(ws_none)], check=True, capture_output=True)
+        chk = subprocess.run(
+            [git_bin, "-C", str(ws_none), "check-ignore", "-q", ".yaw/raw/sessions/test.md"],
+            check=False,
+            capture_output=True,
+        )
+        assert chk.returncode == 0
         assert load_config(toml_none).base_url.endswith("/v1")
 
         # Point closed llamacpp probe to fast loopback 404 server for remaining non-refusal checks

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -447,6 +449,40 @@ def test_write_raw_note_and_wiki_citing_raw_staleness_lint(tmp_path: Path) -> No
     )
     assert wrote1 is True
     assert note_path == (raw_dir / "sessions" / "day-01.md").resolve()
+    assert (raw_dir / "sessions" / ".gitignore").read_text(encoding="utf-8") == "*\n"
+
+    # Custom non-.yaw raw_root sessions/ notes are also gitignored via sessions/.gitignore
+    custom_repo = tmp_path / "custom_repo"
+    custom_raw = custom_repo / "notes_raw"
+    custom_note, custom_wrote = write_raw_note(
+        custom_raw,
+        "sessions/custom-1",
+        "Custom Session",
+        "Verified custom raw_root session note.",
+        kind="session",
+    )
+    assert custom_wrote is True
+    assert (custom_raw / "sessions" / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    git_bin = shutil.which("git")
+    assert git_bin is not None
+    subprocess.run([git_bin, "init", str(custom_repo)], check=True, capture_output=True)
+    chk_custom = subprocess.run(
+        [git_bin, "-C", str(custom_repo), "check-ignore", "-q", str(custom_note.relative_to(custom_repo))],
+        check=False,
+        capture_output=True,
+    )
+    assert chk_custom.returncode == 0
+    # Corrupted sessions/.gitignore is repaired even when note already matches
+    (custom_raw / "sessions" / ".gitignore").write_text("# tampered\n", encoding="utf-8")
+    _, custom_wrote_dup = write_raw_note(
+        custom_raw,
+        "sessions/custom-1",
+        "Custom Session",
+        "Verified custom raw_root session note.",
+        kind="session",
+    )
+    assert custom_wrote_dup is False
+    assert (custom_raw / "sessions" / ".gitignore").read_text(encoding="utf-8") == "*\n"
     raw_text = note_path.read_text(encoding="utf-8")
     assert "sk-abc123456" not in raw_text and "secret_tok_99" not in raw_text
     assert "[REDACTED]" in raw_text

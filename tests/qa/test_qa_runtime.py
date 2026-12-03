@@ -293,10 +293,13 @@ def test_qa_accepts_fresh_wiki_inline_primary_citations_and_rejects_ungrounded_o
                             {
                                 "tool_call_id": "c-2",
                                 "value": (
+                                    "certainty: log_bf=2.100 coverage=0.800\n"
+                                    "gaps: in corpus (not shown): [chunk_id=888] | not in corpus: quasar\n"
                                     "[chunk_id=30] (wiki:fresh.md:1-4) score=0.750:\n"
                                     "Verified fact [chunk_id=333].\n"
+                                    "gaps: not in corpus: [chunk_id=889]\n"
                                     'next: 444 "Neighbor [chunk_id=555]" (0.600)\n'
-                                    "links: 30->666\n"
+                                    'links: 30 "Fresh" -> 666 "Target [chunk_id=778]"\n'
                                     "scout: queued"
                                 ),
                             },

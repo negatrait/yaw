@@ -25,15 +25,25 @@ from yaw.runtime.hook_mcp import (
     resolve_mcp_url,
 )
 
-_MAX_GOAL_CHARS = 500
 _MAX_QUERY_CHARS = 500
-_MAX_PREINVOCATION_CHARS = 1800
-_MAX_PREINVOCATION_CHUNK_CHARS = 800
+_PREINVOCATION_TOP_K = 4
+_MAX_PREINVOCATION_CHARS = 6000
+_MAX_PREINVOCATION_CHUNK_CHARS = 1600
+_PREINVOCATION_MAX_NEXT = 3
+_PREINVOCATION_MAX_LINKS = 8
 _MIN_PREINVOCATION_LOG_BF = math.log(2.0)
 _SELF_ECHO_PREFIX_CHARS = 80
-_SATURATED_ALPHA_REM_SQ_MAX = 0.15
-_SATURATED_LEX_COV_FRAC_MIN = 0.85
-_TRANSCRIPT_TAIL_BYTES = 65536
+_TRANSCRIPT_TAIL_BYTES = 262144
+_MAX_SESSION_REQUEST_CHARS = 300
+_MAX_SESSION_OUTCOME_CHARS = 2000
+_MIN_SESSION_OUTCOME_CHARS = 80
+_CONTROL_WS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\s]+")
+_USER_REQUEST_TAG_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL)
+_META_WRAPPER_TAG_RE = re.compile(
+    r"<(?:CONTEXT_SUMMARY|ADDITIONAL_METADATA)>.*?</(?:CONTEXT_SUMMARY|ADDITIONAL_METADATA)>",
+    re.DOTALL,
+)
+_MULTI_NL_RE = re.compile(r"\n{3,}")
 _SQLITE_BUSY_MS = 500
 _RETENTION_SECONDS = 7 * 86400
 _SESSION_START_EVENTS = frozenset({"SessionStart", "sessionStart"})
@@ -255,7 +265,7 @@ def _extract_invocation_query(payload: dict[str, Any]) -> str:
         raw_inv = payload.get("invocation_num", 0)
     if raw_inv is not None and (isinstance(raw_inv, bool) or not isinstance(raw_inv, int) or raw_inv != 0):
         return ""
-    raw_query = _pick_raw_str(payload, "lastUserInput", "prompt")
+    raw_query = _pick_raw_str(payload, "lastUserInput", "prompt").replace("@[Quote]", " ")
     clean_query = " ".join(_redact_text(raw_query).split())
     return clean_query[:_MAX_QUERY_CHARS] if len(clean_query) >= 8 else ""
 
@@ -314,22 +324,84 @@ def _finite_float(val: Any) -> float | None:
     return None
 
 
-def _format_pursuit_saturation_line(structured_content: Mapping[str, Any] | None) -> str | None:
-    if structured_content is None:
+def _sanitize_hook_label(raw: Any) -> str:
+    cleaned = _CONTROL_WS_RE.sub(" ", str(raw or "").replace('"', ""))
+    return _redact_text(cleaned.strip()[:64].rstrip())
+
+
+def _format_hook_gaps_line(structured_content: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(structured_content, Mapping):
         return None
-    alpha_rem_sq = _finite_float(structured_content.get("alpha_rem_sq"))
-    lex_cov_frac = _finite_float(structured_content.get("lex_cov_frac"))
-    if alpha_rem_sq is None or alpha_rem_sq > _SATURATED_ALPHA_REM_SQ_MAX:
+    query_gaps = structured_content.get("query_gaps")
+    if not isinstance(query_gaps, Mapping):
         return None
-    if lex_cov_frac is not None and lex_cov_frac < _SATURATED_LEX_COV_FRAC_MIN:
+    sections: list[str] = []
+    for key, heading in (("in_corpus_not_shown", "in corpus (not shown)"), ("not_in_corpus", "not in corpus")):
+        raw_terms = query_gaps.get(key)
+        if isinstance(raw_terms, Sequence) and not isinstance(raw_terms, (str, bytes)):
+            clean = [c for t in raw_terms if (c := _sanitize_hook_label(t))]
+            if clean:
+                sections.append(f"{heading}: {', '.join(clean)}")
+    return _redact_text(f"gaps: {' | '.join(sections)}") if sections else None
+
+
+def _format_hook_next_line(raw_next: Any, injected_ids: set[int]) -> str | None:
+    if not isinstance(raw_next, Sequence) or isinstance(raw_next, (str, bytes)):
         return None
-    parts = [f"alpha_rem_sq={alpha_rem_sq:.3f}"]
-    if lex_cov_frac is not None:
-        parts.append(f"lex_cov_frac={lex_cov_frac:.3f}")
-    return (
-        f"Pursuit telemetry: {', '.join(parts)} "
-        "(saturated - sufficient evidence retrieved; avoid redundant recall/expand calls)."
-    )
+    parts: list[str] = []
+    for item in raw_next:
+        if not isinstance(item, Mapping):
+            continue
+        raw_cid = item.get("chunk_id")
+        if not isinstance(raw_cid, int) or isinstance(raw_cid, bool) or raw_cid <= 0 or raw_cid in injected_ids:
+            continue
+        lbl = _sanitize_hook_label(item.get("label") or "")
+        parts.append(f'{raw_cid} "{lbl}"' if lbl and lbl != str(raw_cid) else str(raw_cid))
+        if len(parts) >= _PREINVOCATION_MAX_NEXT:
+            break
+    return f"Related unfetched chunks (use read_chunk/expand_neighbors): {', '.join(parts)}" if parts else None
+
+
+def _format_single_hook_link(item: Mapping[str, Any]) -> str | None:
+    kind = item.get("kind")
+    src, dst = item.get("src"), item.get("dst")
+    if not (isinstance(src, int) and not isinstance(src, bool) and isinstance(dst, int) and not isinstance(dst, bool)):
+        return None
+    src_lbl = _sanitize_hook_label(item.get("src_label") or "")
+    dst_lbl = _sanitize_hook_label(item.get("dst_label") or "")
+    src_part = f'{src} "{src_lbl}"' if src_lbl and src_lbl != str(src) else str(src)
+    dst_part = f'{dst} "{dst_lbl}"' if dst_lbl and dst_lbl != str(dst) else str(dst)
+    if kind == "cite":
+        return f"{src_part} -> {dst_part}"
+    if kind == "pmi":
+        term = _sanitize_hook_label(item.get("term") or "")
+        return f'{src_part} ~pmi("{term}")~ {dst_part}' if term else None
+    return None
+
+
+def _format_hook_links_line(raw_links: Any) -> str | None:
+    if not isinstance(raw_links, Sequence) or isinstance(raw_links, (str, bytes)):
+        return None
+    parts: list[str] = []
+    for item in raw_links:
+        if not isinstance(item, Mapping):
+            continue
+        if (part := _format_single_hook_link(item)) is not None:
+            parts.append(part)
+            if len(parts) >= _PREINVOCATION_MAX_LINKS:
+                break
+    return f"Graph links (citations & shared rare terms): {', '.join(parts)}" if parts else None
+
+
+def _format_graph_footer(structured_content: Mapping[str, Any] | None, injected_ids: set[int]) -> str:
+    if not isinstance(structured_content, Mapping):
+        return ""
+    lines: list[str] = []
+    if (next_line := _format_hook_next_line(structured_content.get("next"), injected_ids)) is not None:
+        lines.append(next_line)
+    if (links_line := _format_hook_links_line(structured_content.get("links"))) is not None:
+        lines.append(links_line)
+    return _redact_text("\n".join(lines)) if lines else ""
 
 
 def _format_chunk_block(item: dict[str, Any]) -> tuple[str, int, tuple[str, int, int] | None]:
@@ -346,33 +418,44 @@ def _format_chunk_block(item: dict[str, Any]) -> tuple[str, int, tuple[str, int,
     return block, cid, _item_span(item)
 
 
-def _format_pre_invocation_payload(
-    fresh: list[dict[str, Any]], *, structured_content: Mapping[str, Any] | None = None
+def _pack_pre_invocation_chunks(
+    msg: str,
+    fresh: list[dict[str, Any]],
+    max_body_chars: int,
 ) -> tuple[str, list[int], list[tuple[str, int, int]]]:
-    log_bf = _finite_float(structured_content.get("log_bf")) if structured_content is not None else None
-    header = (
-        f"YAW relevant corpus context (log_bf={log_bf:.2f}; verify disk paths/lines before citing):"
-        if log_bf is not None
-        else "YAW relevant corpus context (verify disk paths/lines before citing):"
-    )
-    prefix_blocks = [header]
-    if (sat_line := _format_pursuit_saturation_line(structured_content)) is not None:
-        prefix_blocks.append(sat_line)
-    msg = _redact_text("\n\n".join(prefix_blocks))
     injected_ids: list[int] = []
     injected_spans: list[tuple[str, int, int]] = []
     for idx, item in enumerate(fresh):
         block, cid, span = _format_chunk_block(item)
         candidate = f"{msg}\n\n{block}"
-        if idx > 0 and len(candidate) > _MAX_PREINVOCATION_CHARS:
+        if idx > 0 and len(candidate) > max_body_chars:
             break
-        if idx == 0 and len(candidate) > _MAX_PREINVOCATION_CHARS:
-            candidate = candidate[: _MAX_PREINVOCATION_CHARS - 3].rstrip() + "..."
+        if idx == 0 and len(candidate) > max_body_chars:
+            candidate = candidate[: max_body_chars - 3].rstrip() + "..."
         msg = candidate
         if cid > 0:
             injected_ids.append(cid)
         if span is not None:
             injected_spans.append(span)
+    return msg, injected_ids, injected_spans
+
+
+def _format_pre_invocation_payload(
+    fresh: list[dict[str, Any]], *, structured_content: Mapping[str, Any] | None = None
+) -> tuple[str, list[int], list[tuple[str, int, int]]]:
+    prefix_blocks = ["YAW relevant corpus context (verify disk paths/lines before citing):"]
+    if (gaps_line := _format_hook_gaps_line(structured_content)) is not None:
+        prefix_blocks.append(gaps_line)
+    prefix = _redact_text("\n\n".join(prefix_blocks))
+    max_footer = _format_graph_footer(structured_content, set())
+    footer_reserve = len(max_footer) + 2 if max_footer else 0
+    max_body_chars = max(len(prefix) + 64, _MAX_PREINVOCATION_CHARS - footer_reserve)
+    msg, injected_ids, injected_spans = _pack_pre_invocation_chunks(prefix, fresh, max_body_chars)
+    if footer := _format_graph_footer(structured_content, set(injected_ids)):
+        if len(msg) + 2 + len(footer) <= _MAX_PREINVOCATION_CHARS:
+            msg = f"{msg}\n\n{footer}"
+        elif (avail := _MAX_PREINVOCATION_CHARS - len(msg) - 2) > 32:
+            msg = f"{msg}\n\n{footer[: avail - 3].rstrip()}..."
     return msg, injected_ids, injected_spans
 
 
@@ -388,8 +471,8 @@ def _fetch_recall_structured_content(
             "name": "recall",
             "arguments": {
                 "query": query,
-                "top_k": 2,
-                "fast": False,
+                "top_k": _PREINVOCATION_TOP_K,
+                "fast": True,
                 "max_chars": _MAX_PREINVOCATION_CHUNK_CHARS,
             },
         },
@@ -454,20 +537,69 @@ def _safe_session_slug(conversation_id: str) -> str:
     return (cleaned or "session")[:64]
 
 
-def _extract_goal_summary(transcript_path: Path | None, fallback_input: str) -> str:
-    last_user_text = ""
-    for entry in _iter_tail_jsonl_entries(transcript_path):
-        if entry.get("role") == "user":
-            content = entry.get("content")
-            if isinstance(content, str) and content.strip():
-                last_user_text = content.strip()
-    chosen = last_user_text or fallback_input.strip()
-    if not chosen:
-        return ""
-    normalized = " ".join(_redact_text(chosen).split())
-    if len(normalized) > _MAX_GOAL_CHARS:
-        return normalized[: _MAX_GOAL_CHARS - 3].rstrip() + "..."
+def _extract_entry_text(raw_content: Any) -> str:
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts = [
+            str(item.get("text") or "")
+            for item in raw_content
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
+        ]
+        return "\n".join(p for p in parts if p.strip())
+    return ""
+
+
+def _clean_user_request(raw: str) -> str:
+    text = raw
+    if (match := _USER_REQUEST_TAG_RE.search(text)) is not None:
+        text = match.group(1)
+    text = _META_WRAPPER_TAG_RE.sub(" ", text).replace("@[Quote]", " ")
+    normalized = " ".join(_redact_text(text).split())
+    if len(normalized) > _MAX_SESSION_REQUEST_CHARS:
+        return normalized[: _MAX_SESSION_REQUEST_CHARS - 3].rstrip() + "..."
     return normalized
+
+
+def _clean_assistant_outcome(raw: str) -> str:
+    redacted = _redact_text(raw).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip() for line in redacted.splitlines()]
+    cleaned = _MULTI_NL_RE.sub("\n\n", "\n".join(lines)).strip()
+    if len(" ".join(cleaned.split())) < _MIN_SESSION_OUTCOME_CHARS:
+        return ""
+    if len(cleaned) > _MAX_SESSION_OUTCOME_CHARS:
+        return cleaned[: _MAX_SESSION_OUTCOME_CHARS - 3].rstrip() + "..."
+    return cleaned
+
+
+def _extract_completed_turn(transcript_path: Path | None, payload: dict[str, Any]) -> tuple[str, str] | None:
+    pending_user = ""
+    last_pair: tuple[str, str] | None = None
+    for entry in _iter_tail_jsonl_entries(transcript_path):
+        etype = entry.get("type")
+        erole = entry.get("role")
+        if (etype == "USER_INPUT" or erole == "user") and (txt := _extract_entry_text(entry.get("content")).strip()):
+            pending_user = txt
+        elif (etype == "PLANNER_RESPONSE" or erole == "assistant") and (
+            txt := _extract_entry_text(entry.get("content")).strip()
+        ):
+            last_pair = (pending_user, txt)
+
+    if last_pair is not None:
+        raw_req, raw_out = last_pair
+        if not raw_req:
+            raw_req = _pick_raw_str(payload, "lastUserInput", "prompt")
+    else:
+        raw_out = _pick_raw_str(payload, "lastAssistantMessage", "assistantResponse", "last_assistant_message")
+        raw_req = _pick_raw_str(payload, "lastUserInput", "prompt")
+
+    outcome_text = _clean_assistant_outcome(raw_out)
+    if not outcome_text:
+        return None
+    request_text = _clean_user_request(raw_req)
+    if not request_text:
+        return None
+    return request_text, outcome_text
 
 
 def _handle_stop(
@@ -481,30 +613,34 @@ def _handle_stop(
     reason = _pick_str(payload, "terminationReason", "termination_reason")
     if reason and reason != "NO_TOOL_CALL":
         return {"decision": "allow"}
+    if bool(
+        payload.get("parentConversationId")
+        or payload.get("parent_conversation_id")
+        or payload.get("isSubagent")
+        or payload.get("is_subagent")
+    ):
+        return {"decision": "allow"}
 
     raw_transcript = _pick_str(payload, "transcriptPath", "transcript_path")
     transcript_path = Path(raw_transcript) if raw_transcript else None
     has_transcript = transcript_path is not None and transcript_path.is_file()
-    fallback_input = _pick_raw_str(payload, "lastUserInput", "prompt")
-    if not has_transcript and not fallback_input.strip():
+    turn = _extract_completed_turn(transcript_path if has_transcript else None, payload)
+    if turn is None:
         return {"decision": "allow"}
-
-    summary = _extract_goal_summary(transcript_path if has_transcript else None, fallback_input)
-    if not summary:
-        return {"decision": "allow"}
+    request_text, outcome_text = turn
     conv_id = _pick_str(payload, "conversationId", "conversation_id", "session_id") or "session"
-    short_id = conv_id[:12] if conv_id else "unknown"
     slug = _safe_session_slug(conv_id)
-    summary_digest = hashlib.sha256(summary.encode("utf-8")).hexdigest()[:8]
-    safe_reason = _redact_text(reason or "NO_TOOL_CALL")
-    body = f"- **Termination:** `{safe_reason}`\n- **Summary:** {summary}"
+    topic = request_text[:60].rstrip()
+    title = f"Session: {topic}"
+    body = f"## Request\n\n{request_text}\n\n## Outcome\n\n{outcome_text}"
+    digest = hashlib.sha256(f"{request_text}\n{outcome_text}".encode()).hexdigest()[:8]
     _invoke_mcp(
         "tools/call",
         {
             "name": "write",
             "arguments": {
-                "slug": f"sessions/{slug[:48]}-{summary_digest}",
-                "title": f"Session Note: {short_id}",
+                "slug": f"sessions/{slug[:48]}-{digest}",
+                "title": title,
                 "body": body,
                 "target": "raw",
                 "kind": "session",

@@ -50,27 +50,101 @@ def _serialize_result_item(rank: int, hp: HydratedPassage) -> dict[str, Any]:
 
 
 def _resolve_next_label(cid: int, index: RetrievalIndex | None, next_titles: Mapping[int, str] | None = None) -> str:
+    chunk_title = next_titles.get(cid, "") if next_titles is not None else ""
     if index is not None and (pos := index.pos_of(cid)) is not None:
         rel_path = index.rel_path_at(pos)
-        chunk_title = next_titles.get(cid, "") if next_titles is not None else ""
         for candidate in (chunk_title, index.doc_titles.get(rel_path, ""), rel_path):
             if candidate and (cleaned := sanitize_slip_label(candidate)):
                 return cleaned
+    elif chunk_title and (cleaned := sanitize_slip_label(chunk_title)):
+        return cleaned
     return str(cid)
 
 
-def _serialize_links(raw_links: Sequence[tuple[str, int, int, str]]) -> list[dict[str, Any]]:
+def _serialize_links(
+    raw_links: Sequence[tuple[str, int, int, str]],
+    *,
+    index: RetrievalIndex | None = None,
+    next_titles: Mapping[int, str] | None = None,
+) -> list[dict[str, Any]]:
     serialized: list[dict[str, Any]] = []
     for kind, src, dst, term in raw_links:
+        src_i, dst_i = int(src), int(dst)
+        entry: dict[str, Any]
         if kind == "cite":
-            serialized.append({"kind": "cite", "src": int(src), "dst": int(dst)})
+            entry = {"kind": "cite", "src": src_i, "dst": dst_i}
         elif kind == "pmi":
             clean_t = sanitize_slip_label(term)
-            if clean_t:
-                serialized.append({"kind": "pmi", "src": int(src), "dst": int(dst), "term": clean_t})
+            if not clean_t:
+                continue
+            entry = {"kind": "pmi", "src": src_i, "dst": dst_i, "term": clean_t}
         else:
             raise ValueError(f"Unsupported recall link kind: {kind!r}")
+        src_lbl = _resolve_next_label(src_i, index, next_titles)
+        dst_lbl = _resolve_next_label(dst_i, index, next_titles)
+        if src_lbl != str(src_i):
+            entry["src_label"] = src_lbl
+        if dst_lbl != str(dst_i):
+            entry["dst_label"] = dst_lbl
+        serialized.append(entry)
     return serialized
+
+
+def _build_query_gaps(
+    uncovered_terms: Sequence[str] | None,
+    absent_terms: Sequence[str] | None,
+) -> dict[str, list[str]]:
+    gaps: dict[str, list[str]] = {}
+    if uncovered_terms is not None:
+        clean_uncov = [c for t in uncovered_terms if (c := sanitize_slip_label(str(t)))]
+        if clean_uncov:
+            gaps["in_corpus_not_shown"] = clean_uncov
+    if absent_terms is not None:
+        clean_abs = [c for t in absent_terms if (c := sanitize_slip_label(str(t)))]
+        if clean_abs:
+            gaps["not_in_corpus"] = clean_abs
+    return gaps
+
+
+def _build_next_entries(
+    next_candidates: Sequence[tuple[int, float]] | None,
+    index: RetrievalIndex | None,
+    next_titles: Mapping[int, str] | None,
+) -> list[dict[str, Any]]:
+    if next_candidates is None or not bool(next_candidates):
+        return []
+    return [
+        {"chunk_id": int(cid), "score": float(sc), "label": _resolve_next_label(int(cid), index, next_titles)}
+        for cid, sc in next_candidates
+    ]
+
+
+def _resolve_recall_fields(
+    search_result: SearchResult | None,
+    log_bf: float | None,
+    coverage: float | None,
+    next_candidates: Sequence[tuple[int, float]] | None,
+    links: Sequence[tuple[str, int, int, str]] | None,
+    uncovered_terms: Sequence[str] | None,
+    absent_terms: Sequence[str] | None,
+) -> tuple[
+    float | None,
+    float | None,
+    Sequence[tuple[int, float]] | None,
+    Sequence[tuple[str, int, int, str]] | None,
+    Sequence[str] | None,
+    Sequence[str] | None,
+]:
+    if search_result is None:
+        return log_bf, coverage, next_candidates, links, uncovered_terms, absent_terms
+    return (
+        search_result.log_bf if log_bf is None else log_bf,
+        search_result.coverage if coverage is None else coverage,
+        search_result.next_candidates if next_candidates is None else next_candidates,
+        search_result.links if links is None else links,
+        search_result.uncovered_terms if uncovered_terms is None else uncovered_terms,
+        search_result.absent_terms if absent_terms is None else absent_terms,
+    )
 
 
 def build_recall_payload(
@@ -80,75 +154,98 @@ def build_recall_payload(
     search_result: SearchResult | None = None,
     log_bf: float | None = None,
     coverage: float | None = None,
-    alpha_rem_sq: float | None = None,
-    lex_cov_frac: float | None = None,
     next_candidates: Sequence[tuple[int, float]] | None = None,
     next_titles: Mapping[int, str] | None = None,
     links: Sequence[tuple[str, int, int, str]] | None = None,
+    uncovered_terms: Sequence[str] | None = None,
+    absent_terms: Sequence[str] | None = None,
     card_queued: bool = False,
 ) -> dict[str, Any]:
     """Assemble the canonical sparse-by-truth recall payload with strictly in-RAM/SQLite-prefetched next labels."""
     results = [_serialize_result_item(rank, hp) for rank, hp in enumerate(passages, start=1)]
     payload: dict[str, Any] = {"results": results}
 
-    if search_result is not None:
-        if log_bf is None:
-            log_bf = search_result.log_bf
-        if coverage is None:
-            coverage = search_result.coverage
-        if alpha_rem_sq is None:
-            alpha_rem_sq = search_result.alpha_rem_sq
-        if lex_cov_frac is None:
-            lex_cov_frac = search_result.lex_cov_frac
-        if next_candidates is None:
-            next_candidates = search_result.next_candidates
-        if links is None:
-            links = search_result.links
+    eff_log_bf, eff_cov, eff_next, eff_links, eff_uncov, eff_abs = _resolve_recall_fields(
+        search_result, log_bf, coverage, next_candidates, links, uncovered_terms, absent_terms
+    )
 
-    if _is_finite_number(log_bf):
-        payload["log_bf"] = float(log_bf)
-    if results and _is_finite_number(coverage):
-        payload["coverage"] = float(coverage)
-    if results and _is_finite_number(alpha_rem_sq):
-        payload["alpha_rem_sq"] = float(alpha_rem_sq)
-    if results and _is_finite_number(lex_cov_frac):
-        payload["lex_cov_frac"] = float(lex_cov_frac)
-    if next_candidates is not None and bool(next_candidates):
-        payload["next"] = [
-            {
-                "chunk_id": int(cid),
-                "score": float(sc),
-                "label": _resolve_next_label(int(cid), index, next_titles),
-            }
-            for cid, sc in next_candidates
-        ]
-    if links is not None and bool(links) and (serialized_links := _serialize_links(links)):
+    if _is_finite_number(eff_log_bf):
+        payload["log_bf"] = float(eff_log_bf)
+    if results and _is_finite_number(eff_cov):
+        payload["coverage"] = float(eff_cov)
+    if results and (gaps := _build_query_gaps(eff_uncov, eff_abs)):
+        payload["query_gaps"] = gaps
+    if next_entries := _build_next_entries(eff_next, index, next_titles):
+        payload["next"] = next_entries
+    if (
+        eff_links is not None
+        and bool(eff_links)
+        and (serialized_links := _serialize_links(eff_links, index=index, next_titles=next_titles))
+    ):
         payload["links"] = serialized_links
     if card_queued:
         payload["card_queued"] = True
     return payload
 
 
-def _format_link_part(kind: object, src: int, dst: int, term: object = "") -> str | None:
+def _format_link_part(
+    kind: object,
+    src: int,
+    dst: int,
+    term: object = "",
+    *,
+    src_label: str = "",
+    dst_label: str = "",
+) -> str | None:
+    src_i, dst_i = int(src), int(dst)
+    clean_src = sanitize_slip_label(src_label)
+    clean_dst = sanitize_slip_label(dst_label)
+    src_part = f'{src_i} "{clean_src}"' if clean_src and clean_src != str(src_i) else str(src_i)
+    dst_part = f'{dst_i} "{clean_dst}"' if clean_dst and clean_dst != str(dst_i) else str(dst_i)
     if kind == "cite":
-        return f"{int(src)}->{int(dst)}"
+        return f"{src_part} -> {dst_part}"
     if kind == "pmi":
         if clean_t := sanitize_slip_label(str(term or "")):
-            return f'{int(src)}~pmi("{clean_t}")~{int(dst)}'
+            return f'{src_part} ~pmi("{clean_t}")~ {dst_part}'
         return None
     raise ValueError(f"Unsupported recall link kind: {kind!r}")
 
 
-def _format_links_line(raw_links: Sequence[Mapping[str, Any] | tuple[str, int, int, str]]) -> str | None:
+def _format_links_line(
+    raw_links: Sequence[Mapping[str, Any] | tuple[str, int, int, str]],
+    *,
+    index: RetrievalIndex | None = None,
+    next_titles: Mapping[int, str] | None = None,
+) -> str | None:
     parts: list[str] = []
     for link in raw_links:
         if isinstance(link, Mapping):
-            kind, src, dst, term = link.get("kind"), int(link["src"]), int(link["dst"]), link.get("term", "")
+            kind, src_i, dst_i, term = link.get("kind"), int(link["src"]), int(link["dst"]), link.get("term", "")
+            raw_src, raw_dst = link.get("src_label"), link.get("dst_label")
+            src_lbl = str(raw_src) if raw_src else _resolve_next_label(src_i, index, next_titles)
+            dst_lbl = str(raw_dst) if raw_dst else _resolve_next_label(dst_i, index, next_titles)
         else:
             kind, src, dst, term = link
-        if (part := _format_link_part(kind, int(src), int(dst), term)) is not None:
+            src_i, dst_i = int(src), int(dst)
+            src_lbl = _resolve_next_label(src_i, index, next_titles)
+            dst_lbl = _resolve_next_label(dst_i, index, next_titles)
+        part = _format_link_part(kind, src_i, dst_i, term, src_label=src_lbl, dst_label=dst_lbl)
+        if part is not None:
             parts.append(part)
     return f"links: {', '.join(parts)}" if parts else None
+
+
+def _format_query_gaps_line(query_gaps: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(query_gaps, Mapping):
+        return None
+    sections: list[str] = []
+    for key, heading in (("in_corpus_not_shown", "in corpus (not shown)"), ("not_in_corpus", "not in corpus")):
+        raw_terms = query_gaps.get(key)
+        if isinstance(raw_terms, Sequence) and not isinstance(raw_terms, (str, bytes)):
+            clean = [c for t in raw_terms if (c := sanitize_slip_label(str(t)))]
+            if clean:
+                sections.append(f"{heading}: {', '.join(clean)}")
+    return f"gaps: {' | '.join(sections)}" if sections else None
 
 
 def _format_passage_block(
@@ -169,20 +266,10 @@ def _format_passage_block(
     return f"[chunk_id={int(chunk_id)}] ({rel}:{int(start_line)}-{int(end_line)}) score={float(score):.3f}:\n{body}"
 
 
-def _format_certainty_line(
-    log_bf: Any,
-    coverage: Any,
-    alpha_rem_sq: Any = None,
-    lex_cov_frac: Any = None,
-) -> str | None:
+def _format_certainty_line(log_bf: Any, coverage: Any) -> str | None:
     if not (_is_finite_number(log_bf) and _is_finite_number(coverage)):
         return None
-    parts = [f"certainty: log_bf={float(log_bf):.3f}", f"coverage={float(coverage):.3f}"]
-    if _is_finite_number(alpha_rem_sq):
-        parts.append(f"alpha_rem_sq={float(alpha_rem_sq):.3f}")
-    if _is_finite_number(lex_cov_frac):
-        parts.append(f"lex_cov_frac={float(lex_cov_frac):.3f}")
-    return " ".join(parts)
+    return f"certainty: log_bf={float(log_bf):.3f} coverage={float(coverage):.3f}"
 
 
 def format_passages_text(
@@ -199,19 +286,12 @@ def format_passages_text(
         return NO_MATCHES_TEXT
 
     lines: list[str] = []
-    if (
-        search_result is not None
-        and (
-            cert_line := _format_certainty_line(
-                search_result.log_bf,
-                search_result.coverage,
-                search_result.alpha_rem_sq,
-                search_result.lex_cov_frac,
-            )
-        )
-        is not None
-    ):
-        lines.append(cert_line)
+    if search_result is not None:
+        if (cert_line := _format_certainty_line(search_result.log_bf, search_result.coverage)) is not None:
+            lines.append(cert_line)
+        gaps = _build_query_gaps(search_result.uncovered_terms, search_result.absent_terms)
+        if (gaps_line := _format_query_gaps_line(gaps)) is not None:
+            lines.append(gaps_line)
 
     blocks = [
         _format_passage_block(
@@ -239,7 +319,7 @@ def format_passages_text(
     if (
         search_result is not None
         and search_result.links
-        and (links_line := _format_links_line(search_result.links)) is not None
+        and (links_line := _format_links_line(search_result.links, index=index, next_titles=next_titles)) is not None
     ):
         lines.append(links_line)
 
@@ -256,15 +336,10 @@ def format_recall_text(payload: Mapping[str, Any], *, include_title: bool = Fals
         return NO_MATCHES_TEXT
 
     lines: list[str] = []
-    if (
-        cert_line := _format_certainty_line(
-            payload.get("log_bf"),
-            payload.get("coverage"),
-            payload.get("alpha_rem_sq"),
-            payload.get("lex_cov_frac"),
-        )
-    ) is not None:
+    if (cert_line := _format_certainty_line(payload.get("log_bf"), payload.get("coverage"))) is not None:
         lines.append(cert_line)
+    if (gaps_line := _format_query_gaps_line(payload.get("query_gaps"))) is not None:
+        lines.append(gaps_line)
 
     blocks = [
         _format_passage_block(

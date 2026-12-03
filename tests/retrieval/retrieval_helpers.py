@@ -56,7 +56,7 @@ def _compute_exact_post(
     n_eff = int(np.sum(eligible))
     t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n_eff) + 1.0)))
     assert idx.diffusion_ops is not None
-    _, _, post, _, _, _, _, _, _ = retrieval_search._score_query_evidence(
+    _, _, post, _, _, _, _, _, _, _, _ = retrieval_search._score_query_evidence(
         idx, q_vec, query_text, conn, eligible, [], n_eff, t_path, idx.diffusion_ops
     )
     return post, eligible
