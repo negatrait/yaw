@@ -294,7 +294,7 @@ def _eval_retrieval_top20(
     return recalls, ranks
 
 
-type _PassEvalSnapshot = tuple[dict[str, float], dict[str, int | None], float | None, float | None]
+type PassEvalSnapshot = tuple[dict[str, float], dict[str, int | None], float | None, float | None]
 
 
 def _eval_pass_snapshot(
@@ -314,7 +314,7 @@ def _eval_pass_snapshot(
     qa_artifact_path: Path | None,
     qa_max_iters: int,
     qa_artifact_state: dict[str, Any] | None,
-) -> _PassEvalSnapshot:
+) -> PassEvalSnapshot:
     recalls, ranks = _eval_retrieval_top20(
         conn,
         index,
@@ -349,12 +349,65 @@ def _eval_pass_snapshot(
     return recalls, ranks, em, f1
 
 
+def get_or_eval_pass1_snapshot(
+    base_conn: sqlite3.Connection,
+    base_index: yret.RetrievalIndex,
+    corpus_root: Path,
+    embed_fn: yc.EmbedFn,
+    *,
+    query: str,
+    gold_docs: Sequence[str] | None,
+    gold_answers: Sequence[str],
+    base_wiki_root: Path | None = None,
+    raw_root: Path | None = None,
+    task_mode: str = "distinct-titled",
+    qa_lm: Any = None,
+    qa_artifact_path: Path | None = None,
+    qa_max_iters: int = 6,
+    qa_artifact_state: dict[str, Any] | None = None,
+    pass1_cache: dict[str, PassEvalSnapshot] | None = None,
+    cache_lock: threading.Lock | None = None,
+    q_vec: NDArray[np.float32] | None = None,
+) -> PassEvalSnapshot:
+    """Compute or fetch cached Pass-1 `(recalls, ranks, em, f1)` snapshot under `cache_lock`."""
+    if pass1_cache is not None:
+        with cache_lock if cache_lock is not None else contextlib.nullcontext():
+            if (cached := pass1_cache.get(query)) is not None:
+                return cached
+    eff_q_vec = q_vec
+    if eff_q_vec is None:
+        q_raw = embed_fn([yc.format_query_for_embedding(query, task_mode)])
+        eff_q_vec = yret.normalize_embedding_batch(
+            q_raw, expected_rows=1, expected_dim=base_index.dim, label="Pass-1 query"
+        )[0]
+    p1 = _eval_pass_snapshot(
+        base_conn,
+        base_index,
+        eff_q_vec,
+        query,
+        gold_docs,
+        gold_answers,
+        corpus_root=corpus_root,
+        wiki_root=base_wiki_root,
+        raw_root=raw_root,
+        embed_fn=embed_fn,
+        task_mode=task_mode,
+        qa_lm=qa_lm,
+        qa_artifact_path=qa_artifact_path,
+        qa_max_iters=qa_max_iters,
+        qa_artifact_state=qa_artifact_state,
+    )
+    if pass1_cache is not None:
+        with cache_lock if cache_lock is not None else contextlib.nullcontext():
+            return pass1_cache.setdefault(query, p1)
+    return p1
+
+
 def _build_pass2_report(
-    p1: _PassEvalSnapshot,
-    p2: _PassEvalSnapshot,
+    p1: PassEvalSnapshot,
+    p2: PassEvalSnapshot,
     *,
     gold_docs: Sequence[str] | None,
-    achievable_r5: float | None,
 ) -> Pass2DeltaReport:
     p1_recalls, p1_ranks, p1_em, p1_f1 = p1
     p2_recalls, p2_ranks, p2_em, p2_f1 = p2
@@ -366,10 +419,6 @@ def _build_pass2_report(
     qa_lift = (p1_em is not None and p2_em is not None and p2_em > p1_em + 1e-9) or (
         p1_f1 is not None and p2_f1 is not None and p2_f1 > p1_f1 + 1e-9
     )
-    r5_ceil = 1.0 if achievable_r5 is None else achievable_r5
-    has_gap = (bool(gold_docs) and p1_recalls["Recall@5"] + 1e-9 < r5_ceil) or (
-        p1_f1 is not None and p1_f1 + 1e-9 < 1.0
-    )
     return Pass2DeltaReport(
         p1_recalls=p1_recalls,
         p2_recalls=p2_recalls,
@@ -379,7 +428,7 @@ def _build_pass2_report(
         p1_f1=p1_f1,
         p2_f1=p2_f1,
         evicted_top5=evicted,
-        zero_lift_bloat=has_gap and not ret_lift and not qa_lift,
+        zero_lift_bloat=(bool(gold_docs) or (p1_f1 is not None and p2_f1 is not None)) and not ret_lift and not qa_lift,
     )
 
 
@@ -405,39 +454,32 @@ def evaluate_scout_pass2_delta(
     qa_artifact_path: Path | None = None,
     qa_max_iters: int = 6,
     qa_artifact_state: dict[str, Any] | None = None,
-    achievable_r5: float | None = None,
-    pass1_cache: dict[str, _PassEvalSnapshot] | None = None,
+    pass1_cache: dict[str, PassEvalSnapshot] | None = None,
     cache_lock: threading.Lock | None = None,
 ) -> Pass2DeltaReport:
     """Insert a candidate wiki slip into an isolated overlay index and measure Pass-1 -> Pass-2 deltas."""
     q_raw = embed_fn([yc.format_query_for_embedding(query, task_mode)])
     q_vec = yret.normalize_embedding_batch(q_raw, expected_rows=1, expected_dim=base_index.dim, label="Pass-1 query")[0]
 
-    p1: _PassEvalSnapshot | None = None
-    if pass1_cache is not None:
-        with cache_lock if cache_lock is not None else contextlib.nullcontext():
-            p1 = pass1_cache.get(query)
-    if p1 is None:
-        p1 = _eval_pass_snapshot(
-            base_conn,
-            base_index,
-            q_vec,
-            query,
-            gold_docs,
-            gold_answers,
-            corpus_root=corpus_root,
-            wiki_root=base_wiki_root,
-            raw_root=raw_root,
-            embed_fn=embed_fn,
-            task_mode=task_mode,
-            qa_lm=qa_lm,
-            qa_artifact_path=qa_artifact_path,
-            qa_max_iters=qa_max_iters,
-            qa_artifact_state=qa_artifact_state,
-        )
-        if pass1_cache is not None:
-            with cache_lock if cache_lock is not None else contextlib.nullcontext():
-                pass1_cache.setdefault(query, p1)
+    p1 = get_or_eval_pass1_snapshot(
+        base_conn,
+        base_index,
+        corpus_root,
+        embed_fn,
+        query=query,
+        gold_docs=gold_docs,
+        gold_answers=gold_answers,
+        base_wiki_root=base_wiki_root,
+        raw_root=raw_root,
+        task_mode=task_mode,
+        qa_lm=qa_lm,
+        qa_artifact_path=qa_artifact_path,
+        qa_max_iters=qa_max_iters,
+        qa_artifact_state=qa_artifact_state,
+        pass1_cache=pass1_cache,
+        cache_lock=cache_lock,
+        q_vec=q_vec,
+    )
 
     with tempfile.TemporaryDirectory() as td:
         overlay_wiki = Path(td) / "wiki"
@@ -479,7 +521,7 @@ def evaluate_scout_pass2_delta(
         finally:
             overlay_conn.close()
 
-    return _build_pass2_report(p1, p2, gold_docs=gold_docs, achievable_r5=achievable_r5)
+    return _build_pass2_report(p1, p2, gold_docs=gold_docs)
 
 
 def _format_pass2_summary(rep: Pass2DeltaReport, d_r5: float) -> tuple[str, bool]:

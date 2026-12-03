@@ -173,11 +173,14 @@ def test_collect_split_scout_examples_filters_unretrieved_gold_and_keeps_abstain
 
     corpus = [
         {"idx": "alpha", "title": "Alpha Topic", "text": "Quantum flux capacitor operates at 1.21 GW."},
-        {"idx": "beta", "title": "Beta Archive", "text": "Unrelated warehouse inventory manifest ledger."},
+        *[
+            {"idx": f"beta_{i}", "title": f"Beta Archive {i}", "text": f"Quantum power unit specification {i}."}
+            for i in range(5)
+        ],
     ]
     questions = [
         {
-            "question": "What power does quantum flux capacitor use?",
+            "question": "Quantum power unit specification",
             "answer": "1.21 GW",
             "gold_docs": [
                 "Alpha Topic\nQuantum flux capacitor operates at 1.21 GW.",
@@ -202,7 +205,7 @@ def test_collect_split_scout_examples_filters_unretrieved_gold_and_keeps_abstain
     ]
     bundle = make_sample_bundle(tmp_path / "sc", "sample", corpus, questions)
 
-    topics = (("quantum", "flux", "capacitor"), ("warehouse", "inventory"), ("hi", "name"))
+    topics = (("quantum",), ("power", "unit", "specification"), ("flux", "capacitor"), ("hi", "name"))
     ws = tmp_path / "ws"
     ws.mkdir()
     cfg = YawConfig(
@@ -234,7 +237,7 @@ def test_collect_split_scout_examples_filters_unretrieved_gold_and_keeps_abstain
             def _collect_and_score() -> tuple[list[dspy.Example], float | None, float, float]:
                 items, r5 = _collect_split_scout_examples(rt, exs, chunk_size=500)
                 metric = _make_scout_gepa_metric(rt)
-                q_item = next(ex for ex in items if ex.query == "What power does quantum flux capacitor use?")
+                q_item = next(ex for ex in items if ex.query == "Quantum power unit specification")
                 abs_item = next(ex for ex in items if ex.query == "Is launch code listed?")
                 cid = int(q_item.gold_chunk_ids[0])
                 q_score = metric(
@@ -242,10 +245,10 @@ def test_collect_split_scout_examples_filters_unretrieved_gold_and_keeps_abstain
                     dspy.Prediction(
                         slug="quantum-flux-power",
                         pref_label="Alpha Topic",
-                        scope="Quantum flux capacitor operates at 1.21 GW.",
-                        alt_labels="quantum flux capacitor power, 1.21 GW",
+                        scope="Quantum power unit specification maps to flux capacitor.",
+                        alt_labels="quantum power unit specification, flux capacitor, 1.21 GW",
                         kind="concept",
-                        body=f"Quantum flux capacitor operates at 1.21 GW [chunk_id={cid}].",
+                        body=f"Quantum power unit specification maps to flux capacitor at 1.21 GW [chunk_id={cid}].",
                     ),
                 ).score
                 abs_score = metric(abs_item, dspy.Prediction(body="ABSTAIN")).score
@@ -260,13 +263,13 @@ def test_collect_split_scout_examples_filters_unretrieved_gold_and_keeps_abstain
     assert "Unretrieved gold question" not in queries
     assert "What is Hi's full name?" not in queries
     assert "Is launch code listed?" in queries
-    assert "What power does quantum flux capacitor use?" in queries
-    q_ex = next(ex for ex in collected if ex.query == "What power does quantum flux capacitor use?")
+    assert "Quantum power unit specification" in queries
+    q_ex = next(ex for ex in collected if ex.query == "Quantum power unit specification")
     assert "Title: Alpha Topic" in q_ex.passages
 
 
 def test_whole_doc_gold_chunks_no_boilerplate_collision_and_incomplete_priority(tmp_path: Path) -> None:
-    """Whole-doc _precompute_corpus_gold_chunks avoids chunk boilerplate collisions & prioritizes r5 < 1.0."""
+    """Whole-doc _precompute_corpus_gold_chunks avoids chunk boilerplate collisions & gates on should_queue_scout."""
     import asyncio
     from dataclasses import replace
 
@@ -298,7 +301,7 @@ def test_whole_doc_gold_chunks_no_boilerplate_collision_and_incomplete_priority(
             "gold_docs": ["Alpha Spec\nAlpha thruster specification zqzqalpha99."],
         },
         {
-            "question": "Which telemetry calibration is on Aurora propulsion?",
+            "question": "Which mineral telemetry calibration is on Aurora propulsion?",
             "answer": "telemetry calibration",
             "gold_docs": [gold_doc_str, "Missing Hop\nAbsent from corpus."],
         },
@@ -367,10 +370,7 @@ def test_whole_doc_gold_chunks_no_boilerplate_collision_and_incomplete_priority(
                     with rt.index_lock:
                         rt.retrieval_index = orig_idx
 
-                # Primary incomplete-recall + refusal priority over r5 == 1.0 queries
-                # Even when alpha has r5 == 1.0 (and weak certainty if triggered), primary candidates win.
-                # Probe with alpha (r5 == 1.0) vs Neptune refusal: alpha must be excluded when refusal is present,
-                # and fallback_candidates activates only when primary candidates is empty.
+                # Production should_queue_scout gating: crisp single-doc hit excluded, refusal included
                 collected_pri, _ = _collect_split_scout_examples(rt, [exs[0], exs[2]], chunk_size=180)
                 pri_queries = [ex.query for ex in collected_pri]
                 assert "What is the undisclosed Neptune relay frequency?" in pri_queries
@@ -875,3 +875,311 @@ def test_overlay_index_strips_frontmatter_and_sources_from_fts_and_embeds(tmp_pa
             assert "## Sources\n[1]: zqzqoverlayfilepath99.md#L1-L2" in hp.text
         finally:
             ov_conn.close()
+
+
+def test_scout_abstain_and_zero_lift_bloat_e2e(tmp_path: Path) -> None:
+    """E2E ABSTAIN vs zero-lift bloat on should_queue_scout triggers with and without Pass-1 resolution."""
+    import asyncio
+
+    import yaw.runtime as yrt
+    import yaw.wiki as ywiki
+    from yaw.optimize.datasets import collect_split_scout_examples as _collect_split_scout_examples
+    from yaw.optimize.scout_metrics import make_scout_gepa_metric as _make_scout_gepa_metric
+
+    gold_text = "Aurora Calibration\nAurora calibration 42 Hz."
+    bridge_text = "Bridge Target\nAurora zqzqhiddenhop cobalt relay 99 MHz."
+    corpus = [
+        {"idx": "gold", "title": "Aurora Calibration", "text": "Aurora calibration 42 Hz."},
+        *[{"idx": f"node_{i}", "title": f"Node {i}", "text": f"Aurora calibration node record{i}."} for i in range(4)],
+        *[
+            {"idx": f"aux_{i}", "title": f"Warehouse {i}", "text": f"Warehouse inventory ledger zqzqfacettrigger {i}."}
+            for i in range(6)
+        ],
+        {
+            "idx": "bridge_target",
+            "title": "Bridge Target",
+            "text": "Aurora zqzqhiddenhop cobalt relay 99 MHz.",
+        },
+    ]
+    q_resolved = "Aurora calibration zqzqfacettrigger"
+    q_gap = "Aurora calibration node zqzqfacettrigger"
+    questions = [
+        {"question": q_resolved, "answer": "42 Hz", "gold_docs": [gold_text]},
+        {"question": q_gap, "answer": "99 MHz", "gold_docs": [bridge_text]},
+    ]
+    bundle = make_sample_bundle(tmp_path / "ab_e2e", "sample", corpus, questions)
+
+    topics = (
+        ("aurora", "calibration"),
+        ("warehouse", "inventory"),
+    )
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        return topic_embed(texts, dim=24, topics=topics, weight=2.0, noise_scale=0.001)
+
+    def _qa_responder(_turn_idx: int, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        msgs = payload.get("messages", [])
+        blob = json.dumps(msgs)
+        user_text = next((str(m.get("content", "")) for m in msgs if m.get("role") == "user"), "")
+        is_gap = "node" in user_text
+        has_tool_obs = any(m.get("role") == "tool" for m in msgs)
+        if not has_tool_obs:
+            q_arg = q_gap if is_gap else q_resolved
+            return 200, tool_reply("Search", [{"name": "search_passages", "args": {"query": q_arg, "top_k": 5}}])
+        if is_gap and (m := re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*bridge_target\.md:", blob)):
+            return 200, tool_reply(
+                "Answer", [{"name": "submit", "args": {"answer": f"99 MHz [chunk_id={m.group(1)}]"}}]
+            )
+        if is_gap and (m_lnk := re.search(r"->\s*(\d+)", blob)):
+            return 200, tool_reply(
+                "Read bridged chunk", [{"name": "read_chunk", "args": {"chunk_id": int(m_lnk.group(1))}}]
+            )
+        if not is_gap and (m_g := re.search(r"\[chunk_id=(\d+)\]\s+\([^)]*gold\.md:", blob)):
+            return 200, tool_reply(
+                "Answer", [{"name": "submit", "args": {"answer": f"42 Hz [chunk_id={m_g.group(1)}]"}}]
+            )
+        cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
+        return 200, tool_reply("Answer", [{"name": "submit", "args": {"answer": f"0 Hz [chunk_id={cids[0]}]"}}])
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = YawConfig(
+        workspace_root=ws,
+        corpus_root=bundle.documents_root,
+        chunk_size=500,
+        chunk_overlap=0,
+        min_chunk_size=10,
+        react_max_iters=3,
+    )
+    exs = [
+        dspy.Example(
+            question=q["question"],
+            answer=q["answer"],
+            gold_answers=[q["answer"]],
+            gold_docs=q["gold_docs"],
+        ).with_inputs("question")
+        for q in questions
+    ]
+
+    with wire_opt_server(_qa_responder) as (base_url, _):
+        qa_lm = create_lm(YawConfig(workspace_root=ws, base_url=base_url), temperature=1.0)
+
+        async def _run() -> dict[str, Any]:
+            async with yrt.runtime_lifespan(
+                cfg, live=False, wait_for_ready=True, ready_timeout=None, embed_fn=_embed, enable_scout=False
+            ) as rt:
+
+                def _evaluate() -> dict[str, Any]:
+                    for q_str in (q_resolved, q_gap):
+                        r_idx, sr, top5, _, _ = yrt.recall_core_sync(rt, q_str, top_k=5, include_wiki=False)
+                        assert ywiki.should_queue_scout(sr, top5, query=q_str, index=r_idx)
+                    collected, _ = _collect_split_scout_examples(rt, exs, chunk_size=500)
+                    assert {ex.query for ex in collected} == {q_resolved, q_gap}
+                    ex_resolved = next(ex for ex in collected if ex.query == q_resolved)
+                    ex_gap = next(ex for ex in collected if ex.query == q_gap)
+                    gold_cid = int(ex_resolved.gold_chunk_ids[0])
+                    bridge_cid = int(ex_gap.gold_chunk_ids[0])
+                    tail_cid = next(
+                        int(c)
+                        for c in ex_gap.fresh_ids
+                        if int(c) not in set(ex_gap.pass1_top5_ids) and int(c) != bridge_cid
+                    )
+                    tail_title = str(ex_gap.source_titles.get(tail_cid, "Warehouse"))
+
+                    metric = _make_scout_gepa_metric(rt, qa_lm=qa_lm)
+                    try:
+                        res_abstain = metric(ex_resolved, dspy.Prediction(body="ABSTAIN"))
+                        res_bloat = metric(
+                            ex_resolved,
+                            dspy.Prediction(
+                                slug="redundant-aurora-note",
+                                pref_label="Aurora Calibration",
+                                scope="Redundant top-5 summary.",
+                                alt_labels="42 Hz, zqzqfacettrigger",
+                                kind="concept",
+                                body=f"Aurora calibration 42 Hz [chunk_id={gold_cid}].",
+                            ),
+                        )
+                        gap_abstain = metric(ex_gap, dspy.Prediction(body="ABSTAIN"))
+                        gap_bloat = metric(
+                            ex_gap,
+                            dspy.Prediction(
+                                slug="gap-zero-lift-note",
+                                pref_label=tail_title,
+                                scope="Unhelpful off-target warehouse note.",
+                                alt_labels="warehouse inventory ledger",
+                                kind="concept",
+                                body=f"Warehouse inventory ledger note [chunk_id={tail_cid}].",
+                            ),
+                        )
+                        gap_lift = metric(
+                            ex_gap,
+                            dspy.Prediction(
+                                slug="aurora-cobalt-bridge",
+                                pref_label="Aurora Calibration Node Bridge",
+                                scope="Aurora calibration node zqzqfacettrigger aurora calibration node bridge.",
+                                alt_labels=(
+                                    "aurora calibration node, zqzqfacettrigger, zqzqhiddenhop, cobalt, relay, 99 MHz"
+                                ),
+                                kind="synthesis",
+                                body=(
+                                    "Aurora calibration node aurora calibration node zqzqfacettrigger "
+                                    "aurora calibration node links to zqzqhiddenhop cobalt relay 99 MHz "
+                                    f"[chunk_id={bridge_cid}]."
+                                ),
+                                termination_reason="submit",
+                                history={
+                                    "messages": [
+                                        {
+                                            "tool_calls": {
+                                                "tool_calls": [{"id": "c1", "name": "lexical_grep"}],
+                                                "tool_call_results": [
+                                                    {
+                                                        "tool_call_id": "c1",
+                                                        "name": "lexical_grep",
+                                                        "value": (
+                                                            f"[chunk_id={bridge_cid}] (bridge_target.md:1-3) "
+                                                            f"score=0.5:\n{bridge_text}"
+                                                        ),
+                                                        "is_error": False,
+                                                    }
+                                                ],
+                                            }
+                                        }
+                                    ]
+                                },
+                            ),
+                        )
+                        empty_gt_ex = dspy.Example(
+                            query=q_gap,
+                            passages=ex_gap.passages,
+                            existing_slugs=ex_gap.existing_slugs,
+                            source_titles=ex_gap.source_titles,
+                            fresh_ids=ex_gap.fresh_ids,
+                            pass1_top5_ids=ex_gap.pass1_top5_ids,
+                            gold_chunk_ids=[],
+                            gold_docs=[],
+                            gold_answers=[],
+                            should_abstain=False,
+                        )
+                        empty_gt_abstain = metric(empty_gt_ex, dspy.Prediction(body="ABSTAIN"))
+                    finally:
+                        getattr(metric, "close", lambda: None)()
+                    return {
+                        "res_abstain": res_abstain,
+                        "res_bloat": res_bloat,
+                        "gap_abstain": gap_abstain,
+                        "gap_bloat": gap_bloat,
+                        "gap_lift": gap_lift,
+                        "empty_gt_abstain": empty_gt_abstain,
+                    }
+
+                return await asyncio.to_thread(_evaluate)
+
+        out = asyncio.run(_run())
+
+    assert out["res_abstain"].score == pytest.approx(1.0), out["res_abstain"].feedback
+    assert "without wiki bloat" in out["res_abstain"].feedback
+    assert out["res_bloat"].score == pytest.approx(0.0)
+    assert "zero-lift bloat" in out["res_bloat"].feedback.lower()
+    assert out["gap_abstain"].score == pytest.approx(0.0)
+    assert "pass-1 had a gap" in out["gap_abstain"].feedback.lower()
+    assert out["gap_bloat"].score == pytest.approx(0.0)
+    assert "zero-lift bloat" in out["gap_bloat"].feedback.lower()
+    assert out["gap_lift"].score > 0.7
+    assert out["empty_gt_abstain"].score == pytest.approx(0.0)
+
+
+def test_scout_candidates_include_ranks_9_to_20_and_separate_sparse_top5(tmp_path: Path) -> None:
+    """Scout candidate assembly preserves ranks 9-20 tail passages and never leaks tail into Ranks 1-5."""
+    import asyncio
+    from dataclasses import replace
+
+    import yaw.runtime as yrt
+    from yaw.optimize.datasets import (
+        assemble_scout_examples as _assemble_scout_examples,
+    )
+    from yaw.optimize.datasets import (
+        precompute_corpus_gold_chunks as _precompute_corpus_gold_chunks,
+    )
+    from yaw.optimize.datasets import (
+        scan_split_scout_candidates as _scan_split_scout_candidates,
+    )
+
+    corpus = [
+        {"idx": f"doc_{i:02d}", "title": f"Beacon Doc {i:02d}", "text": f"Aurora beacon telemetry sector {i:02d}."}
+        for i in range(16)
+    ]
+    questions = [
+        {
+            "question": "Aurora beacon zqzqtailprobe",
+            "answer": "sector 00",
+            "gold_docs": ["Beacon Doc 00\nAurora beacon telemetry sector 00."],
+        }
+    ]
+    bundle = make_sample_bundle(tmp_path / "tail16", "sample", corpus, questions)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = YawConfig(
+        workspace_root=ws,
+        corpus_root=bundle.documents_root,
+        chunk_size=500,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    ex = dspy.Example(
+        question=questions[0]["question"],
+        answer=questions[0]["answer"],
+        gold_answers=[questions[0]["answer"]],
+        gold_docs=questions[0]["gold_docs"],
+    ).with_inputs("question")
+
+    async def _run() -> tuple[str, str, set[int], set[int]]:
+        async with yrt.runtime_lifespan(
+            cfg,
+            live=False,
+            wait_for_ready=True,
+            ready_timeout=None,
+            embed_fn=lambda ts: topic_embed(ts, dim=16, topics=(("aurora", "beacon", "telemetry"),)),
+            enable_scout=False,
+        ) as rt:
+
+            def _check() -> tuple[str, str, set[int], set[int]]:
+                cands, _ = _scan_split_scout_candidates(rt, [ex])
+                assert len(cands) == 1
+                _, top5, tail_cands, _ = cands[0]
+                assert len(tail_cands) == 11
+                precomputed = _precompute_corpus_gold_chunks(rt, list(questions[0]["gold_docs"]))
+                full_exs = _assemble_scout_examples(rt, cands, precomputed, chunk_size=500)
+                assert len(full_exs) == 1
+
+                # Stale 2 of top-5 so fresh_top has only 3 passages; tail must stay strictly in Ranks 6-20.
+                sparse_top5 = [
+                    top5[0],
+                    replace(top5[1], stale_on_disk=True),
+                    replace(top5[2], stale_on_disk=True),
+                    *top5[3:],
+                ]
+                sparse_exs = _assemble_scout_examples(
+                    rt, [(ex, sparse_top5, tail_cands, False)], precomputed, chunk_size=500
+                )
+                assert len(sparse_exs) == 1
+                fresh_top_ids = {
+                    int(top5[0].pointer.chunk_id),
+                    int(top5[3].pointer.chunk_id),
+                    int(top5[4].pointer.chunk_id),
+                }
+                tail_ids = {int(cid) for cid, _ in tail_cands}
+                return str(full_exs[0].passages), str(sparse_exs[0].passages), fresh_top_ids, tail_ids
+
+            return await asyncio.to_thread(_check)
+
+    full_passages, sparse_passages, fresh_top_ids, tail_ids = asyncio.run(_run())
+    assert "Ranks 1-5:" in full_passages and "Ranks 6-20:" in full_passages
+    _, full_tail_sec = full_passages.split("Ranks 6-20:\n", 1)
+    assert all(f"[chunk_id={cid}]" in full_tail_sec for cid in tail_ids)
+
+    ranks1_5_sec, ranks6_20_sec = sparse_passages.split("\n\nRanks 6-20:\n", 1)
+    assert all(f"[chunk_id={cid}]" in ranks1_5_sec for cid in fresh_top_ids)
+    assert all(f"[chunk_id={cid}]" not in ranks1_5_sec for cid in tail_ids)
+    assert all(f"[chunk_id={cid}]" in ranks6_20_sec for cid in tail_ids)

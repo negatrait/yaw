@@ -248,7 +248,7 @@ def _execute_4_stage_pipeline(
         tr_cands, pass1_r5 = opt_ds.scan_split_scout_candidates(rt, trainset)
         va_cands, _ = opt_ds.scan_split_scout_candidates(rt, valset)
         unique_golds: dict[str, None] = {}
-        for ex, _, _, _, should_abstain in (*tr_cands, *va_cands):
+        for ex, _, _, should_abstain in (*tr_cands, *va_cands):
             if not should_abstain:
                 for g in getattr(ex, "gold_docs", None) or ():
                     unique_golds.setdefault(g, None)

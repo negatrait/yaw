@@ -92,13 +92,13 @@ def test_gepa_rejects_competing_writer(tmp_path):
         optimize_dspy(cfg, datasets="2wikimultihopqa", query_offset=10)
 
 
-def test_optimize_dspy_uses_default_gepa_proposer_and_fallback_uses_index_d_eff(
+def test_optimize_dspy_uses_default_gepa_proposer_and_scout_candidates_gate_on_should_queue_scout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
-    import math
 
     import yaw.runtime as yrt
+    import yaw.wiki as ywiki
     from tests.wire_replay import make_test_config
 
     seen_proposers: list[Any] = []
@@ -162,50 +162,61 @@ def test_optimize_dspy_uses_default_gepa_proposer_and_fallback_uses_index_d_eff(
         )
         assert seen_proposers == [None]
 
-        # scan_split_scout_candidates fallback SearchResult uses real index.d_eff & does not fire unconditionally
+        # scan_split_scout_candidates uses recall_core_sync(top_k=5, include_wiki=False) & real should_queue_scout
         rt_cfg = make_test_config(tmp_path / "fb_rt", chunk_size=500, chunk_overlap=0, min_chunk_size=10)
         assert rt_cfg.corpus_root is not None
         rt_cfg.corpus_root.mkdir(parents=True)
-        for i in range(5):
-            (rt_cfg.corpus_root / f"d{i}.md").write_text(f"# Doc {i}\nZirconium alpha topic {i}.\n", encoding="utf-8")
+        (rt_cfg.corpus_root / "z0.md").write_text("# Zirconium Alpha\nZirconium alpha calibration.\n", encoding="utf-8")
+        (rt_cfg.corpus_root / "w0.md").write_text(
+            "# Warehouse 0\nWarehouse inventory ledger zqzqfacet0.\n", encoding="utf-8"
+        )
+        for i in range(1, 10):
+            (rt_cfg.corpus_root / f"w{i}.md").write_text(
+                f"# Warehouse {i}\nWarehouse inventory ledger {i}.\n", encoding="utf-8"
+            )
 
-        async def _check_fallback() -> None:
+        async def _check_scout_gate() -> None:
             async with yrt.runtime_lifespan(
                 rt_cfg,
                 live=False,
                 wait_for_ready=True,
-                embed_fn=lambda ts: topic_embed(ts, dim=16, topics=(("zirconium", "alpha"),)),
+                embed_fn=lambda ts: topic_embed(
+                    ts,
+                    dim=16,
+                    topics=(("zirconium", "alpha", "calibration"), ("warehouse", "inventory", "ledger")),
+                    weight=2.0,
+                    noise_scale=0.001,
+                ),
                 enable_scout=False,
             ) as rt:
-                idx = yrt.get_retrieval_index(rt)
-                assert idx.d_eff >= 2.0
-                monkeypatch.setattr(
-                    yrt,
-                    "recall_payload_sync",
-                    lambda *_a, **_kw: {
-                        "results": [
-                            {
-                                "chunk_id": int(idx.chunk_ids[i]),
-                                "text": f"Doc {i}\nZirconium alpha topic {i}.",
-                                "score": 0.2,
-                                "source": {"rel_posix_path": idx.rel_path_at(i), "start_line": 1, "end_line": 2},
-                            }
-                            for i in range(5)
-                        ],
-                        "log_bf": math.log(2.0) + 1.5,
-                        "coverage": 1.0,
-                    },
-                )
-                ex = dspy.Example(
+                ex_hit = dspy.Example(
                     question="Zirconium alpha",
-                    gold_answers=["Doc 0"],
-                    gold_docs=[f"Doc {i}\nZirconium alpha topic {i}." for i in range(5)],
+                    gold_answers=["Zirconium alpha calibration"],
+                    gold_docs=["Zirconium Alpha\nZirconium alpha calibration."],
                 )
-                active, r5 = await asyncio.to_thread(scan_split_scout_candidates, rt, [ex])
-                assert r5 == pytest.approx(1.0)
-                assert active == []
+                ex_gap = dspy.Example(
+                    question="Warehouse inventory",
+                    gold_answers=["Warehouse inventory ledger 0"],
+                    gold_docs=["Warehouse 0\nWarehouse inventory ledger zqzqfacet0."],
+                )
 
-        asyncio.run(_check_fallback())
+                def _run_scan() -> tuple[list[Any], float | None, bool, bool]:
+                    idx_h, sr_h, top5_h, _, _ = yrt.recall_core_sync(rt, "Zirconium alpha", top_k=5, include_wiki=False)
+                    idx_g, sr_g, top5_g, _, _ = yrt.recall_core_sync(
+                        rt, "Warehouse inventory", top_k=5, include_wiki=False
+                    )
+                    hit_trig = ywiki.should_queue_scout(sr_h, top5_h, query="Zirconium alpha", index=idx_h)
+                    gap_trig = ywiki.should_queue_scout(sr_g, top5_g, query="Warehouse inventory", index=idx_g)
+                    active, r5 = scan_split_scout_candidates(rt, [ex_hit, ex_gap])
+                    return active, r5, hit_trig, gap_trig
+
+                active, r5, hit_trig, gap_trig = await asyncio.to_thread(_run_scan)
+                assert not hit_trig
+                assert gap_trig
+                assert r5 == pytest.approx(1.0)
+                assert [ex.question for ex, *_ in active] == ["Warehouse inventory"]
+
+        asyncio.run(_check_scout_gate())
 
 
 def test_optimize_dspy_locks_and_redacted_failure_status(tmp_path: Path) -> None:

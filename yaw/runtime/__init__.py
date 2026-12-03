@@ -16,13 +16,14 @@ if TYPE_CHECKING:
     from yaw.retrieval import (
         format_recall_text as format_recall_text,
     )
+    from yaw.runtime.harvest import collect_scout_tail_candidates
     from yaw.runtime.lifecycle import runtime_lifespan, wait_ready_async
     from yaw.runtime.queries import (
         aexpand_neighbors_payload,
         alexical_grep_payload,
         aread_chunk_payload,
     )
-    from yaw.runtime.recall_ops import arecall_payload, recall_payload_sync
+    from yaw.runtime.recall_ops import arecall_payload, recall_core_sync, recall_payload_sync
     from yaw.runtime.scout import prepare_scout_context, reload_scout_predictor, wait_for_scout_idle
     from yaw.runtime.state import (
         MAX_RECALL_TOP_K,
@@ -77,6 +78,7 @@ _PUBLIC_API: dict[str, str] = {
     "arecall_payload": ".recall_ops",
     "build_dspy_tools": ".tools",
     "call_on_loop": ".state",
+    "collect_scout_tail_candidates": ".harvest",
     "control_token_path": ".state",
     "get_retrieval_index": ".state",
     "get_ro_conn": ".state",
@@ -89,6 +91,7 @@ _PUBLIC_API: dict[str, str] = {
     "prepare_scout_context": ".scout",
     "read_db_chunk_count": ".status",
     "read_wiki_entry": ".wiki_ops",
+    "recall_core_sync": ".recall_ops",
     "recall_payload_sync": ".recall_ops",
     "reload_retrieval_index": ".state",
     "reload_scout_predictor": ".scout",
@@ -124,6 +127,7 @@ __all__ = [
     "build_dspy_tools",
     "build_recall_payload",
     "call_on_loop",
+    "collect_scout_tail_candidates",
     "control_token_path",
     "dump_recall_json",
     "format_recall_text",
@@ -138,6 +142,7 @@ __all__ = [
     "prepare_scout_context",
     "read_db_chunk_count",
     "read_wiki_entry",
+    "recall_core_sync",
     "recall_payload_sync",
     "reload_retrieval_index",
     "reload_scout_predictor",

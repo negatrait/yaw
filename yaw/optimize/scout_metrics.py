@@ -17,7 +17,12 @@ import yaw.retrieval as yret
 import yaw.runtime as yrt
 import yaw.wiki as ywiki
 from yaw.optimize.datasets import extract_gold_strings, extract_passage_blocks, int_seq
-from yaw.optimize.overlay import evaluate_scout_pass2_delta, score_pass2_report
+from yaw.optimize.overlay import (
+    PassEvalSnapshot,
+    evaluate_scout_pass2_delta,
+    get_or_eval_pass1_snapshot,
+    score_pass2_report,
+)
 from yaw.optimize.qa_metrics import score_feedback
 from yaw.optimize.scout_scoring import (
     compute_query_capture,
@@ -161,8 +166,7 @@ def _score_pass2_delta_if_applicable(
     qa_max_iters: int,
     qa_artifact_state: dict[str, Any] | None,
     gold_cids: Sequence[int],
-    gold_doc_groups: Sequence[Sequence[int]] | None,
-    pass1_cache: dict[str, tuple[dict[str, float], dict[str, int | None], float | None, float | None]] | None,
+    pass1_cache: dict[str, PassEvalSnapshot] | None,
     cache_lock: threading.Lock | None,
     proxy_mean: float,
     size_ok: float,
@@ -171,11 +175,6 @@ def _score_pass2_delta_if_applicable(
 ) -> tuple[float, str] | None:
     if corpus_root is None or slug_ok <= 0.0 or not (bool(gold_docs) or qa_lm is not None):
         return None
-    achievable = (
-        min(1.0, len(gold_doc_groups) / max(1, len(dict.fromkeys(gold_docs))))
-        if gold_docs is not None and bool(gold_docs) and gold_doc_groups is not None and bool(gold_doc_groups)
-        else None
-    )
     rep = evaluate_scout_pass2_delta(
         conn,
         index,
@@ -197,7 +196,6 @@ def _score_pass2_delta_if_applicable(
         qa_artifact_path=qa_artifact_path,
         qa_max_iters=qa_max_iters,
         qa_artifact_state=qa_artifact_state,
-        achievable_r5=achievable,
         pass1_cache=pass1_cache,
         cache_lock=cache_lock,
     )
@@ -233,7 +231,7 @@ def _prepare_metric_card_inputs(
         if eval_titles is not None
         else ""
     )
-    query_str = str(getattr(gold, "query", "") or "")
+    query_str = str(getattr(gold, "query", None) or getattr(gold, "question", "") or "")
     card_md = ywiki.compile_scout_preview_markdown(
         clean_pref,
         rendered_body,
@@ -252,6 +250,77 @@ def _prepare_metric_card_inputs(
         query_str,
         len(card_md.encode()),
         yc.strip_wiki_sources_for_indexing(card_md),
+    )
+
+
+def _eval_abstain_prediction(
+    gold: dspy.Example,
+    gold_docs: Sequence[str] | None,
+    gold_answers: Sequence[str],
+    gold_doc_groups: Sequence[Sequence[int]] | None,
+    *,
+    index: yret.RetrievalIndex | None,
+    conn: sqlite3.Connection | None,
+    corpus_root: Path | None,
+    embed_fn: yc.EmbedFn | None,
+    wiki_root: Path | None,
+    raw_root: Path | None,
+    task_mode: str,
+    qa_lm: Any,
+    qa_artifact_path: Path | None,
+    qa_max_iters: int,
+    qa_artifact_state: dict[str, Any] | None,
+    pass1_cache: dict[str, PassEvalSnapshot] | None,
+    cache_lock: threading.Lock | None,
+) -> ScoreWithFeedback:
+    if (
+        conn is not None
+        and index is not None
+        and corpus_root is not None
+        and embed_fn is not None
+        and (bool(gold_docs) or (qa_lm is not None and bool(gold_answers)))
+    ):
+        query_str = str(getattr(gold, "query", None) or getattr(gold, "question", "") or "")
+        p1_recalls, _, _, p1_f1 = get_or_eval_pass1_snapshot(
+            conn,
+            index,
+            corpus_root,
+            embed_fn,
+            query=query_str,
+            gold_docs=gold_docs,
+            gold_answers=gold_answers,
+            base_wiki_root=wiki_root,
+            raw_root=raw_root,
+            task_mode=task_mode,
+            qa_lm=qa_lm,
+            qa_artifact_path=qa_artifact_path,
+            qa_max_iters=qa_max_iters,
+            qa_artifact_state=qa_artifact_state,
+            pass1_cache=pass1_cache,
+            cache_lock=cache_lock,
+        )
+        r5_ceil = (
+            min(1.0, len(gold_doc_groups) / max(1, len(dict.fromkeys(gold_docs))))
+            if gold_docs is not None and bool(gold_docs) and gold_doc_groups is not None and bool(gold_doc_groups)
+            else 1.0
+        )
+        p1_has_gap = (bool(gold_docs) and p1_recalls["Recall@5"] + 1e-9 < r5_ceil) or (
+            p1_f1 is not None and p1_f1 + 1e-9 < 1.0
+        )
+        if not p1_has_gap:
+            return score_feedback(
+                1.0, "Correctly abstained: Pass-1 top-5 already resolves the query without wiki bloat."
+            )
+        f1_note = f", F1={p1_f1:.2f}" if p1_f1 is not None else ""
+        return score_feedback(
+            0.0,
+            f"Pass-1 had a gap (R@5={p1_recalls['Recall@5']:.2f}{f1_note}); "
+            "do not abstain — dig via tools to bridge missing evidence.",
+        )
+    return score_feedback(
+        0.0,
+        "Do not abstain or repeat Pass-1 top-5 without bridging; cite >=1 chunk outside top-5 "
+        "or bridge >=2 unconnected docs via tools.",
     )
 
 
@@ -276,7 +345,7 @@ def scout_gepa_metric(
     qa_artifact_path: Path | None = None,
     qa_max_iters: int = 6,
     qa_artifact_state: dict[str, Any] | None = None,
-    pass1_cache: dict[str, tuple[dict[str, float], dict[str, int | None], float | None, float | None]] | None = None,
+    pass1_cache: dict[str, PassEvalSnapshot] | None = None,
 ) -> ScoreWithFeedback:
     """5-argument GEPA metric scoring SKOS cards via static bridge quality and Pass-1->Pass-2 overlay deltas."""
     _ = (trace, pred_name, pred_trace)
@@ -286,6 +355,26 @@ def scout_gepa_metric(
 
     gold_docs, gold_answers = extract_gold_strings(gold)
     fresh_passages, gold_cids, gold_doc_groups, source_titles = _build_scout_eval_inputs(gold, gold_docs, gold_answers)
+    if clean_body.casefold() == "abstain":
+        return _eval_abstain_prediction(
+            gold,
+            gold_docs,
+            gold_answers,
+            gold_doc_groups,
+            index=index,
+            conn=conn,
+            corpus_root=corpus_root,
+            embed_fn=embed_fn,
+            wiki_root=wiki_root,
+            raw_root=raw_root,
+            task_mode=task_mode,
+            qa_lm=qa_lm,
+            qa_artifact_path=qa_artifact_path,
+            qa_max_iters=qa_max_iters,
+            qa_artifact_state=qa_artifact_state,
+            pass1_cache=pass1_cache,
+            cache_lock=cache_lock,
+        )
     eval_fresh, eval_titles = _merge_scout_observed_passages(pred, fresh_passages, source_titles, index)
     max_bytes = min(int(getattr(gold, "chunk_size", 1000) or 1000), ywiki.SCOUT_MAX_BODY_BYTES)
     evaluated, reason = ywiki.evaluate_scout_prediction(
@@ -391,7 +480,6 @@ def scout_gepa_metric(
             qa_max_iters=qa_max_iters,
             qa_artifact_state=qa_artifact_state,
             gold_cids=gold_cids,
-            gold_doc_groups=gold_doc_groups,
             pass1_cache=pass1_cache,
             cache_lock=cache_lock,
             proxy_mean=(query_capture + graph_hit + gold_f1 + vocab_bridge) / 4.0,
@@ -452,7 +540,7 @@ def make_scout_gepa_metric(
     qa_artifact_state = yqa.load_qa_artifact_state(qa_artifact_path)
     cache_lock = threading.Lock()
     query_cache: dict[str, tuple[NDArray[np.float32], NDArray[np.float64]]] = {}
-    pass1_cache: dict[str, tuple[dict[str, float], dict[str, int | None], float | None, float | None]] = {}
+    pass1_cache: dict[str, PassEvalSnapshot] = {}
     get_conn, close_all = _make_ro_conn_pool(db_path)
 
     def _locked_embed(texts: list[str]) -> Any:

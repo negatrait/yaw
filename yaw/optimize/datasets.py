@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,7 +10,6 @@ from typing import TYPE_CHECKING, Any
 import yaw.core as yc
 import yaw.datasets as yds
 import yaw.qa as yqa
-import yaw.retrieval as yret
 import yaw.runtime as yrt
 import yaw.wiki as ywiki
 
@@ -260,94 +258,39 @@ def precompute_corpus_gold_chunks(
     return by_gold, titles
 
 
-def _payload_to_passages(payload: Mapping[str, Any]) -> tuple[list[yc.HydratedPassage], tuple[tuple[int, float], ...]]:
-    passages = [
-        yc.HydratedPassage(
-            yc.ChunkPointer(
-                int(it["chunk_id"]),
-                str(s["rel_posix_path"]),
-                "",
-                int(s["start_line"]),
-                int(s["end_line"]),
-                title=str(s.get("title", "")),
-            ),
-            str(it.get("text", "")),
-            float(it["score"]),
-            bool(it.get("stale")),
-        )
-        for it in payload.get("results") or ()
-        for s in (it["source"],)
-    ]
-    next_cands = tuple([(int(n["chunk_id"]), float(n["score"])) for n in (payload.get("next") or ())])
-    return passages, next_cands
-
-
 def scan_split_scout_candidates(
     rt: yrt.YawRuntime, examples: Sequence[dspy.Example]
 ) -> tuple[
-    list[tuple[dspy.Example, list[yc.HydratedPassage], list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]],
+    list[tuple[dspy.Example, list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]],
     float | None,
 ]:
-    """Run Pass-1 synchronous recall across `examples` and identify Scout candidate queries."""
-    candidates: list[
-        tuple[dspy.Example, list[yc.HydratedPassage], list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]
-    ] = []
-    fallback_candidates: list[
-        tuple[dspy.Example, list[yc.HydratedPassage], list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]
-    ] = []
+    """Run Pass-1 synchronous recall across `examples` and select Scout candidates via production gating."""
+    candidates: list[tuple[dspy.Example, list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]] = []
     r5_scores: list[float] = []
-    index = yrt.get_retrieval_index(rt)
-    eff_d = index.d_eff if index.d_eff > 0.0 else 2.0
-    cos_floor = 1.0 / math.sqrt(max(2.0, eff_d))
     for ex in examples:
-        payload = yrt.recall_payload_sync(rt, str(ex.question), top_k=20, allow_scout=False, include_wiki=False)
+        q_str = str(ex.question)
+        index, sr, top5_tuple, _titles, _gen = yrt.recall_core_sync(rt, q_str, top_k=5, include_wiki=False)
+        top5 = list(top5_tuple)
         gold_docs, gold_answers = getattr(ex, "gold_docs", None), getattr(ex, "gold_answers", ()) or ()
-        if (r5 := corpus_recall_5(payload, gold_docs) if gold_docs else None) is not None:
+        if gold_docs:
+            primary_texts = [
+                hp.text for hp in top5 if not hp.stale_on_disk and not yc.is_wiki_rel_path(hp.pointer.rel_posix_path)
+            ][:5]
+            r5 = float(yds.score_retrieval_recalls([gold_docs], [primary_texts], k_list=(5,))[0]["Recall@5"])
             r5_scores.append(r5)
         should_abstain = is_refusal_gold(gold_docs, gold_answers)
         if not should_abstain and not gold_docs:
             continue
-        all_passages, next_cands = _payload_to_passages(payload)
-        top5 = all_passages[:5]
-        tail_passages = all_passages[5:20]
-        sr: yret.SearchResult | None = None
-        if all_passages or "log_bf" in payload:
-            ranked = tuple((hp.pointer.chunk_id, hp.score) for hp in all_passages[:20])
-            lbf, cov = float(payload.get("log_bf", float("nan"))), float(payload.get("coverage", 0.0))
-            max_sc = max([hp.score for hp in all_passages[:20]], default=0.0)
-            top1_est = max(max_sc, cos_floor)
-            sr = yret.SearchResult(
-                ranked, lbf, max_sc, top1_est, index.d_eff, len(ranked), cov, next_candidates=next_cands
-            )
-        if should_abstain or (r5 is not None and r5 < 1.0):
-            candidates.append((ex, top5, tail_passages, next_cands, should_abstain))
-        elif ywiki.should_queue_scout(sr, top5, query=str(ex.question), index=index):
-            fallback_candidates.append((ex, top5, tail_passages, next_cands, should_abstain))
-    active = candidates if candidates else fallback_candidates
-    return active, (sum(r5_scores) / len(r5_scores) if r5_scores else None)
-
-
-def _merge_tail_titles(
-    index: yret.RetrievalIndex, src_titles: Mapping[int, str], fresh_tail: Sequence[yc.HydratedPassage]
-) -> dict[int, str]:
-    merged_titles = dict(src_titles)
-    for hp in fresh_tail:
-        cid = hp.pointer.chunk_id
-        if (
-            cid not in merged_titles
-            and (pos := index.pos_of(cid)) is not None
-            and (t := index.doc_titles.get(index.rel_path_at(pos), ""))
-        ):
-            merged_titles[cid] = t
-    return merged_titles
+        if not ywiki.should_queue_scout(sr, top5, query=q_str, index=index):
+            continue
+        tail_cands = yrt.collect_scout_tail_candidates(top5, sr)
+        candidates.append((ex, top5, tail_cands, should_abstain))
+    return candidates, (sum(r5_scores) / len(r5_scores) if r5_scores else None)
 
 
 def _build_scout_example(
     rt: yrt.YawRuntime,
-    index: yret.RetrievalIndex,
-    candidate: tuple[
-        dspy.Example, list[yc.HydratedPassage], list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool
-    ],
+    candidate: tuple[dspy.Example, list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool],
     by_gold: Mapping[str, Sequence[int]],
     all_titles: Mapping[int, str],
     *,
@@ -355,13 +298,13 @@ def _build_scout_example(
 ) -> dspy.Example | None:
     import dspy
 
-    ex, top5, tail_passages, next_cands, should_abstain = candidate
-    fresh, slugs, src_titles = yrt.prepare_scout_context(rt, top5, next_cands)
+    ex, top5, tail_cands, should_abstain = candidate
+    fresh, slugs, src_titles = yrt.prepare_scout_context(rt, top5, tail_cands)
     if not fresh:
         return None
-    fresh_id_set = {hp.pointer.chunk_id for hp in fresh}
-    fresh_tail = [hp for hp in tail_passages if hp.pointer.chunk_id not in fresh_id_set and ywiki.is_fresh_passage(hp)]
-    merged_titles = _merge_tail_titles(index, src_titles, fresh_tail)
+    top5_ids = {hp.pointer.chunk_id for hp in top5}
+    fresh_top = [hp for hp in fresh if hp.pointer.chunk_id in top5_ids]
+    fresh_tail = [hp for hp in fresh if hp.pointer.chunk_id not in top5_ids]
     gold_docs = getattr(ex, "gold_docs", None)
     gold_answers = getattr(ex, "gold_answers", ()) or ()
     if should_abstain:
@@ -376,10 +319,10 @@ def _build_scout_example(
             return None
     ex_out = dspy.Example(
         query=str(ex.question),
-        passages=ywiki.format_scout_passages(fresh, source_titles=merged_titles, tail_passages=fresh_tail),
+        passages=ywiki.format_scout_passages(fresh_top, source_titles=src_titles, tail_passages=fresh_tail),
         existing_slugs=", ".join(slugs) if slugs else "none",
-        source_titles=merged_titles,
-        fresh_ids=[hp.pointer.chunk_id for hp in (*fresh, *fresh_tail)],
+        source_titles=src_titles,
+        fresh_ids=[hp.pointer.chunk_id for hp in fresh],
         pass1_top5_ids=[hp.pointer.chunk_id for hp in top5],
         gold_chunk_ids=full_gcids,
         full_gold_chunk_ids=full_gcids,
@@ -396,19 +339,14 @@ def _build_scout_example(
 
 def assemble_scout_examples(
     rt: yrt.YawRuntime,
-    active_candidates: Sequence[
-        tuple[dspy.Example, list[yc.HydratedPassage], list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]
-    ],
+    active_candidates: Sequence[tuple[dspy.Example, list[yc.HydratedPassage], tuple[tuple[int, float], ...], bool]],
     precomputed_golds: tuple[dict[str, list[int]], dict[int, str]],
     *,
     chunk_size: int,
 ) -> list[dspy.Example]:
     """Format scanned Scout candidates into `dspy.Example` inputs with precomputed gold chunk IDs."""
     by_gold, all_titles = precomputed_golds
-    index = yrt.get_retrieval_index(rt)
-    built = (
-        _build_scout_example(rt, index, cand, by_gold, all_titles, chunk_size=chunk_size) for cand in active_candidates
-    )
+    built = (_build_scout_example(rt, cand, by_gold, all_titles, chunk_size=chunk_size) for cand in active_candidates)
     return [ex_out for ex_out in built if ex_out is not None]
 
 
@@ -423,7 +361,7 @@ def collect_split_scout_examples(
     active, avg_r5 = scan_split_scout_candidates(rt, examples)
     if precomputed_golds is None:
         unique_golds: dict[str, None] = {}
-        for ex, _, _, _, should_abstain in active:
+        for ex, _, _, should_abstain in active:
             if not should_abstain:
                 for g in getattr(ex, "gold_docs", None) or ():
                     unique_golds.setdefault(g, None)

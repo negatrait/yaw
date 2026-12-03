@@ -16,9 +16,10 @@ if TYPE_CHECKING:
     from yaw.retrieval import RetrievalIndex, SearchResult
 
 
-def _build_scout_tail_candidates(
+def collect_scout_tail_candidates(
     passages: Sequence[HydratedPassage], res: SearchResult | None
 ) -> tuple[tuple[int, float], ...]:
+    """Collect up to 15 unique rank 6-20 tail `(chunk_id, score)` candidates outside `passages`."""
     if res is None:
         return ()
     top_ids = {hp.pointer.chunk_id for hp in passages}
@@ -246,7 +247,7 @@ def handle_recall_scout_and_harvest(
     if not allow_scout:
         return False
     stripped_q = query.strip()
-    tail_cands = _build_scout_tail_candidates(passages, res)
+    tail_cands = collect_scout_tail_candidates(passages, res)
     _record_recall_for_harvest(rt, index, stripped_q, res, passages, tail_cands, gen, session_key=session_key)
     if rt.scout_queue is not None and yw.should_queue_scout(res, passages, query=stripped_q, index=index):
         return _enqueue_scout_query(rt, stripped_q, passages, tail_cands, gen)
