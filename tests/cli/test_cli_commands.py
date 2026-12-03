@@ -1,4 +1,4 @@
-"""Unmocked integration tests for yaw CLI commands, QA, GEPA, init, doctor, and hooks."""
+"""Unmocked integration tests for yaw CLI commands, QA, GEPA, init, and doctor."""
 
 from __future__ import annotations
 
@@ -818,69 +818,8 @@ def test_cli_doctor_checks_all_surfaces(tmp_path: Path, capsys: pytest.CaptureFi
         srv.server_close()
 
 
-def test_cli_hooks_install_targets_dry_run_and_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    from yaw.cli import main
+def test_cli_daemon_secret_redaction(tmp_path: Path) -> None:
     from yaw.cli.daemon import redact_status_payload, startup_failure_detail
-
-    toml_path = _write_toml(tmp_path / "ws", port=free_port(), http_port=14444)
-    hook_cmd = "yaw hooks run"
-
-    for target in ("claude-code", "cursor", "codex", "opencode", "generic"):
-        dry_out = tmp_path / "dry" / f"{target}.json"
-        assert (
-            main(
-                [
-                    "hooks",
-                    "install",
-                    "--target",
-                    target,
-                    "--output",
-                    str(dry_out),
-                    "--dry-run",
-                    "--config",
-                    str(toml_path),
-                    "--json",
-                ]
-            )
-            == 0
-        )
-        dry_payload = json.loads(capsys.readouterr().out)
-        assert dry_payload["dry_run"] is True and dry_payload["written"] is False
-        assert dry_payload["hook_command"] == hook_cmd
-        assert not dry_out.exists()
-        assert hook_cmd in json.dumps(dry_payload["manifest"])
-
-        real_out = tmp_path / "out" / f"{target}.json"
-        assert (
-            main(
-                [
-                    "hooks",
-                    "install",
-                    "--target",
-                    target,
-                    "--output",
-                    str(real_out),
-                    "--config",
-                    str(toml_path),
-                    "--json",
-                ]
-            )
-            == 0
-        )
-        real_payload = json.loads(capsys.readouterr().out)
-        assert real_payload["written"] is True and real_out.is_file()
-        assert real_payload["hook_command"] == hook_cmd
-        assert hook_cmd in real_out.read_text(encoding="utf-8")
-
-    # Default output under workspace_root preserves existing keys in .claude/settings.json
-    claude_settings = tmp_path / "ws" / ".claude" / "settings.json"
-    claude_settings.parent.mkdir(parents=True, exist_ok=True)
-    claude_settings.write_text(json.dumps({"permissions": {"allow": ["Read"]}}), encoding="utf-8")
-    assert main(["hooks", "install", "--target", "claude-code", "--config", str(toml_path)]) == 0
-    _ = capsys.readouterr()
-    merged = json.loads(claude_settings.read_text(encoding="utf-8"))
-    assert merged["permissions"] == {"allow": ["Read"]}
-    assert "UserPromptSubmit" in merged["hooks"]
 
     # Raw auth_token (without Bearer prefix) is redacted in status payloads and startup failure details
     raw_auth = "raw-cli-auth-token-987654"
@@ -899,20 +838,6 @@ def test_cli_hooks_install_targets_dry_run_and_output(tmp_path: Path, capsys: py
     startup_detail = startup_failure_detail(auth_cfg, stderr_log, RuntimeError(f"probe failed with {raw_auth}"))
     assert raw_auth not in startup_detail
     assert "[REDACTED]" in startup_detail
-
-    # Non-loopback non-wildcard http_host with allowed_hosts uses allowed_hosts[0] for mcp_url
-    nlb_ws = tmp_path / "nlb_hooks"
-    nlb_ws.mkdir()
-    nlb_toml = nlb_ws / "yaw.toml"
-    nlb_toml.write_text(
-        '[paths]\ncorpus_root = "corpus"\n\n[runtime]\nhttp_host = "10.0.0.5"\nhttp_port = 13306\n'
-        'allowed_hosts = ["yaw.internal:14444"]\nauth_token = "tok"\n',
-        encoding="utf-8",
-    )
-    assert main(["hooks", "install", "--target", "codex", "--dry-run", "--config", str(nlb_toml), "--json"]) == 0
-    nlb_payload = json.loads(capsys.readouterr().out)
-    assert nlb_payload["mcp_url"] == "http://yaw.internal:14444/mcp"
-    assert nlb_payload["manifest"]["mcpServers"]["yaw"]["url"] == "http://yaw.internal:14444/mcp"
 
 
 def test_cli_consolidate_daemon_contract_and_live_http(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

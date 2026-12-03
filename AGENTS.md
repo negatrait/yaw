@@ -49,7 +49,6 @@ git diff --check
 - `uv run --locked yaw lint [--fix [--max-cards N]] [--json]`: read-only provenance check for `wiki_root` cards (`--fix` queues bounded re-scouts via `POST /_internal/heal`).
 - `uv run --locked yaw consolidate [--max-cards N] [--apply] [--json]`: inspect or queue cross-document PMI blind-spot synthesis via `POST /_internal/consolidate`.
 - `uv run --locked yaw ingest <file|url>`: convert Markdown/text/HTML/PDF or URL into `.yaw/raw/<slug>.md` with SHA-256 provenance header.
-- `uv run --locked yaw hooks {install|run}`: generate harness hook configs or run fail-open JSON-RPC session hook (`yaw.runtime.run_session_hook`).
 - `uv run --locked yaw optimize dspy [--stage {all|scout|qa}] [--fresh]`: launch or resume 4-stage `dspy.GEPA` Scout + QA compilation.
 - `uv run --locked yaw config {show|get [key]|set <key> <value>}`: inspect or update `yaw.toml` atomically.
 - `uv run --locked python -m scripts.watchdog --once [--artifact-dir PATH]`: inspect optimization telemetry.

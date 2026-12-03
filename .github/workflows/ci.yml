@@ -35,19 +35,19 @@ jobs:
         run: uv run --locked ty check
 
       - name: Typecheck session hook
-        run: uv run --locked ty check .agents/plugins/yaw/hooks/yaw_session_hook.py
+        run: uv run --locked ty check --extra-search-path .agents/plugins/yaw/hooks .agents/plugins/yaw/hooks/
 
       - name: Lint
         run: uv run --locked ruff check
 
       - name: Lint session hook
-        run: uv run --locked ruff check .agents/plugins/yaw/hooks/yaw_session_hook.py
+        run: uv run --locked ruff check .agents/plugins/yaw/hooks/
 
       - name: Format check
         run: uv run --locked ruff format --check
 
       - name: Format check session hook
-        run: uv run --locked ruff format --check .agents/plugins/yaw/hooks/yaw_session_hook.py
+        run: uv run --locked ruff format --check .agents/plugins/yaw/hooks/
 
       - name: Diff check
         run: git diff --check

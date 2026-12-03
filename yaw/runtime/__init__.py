@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     )
     from yaw.runtime.recall_ops import arecall_payload, recall_payload_sync
     from yaw.runtime.scout import prepare_scout_context, reload_scout_predictor, wait_for_scout_idle
-    from yaw.runtime.session_hook import run_session_hook
     from yaw.runtime.state import (
         MAX_RECALL_TOP_K,
         RUNTIME_TOOL_ARG_DESCS,
@@ -96,7 +95,6 @@ _PUBLIC_API: dict[str, str] = {
     "resolve_program_path": ".state",
     "resolve_raw_root": ".state",
     "resolve_scout_path": ".state",
-    "run_session_hook": ".session_hook",
     "runtime_lifespan": ".lifecycle",
     "scoped_tool_session": ".tools",
     "snapshot_status": ".status",
@@ -146,7 +144,6 @@ __all__ = [
     "resolve_program_path",
     "resolve_raw_root",
     "resolve_scout_path",
-    "run_session_hook",
     "runtime_lifespan",
     "scoped_tool_session",
     "snapshot_status",

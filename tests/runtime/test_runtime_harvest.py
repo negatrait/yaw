@@ -6,9 +6,8 @@ import asyncio
 import json
 import re
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, override
+from typing import Any
 
 import pytest
 
@@ -291,62 +290,8 @@ def test_session_scoped_harvest_isolation_and_enriched_enqueue(tmp_path: Path) -
     asyncio.run(_run())
 
 
-def test_session_hook_allowed_hosts_header_and_scout_slug_validated_before_disk_probe(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import yaw.runtime.hook_mcp as rt_hook_mcp
-
-    # 1. Hook Host header override on non-loopback non-wildcard host with allowed_hosts
-    toml_path = tmp_path / "yaw.toml"
-    toml_path.write_text(
-        '[runtime]\nhttp_host = "10.0.0.5"\nhttp_port = 14444\nallowed_hosts = ["yaw.internal"]\n',
-        encoding="utf-8",
-    )
-    assert rt_hook_mcp.resolve_mcp_url(config_path=toml_path) == "http://10.0.0.5:14444/mcp"
-    assert rt_hook_mcp.resolve_host_header("http://10.0.0.5:14444/mcp", toml_path) == "yaw.internal:14444"
-    assert rt_hook_mcp.resolve_host_header("http://127.0.0.1:14444/mcp", toml_path) is None
-
-    seen_hosts: list[str] = []
-
-    class _HostInspectHandler(BaseHTTPRequestHandler):
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-        def do_POST(self) -> None:
-            seen_hosts.append(str(self.headers.get("Host") or ""))
-            length = int(self.headers.get("Content-Length", "0"))
-            _ = self.rfile.read(length)
-            body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _HostInspectHandler)
-    srv_t = threading.Thread(target=srv.serve_forever, daemon=True)
-    srv_t.start()
-    try:
-        # Simulate non-loopback hostname routing to our loopback test handler via _open_mcp_connection
-        orig_open = rt_hook_mcp._open_mcp_connection
-
-        def _redirect_open(url: str, *, timeout: float) -> Any:
-            return orig_open(url.replace("10.0.0.5:14444", f"127.0.0.1:{srv.server_port}"), timeout=timeout)
-
-        with monkeypatch.context() as mp:
-            mp.setattr(rt_hook_mcp, "_open_mcp_connection", _redirect_open)
-            res = rt_hook_mcp.mcp_call(
-                "http://10.0.0.5:14444/mcp", "resources/read", {"uri": "yaw://status"}, config_path=toml_path
-            )
-        assert res == {"ok": True}
-        assert seen_hosts and all(h == "yaw.internal:14444" for h in seen_hosts)
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        srv_t.join(timeout=5.0)
-
-    # 2. process_scout_item validates slug BEFORE probing disk for target_rel
+def test_scout_slug_validated_before_disk_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # process_scout_item validates slug BEFORE probing disk for target_rel
     cfg = seed_corpus_dir(tmp_path / "slug_guard", SINGLE_DOC)
 
     async def _verify_slug() -> None:

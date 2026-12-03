@@ -1,4 +1,4 @@
-"""CLI subcommand handlers (`init`, `doctor`, `hooks install`, and lint/heal formatters)."""
+"""CLI subcommand handlers (`init`, `doctor`, and lint/heal/consolidate formatters)."""
 
 from __future__ import annotations
 
@@ -17,15 +17,7 @@ from yaw.core import YawConfig, YawRuntimeError, load_config, redact_secrets, re
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_LLAMACPP_URL = "http://127.0.0.1:8888"
-HOOK_COMMAND = "yaw hooks run"
 _EMBED_MODEL_HINTS = ("embed", "bge", "minilm", "nomic", "e5")
-_HOOK_TARGET_DEFAULTS: dict[str, str] = {
-    "claude-code": ".claude/settings.json",
-    "cursor": ".cursor/hooks.json",
-    "codex": ".codex/hooks.json",
-    "opencode": ".opencode/hooks.json",
-    "generic": ".yaw/hooks.json",
-}
 
 
 def require_non_empty_str(val: str, name: str) -> str:
@@ -439,67 +431,3 @@ def cmd_doctor(cfg: YawConfig, config_path: Path | None) -> tuple[dict[str, Any]
         mark = "OK" if c["ok"] else "FAIL"
         lines.append(f"[{mark}] {c['name']}: {c['detail']}")
     return payload, "\n".join(lines)
-
-
-def _build_hook_manifest(target: str, mcp_url: str, *, existing_path: Path | None = None) -> dict[str, Any]:
-    cmd = HOOK_COMMAND
-    if target == "claude-code":
-        base: dict[str, Any] = {}
-        if existing_path is not None and existing_path.is_file():
-            loaded = json.loads(existing_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                base = loaded
-        existing_hooks = base.get("hooks")
-        hooks_map = dict(existing_hooks) if isinstance(existing_hooks, dict) else {}
-        hooks_map.update(
-            {
-                "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]}],
-                "UserPromptSubmit": [{"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]}],
-                "Stop": [{"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 15}]}],
-            }
-        )
-        base["hooks"] = hooks_map
-        return base
-    if target == "cursor":
-        return {
-            "version": 1,
-            "hooks": {
-                "sessionStart": [{"command": cmd}],
-                "beforeSubmitPrompt": [{"command": cmd}],
-                "stop": [{"command": cmd}],
-            },
-        }
-    std_hooks = {
-        "SessionStart": [{"type": "command", "command": cmd, "timeout": 10}],
-        "PreInvocation": [{"type": "command", "command": cmd, "timeout": 10}],
-        "Stop": [{"type": "command", "command": cmd, "timeout": 15}],
-    }
-    if target == "codex":
-        return {"hooks": std_hooks, "mcpServers": {"yaw": {"url": mcp_url}}}
-    if target == "opencode":
-        return {"hooks": std_hooks, "mcp": {"yaw": {"type": "remote", "url": mcp_url}}}
-    return {"yaw-librarian": {"enabled": True, **std_hooks}, "mcpServers": {"yaw": {"url": mcp_url}}}
-
-
-def cmd_hooks_install(args: argparse.Namespace, cfg: YawConfig) -> tuple[dict[str, Any], str]:
-    """Execute `yaw hooks install` for the selected agent harness."""
-    target = str(args.target)
-    default_rel = _HOOK_TARGET_DEFAULTS[target]
-    out_path = Path(args.output).resolve() if args.output is not None else (cfg.workspace_root / default_rel).resolve()
-    _, host_hdr = connect_host_and_header(cfg)
-    mcp_url = f"http://{host_hdr}{cfg.http_path}"
-    manifest = _build_hook_manifest(target, mcp_url, existing_path=None if args.dry_run else out_path)
-    rendered = json.dumps(manifest, indent=2) + "\n"
-    if not bool(args.dry_run):
-        write_text_atomic(out_path, rendered, newline="\n")
-    payload = {
-        "target": target,
-        "output_path": str(out_path),
-        "hook_command": HOOK_COMMAND,
-        "mcp_url": mcp_url,
-        "dry_run": bool(args.dry_run),
-        "written": not bool(args.dry_run),
-        "manifest": manifest,
-    }
-    action = "Dry-run" if args.dry_run else "Installed"
-    return payload, f"{action} {target} hook manifest at {out_path} -> {HOOK_COMMAND}"

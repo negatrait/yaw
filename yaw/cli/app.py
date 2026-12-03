@@ -16,7 +16,6 @@ from typing import Any, override
 
 from yaw.cli.commands import (
     cmd_doctor,
-    cmd_hooks_install,
     cmd_init,
     format_consolidate_text,
     format_heal_text,
@@ -112,20 +111,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--qa-model", default=None, help="Override detected QA chat model (empty string for Tier-0)")
 
     sub.add_parser("doctor", parents=[common], help="Check inference, embeddings, SQLite, daemon, and MCP health")
-
-    sub_hooks = sub.add_parser("hooks", parents=[common], help="Manage agent harness hook adapters").add_subparsers(
-        dest="hooks_cmd", required=True
-    )
-    sub_hooks.add_parser("run", parents=[common], help="Run the SessionStart/PreInvocation/Stop stdin/stdout hook")
-    p_hooks_install = sub_hooks.add_parser("install", parents=[common], help="Install thin harness hook manifest")
-    p_hooks_install.add_argument(
-        "--target",
-        choices=("claude-code", "cursor", "codex", "opencode", "generic"),
-        required=True,
-        help="Target agent harness",
-    )
-    p_hooks_install.add_argument("--output", default=None, help="Override output manifest file path")
-    p_hooks_install.add_argument("--dry-run", action="store_true", default=False, help="Print without writing files")
 
     p_ingest = sub.add_parser("ingest", parents=[common], help="Ingest a file or URL into .yaw/raw Markdown")
     p_ingest.add_argument("source", help="Local file path or http(s) URL")
@@ -241,7 +226,6 @@ def _dispatch_optimize_command(args: argparse.Namespace, cfg: YawConfig) -> tupl
 
 _CFG_COMMAND_HANDLERS: dict[str, Callable[[argparse.Namespace, YawConfig, Path | None], tuple[Any, str]]] = {
     "doctor": lambda _args, cfg, config_path: cmd_doctor(cfg, config_path),
-    "hooks": lambda args, cfg, _config_path: cmd_hooks_install(args, cfg),
     "ingest": lambda args, cfg, _config_path: cmd_ingest(args, cfg),
     "daemon": _dispatch_daemon_command,
     "recall": lambda args, cfg, _config_path: _dispatch_query_command(args, cfg),
@@ -311,10 +295,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     raw_cfg = getattr(args, "config", None)
     config_path = Path(raw_cfg) if raw_cfg is not None else None
-    if args.command == "hooks" and args.hooks_cmd == "run":
-        from yaw.runtime import run_session_hook
-
-        return run_session_hook(config_path=config_path)
 
     json_out = bool(getattr(args, "json", False))
     pending_secret = _pending_config_secret(args)

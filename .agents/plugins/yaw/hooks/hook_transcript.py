@@ -11,7 +11,7 @@ from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from yaw.runtime.hook_mcp import redact_text
+from hook_mcp import redact_text
 
 _READ_TOOL_NAMES = frozenset({"read_file", "view_file", "read_chunk", "Read", "View"})
 _PATH_ARG_KEYS = ("path", "file_path", "Path", "AbsolutePath", "target_file", "rel_path", "rel_posix_path")

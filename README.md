@@ -48,11 +48,7 @@ Available MCP tools and resources:
 - **Tools:** `recall`, `expand_neighbors`, `read_chunk`, `write`
 - **Resources:** `yaw://status`, `yaw://wiki`, `yaw://wiki/{slug*}`, `yaw://chunk/{chunk_id}`
 
-To generate session hook configs for supported coding harnesses (`claude-code`, `cursor`, `codex`, `opencode`, `generic`):
-
-```powershell
-uv run --locked yaw hooks install --target claude-code
-```
+For workspace plugin integration (including the self-contained stdlib MCP session hook under `.agents/plugins/yaw/hooks/`), see [plugin.json](.agents/plugins/yaw/plugin.json) and [hooks.json](.agents/plugins/yaw/hooks.json).
 
 ## Notes, Wiki & QA
 

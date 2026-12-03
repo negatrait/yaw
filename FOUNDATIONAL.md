@@ -38,7 +38,7 @@ yaw/
 ├── qa.py        # L4: Thin bare dspy.ReAct over 4 tools delegating through YawRuntime + wiki drift enforcement
 ├── mcp_server/  # L5: FastMCP Streamable HTTP adapter (YawErrorMiddleware, HttpSecurityMiddleware, 4+4 public MCP, non-loopback Bearer /mcp & /status, /_internal/*)
 ├── optimize/    # L5: 4-stage sequential dspy.GEPA compilation over runtime_lifespan (native InstructionProposalSignature)
-├── cli/         # L6: Daemon HTTP client & CLI (init, doctor, hooks, daemon, recall, qa, lint, consolidate, ingest, optimize, config; lazy-imports yaw.optimize)
+├── cli/         # L6: Daemon HTTP client & CLI (init, doctor, daemon, recall, qa, lint, consolidate, ingest, optimize, config; lazy-imports yaw.optimize)
 └── __main__.py  # L7: `python -m yaw` entrypoint
 ```
 

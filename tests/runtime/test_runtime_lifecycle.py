@@ -93,7 +93,6 @@ def test_fastmcp_gate_and_runtime_module_isolation(tmp_path: Path) -> None:
         assert retired not in src
 
     assert not hasattr(yaw_runtime, "recall")
-    assert callable(yaw_runtime.run_session_hook)
 
     cfg = _cfg(tmp_path)
     lm = create_lm(cfg)
