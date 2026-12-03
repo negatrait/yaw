@@ -34,7 +34,10 @@ _SPILL_MEM_LIMIT = 8 * 1024 * 1024
 _REC_STRUCT = struct.Struct("<III")
 _REC_DTYPE = np.dtype([("a", "<u4"), ("b", "<u4"), ("u", "<u4")])
 _WIKI_SKOS_LINE_RE = re.compile(r"(?im)^\*\*(?:Aliases|Related)\s*\(`?skos:(?:altLabel|related)`?\):\*\*.*$")
+_WIKI_SOURCE_DEF_RE = re.compile(r"(?m)^\[\d+\]:\s+\S+.*$")
+_WIKI_SECTION_HDR_RE = re.compile(r"(?im)^##\s+(?:Facts|Aliases|Sources)\s*$")
 _WIKI_CHUNK_CITE_RE = re.compile(r"\[chunk_id=\d+\]")
+_WIKI_REF_CITE_RE = re.compile(r"\[\d+\]")
 
 
 def _clean_wiki_pmi_chunk(raw_chunk: str, start_line: int, end_line: int, fm_end: int) -> str:
@@ -44,7 +47,10 @@ def _clean_wiki_pmi_chunk(raw_chunk: str, start_line: int, end_line: int, fm_end
             return ""
         body = "\n".join(raw_chunk.splitlines()[fm_end - start_line + 1 :])
     body = _WIKI_SKOS_LINE_RE.sub("", body)
-    return _WIKI_CHUNK_CITE_RE.sub("", body)
+    body = _WIKI_SOURCE_DEF_RE.sub("", body)
+    body = _WIKI_SECTION_HDR_RE.sub("", body)
+    body = _WIKI_CHUNK_CITE_RE.sub("", body)
+    return _WIKI_REF_CITE_RE.sub("", body)
 
 
 def _intern_token(

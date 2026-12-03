@@ -11,7 +11,13 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
-from yaw.core import ChunkPointer, EmbedFn, format_doc_for_embedding
+from yaw.core import (
+    ChunkPointer,
+    EmbedFn,
+    format_doc_for_embedding,
+    is_wiki_rel_path,
+    strip_wiki_sources_for_indexing,
+)
 from yaw.retrieval.diffusion import compute_lattice_bern_kl_nats, unpack_1bit_bool
 from yaw.retrieval.hydration import hydrate_passage
 from yaw.retrieval.rabitq import (
@@ -188,7 +194,8 @@ def hydrate_keff_sentences(
             raw_root=r_root,
         )
         if not hp.stale_on_disk and hp.text.strip():
-            sents = split_chunk_sentences(hp.text)
+            sent_text = strip_wiki_sources_for_indexing(hp.text) if is_wiki_rel_path(ptr.rel_posix_path) else hp.text
+            sents = split_chunk_sentences(sent_text)
             if len(sents) > 1:
                 doc_title = idx.doc_titles.get(ptr.rel_posix_path, ptr.title)
                 formatted.extend(

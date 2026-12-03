@@ -72,8 +72,8 @@ def _g3_scout_reply(
         card = {
             "slug": "mars-abstain",
             "pref_label": "Mars Launch",
+            "scope": "none",
             "alt_labels": "none",
-            "related_titles": "none",
             "kind": "concept",
             "body": "ABSTAIN",
         }
@@ -87,8 +87,8 @@ def _g3_scout_reply(
         card = {
             "slug": "continuous-batching-uneven-prompts",
             "pref_label": "Continuous Batching for Uneven Prompt Lengths",
-            "alt_labels": "uneven prompt lengths, q0 q1 q2, iteration scheduling",
-            "related_titles": "Continuous Batching",
+            "scope": "Iteration scheduling bridge for uneven prompts.",
+            "alt_labels": "q0 q1 q2, variable requests",
             "kind": "concept",
             "body": f"Continuous batching handles uneven prompt lengths via iteration scheduling [chunk_id={cid}].",
         }
@@ -316,8 +316,8 @@ def test_react_gold_digger_scout_gepa_and_pass2_recall_lift(tmp_path: Path) -> N
                         "args": {
                             "slug": "uneven-prompts-slot-engine",
                             "pref_label": "Slot Engine for Uneven Prompt Lengths",
-                            "alt_labels": "uneven prompt lengths, q0 q1 q2, iteration scheduler, variable sequences",
-                            "related_titles": "Slot Engine",
+                            "scope": "Iteration scheduler mapping uneven prompt lengths.",
+                            "alt_labels": "q0 q1 q2, variable sequences",
                             "kind": "concept",
                             "body": f"Uneven prompt lengths route to the slot engine scheduler [chunk_id={cid}].",
                         },
@@ -425,8 +425,8 @@ def _build_reflection_callbacks() -> tuple[Any, Any, Any, dict[str, list[str]]]:
                             "args": {
                                 "slug": "mars-abstain",
                                 "pref_label": "Mars",
+                                "scope": "none",
                                 "alt_labels": "none",
-                                "related_titles": "none",
                                 "kind": "concept",
                                 "body": "ABSTAIN",
                             },
@@ -447,8 +447,8 @@ def _build_reflection_callbacks() -> tuple[Any, Any, Any, dict[str, list[str]]]:
                         "args": {
                             "slug": "uneven-prompts-slot-engine",
                             "pref_label": "Slot Engine for Uneven Prompt Lengths",
-                            "alt_labels": "uneven prompt lengths, q0 q1 q2, iteration scheduler",
-                            "related_titles": "Slot Engine",
+                            "scope": "Iteration scheduler mapping uneven prompts.",
+                            "alt_labels": "q0 q1 q2, iteration scheduler",
                             "kind": "concept",
                             "body": f"Uneven prompt lengths route to the slot engine scheduler [chunk_id={cid}].",
                         },

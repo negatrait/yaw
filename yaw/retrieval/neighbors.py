@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -365,10 +365,28 @@ class PmiCitationBlindspot:
     seed_chunk_ids: tuple[int, ...]
 
 
+def _build_wiki_bridge_maps(
+    idx: RetrievalIndex,
+    primary_doc_mask: NDArray[np.bool_],
+    src_fwd: NDArray[np.int32],
+    dst_fwd: NDArray[np.int32],
+) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
+    wiki_doc_mask = np.array([is_wiki_rel_path(p) for p in idx.distinct_paths], dtype=bool)
+    wiki_keep = wiki_doc_mask[src_fwd] & primary_doc_mask[dst_fwd]
+    if not bool(np.any(wiki_keep)):
+        return {}, {}
+    wikis_by_primary: dict[int, set[int]] = {}
+    targets_by_wiki: dict[int, set[int]] = {}
+    for w_doc, p_doc in zip(src_fwd[wiki_keep].tolist(), dst_fwd[wiki_keep].tolist(), strict=True):
+        wikis_by_primary.setdefault(p_doc, set()).add(w_doc)
+        targets_by_wiki.setdefault(w_doc, set()).add(p_doc)
+    return wikis_by_primary, targets_by_wiki
+
+
 def _cited_primary_doc_pairs(
     idx: RetrievalIndex,
     primary_doc_mask: NDArray[np.bool_],
-) -> set[int]:
+) -> tuple[set[int], dict[int, set[int]], dict[int, set[int]]]:
     cg = idx.citation_graph
     assert cg is not None
     nd = len(idx.distinct_paths)
@@ -376,17 +394,19 @@ def _cited_primary_doc_pairs(
     u_fwd = np.repeat(np.arange(n, dtype=np.int32), cg.fi[1:] - cg.fi[:-1])
     src_fwd = idx.path_idx[u_fwd].astype(np.int32, copy=False)
     dst_fwd = cg.fx.astype(np.int32, copy=False)
+    wikis_by_primary, targets_by_wiki = _build_wiki_bridge_maps(idx, primary_doc_mask, src_fwd, dst_fwd)
     dst_rev = np.repeat(np.arange(nd, dtype=np.int32), cg.ri[1:] - cg.ri[:-1])
     src_rev = idx.path_idx[cg.rx].astype(np.int32, copy=False)
     src = np.concatenate((src_fwd, src_rev))
     dst = np.concatenate((dst_fwd, dst_rev))
     keep = (src != dst) & primary_doc_mask[src] & primary_doc_mask[dst]
     if not bool(np.any(keep)):
-        return set()
+        return set(), wikis_by_primary, targets_by_wiki
     s_k, d_k = src[keep], dst[keep]
     lo = np.minimum(s_k, d_k).astype(np.int64)
     hi = np.maximum(s_k, d_k).astype(np.int64)
-    return set(np.unique((lo << 32) | hi).tolist())
+    direct_cited: set[int] = {int(v) for v in np.unique((lo << 32) | hi).tolist()}
+    return direct_cited, wikis_by_primary, targets_by_wiki
 
 
 def _doc_chunk_positions(idx: RetrievalIndex, d: int) -> NDArray[np.int32]:
@@ -485,8 +505,82 @@ def _compute_primary_doc_pmi_sim(
     return (mat_w @ mat_b.T).tocoo(), idf_vec
 
 
+def _resolve_doc_title(idx: RetrievalIndex, doc_idx: int, rel_path: str) -> str:
+    cg = idx.citation_graph
+    return idx.doc_titles.get(rel_path) or (
+        cg.doc_titles[doc_idx] if cg is not None and doc_idx < len(cg.doc_titles) else ""
+    )
+
+
+def _norm_blindspot_title(title: str) -> str:
+    return " ".join(norm_entity_text(title).casefold().split())
+
+
+def _title_pair_key(na: str, nb: str) -> tuple[str, str]:
+    return (na, nb) if na < nb else (nb, na)
+
+
+def _select_deduped_blindspots(
+    candidates: Sequence[tuple[float, str, str, int, int]],
+    norm_titles: Sequence[str],
+    targets_by_wiki: Mapping[int, set[int]],
+    max_pairs: int,
+) -> list[tuple[float, str, str, int, int]]:
+    seen_title_pairs: set[tuple[str, str]] = set()
+    for targets in targets_by_wiki.values():
+        uniq_titles = sorted({nt for d in targets if (nt := norm_titles[d])})
+        for i, ta in enumerate(uniq_titles[:-1]):
+            for tb in uniq_titles[i + 1 :]:
+                seen_title_pairs.add((ta, tb))
+    selected: list[tuple[float, str, str, int, int]] = []
+    for item in candidates:
+        _, _, _, da, db = item
+        na, nb = norm_titles[da], norm_titles[db]
+        if na and nb:
+            key = _title_pair_key(na, nb)
+            if key in seen_title_pairs:
+                continue
+            seen_title_pairs.add(key)
+        selected.append(item)
+        if len(selected) >= max_pairs:
+            break
+    return selected
+
+
+def _collect_blindspot_candidates(
+    distinct_paths: Sequence[str],
+    sim: sp.coo_array,
+    upper: NDArray[np.bool_],
+    norm_titles: Sequence[str],
+    direct_cited: Collection[int],
+    wikis_by_primary: Mapping[int, set[int]],
+) -> list[tuple[float, str, str, int, int]]:
+    candidates: list[tuple[float, str, str, int, int]] = []
+    for d1, d2, sc in zip(
+        sim.row[upper].astype(np.int32).tolist(),
+        sim.col[upper].astype(np.int32).tolist(),
+        sim.data[upper].astype(np.float64).tolist(),
+        strict=True,
+    ):
+        if ((int(d1) << 32) | int(d2)) in direct_cited:
+            continue
+        if (
+            (w1 := wikis_by_primary.get(d1)) is not None
+            and (w2 := wikis_by_primary.get(d2)) is not None
+            and not w1.isdisjoint(w2)
+        ):
+            continue
+        if norm_titles[d1] and norm_titles[d1] == norm_titles[d2]:
+            continue
+        p1, p2 = distinct_paths[d1], distinct_paths[d2]
+        da, db, doc_a, doc_b = (d2, d1, p2, p1) if p2 < p1 else (d1, d2, p1, p2)
+        candidates.append((sc, doc_a, doc_b, da, db))
+    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+    return candidates
+
+
 def find_pmi_citation_blindspots(idx: RetrievalIndex, *, max_pairs: int = 10) -> tuple[PmiCitationBlindspot, ...]:
-    """Mine top primary-corpus document pairs with high symmetric PMI weight and zero direct citations."""
+    """Mine top distinct-title primary pairs with high symmetric PMI weight and no citation or wiki bridge."""
     require_strict_int(max_pairs, "max_pairs", min_value=1)
     cg = idx.citation_graph
     if idx.size == 0 or cg is None or not cg.pmi_terms or cg.pmi_indices.size == 0 or cg.cpmi_indices.size == 0:
@@ -501,28 +595,21 @@ def find_pmi_citation_blindspots(idx: RetrievalIndex, *, max_pairs: int = 10) ->
     if not bool(np.any(upper)):
         return ()
 
-    cited_keys = _cited_primary_doc_pairs(idx, primary_doc_mask)
-    candidates: list[tuple[float, str, str, int, int]] = []
-    for d1, d2, sc in zip(
-        sim.row[upper].astype(np.int32).tolist(),
-        sim.col[upper].astype(np.int32).tolist(),
-        sim.data[upper].astype(np.float64).tolist(),
-        strict=True,
-    ):
-        if ((int(d1) << 32) | int(d2)) in cited_keys:
-            continue
-        p1, p2 = idx.distinct_paths[d1], idx.distinct_paths[d2]
-        da, db, doc_a, doc_b = (d2, d1, p2, p1) if p2 < p1 else (d1, d2, p1, p2)
-        candidates.append((sc, doc_a, doc_b, da, db))
-    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+    titles = [_resolve_doc_title(idx, i, p) for i, p in enumerate(idx.distinct_paths)]
+    norm_titles = [_norm_blindspot_title(t) for t in titles]
+    direct_cited, wikis_by_primary, targets_by_wiki = _cited_primary_doc_pairs(idx, primary_doc_mask)
+    candidates = _collect_blindspot_candidates(
+        idx.distinct_paths, sim, upper, norm_titles, direct_cited, wikis_by_primary
+    )
+    selected = _select_deduped_blindspots(candidates, norm_titles, targets_by_wiki, max_pairs)
     return tuple(
         PmiCitationBlindspot(
             doc_a=doc_a,
             doc_b=doc_b,
-            title_a=idx.doc_titles.get(doc_a) or (cg.doc_titles[da] if da < len(cg.doc_titles) else ""),
-            title_b=idx.doc_titles.get(doc_b) or (cg.doc_titles[db] if db < len(cg.doc_titles) else ""),
+            title_a=titles[da],
+            title_b=titles[db],
             pmi_score=sc,
             seed_chunk_ids=_extract_seed_chunk_ids(idx, da, db, idf_vec),
         )
-        for sc, doc_a, doc_b, da, db in candidates[:max_pairs]
+        for sc, doc_a, doc_b, da, db in selected
     )

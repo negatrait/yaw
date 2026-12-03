@@ -309,8 +309,8 @@ def _space_scout_card_reply(
     card = {
         "slug": f"bridge-note-{cid}",
         "pref_label": "Apollo 11",
+        "scope": "Apollo 11 lunar flight bridge.",
         "alt_labels": "lunar mission, armstrong flight",
-        "related_titles": "Apollo 11",
         "kind": "concept",
         "body": f"Synthesized reference [chunk_id={cid}].",
     }
@@ -477,8 +477,8 @@ def test_optimize_dspy_fresh_preserves_live_wiki_and_coco_state(tmp_path: Path) 
             card = {
                 "slug": f"opt-bridge-{cid}",
                 "pref_label": "Doc 0",
+                "scope": "Fact zero reference.",
                 "alt_labels": "fact zero",
-                "related_titles": "Doc 0",
                 "kind": "concept",
                 "body": f"Fact note [chunk_id={cid}].",
             }
@@ -569,8 +569,8 @@ def test_optimize_dspy_erb_dev_partition_split_and_db_override_wiki_root(tmp_pat
             card = {
                 "slug": f"erb-bridge-{cid}",
                 "pref_label": "Doc 0",
+                "scope": "Fact zero ERB note.",
                 "alt_labels": "fact zero, erb bridge",
-                "related_titles": "Doc 0",
                 "kind": "concept",
                 "body": f"Fact note [chunk_id={cid}].",
             }

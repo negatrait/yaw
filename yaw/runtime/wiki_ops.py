@@ -88,9 +88,9 @@ def _resolve_wiki_card_sources(
     corpus_root: Path,
     wiki_root: Path,
     raw_root: Path | None = None,
-) -> tuple[WikiCardSource, ...]:
+) -> tuple[tuple[WikiCardSource, ...], dict[int, int], dict[str, str]]:
     if not validated_ids:
-        return ()
+        return (), {}, {}
     ranked: list[tuple[int, float]] = []
     for cid in dict.fromkeys(validated_ids):
         if index.pos_of(cid) is None:
@@ -99,19 +99,13 @@ def _resolve_wiki_card_sources(
     raw = yr.hydrate_chunk_ids(
         index, ranked, corpus_root, conn=get_ro_conn(rt, db_path), strict=True, wiki_root=wiki_root, raw_root=raw_root
     )
-    out: list[WikiCardSource] = []
-    for hp in yw.verify_wiki_passages_freshness(raw, corpus_root, wiki_root, raw_root=raw_root):
+    fresh = yw.verify_wiki_passages_freshness(raw, corpus_root, wiki_root, raw_root=raw_root)
+    for hp in fresh:
         if hp.stale_on_disk:
             raise YawRuntimeError(
                 "CONSISTENCY_ERROR", f"Source chunk_id={hp.pointer.chunk_id} failed disk fingerprint verification."
             )
-        p = hp.pointer
-        out.append(
-            yw.WikiCardSource(
-                rel_path=p.rel_posix_path, start_line=p.start_line, end_line=p.end_line, source_hash=p.source_hash
-            )
-        )
-    return tuple(out)
+    return yw.build_wiki_card_sources(fresh, doc_titles=index.doc_titles)
 
 
 def _validate_relation_specs(relations: Sequence[Mapping[str, Any]]) -> list[tuple[str, int]]:
@@ -239,7 +233,9 @@ def resolve_and_write_wiki_card_sync(
     raw_root: Path | None,
 ) -> tuple[Path, bool]:
     """Verify source/relation receipts on disk and atomically write a wiki card."""
-    sources = _resolve_wiki_card_sources(rt, index, validated_ids, db_path, corpus_root, wiki_root, raw_root)
+    sources, source_chunk_map, source_titles = _resolve_wiki_card_sources(
+        rt, index, validated_ids, db_path, corpus_root, wiki_root, raw_root
+    )
     resolved_relations = _resolve_wiki_card_relations(
         rt, index, relation_specs, db_path, corpus_root, wiki_root, raw_root
     )
@@ -251,6 +247,8 @@ def resolve_and_write_wiki_card_sync(
         sources=sources,
         relations=resolved_relations,
         kind=clean_kind,
+        source_chunk_map=source_chunk_map,
+        source_titles=source_titles,
     )
 
 

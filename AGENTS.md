@@ -46,7 +46,7 @@ git diff --check
 - `uv run --locked yaw daemon {run|start|stop|status}`: Streamable HTTP FastMCP + live CocoIndex daemon.
 - `uv run --locked yaw recall "<query>" --top-k 5 [--fast] [--json]`: daemon-backed Tier-0 zero-LLM recall (`POST /_internal/recall`; fails fast with `[NOT_READY]` when daemon is stopped).
 - `uv run --locked yaw qa "<question>" [--json]`: daemon-backed Tier-1 `dspy.ReAct` QA (`POST /_internal/qa`).
-- `uv run --locked yaw lint [--heal [--max-cards N]] [--json]`: read-only provenance check for `wiki_root` cards (`--heal` queues bounded re-scouts via `POST /_internal/heal`).
+- `uv run --locked yaw lint [--fix [--max-cards N]] [--json]`: read-only provenance check for `wiki_root` cards (`--fix` queues bounded re-scouts via `POST /_internal/heal`).
 - `uv run --locked yaw consolidate [--max-cards N] [--apply] [--json]`: inspect or queue cross-document PMI blind-spot synthesis via `POST /_internal/consolidate`.
 - `uv run --locked yaw ingest <file|url>`: convert Markdown/text/HTML/PDF or URL into `.yaw/raw/<slug>.md` with SHA-256 provenance header.
 - `uv run --locked yaw hooks {install|run}`: generate harness hook configs or run fail-open JSON-RPC session hook (`yaw.runtime.run_session_hook`).

@@ -52,7 +52,7 @@ def format_lint_text(report: dict[str, Any]) -> str:
 
 
 def format_heal_text(report: dict[str, Any]) -> str:
-    """Format a `yaw lint --heal` report dict as human-readable text."""
+    """Format a `yaw lint --fix` report dict as human-readable text."""
     checked = int(report.get("cards_checked", 0))
     stale = report.get("stale_cards") or ()
     queued = report.get("queued") or ()

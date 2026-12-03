@@ -917,9 +917,13 @@ def test_wiki_cards_excluded_from_pmi_graph_no_frontmatter_clique(tmp_path: Path
             f"  source_hash: {hashes[src_name]}\n"
             "---\n\n"
             f"# {title}\n\n"
-            f"Grounded synthesis for {src_title} [chunk_id=123].\n\n"
-            "**Aliases (`skos:altLabel`):** none\n"
-            "**Related (`skos:related`):** none\n"
+            f"Grounded synthesis for {src_title} [1].\n\n"
+            "## Facts\n"
+            f"- {src_title} grounded synthesis verified [1].\n\n"
+            "## Aliases\n"
+            "none\n\n"
+            "## Sources\n"
+            f'[1]: {src_name}#L1-L2 "{src_title}"\n'
         )
         (cfg.wiki_root / slug_file).write_text(md, encoding="utf-8")
 
@@ -941,6 +945,8 @@ def test_wiki_cards_excluded_from_pmi_graph_no_frontmatter_clique(tmp_path: Path
             "end_line 2",
             "kind synthesis",
             "none none",
+            "alpha md",
+            "l1 l2",
         ):
             assert bad_term not in cg.pmi_terms
 
@@ -955,3 +961,36 @@ def test_wiki_cards_excluded_from_pmi_graph_no_frontmatter_clique(tmp_path: Path
             out_docs = set(cg.fx[int(cg.fi[card_pos]) : int(cg.fi[card_pos + 1])].tolist())
             assert idx.distinct_paths.index(src_name) in out_docs
             assert all(not idx.distinct_paths[d].startswith("wiki:") for d in out_docs)
+
+
+def test_flow_yaml_comma_path_preserves_wiki_corpus_edge(tmp_path: Path) -> None:
+    from yaw.wiki import WikiCardSource, write_wiki_card
+
+    cfg = make_test_config(tmp_path / "comma_edge", chunk_size=900, chunk_overlap=0, min_chunk_size=10)
+    wiki_dir = tmp_path / "comma_edge" / "wiki"
+    cfg = replace(cfg, wiki_root=wiki_dir)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    sub_dir = cfg.corpus_root / "docs"
+    sub_dir.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+    comma_rel = "docs/smith, jones.md"
+    src_text = "# Smith & Jones Spec\nCryogenic turbopump flow test.\n"
+    (cfg.corpus_root / comma_rel).write_text(src_text, encoding="utf-8")
+    src_hash = fingerprint_str(src_text.rstrip("\n")).hex()
+
+    write_wiki_card(
+        wiki_dir,
+        "smith-jones-bridge",
+        "Smith Jones Bridge",
+        "Turbopump flow test bridge [1].",
+        sources=(WikiCardSource(comma_rel, 1, 2, src_hash),),
+        kind="concept",
+    )
+    _index_corpus(cfg)
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        assert idx.citation_graph is not None
+        cg = idx.citation_graph
+        card_pos = next(i for i in range(idx.size) if idx.rel_path_at(i) == "wiki:smith-jones-bridge.md")
+        out_docs = set(cg.fx[int(cg.fi[card_pos]) : int(cg.fi[card_pos + 1])].tolist())
+        assert idx.distinct_paths.index(comma_rel) in out_docs

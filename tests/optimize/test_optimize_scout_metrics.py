@@ -108,8 +108,8 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
                 dspy.Prediction(
                     slug="ok-slug",
                     pref_label="Continuous Batching",
+                    scope="Iteration-level scheduling note.",
                     alt_labels="dynamic iteration scheduling",
-                    related_titles="Continuous Batching",
                     body=f"Summary [chunk_id={cb_cid}].",
                 ),
             )
@@ -120,8 +120,8 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
             dspy.Prediction(
                 slug="continuous-batching-bridge",
                 pref_label="Continuous Batching",
+                scope="Iteration-level scheduling bridge for uneven prompt lengths.",
                 alt_labels="uneven prompt lengths, dynamic iteration scheduling, variable sequence requests, midterm",
-                related_titles="Continuous Batching",
                 kind="concept",
                 body=f"Uneven prompt lengths map to dynamic iteration scheduling [chunk_id={cb_cid}].",
             ),
@@ -137,8 +137,8 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
             dspy.Prediction(
                 slug="common-df-bridge",
                 pref_label="Continuous Batching",
+                scope="Iteration-level scheduling bridge.",
                 alt_labels="uneven prompt lengths, commonterm, midterm",
-                related_titles="Continuous Batching",
                 kind="concept",
                 body=f"Uneven prompt lengths note [chunk_id={cb_cid}].",
             ),
@@ -154,8 +154,8 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
             dspy.Prediction(
                 slug="off-topic-bridge",
                 pref_label="Continuous Batching",
+                scope="Iteration-level scheduling bridge.",
                 alt_labels="dynamic iteration scheduling, variable sequence requests, midterm",
-                related_titles="Continuous Batching",
                 kind="concept",
                 body=f"Static slot buffer unrelated text [chunk_id={cb_cid}].",
             ),
@@ -170,15 +170,15 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
         assert scout_gepa_metric(gold, dspy.Prediction(body="ABSTAIN")).score == pytest.approx(0.0)
         assert scout_gepa_metric(
             gold,
-            dspy.Prediction(slug="../escape", pref_label="Bad", alt_labels="x", related_titles="none", body="x"),
+            dspy.Prediction(slug="../escape", pref_label="Bad", scope="none", alt_labels="x", body="x"),
         ).score == pytest.approx(0.0)
         assert scout_gepa_metric(
             gold,
             dspy.Prediction(
                 slug="ok-slug",
                 pref_label="Continuous Batching",
+                scope="none",
                 alt_labels="dynamic scheduling",
-                related_titles="Continuous Batching",
                 body="Summary omitting inline chunk id.",
             ),
         ).score == pytest.approx(0.0)
@@ -187,8 +187,8 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
             dspy.Prediction(
                 slug="ok-slug",
                 pref_label="Continuous Batching",
+                scope="none",
                 alt_labels="dynamic scheduling",
-                related_titles="Continuous Batching",
                 body="Cites ungrounded [chunk_id=99999999].",
             ),
         ).score == pytest.approx(0.0)
@@ -197,8 +197,8 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
             dspy.Prediction(
                 slug="existing-note",
                 pref_label="Continuous Batching",
+                scope="none",
                 alt_labels="dynamic iteration scheduling, variable sequence requests",
-                related_titles="Continuous Batching",
                 body=f"Colliding slug [chunk_id={cb_cid}].",
             ),
             index=index,
@@ -211,8 +211,8 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
             dspy.Prediction(
                 slug="ok-slug",
                 pref_label="Continuous Batching",
+                scope="none",
                 alt_labels="uneven prompt lengths, dynamic iteration scheduling, variable sequence requests, midterm",
-                related_titles="Continuous Batching",
                 body=("Uneven prompt lengths dynamic iteration scheduling " * 15) + f"[chunk_id={cb_cid}]",
             ),
             index=index,
@@ -222,14 +222,14 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
         assert 0.0 < oversized.score < perfect.score
         assert "UTF-8 bytes" in oversized.feedback
 
-        # Missing related_titles and citing distractor gives 0.0 via geometric utility + actionable feedback
+        # Omitting alt_labels and citing distractor gives 0.0 via geometric utility + actionable feedback
         partial = scout_gepa_metric(
             gold,
             dspy.Prediction(
                 slug="new-slug",
                 pref_label="Scheduling Note",
+                scope="none",
                 alt_labels="none",
-                related_titles="Wrong Title",
                 body=f"Generic summary citing distractor [chunk_id={dist_cid}].",
             ),
             index=index,
@@ -237,7 +237,7 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
             embed_fn=_embed,
         )
         assert partial.score == pytest.approx(0.0)
-        assert "related_titles" in partial.feedback
+        assert "exact target H1 title(s)" in partial.feedback
         assert "skos:altLabel" in partial.feedback
         assert "[chunk_id=<int>]" in partial.feedback
 
@@ -247,8 +247,8 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
             dspy.Prediction(
                 slug="ok-slug",
                 pref_label="Continuous Batching",
+                scope="none",
                 alt_labels="dynamic iteration scheduling",
-                related_titles="Continuous Batching",
                 body=f"Summary [chunk_id={cb_cid}].",
                 termination_reason="max_iters",
             ),
@@ -279,8 +279,8 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
             dspy.Prediction(
                 slug="dug-gold-no-history",
                 pref_label="Continuous Batching",
+                scope="Iteration-level scheduling bridge.",
                 alt_labels="uneven prompt lengths, dynamic iteration scheduling",
-                related_titles="Continuous Batching",
                 body=f"Uneven prompt lengths map to dynamic iteration scheduling [chunk_id={cb_cid}].",
             ),
             index=index,
@@ -290,8 +290,8 @@ def test_scout_gepa_metric_scoring_and_guards(tmp_path: Path) -> None:
         dug_pred = dspy.Prediction(
             slug="dug-gold-bridge",
             pref_label="Continuous Batching",
+            scope="Iteration-level scheduling bridge.",
             alt_labels="uneven prompt lengths, dynamic iteration scheduling, variable sequence requests, midterm",
-            related_titles="Continuous Batching",
             kind="concept",
             body=f"Uneven prompt lengths map to dynamic iteration scheduling [chunk_id={cb_cid}].",
             termination_reason="submit",
@@ -392,14 +392,14 @@ def test_gold_doc_set_f1_and_length_invariant_shannon_vocab_bridge(tmp_path: Pat
             gold_docs=[gd1, gd2],
             gold_answers=["xenoncryostat0"],
             should_abstain=False,
-            chunk_size=1000,
+            chunk_size=900,
         )
 
         perfect_pred = dspy.Prediction(
             slug="doc-one-two-bridge",
             pref_label="Doc One Two Bridge",
+            scope="Bridge linking Doc One xenoncryostat0 and Doc Two niobiumcoil0.",
             alt_labels="xenoncryostat0, niobiumcoil0, DocOneFact0, DocTwoFact0",
-            related_titles="Doc One, Doc Two",
             kind="synthesis",
             body=f"Links xenoncryostat0 [chunk_id={d1_cids[0]}] and niobiumcoil0 [chunk_id={d2_cids[0]}].",
         )
@@ -409,8 +409,8 @@ def test_gold_doc_set_f1_and_length_invariant_shannon_vocab_bridge(tmp_path: Pat
         missed_doc_pred = dspy.Prediction(
             slug="doc-one-only",
             pref_label="Doc One Bridge",
+            scope="Doc One note.",
             alt_labels="xenoncryostat0, niobiumcoil0, DocOneFact0, DocTwoFact0",
-            related_titles="Doc One",
             kind="synthesis",
             body=f"Links xenoncryostat0 [chunk_id={d1_cids[0]}] only.",
         )
@@ -422,8 +422,8 @@ def test_gold_doc_set_f1_and_length_invariant_shannon_vocab_bridge(tmp_path: Pat
         distractor_pred = dspy.Prediction(
             slug="doc-with-distractor",
             pref_label="Doc Bridge",
+            scope="Bridge linking Doc One and Doc Two.",
             alt_labels="xenoncryostat0, niobiumcoil0, DocOneFact0, DocTwoFact0",
-            related_titles="Doc One, Doc Two",
             kind="synthesis",
             body=(
                 f"Links xenoncryostat0 [chunk_id={d1_cids[0]}] and niobiumcoil0 [chunk_id={d2_cids[0]}] "
@@ -542,8 +542,8 @@ def test_scout_gepa_metric_reuses_thread_local_readonly_sqlite_connections(
             pred = dspy.Prediction(
                 slug="apollo-bridge",
                 pref_label="Apollo",
+                scope="Apollo 11 mission command note.",
                 alt_labels="Neil Armstrong, Apollo 11",
-                related_titles="Apollo",
                 kind="concept",
                 body=f"Neil Armstrong commanded Apollo 11 [chunk_id={cid}].",
             )
@@ -659,8 +659,8 @@ def test_make_scout_gepa_metric_caches_qa_artifact_and_bypasses_lock_for_openai_
             pred = dspy.Prediction(
                 slug="apollo-bridge",
                 pref_label="Apollo",
+                scope="Apollo 11 mission command note.",
                 alt_labels="Neil Armstrong",
-                related_titles="Apollo",
                 kind="concept",
                 body=f"Neil Armstrong commanded Apollo 11 [chunk_id={cid}].",
             )

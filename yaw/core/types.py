@@ -513,9 +513,40 @@ def format_doc_for_embedding(text: str, title: str = "", task_mode: str = "disti
     return _DOCUMENT_PREFIX + text
 
 
-_CITATION_BLOCK_RE = re.compile(r"\[(?:chunk_id=\d+(?:\s*[,;]\s*(?:chunk_id=)?\d+)*)\]")
+CITATION_BLOCK_RE = re.compile(r"\[(?:chunk_id=\d+(?:\s*[,;]\s*(?:chunk_id=)?\d+)*)\]")
 _CHUNK_NUM_RE = re.compile(r"\d+")
 _PUNCT_WS_RE = re.compile(r"\s+([.,;:!?])")
+_HSPACE_PUNCT_RE = re.compile(r"[ \t]+([.,;:!?])")
+_WIKI_SOURCES_SECTION_RE = re.compile(r"(?im)^[ \t]*##\s+Sources\s*$")
+_WIKI_SOURCE_DEF_RE = re.compile(r"(?m)^[ \t]*\[\d+\]:[ \t]+\S+.*$")
+_WIKI_LEADING_REF_RE = re.compile(r"(?m)^[ \t]*\[\d+\][ \t]*")
+_WIKI_INLINE_REF_RE = re.compile(r"[ \t]*\[\d+\]")
+_FENCED_OR_INLINE_CODE_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`")
+_MULTI_HSPACE_RE = re.compile(r"[ \t]{2,}")
+
+
+def _strip_wiki_refs_segment(seg: str) -> str:
+    cleaned = _WIKI_INLINE_REF_RE.sub("", _WIKI_LEADING_REF_RE.sub("", _WIKI_SOURCE_DEF_RE.sub("", seg)))
+    return _HSPACE_PUNCT_RE.sub(r"\1", _MULTI_HSPACE_RE.sub(" ", cleaned))
+
+
+def strip_wiki_sources_for_indexing(text: str) -> str:
+    """Strip CommonMark `## Sources` definitions and outside-code `[n]` refs before indexing/scoring."""
+    if not text:
+        return text
+    head = text[: m.start()].rstrip() if (m := _WIKI_SOURCES_SECTION_RE.search(text)) is not None else text
+    if not head.strip():
+        return ""
+    parts: list[str] = []
+    pos = 0
+    for code_m in _FENCED_OR_INLINE_CODE_RE.finditer(head):
+        if code_m.start() > pos:
+            parts.append(_strip_wiki_refs_segment(head[pos : code_m.start()]))
+        parts.append(code_m.group(0))
+        pos = code_m.end()
+    if pos < len(head):
+        parts.append(_strip_wiki_refs_segment(head[pos:]))
+    return "\n".join(ln.rstrip() for ln in "".join(parts).splitlines()).strip()
 
 
 def extract_inline_chunk_ids(text: str) -> list[int]:
@@ -523,17 +554,18 @@ def extract_inline_chunk_ids(text: str) -> list[int]:
     if "[chunk_id=" not in text:
         return []
     return list(
-        dict.fromkeys([int(n) for m in _CITATION_BLOCK_RE.finditer(text) for n in _CHUNK_NUM_RE.findall(m.group(0))])
+        dict.fromkeys([int(n) for m in CITATION_BLOCK_RE.finditer(text) for n in _CHUNK_NUM_RE.findall(m.group(0))])
     )
 
 
 def strip_inline_citations(text: str) -> str:
     """Remove inline `[chunk_id=<int>]` markers from an answer string."""
-    cleaned = _CITATION_BLOCK_RE.sub("", text) if "[chunk_id=" in text else text
+    cleaned = CITATION_BLOCK_RE.sub("", text) if "[chunk_id=" in text else text
     return _PUNCT_WS_RE.sub(r"\1", " ".join(cleaned.split()))
 
 
 __all__ = [
+    "CITATION_BLOCK_RE",
     "CTRL_CHAR_RE",
     "ChunkPointer",
     "DASH_RE",
@@ -576,4 +608,5 @@ __all__ = [
     "strip_inline_citations",
     "strip_raw_rel_path",
     "strip_wiki_rel_path",
+    "strip_wiki_sources_for_indexing",
 ]

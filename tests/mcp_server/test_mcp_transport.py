@@ -589,8 +589,8 @@ def test_fast_recall_tool_and_internal_heal_route(tmp_path: Path) -> None:
                     "args": {
                         "slug": "abstain",
                         "pref_label": "Abstain",
+                        "scope": "none",
                         "alt_labels": "none",
-                        "related_titles": "none",
                         "kind": "concept",
                         "body": "ABSTAIN",
                     },

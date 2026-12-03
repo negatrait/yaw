@@ -94,48 +94,48 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
             {
                 "slug": "cobalt-rover-note",
                 "pref_label": "Cobalt Rover Note",
+                "scope": "Cobalt power link to rover hardware.",
                 "alt_labels": "solid-state rover cell, lunar cobalt power",
-                "related_titles": "Alpha",
                 "kind": "concept",
                 "body": "Cobalt powers the rover [chunk_id=101].",
             },
             {
                 "slug": "ignored-slug",
                 "pref_label": "Ignored",
+                "scope": "none",
                 "alt_labels": "none",
-                "related_titles": "none",
                 "kind": "concept",
                 "body": "ABSTAIN",
             },
             {
                 "slug": "bad-title-slug",
                 "pref_label": "###",
+                "scope": "none",
                 "alt_labels": "none",
-                "related_titles": "none",
                 "kind": "concept",
                 "body": "Valid body [chunk_id=101].",
             },
             {
                 "slug": "../escape",
                 "pref_label": "Escaped Slug",
+                "scope": "none",
                 "alt_labels": "none",
-                "related_titles": "none",
                 "kind": "concept",
                 "body": "Valid body [chunk_id=101].",
             },
             {
                 "slug": "blank-kind-slug",
                 "pref_label": "Blank Kind",
+                "scope": "Grounded rover note.",
                 "alt_labels": "rover alias",
-                "related_titles": "Hallucinated Doc Title",
                 "kind": "   ",
                 "body": "Grounded summary [chunk_id=101].",
             },
             {
                 "slug": "uncited-omit-slug",
                 "pref_label": "Uncited Omission",
+                "scope": "none",
                 "alt_labels": "rover alias",
-                "related_titles": "Alpha",
                 "kind": "concept",
                 "body": "Summary omitting inline chunk citation.",
             },
@@ -164,9 +164,9 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
             "concept",
             (101,),
         )
-        assert "Cobalt powers the rover [chunk_id=101]." in body_out
-        assert "**Aliases (`skos:altLabel`):** solid-state rover cell, lunar cobalt power" in body_out
-        assert "**Related (`skos:related`):** Alpha" in body_out
+        assert "Cobalt power link to rover hardware." in body_out
+        assert "## Facts\nCobalt powers the rover [chunk_id=101]." in body_out
+        assert "## Aliases\nsolid-state rover cell, lunar cobalt power" in body_out
         assert synthesize_scout_card("Unknown topic?", [hp], lm, source_titles={101: "Alpha"}) is None
         assert synthesize_scout_card("Blank title?", [hp], lm, source_titles={101: "Alpha"}) is None
         assert synthesize_scout_card("Escaping slug?", [hp], lm, source_titles={101: "Alpha"}) is None
@@ -176,10 +176,9 @@ def test_scout_gating_and_loopback_dspy_synthesis(tmp_path: Path) -> None:
         assert auto_attached[1] == "Blank Kind"
         assert auto_attached[3] == "concept"
         assert auto_attached[4] == (101,)
-        assert "Grounded summary [chunk_id=101]." in auto_attached[2]
-        assert "**Aliases (`skos:altLabel`):** rover alias" in auto_attached[2]
-        assert "**Related (`skos:related`):** Alpha" in auto_attached[2]
-        assert "Hallucinated Doc Title" not in auto_attached[2]
+        assert "## Facts\nGrounded summary [chunk_id=101]." in auto_attached[2]
+        assert "## Aliases\nrover alias" in auto_attached[2]
+        assert "Related (`skos:related`)" not in auto_attached[2]
         # Omitted [chunk_id] is rejected (never fabricated)
         assert synthesize_scout_card("Uncited?", [hp], lm, source_titles={101: "Alpha"}) is None
 
@@ -223,8 +222,8 @@ def test_scout_rejects_all_stale_and_filters_mixed_passages(tmp_path: Path) -> N
         fields = {
             "slug": "fresh-only-card",
             "pref_label": "Fresh Only Card",
-            "alt_labels": "fresh rover, solid state",
-            "related_titles": "Fresh",
+            "scope": "Fresh solid state rover power note.",
+            "alt_labels": "fresh rover, solid state battery",
             "kind": "concept",
             "body": "Fresh rover synthesis [chunk_id=103].",
         }
@@ -241,9 +240,10 @@ def test_scout_rejects_all_stale_and_filters_mixed_passages(tmp_path: Path) -> N
         assert res[1] == "Fresh Only Card"
         assert res[3] == "concept"
         assert res[4] == (103,)
-        assert "Fresh rover synthesis [chunk_id=103]." in res[2]
-        assert "**Aliases (`skos:altLabel`):** fresh rover, solid state" in res[2]
-        assert "**Related (`skos:related`):** Fresh" in res[2]
+        assert "Fresh solid state rover power note." in res[2]
+        assert "## Facts\nFresh rover synthesis [chunk_id=103]." in res[2]
+        assert "## Aliases\nsolid state battery" in res[2]
+        assert "fresh rover" not in res[2].partition("## Aliases\n")[2]
         assert len(state["chat_requests"]) == 1
         sent_text = json.dumps(state["chat_requests"][0])
         assert "FRESH_ROVER_EVIDENCE" in sent_text
@@ -312,8 +312,8 @@ def test_react_gold_digger_scout_digs_missed_hop_via_tools_on_real_sqlite(
                         "args": {
                             "slug": "cryostat-coil-bridge",
                             "pref_label": "Cryostat Coil Bridge",
+                            "scope": "4.2 K coil link to Helium Cryostat.",
                             "alt_labels": "niobium-titanium coil, helium cryostat temperature",
-                            "related_titles": "Helium Cryostat, Superconducting Coil B",
                             "kind": "synthesis",
                             "body": (
                                 f"Helium Cryostat links [chunk_id={bridge_cid}] to Superconducting Coil B "
@@ -343,7 +343,8 @@ def test_react_gold_digger_scout_digs_missed_hop_via_tools_on_real_sqlite(
             assert title == "Cryostat Coil Bridge"
             assert kind == "synthesis"
             assert cited_ids == (bridge_cid, gold_cid)
-            assert "**Related (`skos:related`):** Helium Cryostat, Superconducting Coil B" in body
+            assert "4.2 K coil link to Helium Cryostat." in body
+            assert "## Facts\n" in body
             assert len(state["chat_requests"]) == 3
 
 
@@ -394,8 +395,8 @@ def test_uncompiled_runtime_scout_preserves_gold_digger_tools_and_instructions(t
                     "args": {
                         "slug": "uncompiled-gold-digger-card",
                         "pref_label": "Quantum Xenon Telemetry Bridge",
-                        "alt_labels": "quantum xenon telemetry, cryostat feed, zqzquncompiled99",
-                        "related_titles": "Helium Cryostat",
+                        "scope": "Quantum xenon feed note.",
+                        "alt_labels": "quantum xenon telemetry, cryostat feed",
                         "kind": "concept",
                         "body": (
                             "Quantum xenon telemetry depends on Helium Cryostat feed "

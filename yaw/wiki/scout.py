@@ -28,15 +28,22 @@ from yaw.retrieval import (
     build_recall_payload,
     format_recall_text,
 )
-from yaw.wiki.cards import validate_wiki_slug
+from yaw.wiki.cards import (
+    build_wiki_card_sources,
+    format_markdown_sources_section,
+    rewrite_chunk_citations_to_source_refs,
+    validate_wiki_slug,
+)
 from yaw.wiki.gating import is_fresh_passage, passes_scout_novelty_gate
 
 SCOUT_MAX_ITERS = 10
+SCOUT_MAX_BODY_BYTES = 900
 _VALID_SCOUT_KINDS: frozenset[str] = frozenset({"concept", "synthesis", "contradiction", "note"})
 _ITEM_SPLIT_RE = re.compile(r"[,;\n]+")
 _PLACEHOLDER_ITEMS: frozenset[str] = frozenset({"none", "n/a", "na", "null"})
 _PASSAGE_HEAD_RE = re.compile(r"^\[chunk_id=(\d+)\]\s+\([^)\n]+\)\s+score=([-+]?\d+(?:\.\d+)?):$", re.MULTILINE)
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_FACTS_HDR_RE = re.compile(r"(?im)^##\s+Facts\s*(?:\n|$)")
 
 
 def _sanitize_scout_slug(raw: str) -> str:
@@ -92,8 +99,9 @@ def create_lm(cfg: YawConfig, *, temperature: float = 1.0) -> dspy.LM:
 
 
 class ScoutCardSignature(dspy.Signature):
-    """Investigate incomplete retrieval via search/graph tools and synthesize a concise SKOS-bridging wiki note
-    citing verified [chunk_id=<int>] spans from ranks 1-5, ranks 6-20, or unconnected docs, or output 'ABSTAIN'."""
+    """Investigate incomplete retrieval via search/graph tools and synthesize a high-density structured
+    SKOS-bridging wiki card citing verified [chunk_id=<int>] spans from ranks 1-5, ranks 6-20, or
+    unconnected docs, or output 'ABSTAIN'."""
 
     query: str = dspy.InputField(desc="Query that triggered wiki card synthesis.")
     passages: str = dspy.InputField(
@@ -105,19 +113,24 @@ class ScoutCardSignature(dspy.Signature):
     existing_slugs: str = dspy.InputField(desc="Existing wiki card slugs (avoid clobbering fresh cards) or 'none'.")
     slug: str = dspy.OutputField(desc="Clean relative kebab-case slug without .md suffix.")
     pref_label: str = dspy.OutputField(desc="Concise SKOS preferred H1 title (skos:prefLabel) for the wiki card.")
-    alt_labels: str = dspy.OutputField(desc="Comma-separated SKOS aliases (skos:altLabel) bridging query, or 'none'.")
-    related_titles: str = dspy.OutputField(
+    scope: str = dspy.OutputField(
         desc=(
-            "Comma-separated exact source H1 Title(s) copied from the 'Title:' lines "
-            "of cited passages (skos:related), or 'none'."
+            "One-line contrastive disambiguator (<= 120 chars) naming the exact entities/relation/artifact bridged, "
+            "or 'none'."
+        )
+    )
+    alt_labels: str = dspy.OutputField(
+        desc=(
+            "Comma-separated non-redundant SKOS bridge aliases (skos:altLabel) not already in "
+            "pref_label, scope, or body, or 'none'."
         )
     )
     kind: str = dspy.OutputField(desc="Card kind: 'concept', 'synthesis', or 'contradiction'.")
     body: str = dspy.OutputField(
         desc=(
-            "Concise Markdown body (~300-600 chars so full card stays <= 1000 UTF-8 bytes) citing "
-            "verified [chunk_id=<int>] spans (use ranks 6-20 or search_passages, expand_neighbors, lexical_grep, "
-            "or read_chunk to bridge missed hops), or 'ABSTAIN' if Pass-1 top-5 suffices or corpus lacks evidence."
+            "3-6 telegraphic atomic SVO Markdown bullets ('- Subject predicate object [chunk_id=<int>].') ending "
+            "with a period so the compiled card (# pref_label + scope + ## Facts + ## Aliases + ## Sources) "
+            "fits <= 900 UTF-8 bytes; use ranks 6-20 or tools to bridge missed hops, or output 'ABSTAIN'."
         )
     )
 
@@ -286,25 +299,71 @@ def parse_csv_items(raw: object) -> tuple[str, ...]:
     return tuple(dedup.values())
 
 
-def _verified_related(
-    raw_related: object, cited_ids: tuple[int, ...], source_titles: Mapping[int, str] | None, auto_attach: bool
-) -> list[str]:
-    if source_titles is None or len(source_titles) == 0:
-        return []
-    allowed: dict[str, str] = {}
-    for cid in cited_ids:
-        if t := normalize_ast_heading(source_titles.get(cid, "")):
-            allowed.setdefault(t.casefold(), t)
-    if not allowed:
-        return []
-    verified = list(
-        {
-            cf: allowed[cf]
-            for item in parse_csv_items(raw_related)
-            if (cf := normalize_ast_heading(item).casefold()) in allowed
-        }.values()
+def _clean_optional_scope(raw_scope: object, clean_pref: str) -> str:
+    if not isinstance(raw_scope, str):
+        return ""
+    clean = " ".join(raw_scope.split()).lstrip("#").strip()
+    if not clean or clean.casefold() in _PLACEHOLDER_ITEMS or clean.casefold() == clean_pref.casefold():
+        return ""
+    return clean
+
+
+def filter_nonredundant_aliases(raw_alt_labels: object, haystack_cf: str) -> list[str]:
+    """Return deduplicated `alt_labels` items not already present verbatim in `haystack_cf`."""
+    out: list[str] = []
+    for lbl in parse_csv_items(raw_alt_labels):
+        cf = lbl.casefold()
+        if re.search(rf"(?<!\w){re.escape(cf)}(?!\w)", haystack_cf) is None:
+            out.append(lbl)
+    return out
+
+
+def compile_scout_preview_markdown(
+    clean_pref: str,
+    rendered_body: str,
+    cited_ids: Sequence[int],
+    passages: Sequence[HydratedPassage],
+    *,
+    source_titles: Mapping[int, str] | None = None,
+    index: RetrievalIndex | None = None,
+) -> str:
+    """Compile `# pref_label + rendered_body` into post-frontmatter on-disk Markdown with `## Sources`."""
+    fresh_by_id = {hp.pointer.chunk_id: hp for hp in passages}
+    cited_passages = [hp for cid in cited_ids if (hp := fresh_by_id.get(cid)) is not None]
+    sources, source_chunk_map, titles_by_rel = build_wiki_card_sources(
+        cited_passages,
+        doc_titles=(index.doc_titles if index is not None else None),
+        source_titles=source_titles,
     )
-    return verified if (verified or not auto_attach) else list(allowed.values())
+    compiled = rewrite_chunk_citations_to_source_refs(rendered_body, source_chunk_map)
+    if sec := format_markdown_sources_section(sources, titles_by_rel):
+        compiled = f"{compiled}\n\n{sec}" if compiled else sec
+    return f"# {clean_pref}\n\n{compiled}\n"
+
+
+def _validate_scout_slug_and_citations(
+    raw_slug: str,
+    raw_scope: object,
+    clean_pref: str,
+    clean_body: str,
+    all_fresh: Sequence[HydratedPassage],
+) -> tuple[tuple[str, str, tuple[int, ...]] | None, str]:
+    try:
+        clean_slug = validate_wiki_slug(_sanitize_scout_slug(raw_slug))
+    except ValueError as exc:
+        return None, f"Invalid slug {raw_slug!r}: {exc}"
+    inline_ids = extract_inline_chunk_ids(clean_body)
+    if not inline_ids:
+        return None, (
+            "Cite supporting source passages explicitly with exact [chunk_id=<int>] markers "
+            "(not bare [id] or <chunk_id=...>)."
+        )
+    clean_scope = _clean_optional_scope(raw_scope, clean_pref)
+    all_cited = list(dict.fromkeys([*extract_inline_chunk_ids(clean_scope), *inline_ids]))
+    fresh_id_set = frozenset(hp.pointer.chunk_id for hp in all_fresh)
+    if not fresh_id_set.issuperset(all_cited):
+        return None, f"Body cites ungrounded [chunk_id]; allowed fresh IDs: {sorted(fresh_id_set)}."
+    return (clean_slug, clean_scope, tuple(all_cited)), "ok"
 
 
 def _validate_scout_fields(
@@ -314,7 +373,7 @@ def _validate_scout_fields(
     pass1_top5_ids: Collection[int] | None,
     index: RetrievalIndex | None,
     citation_graph: CitationGraph | None,
-) -> tuple[tuple[str, str, str, tuple[int, ...]] | None, str]:
+) -> tuple[tuple[str, str, str, str, tuple[int, ...]] | None, str]:
     raw_body: object = getattr(pred, "body", "")
     if not isinstance(raw_body, str) or not (clean_body := raw_body.strip()):
         return None, "Body must be non-empty grounded Markdown or 'ABSTAIN'."
@@ -327,20 +386,12 @@ def _validate_scout_fields(
         return None, "pref_label must be a non-empty concise H1 title."
     if not isinstance(raw_slug := getattr(pred, "slug", ""), str):
         return None, "slug must be a valid relative kebab-case string."
-    try:
-        clean_slug = validate_wiki_slug(_sanitize_scout_slug(raw_slug))
-    except ValueError as exc:
-        return None, f"Invalid slug {raw_slug!r}: {exc}"
-    inline_ids = extract_inline_chunk_ids(clean_body)
-    if not inline_ids:
-        return None, (
-            "Cite supporting source passages explicitly with exact [chunk_id=<int>] markers "
-            "(not bare [id] or <chunk_id=...>)."
-        )
-    fresh_id_set = frozenset(hp.pointer.chunk_id for hp in all_fresh)
-    if not fresh_id_set.issuperset(inline_ids):
-        return None, f"Body cites ungrounded [chunk_id]; allowed fresh IDs: {sorted(fresh_id_set)}."
-    cited_ids = tuple(inline_ids)
+    slug_res, slug_reason = _validate_scout_slug_and_citations(
+        raw_slug, getattr(pred, "scope", ""), clean_pref, clean_body, all_fresh
+    )
+    if slug_res is None:
+        return None, slug_reason
+    clean_slug, clean_scope, cited_ids = slug_res
     if pass1_top5_ids is not None and not passes_scout_novelty_gate(
         cited_ids,
         pass1_top5_ids,
@@ -349,7 +400,7 @@ def _validate_scout_fields(
         citation_graph=citation_graph,
     ):
         return None, "abstain"
-    return (clean_slug, clean_pref, clean_body, cited_ids), "ok"
+    return (clean_slug, clean_pref, clean_scope, clean_body, cited_ids), "ok"
 
 
 def evaluate_scout_prediction(
@@ -357,33 +408,40 @@ def evaluate_scout_prediction(
     fresh_passages: Sequence[HydratedPassage],
     *,
     source_titles: Mapping[int, str] | None = None,
-    auto_attach_related: bool = True,
-    max_body_bytes: int | None = None,
+    max_body_bytes: int | None = SCOUT_MAX_BODY_BYTES,
     tail_passages: Sequence[HydratedPassage] = (),
     pass1_top5_ids: Collection[int] | None = None,
     index: RetrievalIndex | None = None,
     citation_graph: CitationGraph | None = None,
 ) -> tuple[tuple[str, str, str, str, tuple[int, ...]] | None, str]:
     """Validate and render a Scout prediction into `(slug, title, body, kind, cited_ids)` + diagnostic reason."""
+    all_fresh = [*fresh_passages, *tail_passages]
     validated, reason = _validate_scout_fields(
         pred,
-        [*fresh_passages, *tail_passages],
+        all_fresh,
         pass1_top5_ids=pass1_top5_ids,
         index=index,
         citation_graph=citation_graph,
     )
     if validated is None:
         return None, reason
-    clean_slug, clean_pref, cited_body, cited_ids = validated
-    pref_cf = clean_pref.casefold()
-    alt = [lbl for lbl in parse_csv_items(getattr(pred, "alt_labels", "")) if lbl.casefold() != pref_cf]
-    rel = _verified_related(getattr(pred, "related_titles", ""), cited_ids, source_titles, auto_attach_related)
+    clean_slug, clean_pref, clean_scope, cited_body, cited_ids = validated
+    alt = filter_nonredundant_aliases(
+        getattr(pred, "alt_labels", ""), f"{clean_pref}\n{clean_scope}\n{cited_body}".casefold()
+    )
     rk: object = getattr(pred, "kind", "")
     clean_kind = rk.strip().lower() if isinstance(rk, str) and rk.strip().lower() in _VALID_SCOUT_KINDS else "concept"
-    alt_s, rel_s = ", ".join(alt) or "none", ", ".join(rel) or "none"
-    rendered = f"{cited_body}\n\n**Aliases (`skos:altLabel`):** {alt_s}\n**Related (`skos:related`):** {rel_s}"
-    if max_body_bytes is not None and (b := len(f"# {clean_pref}\n\n{rendered}\n".encode())) > max_body_bytes:
-        return None, f"Rendered card is {b} UTF-8 bytes, exceeding chunk_size={max_body_bytes}; keep concise."
+    sections: list[str] = [clean_scope] if clean_scope else []
+    sections.append(cited_body if _FACTS_HDR_RE.match(cited_body) else f"## Facts\n{cited_body}")
+    if alt:
+        sections.append(f"## Aliases\n{', '.join(alt)}")
+    rendered = "\n\n".join(sections)
+    if max_body_bytes is not None:
+        preview_md = compile_scout_preview_markdown(
+            clean_pref, rendered, cited_ids, all_fresh, source_titles=source_titles, index=index
+        )
+        if (b := len(preview_md.encode())) > max_body_bytes:
+            return None, f"Rendered card is {b} UTF-8 bytes, exceeding max_body_bytes={max_body_bytes}; keep concise."
     return (clean_slug, clean_pref, rendered, clean_kind, cited_ids), "ok"
 
 
@@ -421,7 +479,7 @@ def synthesize_scout_card(
     source_titles: Mapping[int, str] | None = None,
     resolve_chunk_fn: Callable[[Sequence[int]], tuple[Sequence[HydratedPassage], Mapping[int, str]]] | None = None,
     predictor: dspy.ReAct | None = None,
-    max_body_bytes: int | None = None,
+    max_body_bytes: int | None = SCOUT_MAX_BODY_BYTES,
     tail_passages: Sequence[HydratedPassage] = (),
     pass1_top5_ids: Collection[int] | None = None,
     index: RetrievalIndex | None = None,
@@ -446,7 +504,6 @@ def synthesize_scout_card(
         pred,
         merged_fresh,
         source_titles=merged_titles or None,
-        auto_attach_related=True,
         max_body_bytes=max_body_bytes,
         pass1_top5_ids=pass1_top5_ids,
         index=index,

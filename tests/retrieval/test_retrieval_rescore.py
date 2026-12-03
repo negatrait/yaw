@@ -1008,3 +1008,53 @@ def test_boolean_lattice_bitmask_parity() -> None:
                 bad_idx, np.array([0.7, 0.3], dtype=np.float32), p_in, q_hat=q_in, top_k=tk_in, t_path=1.0
             )
         assert exc_nf.value.code == "CONSISTENCY_ERROR"
+
+
+def test_keff_sentence_splitting_skips_wiki_sources_and_keeps_primary(tmp_path: Path) -> None:
+    cfg = make_test_config(tmp_path / "wiki_keff", chunk_size=900, chunk_overlap=0, min_chunk_size=10)
+    wiki_dir = tmp_path / "wiki_keff" / "wiki"
+    cfg = replace(cfg, wiki_root=wiki_dir)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    wiki_dir.mkdir(parents=True)
+    for k in range(3):
+        (cfg.corpus_root / f"prim_{k}.md").write_text(
+            f"# Alpha Primary {k}\n"
+            f"First orbital booster telemetry detail line for unit {k}.\n"
+            f"## Sources\nPrimary source paragraph marker that should stay indexed {k}.\n",
+            encoding="utf-8",
+        )
+    (wiki_dir / "bridge.md").write_text(
+        "---\nkind: synthesis\nstale: false\nsources: []\n---\n\n"
+        "# Alpha Bridge\n\n"
+        "Orbital booster calibration summary sentence long enough to rescore [1].\n"
+        "Second orbital booster sentence long enough to split separately [1].\n\n"
+        "## Sources\n"
+        '[1]: prim_0.md#L1-L3 "WikiFootnoteToken99"\n',
+        encoding="utf-8",
+    )
+    _index_corpus(cfg)
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
+        idx = build_retrieval_index(ro_conn)
+        q_vec = _EMBED_64(["orbital booster calibration"])[0]
+        plan = prepare_search_rescore(
+            idx,
+            q_vec,
+            query_text="orbital booster",
+            conn=ro_conn,
+            top_k=4,
+            pool_k=10,
+            corpus_root=cfg.corpus_root,
+            wiki_root=wiki_dir,
+        )
+        assert isinstance(plan, SentenceRescorePlan)
+        wiki_pos = next(i for i in range(idx.size) if idx.rel_path_at(i) == "wiki:bridge.md")
+        assert wiki_pos in plan.sub
+        s_i = list(plan.sub).index(wiki_pos)
+        wiki_sents = plan.formatted_sentences[plan.sent_offsets[s_i] : plan.sent_offsets[s_i + 1]]
+        assert wiki_sents and all("WikiFootnoteToken99" not in s and "[1]" not in s for s in wiki_sents)
+        prim_pos = next(i for i in range(idx.size) if idx.rel_path_at(i) == "prim_0.md")
+        if prim_pos in plan.sub:
+            p_i = list(plan.sub).index(prim_pos)
+            prim_sents = plan.formatted_sentences[plan.sent_offsets[p_i] : plan.sent_offsets[p_i + 1]]
+            assert any("Primary source paragraph marker" in s for s in prim_sents)

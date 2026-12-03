@@ -52,33 +52,44 @@ def test_parse_csv_items_and_evaluate_scout_prediction_ssot() -> None:
     abstain_pred = dspy.Prediction(body="abstain")
     assert yaw_wiki.evaluate_scout_prediction(abstain_pred, [hp]) == (None, "abstain")
 
-    # Fallback to `title`, auto_attach_related=False keeps strict grounded related_titles only
     title_pred = dspy.Prediction(
         slug="alpha-note",
         title="Alpha Note",
-        alt_labels="alpha alias, Alpha Note",
-        related_titles="Hallucinated",
+        scope="Disambiguates alpha note aliases.",
+        alt_labels="alpha alias, Alpha Note, Disambiguates",
         kind="note",
         body="Summary [chunk_id=101].",
     )
-    strict_res, strict_reason = yaw_wiki.evaluate_scout_prediction(
-        title_pred, [hp], source_titles={101: "Alpha"}, auto_attach_related=False
-    )
+    strict_res, strict_reason = yaw_wiki.evaluate_scout_prediction(title_pred, [hp], source_titles={101: "Alpha"})
     assert strict_reason == "ok" and strict_res is not None
     assert strict_res[1] == "Alpha Note"
-    assert "**Related (`skos:related`):** none" in strict_res[2]
-    assert "**Aliases (`skos:altLabel`):** alpha alias" in strict_res[2]
+    assert strict_res[2].startswith("Disambiguates alpha note aliases.\n\n## Facts\nSummary [chunk_id=101].")
+    assert "## Aliases\nalpha alias" in strict_res[2]
+    assert "Alpha Note" not in strict_res[2].partition("## Aliases\n")[2]
+    assert "Disambiguates" not in strict_res[2].partition("## Aliases\n")[2]
 
     over_res, over_reason = yaw_wiki.evaluate_scout_prediction(
         title_pred, [hp], source_titles={101: "Alpha"}, max_body_bytes=20
     )
     assert over_res is None and "UTF-8 bytes" in over_reason
 
+    # Default SCOUT_MAX_BODY_BYTES (900 B) accounts for post-rewrite ## Sources overhead too
+    assert yaw_wiki.SCOUT_MAX_BODY_BYTES == 900
+    long_pred = dspy.Prediction(
+        slug="long-note",
+        pref_label="Long Note",
+        scope="Disambiguating scope",
+        alt_labels="none",
+        kind="concept",
+        body="- " + ("fact token " * 80) + "[chunk_id=101].",
+    )
+    default_over, default_reason = yaw_wiki.evaluate_scout_prediction(long_pred, [hp], source_titles={101: "Alpha"})
+    assert default_over is None and f"max_body_bytes={yaw_wiki.SCOUT_MAX_BODY_BYTES}" in default_reason
+
     uncited_pred = dspy.Prediction(
         slug="uncited-note",
         pref_label="Uncited Note",
         alt_labels="alpha",
-        related_titles="Alpha",
         kind="concept",
         body="Summary missing inline chunk citation.",
     )
@@ -92,7 +103,6 @@ def test_parse_csv_items_and_evaluate_scout_prediction_ssot() -> None:
         slug="Raghnall Mac Ruaidhrí",
         pref_label="Raghnall Mac Ruaidhrí",
         alt_labels="Raghnall",
-        related_titles="Alpha",
         kind="concept",
         body="Normalized slug card [chunk_id=101].",
     )
@@ -104,7 +114,6 @@ def test_parse_csv_items_and_evaluate_scout_prediction_ssot() -> None:
         slug="Clan_Notes/Café Crème!",
         pref_label="Café Crème",
         alt_labels="none",
-        related_titles="Alpha",
         kind="concept",
         body="Nested diacritic slug [chunk_id=101].",
     )
@@ -117,7 +126,6 @@ def test_parse_csv_items_and_evaluate_scout_prediction_ssot() -> None:
             slug=bad_slug,
             pref_label="Bad Slug",
             alt_labels="none",
-            related_titles="Alpha",
             kind="concept",
             body="Grounded [chunk_id=101].",
         )
@@ -230,7 +238,6 @@ def test_scout_rank_6_20_previews_and_novelty_admission_gate(tmp_path: Path, wik
             slug="redundant-recap",
             pref_label="Redundant Recap",
             alt_labels="none",
-            related_titles="Alpha Hub, Beta Relay",
             kind="synthesis",
             body=f"Alpha [chunk_id={cid_a}] connects to Beta [chunk_id={cid_b}].",
         )
@@ -247,7 +254,6 @@ def test_scout_rank_6_20_previews_and_novelty_admission_gate(tmp_path: Path, wik
             slug="tail-discovery",
             pref_label="Tail Discovery",
             alt_labels="cryogenic drift",
-            related_titles="Alpha Hub, Delta Sensor",
             kind="synthesis",
             body=f"Alpha [chunk_id={cid_a}] pairs with Delta [chunk_id={cid_d}].",
         )
@@ -265,7 +271,6 @@ def test_scout_rank_6_20_previews_and_novelty_admission_gate(tmp_path: Path, wik
             slug="unconnected-bridge",
             pref_label="Alpha Gamma Bridge",
             alt_labels="xenon seal",
-            related_titles="Alpha Hub, Gamma Valve",
             kind="synthesis",
             body=f"Alpha [chunk_id={cid_a}] bridges Gamma [chunk_id={cid_c}].",
         )
@@ -284,16 +289,16 @@ def test_scout_rank_6_20_previews_and_novelty_admission_gate(tmp_path: Path, wik
                 {
                     "slug": "redundant-recap",
                     "pref_label": "Redundant Recap",
+                    "scope": "none",
                     "alt_labels": "none",
-                    "related_titles": "Alpha Hub, Beta Relay",
                     "kind": "synthesis",
                     "body": f"Alpha [chunk_id={cid_a}] and Beta [chunk_id={cid_b}].",
                 },
                 {
                     "slug": "rank6-bridge",
                     "pref_label": "Rank 6 Bridge",
-                    "alt_labels": "cryogenic sensor",
-                    "related_titles": "Delta Sensor",
+                    "scope": "Delta sensor cryogenic bridge.",
+                    "alt_labels": "cryogenic drift",
                     "kind": "concept",
                     "body": f"Delta Sensor logs drift [chunk_id={cid_d}].",
                 },

@@ -689,3 +689,58 @@ def test_typed_provenance_locked_relations_and_wiki_to_wiki_rejection(tmp_path: 
     hp_typed = HydratedPassage(ChunkPointer(99, "wiki:typed-card.md", "wh", 1, 6, title="Typed Card"), "Body", 0.9)
     verified_drift = verify_wiki_passages_freshness((hp_typed,), corpus_dir, wiki_dir)
     assert verified_drift[0].stale_on_disk is True and verified_drift[0].text == ""
+
+
+def test_compact_flow_yaml_and_commonmark_sources_compilation(tmp_path: Path) -> None:
+    from yaw.wiki import format_markdown_sources_section, rewrite_chunk_citations_to_source_refs
+
+    wiki_dir = tmp_path / "wiki"
+    wiki_dir.mkdir()
+    src_a = WikiCardSource("alpha.md", 1, 3, "h_alpha")
+    src_b = WikiCardSource("beta.md", 2, 4, "h_beta")
+    rewritten = rewrite_chunk_citations_to_source_refs("Claim [chunk_id=202, chunk_id=101].", {101: 1, 202: 2})
+    assert rewritten == "Claim [1] [2]."
+    assert rewrite_chunk_citations_to_source_refs("Claim [chunk_id=202, 101].", {101: 1, 202: 2}) == "Claim [1] [2]."
+    assert (
+        rewrite_chunk_citations_to_source_refs(
+            "Claim [chunk_id=101; 202] and [chunk_id=101; chunk_id=202].",
+            {101: 1, 202: 2},
+        )
+        == "Claim [1] [2] and [1] [2]."
+    )
+    sources_sec = format_markdown_sources_section((src_a, src_b), {"alpha.md": "Alpha Spec", "beta.md": ""})
+    assert sources_sec == '## Sources\n[1]: alpha.md#L1-L3 "Alpha Spec"\n[2]: beta.md#L2-L4'
+
+    # Duplicate sources & relations collapse while write_wiki_card stays idempotent without double ## Sources
+    card_path, wrote1 = write_wiki_card(
+        wiki_dir,
+        "bridge-card",
+        "Bridge Card",
+        "## Facts\n- Claim links [chunk_id=101] and [chunk_id=202].",
+        sources=(src_a, src_b, src_a),
+        source_chunk_map={101: 1, 202: 2},
+        source_titles={"alpha.md": "Alpha Spec", "beta.md": "Beta Spec"},
+    )
+    assert wrote1 is True
+    raw = card_path.read_text(encoding="utf-8")
+    assert "- {rel_path: alpha.md, start_line: 1, end_line: 3, source_hash: h_alpha}" in raw
+    assert raw.count("rel_path: alpha.md") == 1
+    assert "[chunk_id=" not in raw
+    assert "Claim links [1] and [2]." in raw
+    assert raw.count("## Sources") == 1
+    assert '[1]: alpha.md#L1-L3 "Alpha Spec"' in raw
+    assert '[2]: beta.md#L2-L4 "Beta Spec"' in raw
+
+    _, wrote2 = write_wiki_card(
+        wiki_dir,
+        "bridge-card",
+        "Bridge Card",
+        "## Facts\n- Claim links [chunk_id=101] and [chunk_id=202].",
+        sources=(src_a, src_b, src_a),
+        source_chunk_map={101: 1, 202: 2},
+        source_titles={"alpha.md": "Alpha Spec", "beta.md": "Beta Spec"},
+    )
+    assert wrote2 is False
+    parsed = parse_wiki_card(card_path, wiki_dir)
+    assert parsed.sources == (src_a, src_b)
+    assert parsed.body.count("## Sources") == 1

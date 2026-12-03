@@ -39,8 +39,8 @@ def _chat(_turn: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     args = {
         "slug": "bridge-card",
         "pref_label": "Continuous Batching Bridge",
+        "scope": "Iteration scheduling cap bridge.",
         "alt_labels": "uneven prompt lengths padding",
-        "related_titles": "Continuous Batching",
         "kind": "concept",
         "body": f"Solves uneven prompt lengths padding ({cap}) [chunk_id={t_cid}] [chunk_id={other}].",
     }

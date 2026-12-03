@@ -93,8 +93,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qa.add_argument("question", help="Question to answer")
 
     p_lint = sub.add_parser("lint", parents=[common], help="Verify wiki cards against physical disk fingerprints")
-    p_lint.add_argument("--heal", action="store_true", default=False, help="Queue stale wiki cards for daemon healing")
-    p_lint.add_argument("--max-cards", type=int, default=10, help="Maximum stale cards to queue when --heal is set")
+    p_lint.add_argument("--fix", action="store_true", default=False, help="Queue stale wiki cards for daemon healing")
+    p_lint.add_argument("--max-cards", type=int, default=10, help="Maximum stale cards to queue when --fix is set")
 
     p_consolidate = sub.add_parser(
         "consolidate", parents=[common], help="Inspect or queue PMI blind-spot wiki consolidation"
@@ -201,7 +201,7 @@ def _dispatch_query_command(args: argparse.Namespace, cfg: YawConfig) -> tuple[A
 
 
 def _dispatch_lint_command(args: argparse.Namespace, cfg: YawConfig) -> tuple[Any, str]:
-    if bool(args.heal):
+    if bool(args.fix):
         require_strict_int(args.max_cards, "lint(): max_cards", min_value=1)
         payload = daemon_post_json(cfg, "/_internal/heal", {"max_cards": args.max_cards}, timeout=60.0)
         return payload, format_heal_text(payload)
@@ -273,7 +273,7 @@ def _pending_config_secret(args: argparse.Namespace) -> str:
 
 def _exit_code_for_result(args: argparse.Namespace, payload: Any) -> int:
     if args.command == "lint":
-        if bool(getattr(args, "heal", False)):
+        if bool(getattr(args, "fix", False)):
             return 0 if (bool(payload.get("ok", False)) or bool(payload.get("queued"))) else 1
         return 0 if bool(payload.get("ok", False)) else 1
     if args.command == "doctor":

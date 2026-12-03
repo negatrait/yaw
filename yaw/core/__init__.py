@@ -20,6 +20,7 @@ if TYPE_CHECKING:
         write_via_temp_atomic,
     )
     from .types import (
+        CITATION_BLOCK_RE,
         CTRL_CHAR_RE,
         DASH_RE,
         EMBEDDING_TASK_MODES,
@@ -61,9 +62,11 @@ if TYPE_CHECKING:
         strip_inline_citations,
         strip_raw_rel_path,
         strip_wiki_rel_path,
+        strip_wiki_sources_for_indexing,
     )
 
 _PUBLIC_API: dict[str, str] = {
+    "CITATION_BLOCK_RE": ".types",
     "CTRL_CHAR_RE": ".types",
     "ChunkPointer": ".types",
     "DASH_RE": ".types",
@@ -116,11 +119,13 @@ _PUBLIC_API: dict[str, str] = {
     "strip_inline_citations": ".types",
     "strip_raw_rel_path": ".types",
     "strip_wiki_rel_path": ".types",
+    "strip_wiki_sources_for_indexing": ".types",
     "write_text_atomic": ".toml_io",
     "write_via_temp_atomic": ".toml_io",
 }
 
 __all__ = [
+    "CITATION_BLOCK_RE",
     "CTRL_CHAR_RE",
     "ChunkPointer",
     "DASH_RE",
@@ -173,6 +178,7 @@ __all__ = [
     "strip_inline_citations",
     "strip_raw_rel_path",
     "strip_wiki_rel_path",
+    "strip_wiki_sources_for_indexing",
     "write_text_atomic",
     "write_via_temp_atomic",
 ]

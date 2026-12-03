@@ -126,8 +126,8 @@ def test_background_scout_queue_with_and_without_slm(tmp_path: Path) -> None:
         fields = {
             "slug": "scout-bridge",
             "pref_label": "Scout Bridge",
-            "alt_labels": "apollo telemetry, booster bridge",
-            "related_titles": "Apollo Note 0",
+            "scope": "Apollo lunar telemetry bridge.",
+            "alt_labels": "booster bridge",
             "kind": "concept",
             "body": f"Grounded Apollo telemetry synthesis note [chunk_id={cids[0]}] [chunk_id={cids[1]}].",
         }
@@ -148,6 +148,14 @@ def test_background_scout_queue_with_and_without_slm(tmp_path: Path) -> None:
                 f"# Apollo Note {idx}\nApollo lunar telemetry record {idx} details booster state.\n",
                 encoding="utf-8",
             )
+        (cfg_slm.corpus_root / "doc_4.md").write_text(
+            "# Glacier Survey\nNordic fjord basalt limestone geology archive.\n",
+            encoding="utf-8",
+        )
+        (cfg_slm.corpus_root / "doc_5.md").write_text(
+            "# Orchestra Notes\nXylophone zither childhood instrument study.\n",
+            encoding="utf-8",
+        )
 
         async def _run_slm() -> None:
             async with runtime_lifespan(
@@ -233,8 +241,8 @@ def test_scout_stale_filtering_mixed_sources_and_lm_sem_serialization(tmp_path: 
         fields = {
             "slug": "mixed-scout-card",
             "pref_label": "Mixed Scout Card",
+            "scope": "Fresh rover telemetry synthesis.",
             "alt_labels": "shared rover telemetry, fresh apollo",
-            "related_titles": "Fresh",
             "kind": "concept",
             "body": f"Synthesized strictly from fresh sources [chunk_id={cids[0]}] [chunk_id={cids[-1]}].",
         }
@@ -576,8 +584,8 @@ def test_live_scout_dedup_nonclobber_gen_bump_and_lagging_recall(tmp_path: Path)
                     {
                         "slug": "human-fresh",
                         "pref_label": "Scout Overwrite Attempt",
+                        "scope": "none",
                         "alt_labels": "none",
-                        "related_titles": "Core Spec",
                         "kind": "concept",
                         "body": "OVERWRITE_SHOULD_BE_BLOCKED",
                     }
@@ -596,8 +604,8 @@ def test_live_scout_dedup_nonclobber_gen_bump_and_lagging_recall(tmp_path: Path)
                     {
                         "slug": "bogus-cite",
                         "pref_label": "Bogus Cite",
+                        "scope": "none",
                         "alt_labels": "none",
-                        "related_titles": "none",
                         "kind": "concept",
                         "body": "Claims phantom source [chunk_id=999999].",
                     }
@@ -622,8 +630,8 @@ def test_live_scout_dedup_nonclobber_gen_bump_and_lagging_recall(tmp_path: Path)
                     {
                         "slug": "stale-target",
                         "pref_label": "Refreshed Stale Target",
+                        "scope": "Refreshed synthesis note.",
                         "alt_labels": "drifted apollo alias",
-                        "related_titles": "Core Spec",
                         "kind": "synthesis",
                         "body": "Refreshed grounded synthesis from current core.",
                     }
@@ -703,8 +711,8 @@ def test_burst_scout_writes_all_cards_across_index_generation_bumps_and_queue_fu
         fields = {
             "slug": f"burst-card-{idx}",
             "pref_label": f"Burst Card {idx}",
+            "scope": f"Burst topic {idx} note.",
             "alt_labels": f"burst alias {idx}, bursttoken{idx}",
-            "related_titles": f"Burst Topic {idx}",
             "kind": "concept",
             "body": f"Grounded burst synthesis for topic {idx} [chunk_id={cids[0]}] [chunk_id={cids[-1]}].",
         }
@@ -832,8 +840,8 @@ def test_runtime_lifespan_preserves_compiled_scout_instructions_without_tool_nam
                     "args": {
                         "slug": "compiled-instr-card",
                         "pref_label": "Xenon Cryostat Aperture",
+                        "scope": "Supercooled propulsion telemetry control.",
                         "alt_labels": "quantum xenon telemetry",
-                        "related_titles": "Xenon Cryostat",
                         "kind": "concept",
                         "body": (
                             f"Xenon cryostat aperture regulates telemetry [chunk_id={cids[0]}] [chunk_id={cids[-1]}]."
@@ -919,8 +927,8 @@ def test_scout_survives_concurrent_corpus_edit_and_delete(tmp_path: Path, monkey
                     "args": {
                         "slug": f"concurrent-card-{cid}",
                         "pref_label": "Concurrent Card",
+                        "scope": "Concurrent source test note.",
                         "alt_labels": "concurrent alias",
-                        "related_titles": "Beta Turbine",
                         "kind": "concept",
                         "body": f"Grounded reference [chunk_id={cid}].",
                     },
@@ -1058,8 +1066,8 @@ def test_gate7_aheal_stale_wiki_bounds(tmp_path: Path) -> None:
                     "args": {
                         "slug": "healed-card",
                         "pref_label": "Healed Card",
+                        "scope": "Healed wiki note.",
                         "alt_labels": "none",
-                        "related_titles": "none",
                         "kind": "concept",
                         "body": f"Healed [chunk_id={cids[0]}].",
                     },
@@ -1169,8 +1177,8 @@ def test_heal_card_marked_stale_pins_drifted_slug_and_handles_reserved_prefix_h1
                     "args": {
                         "slug": "drifted-duplicate-slug",
                         "pref_label": "Apollo Alpha Healed",
+                        "scope": "Replaces drifted alpha source card.",
                         "alt_labels": "none",
-                        "related_titles": "Src Alpha",
                         "kind": "concept",
                         "body": f"Healed card body citing [chunk_id={cids[0]}].",
                     },
@@ -1396,6 +1404,64 @@ def test_find_pmi_citation_blindspots_excludes_cited_wiki_and_raw_and_is_determi
     asyncio.run(_run())
 
 
+def test_find_pmi_citation_blindspots_dedups_titles_and_preserves_untitled(
+    tmp_path: Path,
+) -> None:
+    cfg = _cfg(tmp_path / "pmi_dedup", qa_model="")
+    assert cfg.corpus_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+
+    # Same normalized H1 title across dash/case/whitespace variants -> excluded
+    (cfg.corpus_root / "dup_a.md").write_text(
+        "# Orbital   Relay \u2014 Sector\nTelemetry calibrates plasma thruster nozzle.\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "dup_b.md").write_text(
+        "# orbital relay - sector\nBackup bay houses plasma thruster nozzle.\n", encoding="utf-8"
+    )
+    # Duplicate unordered title pair across distinct shards -> only highest-PMI pair kept
+    (cfg.corpus_root / "shard_a1.md").write_text(
+        "# Titan Reactor\nContains antimatter injector and positron manifold assembly.\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "shard_b1.md").write_text(
+        "# Europa Pump\nLinks antimatter injector and positron manifold assembly.\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "shard_a2.md").write_text(
+        "# Titan Reactor\nMentions muonicValve and sterile neutrino conduit.\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "shard_b2.md").write_text(
+        "# Europa Pump\nInspects sterile neutrino conduit timing.\n", encoding="utf-8"
+    )
+    # Untitled code files (empty doc_titles) -> must all be preserved and never collapsed together
+    (cfg.corpus_root / "code_a1.py").write_text(
+        "# quantum coupler init\ndef init_coupler(): return 1\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "code_b1.py").write_text(
+        "# quantum coupler read\ndef read_coupler(): return 2\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "code_a2.py").write_text(
+        "# magnetic nozzle align\ndef align_nozzle(): return 3\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "code_b2.py").write_text(
+        "# magnetic nozzle check\ndef check_nozzle(): return 4\n", encoding="utf-8"
+    )
+    for idx in range(10):
+        (cfg.corpus_root / f"bg_{idx}.md").write_text(
+            f"# Archive {idx}\nGeology basalt limestone survey entry {idx}.\n", encoding="utf-8"
+        )
+
+    async def _run() -> None:
+        async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=topic_embed, lm=None) as rt:
+            blindspots = find_pmi_citation_blindspots(get_retrieval_index(rt), max_pairs=10)
+            pairs = {(b.doc_a, b.doc_b) for b in blindspots}
+            assert ("dup_a.md", "dup_b.md") not in pairs
+            assert ("shard_a1.md", "shard_b1.md") in pairs
+            assert ("shard_a2.md", "shard_b2.md") not in pairs
+            assert ("code_a1.py", "code_b1.py") in pairs
+            assert ("code_a2.py", "code_b2.py") in pairs
+
+    asyncio.run(_run())
+
+
 def test_aconsolidate_graph_blindspots_bounds_tier0_and_reserved_capacity(tmp_path: Path) -> None:
     def _consolidate_chat(_turn: int, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         blob = json.dumps(req.get("messages", []))
@@ -1409,8 +1475,8 @@ def test_aconsolidate_graph_blindspots_bounds_tier0_and_reserved_capacity(tmp_pa
                     "args": {
                         "slug": "cryo-manifold-bridge",
                         "pref_label": "Cryogenic Manifold Bridge",
+                        "scope": "Connects cryogenic alpha and beta valve.",
                         "alt_labels": "cryo bridge, helium purge loop",
-                        "related_titles": "Alpha Cryostat, Beta Valve",
                         "kind": "synthesis",
                         "body": f"Connects [chunk_id={cids[0]}] and [chunk_id={cids[1]}].",
                     },
@@ -1456,12 +1522,18 @@ def test_aconsolidate_graph_blindspots_bounds_tier0_and_reserved_capacity(tmp_pa
         cfg_live.corpus_root.mkdir(parents=True)
         cfg_live.wiki_root.mkdir(parents=True)
         (cfg_live.corpus_root / "alpha.md").write_text(
-            "# Alpha Cryostat\nCryogenic manifold feeds helium purge.\n", encoding="utf-8"
+            "# Alpha Cryostat\nCryogenic manifold feeds helium purge and cryogenic valve.\n", encoding="utf-8"
         )
         (cfg_live.corpus_root / "beta.md").write_text(
-            "# Beta Valve\nCryogenic manifold connects exhaust tank.\n", encoding="utf-8"
+            "# Beta Valve\nCryogenic manifold connects exhaust tank and cryogenic valve.\n", encoding="utf-8"
         )
-        for idx in range(3):
+        (cfg_live.corpus_root / "alpha_alt.md").write_text(
+            "# Alpha Cryostat\nSecondary bay routes baryon interferometer signal.\n", encoding="utf-8"
+        )
+        (cfg_live.corpus_root / "beta_alt.md").write_text(
+            "# Beta Valve\nSecondary exhaust reads baryon interferometer signal.\n", encoding="utf-8"
+        )
+        for idx in range(5):
             (cfg_live.corpus_root / f"bg_{idx}.md").write_text(
                 f"# Archive {idx}\nGeology basalt survey {idx}.\n", encoding="utf-8"
             )
@@ -1487,6 +1559,9 @@ def test_aconsolidate_graph_blindspots_bounds_tier0_and_reserved_capacity(tmp_pa
                 assert queued["queued"] == ["alpha.md <-> beta.md"] and queued["skipped"] == []
                 assert await wait_for_scout_idle(rt, timeout=15.0)
                 assert any(e["slug"] == "cryo-manifold-bridge" for e in list_wiki_entries(rt))
+                assert find_pmi_citation_blindspots(get_retrieval_index(rt), max_pairs=5) == ()
+                dry_after = await yaw_runtime.aconsolidate_graph_blindspots(rt, max_cards=5, apply=False)
+                assert dry_after["blindspots"] == []
 
         asyncio.run(_run_live())
     finally:

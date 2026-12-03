@@ -68,8 +68,8 @@ def test_gate1_passive_navigation_harvesting_and_counterfactual_gates(tmp_path: 
         args = {
             "slug": "no-novelty",
             "pref_label": "No Novelty",
+            "scope": "none",
             "alt_labels": "orbital",
-            "related_titles": "Orbital Note 0",
             "kind": "concept",
             "body": f"Repeats top hits only [chunk_id={cids[0]}] [chunk_id={cids[1]}].",
         }

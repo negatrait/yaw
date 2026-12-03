@@ -935,8 +935,8 @@ def test_cli_consolidate_daemon_contract_and_live_http(tmp_path: Path, capsys: p
                     "args": {
                         "slug": "cli-pmi-bridge",
                         "pref_label": "Cryogenic Manifold Bridge",
+                        "scope": "Connects cryo tank and beta valve.",
                         "alt_labels": "cryo manifold",
-                        "related_titles": "Alpha Cryo, Beta Valve",
                         "kind": "synthesis",
                         "body": f"Bridge [chunk_id={cids[0]}] and [chunk_id={cids[1]}].",
                     },

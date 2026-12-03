@@ -22,6 +22,7 @@ from yaw.core import (
     get_logger,
     make_wiki_rel_path,
     redact_secrets,
+    strip_inline_citations,
 )
 from yaw.runtime.state import (
     ScoutQueueItem,
@@ -291,7 +292,7 @@ async def _passes_counterfactual_rerank(
     task_mode = rt.config.embedding_task_mode
     texts = [
         format_query_for_embedding(query, task_mode),
-        format_doc_for_embedding(f"# {title}\n\n{body}", title=title, task_mode=task_mode),
+        format_doc_for_embedding(f"# {title}\n\n{strip_inline_citations(body)}", title=title, task_mode=task_mode),
     ]
     embs = await aembed_texts(rt, texts)
     q_vec = np.asarray(embs[0], dtype=np.float32).reshape(-1)
@@ -416,6 +417,7 @@ async def _run_scout_synthesis_call(
                 max_iters=yw.SCOUT_MAX_ITERS,
                 resolve_chunk_fn=resolve_chunk_fn,
                 tail_passages=fresh[5:20],
+                max_body_bytes=yw.SCOUT_MAX_BODY_BYTES,
                 pass1_top5_ids=pass1_top5_ids,
                 index=pre_index,
             )

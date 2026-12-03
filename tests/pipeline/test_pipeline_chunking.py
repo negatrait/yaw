@@ -598,3 +598,106 @@ def test_markdown_island_splits_above_60_lines_and_keeps_innermost_heading() -> 
         assert piece.title == "Long Section"
         assert (piece.ast_island_end - piece.ast_island_start + 1) <= 60
     assert len({(c.ast_island_start, c.ast_island_end) for c in chunks}) >= 2
+
+
+def test_wiki_frontmatter_and_sources_excluded_from_embeddings_and_fts(tmp_path: Path) -> None:
+    import sqlite3
+
+    from tests.wire_replay import make_test_config
+    from yaw.pipeline import close_pipeline, start_pipeline, update_pipeline_once
+    from yaw.retrieval import normalize_fts_unicode61
+
+    fm_token = "zqzqfrontmatteronly99"
+    src_path_token = "zqzqsourcefilepath77"
+    card_v1 = (
+        "---\n"
+        "kind: synthesis\n"
+        f"note: {fm_token}\n"
+        "stale: false\n"
+        "sources:\n"
+        f"- {{rel_path: {src_path_token}.md, start_line: 1, end_line: 2, source_hash: deadbeefcafebabe}}\n"
+        "---\n\n"
+        "# Bridge Concept\n\n"
+        "## Facts\n"
+        "- Cryostat valve regulates helium flow [1].\n\n"
+        "## Sources\n"
+        f'[1]: {src_path_token}.md#L1-L2 "Cryostat Source"\n'
+    )
+    chunks_v1 = chunk_file_content("wiki:bridge.md", card_v1, chunk_size=900, chunk_overlap=0, min_chunk_size=10)
+    assert len(chunks_v1) == 1
+    c1 = chunks_v1[0]
+    assert fm_token not in c1.body
+    assert c1.title == "Bridge Concept"
+    assert c1.start_line == 9 and c1.end_line == 15
+    assert "## Sources" in c1.body
+    assert c1.source_hash == fingerprint_str(c1.body).hex()
+
+    # Equal-byte frontmatter mutation must change chunk_id without changing body source_hash
+    card_v2 = card_v1.replace("stale: false", "stale: true ")
+    assert len(card_v2) == len(card_v1)
+    chunks_v2 = chunk_file_content("wiki:bridge.md", card_v2, chunk_size=900, chunk_overlap=0, min_chunk_size=10)
+    assert len(chunks_v2) == 1
+    assert chunks_v2[0].source_hash == c1.source_hash
+    assert chunks_v2[0].chunk_id != c1.chunk_id
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    embedded_inputs: list[str] = []
+
+    def _embed(texts: list[str]) -> Any:
+        import numpy as np
+
+        embedded_inputs.extend(texts)
+        return np.ones((len(texts), 8), dtype=np.float32)
+
+    cfg = make_test_config(ws, wiki_root=ws / ".yaw" / "wiki", chunk_size=900, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.wiki_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    cfg.wiki_root.mkdir(parents=True)
+    (cfg.corpus_root / f"{src_path_token}.md").write_text("# Cryostat Source\nHelium line.\n", encoding="utf-8")
+    (cfg.wiki_root / "bridge.md").write_text(card_v1, encoding="utf-8")
+
+    session = start_pipeline(cfg, embed_fn=_embed, live=False)
+    try:
+        update_pipeline_once(session)
+    finally:
+        close_pipeline(session)
+
+    wiki_embeds = [t for t in embedded_inputs if "Bridge Concept" in t]
+    assert len(wiki_embeds) == 1
+    assert fm_token not in wiki_embeds[0]
+    assert src_path_token not in wiki_embeds[0]
+    assert "## Sources" not in wiki_embeds[0]
+    assert "[1]" not in wiki_embeds[0]
+    assert "Cryostat valve regulates helium flow." in wiki_embeds[0]
+
+    with sqlite3.connect(cfg.db_path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM chunk_fts WHERE body MATCH ?",
+                (normalize_fts_unicode61(src_path_token),),
+            ).fetchone()[0]
+            == 0
+        )  # ## Sources excluded from wiki card FTS5 row
+        ptr_row = conn.execute(
+            "SELECT chunk_id, start_line, end_line, char_start, char_end, source_hash, title "
+            "FROM chunks WHERE rel_path = 'wiki:bridge.md'"
+        ).fetchone()
+        assert ptr_row is not None
+    hydrated = hydrate_passage(
+        ChunkPointer(
+            chunk_id=int(ptr_row[0]),
+            rel_path="wiki:bridge.md",
+            source_hash=str(ptr_row[5]),
+            start_line=int(ptr_row[1]),
+            end_line=int(ptr_row[2]),
+            char_start=int(ptr_row[3]),
+            char_end=int(ptr_row[4]),
+            title=str(ptr_row[6]),
+        ),
+        cfg.corpus_root,
+        wiki_root=cfg.wiki_root,
+    )
+    assert not hydrated.stale_on_disk
+    assert f'## Sources\n[1]: {src_path_token}.md#L1-L2 "Cryostat Source"' in hydrated.text
+    assert chunk_file_content("wiki:fm-only.md", "---\nkind: note\nstale: false\n---\n\n") == ()

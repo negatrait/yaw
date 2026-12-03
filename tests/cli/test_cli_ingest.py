@@ -186,8 +186,8 @@ def test_cli_lint_heal_and_ingest(
                     "args": {
                         "slug": "abstain",
                         "pref_label": "Abstain",
+                        "scope": "none",
                         "alt_labels": "none",
-                        "related_titles": "none",
                         "kind": "concept",
                         "body": "ABSTAIN",
                     },
@@ -280,7 +280,8 @@ def test_cli_lint_heal_and_ingest(
         assert "[INVALID_INPUT]" in json.loads(capsys.readouterr().err)["error"]
         monkeypatch.undo()
 
-        # 2. yaw lint --heal requires daemon when stopped and delegates to /_internal/heal when running
+        # 2. yaw lint --fix requires daemon when stopped and delegates to /_internal/heal when running;
+        # deprecated --heal flag must be rejected atomically with exit code 2
         alpha = cfg.corpus_root / "alpha.md"
         alpha.write_text("# Alpha Spec\nOrbital booster calibration note.\n", encoding="utf-8")
         _index_corpus(cfg)
@@ -301,7 +302,9 @@ def test_cli_lint_heal_and_ingest(
         )
         alpha.write_text("# Alpha Spec\nDrifted on disk.\n", encoding="utf-8")
 
-        assert main(["lint", "--heal", "--config", str(toml_path), "--json"]) == 1
+        assert main(["lint", "--heal", "--config", str(toml_path)]) == 2
+        _ = capsys.readouterr()
+        assert main(["lint", "--fix", "--config", str(toml_path), "--json"]) == 1
         assert "[NOT_READY]" in json.loads(capsys.readouterr().err)["error"]
 
         with acquire_daemon_control(cfg) as (file_lock, token):
@@ -333,7 +336,7 @@ def test_cli_lint_heal_and_ingest(
             try:
                 assert loop_ready.wait(timeout=10.0)
                 _wait_cli_daemon_ready(cfg.http_port)
-                assert main(["lint", "--heal", "--max-cards", "2", "--config", str(toml_path), "--json"]) == 0
+                assert main(["lint", "--fix", "--max-cards", "2", "--config", str(toml_path), "--json"]) == 0
                 heal_out = json.loads(capsys.readouterr().out)
                 assert "alpha-note.md" in heal_out["stale_cards"]
                 assert "alpha-note.md" in heal_out["queued"]

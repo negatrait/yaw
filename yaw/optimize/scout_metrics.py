@@ -206,6 +206,55 @@ def _score_pass2_delta_if_applicable(
     )
 
 
+def _prepare_metric_card_inputs(
+    *,
+    clean_slug: str,
+    clean_pref: str,
+    rendered_body: str,
+    cited_ids: tuple[int, ...],
+    pred: Any,
+    gold: Any,
+    eval_fresh: Sequence[Any],
+    eval_titles: Mapping[int, str] | None,
+    index: Any,
+) -> tuple[float, str, list[int], list[str], list[str], str, str, int, str]:
+    existing = {s.casefold() for s in ywiki.parse_csv_items(getattr(gold, "existing_slugs", ""))}
+    slug_ok = 1.0 if clean_slug.casefold() not in existing else 0.0
+    cited_body, _, _ = rendered_body.partition("\n\n## Aliases\n")
+    inline_ids = yc.extract_inline_chunk_ids(rendered_body)
+    surviving_alt = ywiki.filter_nonredundant_aliases(
+        getattr(pred, "alt_labels", ""), f"{clean_pref}\n{cited_body}".casefold()
+    )
+    bridge_alt = [
+        lbl for lbl in ywiki.parse_csv_items(getattr(pred, "alt_labels", "")) if lbl.casefold() != clean_pref.casefold()
+    ]
+    cited_source_titles = (
+        "\n".join(t for cid in cited_ids if (t := eval_titles.get(cid)) is not None and bool(t))
+        if eval_titles is not None
+        else ""
+    )
+    query_str = str(getattr(gold, "query", "") or "")
+    card_md = ywiki.compile_scout_preview_markdown(
+        clean_pref,
+        rendered_body,
+        cited_ids,
+        eval_fresh,
+        source_titles=eval_titles,
+        index=index,
+    )
+    return (
+        slug_ok,
+        cited_body,
+        inline_ids,
+        surviving_alt,
+        bridge_alt,
+        cited_source_titles,
+        query_str,
+        len(card_md.encode()),
+        yc.strip_wiki_sources_for_indexing(card_md),
+    )
+
+
 def scout_gepa_metric(
     gold: dspy.Example,
     pred: dspy.Prediction,
@@ -238,12 +287,11 @@ def scout_gepa_metric(
     gold_docs, gold_answers = extract_gold_strings(gold)
     fresh_passages, gold_cids, gold_doc_groups, source_titles = _build_scout_eval_inputs(gold, gold_docs, gold_answers)
     eval_fresh, eval_titles = _merge_scout_observed_passages(pred, fresh_passages, source_titles, index)
-    max_bytes = int(getattr(gold, "chunk_size", 1000) or 1000)
+    max_bytes = min(int(getattr(gold, "chunk_size", 1000) or 1000), ywiki.SCOUT_MAX_BODY_BYTES)
     evaluated, reason = ywiki.evaluate_scout_prediction(
         pred,
         eval_fresh,
         source_titles=eval_titles,
-        auto_attach_related=False,
         max_body_bytes=None,
         pass1_top5_ids=_enforce_novelty_ids(gold, gold_cids, gold_doc_groups),
         index=index,
@@ -261,17 +309,27 @@ def scout_gepa_metric(
         )
 
     clean_slug, clean_pref, rendered_body, clean_kind, cited_ids = evaluated
-    existing = {s.casefold() for s in ywiki.parse_csv_items(getattr(gold, "existing_slugs", ""))}
-    slug_ok = 1.0 if clean_slug.casefold() not in existing else 0.0
-    cited_body, _, tail = rendered_body.partition("\n\n**Aliases (`skos:altLabel`):**")
-    related_part = tail.partition("\n**Related (`skos:related`):**")[2].strip()
-    inline_ids = yc.extract_inline_chunk_ids(clean_body)
-    alt_labels = [
-        lbl for lbl in ywiki.parse_csv_items(getattr(pred, "alt_labels", "")) if lbl.casefold() != clean_pref.casefold()
-    ]
-    query_str = str(getattr(gold, "query", "") or "")
-    card_md = f"# {clean_pref}\n\n{rendered_body}\n"
-    card_bytes = len(card_md.encode())
+    (
+        slug_ok,
+        cited_body,
+        inline_ids,
+        surviving_alt,
+        bridge_alt,
+        cited_source_titles,
+        query_str,
+        card_bytes,
+        index_card_md,
+    ) = _prepare_metric_card_inputs(
+        clean_slug=clean_slug,
+        clean_pref=clean_pref,
+        rendered_body=rendered_body,
+        cited_ids=cited_ids,
+        pred=pred,
+        gold=gold,
+        eval_fresh=eval_fresh,
+        eval_titles=eval_titles,
+        index=index,
+    )
 
     query_capture = compute_query_capture(
         conn,
@@ -279,17 +337,17 @@ def scout_gepa_metric(
         embed_fn,
         query_str,
         clean_pref,
-        card_md,
+        index_card_md,
         task_mode=task_mode,
         query_cache=query_cache,
         cache_lock=cache_lock,
     )
     graph_hit, target_titles = scout_graph_edge_and_targets(
-        index, gold_docs, eval_titles, gold_cids, cited_body, related_part
+        index, gold_docs, eval_titles, gold_cids, cited_body, cited_source_titles
     )
     gold_f1 = compute_src_f1(inline_ids, gold_cids, gold_doc_groups)
     vocab_bridge = compute_shannon_vocab_bridge(
-        conn, index, query_str, clean_pref, alt_labels, gold_docs, gold_answers, eval_fresh, gold_cids
+        conn, index, query_str, clean_pref, bridge_alt, gold_docs, gold_answers, eval_fresh, gold_cids
     )
     size_ok = min(1.0, max_bytes / max(1, card_bytes))
     utility = (query_capture * graph_hit * gold_f1 * vocab_bridge) ** 0.25
@@ -303,7 +361,7 @@ def scout_gepa_metric(
         max_bytes=max_bytes,
         cited_body=cited_body,
         target_titles=target_titles,
-        alt_labels=alt_labels,
+        alt_labels=surviving_alt,
         inline_ids=inline_ids,
         gold_cids=gold_cids,
         gold_doc_groups=gold_doc_groups,

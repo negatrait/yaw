@@ -25,9 +25,9 @@ def scout_graph_edge_and_targets(
     source_titles: Mapping[int, str] | None,
     gold_chunk_ids: Sequence[int],
     cited_body: str,
-    related_part: str,
+    cited_source_titles: str = "",
 ) -> tuple[float, list[str]]:
-    """Measure target H1 graph-edge recall across Scout card body and `skos:related` metadata."""
+    """Measure target H1 graph-edge recall across Scout card body and verified cited source titles."""
     import numpy as np
 
     raw_lines: list[str] = []
@@ -53,8 +53,7 @@ def scout_graph_edge_and_targets(
         dict(zip(paths, targets, strict=True)),
         prop_nouns=prop_nouns,
     )
-    has_rel = bool(related_part and related_part != "none")
-    matched = set(yret.match_title_keys(f"{cited_body}\n{related_part if has_rel else ''}".casefold(), tbl))
+    matched = set(yret.match_title_keys(f"{cited_body}\n{cited_source_titles}".casefold(), tbl))
     return (
         sum(1 for t in targets if not matched.isdisjoint(yret.extract_title_keys(t, prop_nouns=prop_nouns)))
         / len(targets),
@@ -274,7 +273,9 @@ def scout_feedback_notes(
     if query_capture < 0.8:
         notes.append("Align card title/body semantically with query intent so it ranks in corpus top-k.")
     if graph_hit < 1.0 and target_titles:
-        notes.append(f"Include exact target H1 title(s) in related_titles: {', '.join(target_titles)}.")
+        notes.append(
+            f"Cite or name exact target H1 title(s) and their [chunk_id=<int>] passages: {', '.join(target_titles)}."
+        )
     if not alt_labels or vocab_bridge < 0.8:
         notes.append("Provide distinct skos:altLabel synonyms bridging query terms to rare corpus vocabulary.")
     if not inline_ids:

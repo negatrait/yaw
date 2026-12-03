@@ -291,16 +291,16 @@ def test_lazy_read_time_wiki_freshness_and_scout_citation_grounding(tmp_path: Pa
             {
                 "slug": "subset-card",
                 "pref_label": "Subset Card",
+                "scope": "Telemetry bridge for source passage.",
                 "alt_labels": "thruster alias",
-                "related_titles": "Extra, Source",
                 "kind": "synthesis",
                 "body": "Uses [chunk_id=3] strictly.",
             },
             {
                 "slug": "bad-cite-card",
                 "pref_label": "Bad Cite",
+                "scope": "none",
                 "alt_labels": "none",
-                "related_titles": "Source",
                 "kind": "concept",
                 "body": "Hallucinated [chunk_id=999999].",
             },
@@ -330,8 +330,9 @@ def test_lazy_read_time_wiki_freshness_and_scout_citation_grounding(tmp_path: Pa
         assert card[1] == "Subset Card"
         assert card[3] == "synthesis"
         assert card[4] == (3,)
-        # 'Extra' is NOT cited in [chunk_id=3], so only 'Source' survives related_titles validation!
-        assert "**Related (`skos:related`):** Source" in card[2]
+        assert "Telemetry bridge for source passage." in card[2]
+        assert "## Facts\nUses [chunk_id=3] strictly." in card[2]
+        assert "## Aliases\nthruster alias" in card[2]
         assert "Extra" not in card[2]
         assert "stale-card" in json.dumps(state["chat_requests"][0])
         assert synthesize_scout_card("Bad?", [verified[2], fresh_10], lm, source_titles={3: "Source"}) is None

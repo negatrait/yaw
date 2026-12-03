@@ -826,8 +826,8 @@ def _pass2_chat_responder(_turn_idx: int, req: dict[str, Any]) -> tuple[int, str
                     "args": {
                         "slug": "continuous-batching-uneven-prompts",
                         "pref_label": "Continuous Batching for Uneven Prompt Lengths",
-                        "alt_labels": "uneven prompt lengths, variable prompt length batching",
-                        "related_titles": "Continuous Batching",
+                        "scope": "Iteration scheduling bridge for uneven prompts.",
+                        "alt_labels": "variable prompt length batching",
                         "kind": "concept",
                         "body": (
                             "Continuous batching handles uneven prompt lengths via "
@@ -1101,8 +1101,8 @@ def test_benchmark_main_isolates_toml_wiki_raw_roots_and_disables_scout_on_final
                         "args": {
                             "slug": "s",
                             "pref_label": "S",
+                            "scope": "none",
                             "alt_labels": "none",
-                            "related_titles": "none",
                             "kind": "concept",
                             "body": "ABSTAIN",
                         },

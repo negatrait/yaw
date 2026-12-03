@@ -121,8 +121,8 @@ def test_goal_c_wiki_card_never_inflates_corpus_recall_without_lifting_corpus_do
             card = {
                 "slug": "uneven-prompts-no-lift",
                 "pref_label": "Uneven Prompt Lengths Archive Card",
-                "alt_labels": "uneven prompt lengths, q0 q1 q2, mineral survey",
-                "related_titles": "Archive Log 0",
+                "scope": "Unrelated archive survey link.",
+                "alt_labels": "q0 q1 q2, mineral survey",
                 "kind": "concept",
                 "body": f"zqzq99xcalibrationlattice99 [chunk_id={cid}].",
             }
@@ -242,8 +242,8 @@ def test_collect_split_scout_examples_filters_unretrieved_gold_and_keeps_abstain
                     dspy.Prediction(
                         slug="quantum-flux-power",
                         pref_label="Alpha Topic",
+                        scope="Quantum flux capacitor operates at 1.21 GW.",
                         alt_labels="quantum flux capacitor power, 1.21 GW",
-                        related_titles="Alpha Topic",
                         kind="concept",
                         body=f"Quantum flux capacitor operates at 1.21 GW [chunk_id={cid}].",
                     ),
@@ -586,13 +586,13 @@ def test_pass2_overlay_metric_rewards_bridge_and_penalizes_eviction_and_bloat(tm
                 gold_docs=[gold5_text],
                 gold_answers=["42 Hz"],
                 should_abstain=False,
-                chunk_size=1000,
+                chunk_size=900,
             )
             evict_pred = dspy.Prediction(
                 slug="evict-distractor-hub",
                 pref_label="Quantum Lattice Quantum Lattice Node",
+                scope="Quantum lattice distractor summary.",
                 alt_labels="quantum lattice",
-                related_titles="Weak Distractor",
                 kind="concept",
                 body=f"Quantum lattice quantum lattice Weak Distractor summary [chunk_id={dist_cid}].",
             )
@@ -628,13 +628,13 @@ def test_pass2_overlay_metric_rewards_bridge_and_penalizes_eviction_and_bloat(tm
                 gold_docs=[bridge_text],
                 gold_answers=["99 MHz"],
                 should_abstain=False,
-                chunk_size=1000,
+                chunk_size=900,
             )
             lift_pred = dspy.Prediction(
                 slug="quantum-lattice-bridge-target",
                 pref_label="Quantum Lattice Telemetry Bridge",
+                scope="99 MHz zqzqhiddenhop telemetry bridge for quantum lattice.",
                 alt_labels="quantum lattice, zqzqhiddenhop, telemetry, 99 MHz",
-                related_titles="Bridge Target",
                 kind="synthesis",
                 body=f"Quantum lattice maps to zqzqhiddenhop telemetry at 99 MHz [chunk_id={bridge_cid}].",
             )
@@ -649,9 +649,10 @@ def test_pass2_overlay_metric_rewards_bridge_and_penalizes_eviction_and_bloat(tm
                 slug="quantum-lattice-bridge-target",
                 pref_label="Quantum Lattice Telemetry Bridge",
                 rendered_body=(
+                    "## Facts\n"
                     f"Quantum lattice maps to zqzqhiddenhop telemetry at 99 MHz [chunk_id={bridge_cid}].\n\n"
-                    "**Aliases (`skos:altLabel`):** quantum lattice, zqzqhiddenhop, telemetry, 99 MHz\n"
-                    "**Related (`skos:related`):** Bridge Target"
+                    "## Aliases\n"
+                    "quantum lattice, zqzqhiddenhop, telemetry, 99 MHz"
                 ),
                 kind="synthesis",
                 cited_ids=(bridge_cid,),
@@ -683,8 +684,8 @@ def test_pass2_overlay_metric_rewards_bridge_and_penalizes_eviction_and_bloat(tm
             bloat_pred = dspy.Prediction(
                 slug="quantum-lattice-bloat",
                 pref_label="Weak Distractor",
+                scope="Warehouse ledger note.",
                 alt_labels="unrelated warehouse",
-                related_titles="Weak Distractor",
                 kind="concept",
                 body=f"Warehouse ledger note [chunk_id={dist_cid}].",
             )
@@ -764,8 +765,8 @@ def test_single_pass_precompute_corpus_gold_chunks_across_train_and_val(
                         "args": {
                             "slug": f"sp-card-{cid}",
                             "pref_label": "Doc One",
+                            "scope": "Single-pass query bridge.",
                             "alt_labels": "unrelated query",
-                            "related_titles": "Doc One",
                             "kind": "concept",
                             "body": f"Note [chunk_id={cid}].",
                         },
@@ -802,3 +803,75 @@ def test_single_pass_precompute_corpus_gold_chunks_across_train_and_val(
 
     assert audit["scout_train_size"] >= 1 and audit["scout_val_size"] >= 1
     assert precompute_calls == 1
+
+
+def test_overlay_index_strips_frontmatter_and_sources_from_fts_and_embeds(tmp_path: Path) -> None:
+    import contextlib
+
+    from tests.wire_replay import make_test_config
+    from yaw.optimize.overlay import _build_overlay_index
+    from yaw.pipeline import close_pipeline, start_pipeline, update_pipeline_once
+    from yaw.retrieval import build_retrieval_index, hydrate_chunk_ids, normalize_fts_unicode61, open_readonly_db
+
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir()
+    src_name = "zqzqoverlayfilepath99.md"
+    (corpus_dir / src_name).write_text("# Alpha Overlay Source\nQuantum helium telemetry valve.\n", encoding="utf-8")
+
+    embedded: list[str] = []
+
+    def _embed(texts: list[str]) -> Any:
+        embedded.extend(texts)
+        return topic_embed(texts, dim=16, topics=(("quantum", "helium"),), weight=2.0, noise_scale=0.01)
+
+    cfg = make_test_config(tmp_path, chunk_size=900, chunk_overlap=0, min_chunk_size=10)
+    sess = start_pipeline(cfg, embed_fn=_embed, live=False)
+    try:
+        update_pipeline_once(sess)
+    finally:
+        close_pipeline(sess)
+
+    embedded.clear()
+    assert cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as base_conn:
+        base_idx = build_retrieval_index(
+            base_conn, expected_embedding_model=cfg.embedding_model, expected_task_mode=cfg.embedding_task_mode
+        )
+        src_cid = int(base_idx.chunk_ids[0])
+        overlay_wiki = tmp_path / "ov_wiki"
+        overlay_wiki.mkdir()
+        ov_conn, ov_idx = _build_overlay_index(
+            base_conn,
+            base_idx,
+            overlay_wiki,
+            corpus_root=corpus_dir,
+            base_wiki_root=None,
+            raw_root=None,
+            embed_fn=_embed,
+            embedding_model=cfg.embedding_model,
+            task_mode=cfg.embedding_task_mode,
+            slug="ov-bridge",
+            pref_label="Overlay Bridge",
+            rendered_body=f"## Facts\n- Valve regulates helium [chunk_id={src_cid}].",
+            kind="concept",
+            cited_ids=(src_cid,),
+        )
+        try:
+            assert len(embedded) == 1
+            assert "stale: false" not in embedded[0]
+            assert "## Sources" not in embedded[0]
+            assert "zqzqoverlayfilepath99" not in embedded[0]
+            assert "Valve regulates helium." in embedded[0]
+            assert (
+                ov_conn.execute(
+                    "SELECT COUNT(*) FROM chunk_fts WHERE body MATCH ?",
+                    (normalize_fts_unicode61("zqzqoverlayfilepath99"),),
+                ).fetchone()[0]
+                == 0
+            )  # ## Sources excluded from overlay chunk_fts
+            wiki_pos = next(i for i in range(ov_idx.size) if ov_idx.rel_path_at(i) == "wiki:ov-bridge.md")
+            wiki_cid = int(ov_idx.chunk_ids[wiki_pos])
+            hp = hydrate_chunk_ids(ov_idx, [(wiki_cid, 1.0)], corpus_dir, conn=ov_conn, wiki_root=overlay_wiki)[0]
+            assert "## Sources\n[1]: zqzqoverlayfilepath99.md#L1-L2" in hp.text
+        finally:
+            ov_conn.close()

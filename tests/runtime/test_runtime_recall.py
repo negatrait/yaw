@@ -554,11 +554,12 @@ def test_gate_g2_skos_vocabulary_gap_citation_edge_and_pass2_lift(tmp_path: Path
         fields = {
             "slug": "continuous-batching-uneven-prompts",
             "pref_label": "Continuous Batching for Uneven Prompt Lengths",
-            "alt_labels": "uneven prompt lengths, variable prompt length batching",
-            "related_titles": "Continuous Batching",
+            "scope": "Iteration-level scheduling bridge for uneven decoder prompt lengths.",
+            "alt_labels": "variable prompt length batching",
             "kind": "concept",
             "body": (
-                f"Continuous batching handles uneven prompt lengths via iteration-level scheduling [chunk_id={cb_cid}]."
+                "- Continuous batching handles uneven prompt lengths via iteration-level scheduling "
+                f"[chunk_id={cb_cid}]."
             ),
         }
         return 200, tool_reply("Submit", [{"name": "submit", "args": fields}])
@@ -626,9 +627,9 @@ def test_gate_g2_skos_vocabulary_gap_citation_edge_and_pass2_lift(tmp_path: Path
 
                 # Verify SKOS card content and real citation_graph edge wiki: -> continuous_batching.md
                 card_text = read_wiki_entry(rt, "continuous-batching-uneven-prompts")
-                assert "**Aliases (`skos:altLabel`):**" in card_text
-                assert "**Related (`skos:related`):** Continuous Batching" in card_text
-                assert "[chunk_id=" in card_text
+                assert "## Facts\n" in card_text
+                assert "## Aliases\n" in card_text
+                assert "## Sources\n[1]: continuous_batching.md#L1-L2" in card_text
 
                 idx = get_retrieval_index(rt)
                 wiki_rel = "wiki:continuous-batching-uneven-prompts.md"

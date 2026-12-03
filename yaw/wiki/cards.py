@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,9 +12,11 @@ from typing import Any
 import yaml
 
 from yaw.core import (
+    CITATION_BLOCK_RE,
     CTRL_CHAR_RE,
     YawRuntimeError,
     advance_markdown_fence,
+    extract_inline_chunk_ids,
     is_raw_rel_path,
     is_strict_int,
     is_wiki_rel_path,
@@ -31,6 +34,7 @@ _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 _CARD_YAML_ERRORS = (ValueError, yaml.YAMLError)
 VALID_RELATION_TYPES: frozenset[str] = frozenset({"implements", "supersedes", "contradicts"})
+_SOURCES_HEADING_RE = re.compile(r"(?im)^##\s+Sources\s*$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +105,99 @@ def _strip_matching_leading_h1(body: str, clean_title: str) -> str:
     return norm_body
 
 
+def rewrite_chunk_citations_to_source_refs(body: str, chunk_id_to_source_idx: Mapping[int, int]) -> str:
+    """Rewrite `[chunk_id=...]` brackets into space-separated CommonMark reference links `[1] [2]`."""
+    if not body or not chunk_id_to_source_idx or "[chunk_id=" not in body:
+        return body
+
+    def _repl(match: re.Match[str]) -> str:
+        cids = extract_inline_chunk_ids(match.group(0))
+        if not cids or not all(cid in chunk_id_to_source_idx for cid in cids):
+            return match.group(0)
+        refs = sorted({chunk_id_to_source_idx[cid] for cid in cids})
+        return " ".join(f"[{idx}]" for idx in refs)
+
+    return CITATION_BLOCK_RE.sub(_repl, body)
+
+
+def format_markdown_sources_section(
+    sources: Sequence[WikiCardSource],
+    source_titles: Mapping[str, str] | None = None,
+) -> str:
+    """Render CommonMark `## Sources` reference definitions (`[i]: rel_path#Lstart-Lend \"Title\"`)."""
+    if not sources:
+        return ""
+    titles = source_titles or {}
+    lines = ["## Sources"]
+    for idx, src in enumerate(sources, start=1):
+        base = f"[{idx}]: {src.rel_path}#L{int(src.start_line)}-L{int(src.end_line)}"
+        if title := normalize_ast_heading(str(titles.get(src.rel_path, ""))):
+            lines.append(f'{base} "{title.replace(chr(34), chr(92) + chr(34))}"')
+        else:
+            lines.append(base)
+    return "\n".join(lines)
+
+
+def build_wiki_card_sources(
+    passages: Sequence[Any],
+    *,
+    doc_titles: Mapping[str, str] | None = None,
+    source_titles: Mapping[int, str] | None = None,
+) -> tuple[tuple[WikiCardSource, ...], dict[int, int], dict[str, str]]:
+    """Deduplicate verified passage spans into `(sources, chunk_id_to_idx, titles_by_rel)`."""
+    out: list[WikiCardSource] = []
+    src_idx_by_key: dict[WikiCardSource, int] = {}
+    source_chunk_map: dict[int, int] = {}
+    titles_by_rel: dict[str, str] = {}
+    d_titles = doc_titles or {}
+    s_titles = source_titles or {}
+    for hp in passages:
+        p = hp.pointer
+        rel = p.rel_posix_path
+        src = WikiCardSource(rel_path=rel, start_line=p.start_line, end_line=p.end_line, source_hash=p.source_hash)
+        if (src_idx := src_idx_by_key.get(src)) is None:
+            src_idx = len(out) + 1
+            src_idx_by_key[src] = src_idx
+            out.append(src)
+        source_chunk_map[p.chunk_id] = src_idx
+        title = s_titles.get(p.chunk_id, "") or d_titles.get(rel, "") or p.title
+        if title and rel not in titles_by_rel:
+            titles_by_rel[rel] = title
+    return tuple(out), source_chunk_map, titles_by_rel
+
+
+def _dump_flow_yaml_items(items: Sequence[Mapping[str, Any]]) -> str:
+    rendered_items: list[str] = []
+    for item in items:
+        dumped = yaml.dump(
+            dict(item),
+            Dumper=_YAML_DUMPER,
+            default_flow_style=True,
+            width=4096,
+            sort_keys=False,
+            allow_unicode=True,
+        )
+        assert isinstance(dumped, str)
+        rendered_items.append("- " + dumped.strip())
+    return "\n".join(rendered_items)
+
+
+def _compile_card_body(
+    body: str,
+    clean_title: str,
+    norm_sources: Sequence[WikiCardSource],
+    source_chunk_map: Mapping[int, int] | None,
+    source_titles: Mapping[str, str] | None,
+) -> str:
+    compiled = _strip_matching_leading_h1(body, clean_title)
+    if source_chunk_map is not None and bool(source_chunk_map):
+        compiled = rewrite_chunk_citations_to_source_refs(compiled, source_chunk_map)
+    if norm_sources and _SOURCES_HEADING_RE.search(compiled) is None:
+        sec = format_markdown_sources_section(norm_sources, source_titles)
+        compiled = f"{compiled}\n\n{sec}" if compiled else sec
+    return compiled
+
+
 def render_wiki_card(
     title: str,
     body: str,
@@ -110,48 +207,64 @@ def render_wiki_card(
     kind: str = "note",
     updated_at: str | None = None,
     relations: Sequence[WikiCardRelation] = (),
+    source_chunk_map: Mapping[int, int] | None = None,
+    source_titles: Mapping[str, str] | None = None,
 ) -> str:
-    """Render a wiki card with YAML frontmatter metadata and a canonical H1 heading."""
+    """Render a wiki card with compact flow-YAML provenance, H1 heading, and CommonMark `## Sources`."""
     if not isinstance(title, str) or not (clean_title := normalize_ast_heading(title)):
         raise ValueError("Wiki card title must be a non-empty string.")
     if not isinstance(body, str):
         raise TypeError("Wiki card body must be a string.")
     if not isinstance(kind, str) or not (clean_kind := kind.strip()):
         raise ValueError("Wiki card kind must be a non-empty string.")
-    norm_sources = validate_sources(sources, context="Wiki card")
-    norm_relations = validate_relations(relations, context="Wiki card")
+    norm_sources = tuple(dict.fromkeys(validate_sources(sources, context="Wiki card")))
+    norm_relations = tuple(dict.fromkeys(validate_relations(relations, context="Wiki card")))
     ts = (
         updated_at.strip()
         if updated_at is not None
         else datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     )
-    meta: dict[str, Any] = {
+    scalar_meta: dict[str, Any] = {
         "kind": clean_kind,
         "stale": bool(stale),
         "updated_at": ts,
-        "sources": [
-            {
-                "rel_path": s.rel_path,
-                "start_line": int(s.start_line),
-                "end_line": int(s.end_line),
-                "source_hash": s.source_hash,
-            }
-            for s in norm_sources
-        ],
     }
+    fm_lines = [yaml.dump(scalar_meta, Dumper=_YAML_DUMPER, sort_keys=False, allow_unicode=True).rstrip("\n")]
+    if not norm_sources:
+        fm_lines.append("sources: []")
+    else:
+        fm_lines.append("sources:")
+        fm_lines.append(
+            _dump_flow_yaml_items(
+                [
+                    {
+                        "rel_path": s.rel_path,
+                        "start_line": int(s.start_line),
+                        "end_line": int(s.end_line),
+                        "source_hash": s.source_hash,
+                    }
+                    for s in norm_sources
+                ]
+            )
+        )
     if norm_relations:
-        meta["relations"] = [
-            {
-                "relation": r.relation,
-                "rel_path": r.rel_path,
-                "start_line": int(r.start_line),
-                "end_line": int(r.end_line),
-                "source_hash": r.source_hash,
-            }
-            for r in norm_relations
-        ]
-    frontmatter = yaml.dump(meta, Dumper=_YAML_DUMPER, sort_keys=False, allow_unicode=True).rstrip("\n")
-    body_rest = _strip_matching_leading_h1(body, clean_title)
+        fm_lines.append("relations:")
+        fm_lines.append(
+            _dump_flow_yaml_items(
+                [
+                    {
+                        "relation": r.relation,
+                        "rel_path": r.rel_path,
+                        "start_line": int(r.start_line),
+                        "end_line": int(r.end_line),
+                        "source_hash": r.source_hash,
+                    }
+                    for r in norm_relations
+                ]
+            )
+        )
+    frontmatter = "\n".join(fm_lines)
+    body_rest = _compile_card_body(body, clean_title, norm_sources, source_chunk_map, source_titles)
     md_section = f"# {clean_title}\n\n{body_rest}\n" if body_rest else f"# {clean_title}\n"
     return f"---\n{frontmatter}\n---\n\n{md_section}"
 
@@ -328,6 +441,8 @@ def write_wiki_card(
     kind: str = "note",
     updated_at: str | None = None,
     relations: Sequence[WikiCardRelation] = (),
+    source_chunk_map: Mapping[int, int] | None = None,
+    source_titles: Mapping[str, str] | None = None,
 ) -> tuple[Path, bool]:
     """Write a wiki card atomically unless an identical semantic card already exists on disk."""
     clean_slug = validate_wiki_slug(slug)
@@ -337,12 +452,12 @@ def write_wiki_card(
     clean_kind = kind.strip()
     if not clean_kind:
         raise ValueError("Wiki card kind must be a non-empty string.")
-    norm_sources = validate_sources(sources, context="Wiki card")
-    norm_relations = validate_relations(relations, context="Wiki card")
+    norm_sources = tuple(dict.fromkeys(validate_sources(sources, context="Wiki card")))
+    norm_relations = tuple(dict.fromkeys(validate_relations(relations, context="Wiki card")))
     root = (wiki_root if isinstance(wiki_root, Path) else Path(wiki_root)).resolve()
     rel_path = f"{clean_slug}.md"
     target = resolve_corpus_path(root, rel_path, resolved_root=True)
-    norm_body = _strip_matching_leading_h1(body, clean_title)
+    norm_body = _compile_card_body(body, clean_title, norm_sources, source_chunk_map, source_titles)
     bool_stale = bool(stale)
 
     if target.is_file():
@@ -373,6 +488,8 @@ def write_wiki_card(
         kind=clean_kind,
         updated_at=updated_at,
         relations=norm_relations,
+        source_chunk_map=None,
+        source_titles=source_titles,
     )
     write_text_atomic(target, rendered, newline="\n")
     return target, True

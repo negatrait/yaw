@@ -24,11 +24,13 @@ from yaw.core import (
     compute_chunk_int_id,
     format_doc_for_embedding,
     inclusive_end_line,
+    is_wiki_rel_path,
     leading_frontmatter_end,
     markdown_heading_level,
     normalize_ast_heading,
     normalize_lf,
     split_lf_lines,
+    strip_wiki_sources_for_indexing,
 )
 from yaw.pipeline.embedder import EMBEDDER, PipelineEmbedder
 from yaw.pipeline.targets import FTS_MODE, FTS_TABLES, ChunkRow, FtsTableKey, SourceChunk
@@ -304,6 +306,26 @@ def _assign_island_bounds(
     return out
 
 
+def _wiki_body_split_slice(
+    rel_path: str,
+    language: str | None,
+    text: str,
+    lines: Sequence[str],
+) -> tuple[str, int, int, int]:
+    """Slice leading YAML frontmatter off wiki Markdown before AST chunking."""
+    if not (is_wiki_rel_path(rel_path) and language == "markdown"):
+        return text, 0, 0, 0
+    fm_end = leading_frontmatter_end(lines)
+    if fm_end <= 0:
+        return text, 0, 0, 0
+    body_start_line = next((ln for ln in range(fm_end + 1, len(lines) + 1) if lines[ln - 1].strip()), 0)
+    if body_start_line <= 0:
+        return "", 0, 0, fm_end
+    line_shift = body_start_line - 1
+    char_offset = sum(len(lines[i]) + 1 for i in range(line_shift))
+    return text[char_offset:], char_offset, line_shift, fm_end
+
+
 @coco.fn
 def chunk_file_content(
     rel_path: str,
@@ -319,46 +341,51 @@ def chunk_file_content(
         return ()
     lines = split_lf_lines(text)
     language = detect_code_language(filename=rel_path)
-    source = CodeSource(text, language=language)
-    chunks = _SPLITTER.split(source, chunk_size, min_chunk_size=min_chunk_size, chunk_overlap=chunk_overlap)
+    split_text, char_offset, line_shift, fm_end = _wiki_body_split_slice(rel_path, language, text, lines)
+    split_source = CodeSource(split_text, language=language)
+    chunks = _SPLITTER.split(split_source, chunk_size, min_chunk_size=min_chunk_size, chunk_overlap=chunk_overlap)
     kept: list[tuple[int, int, int, int, str]] = []
     for chunk in chunks:
-        cs, ce = int(chunk.start.char_offset), int(chunk.end.char_offset)
-        body = text[cs:ce]
+        rel_cs, rel_ce = int(chunk.start.char_offset), int(chunk.end.char_offset)
+        body = split_text[rel_cs:rel_ce]
         if not body.strip():
             continue
         size = len(body.encode("utf-8"))
         if size > chunk_size:
             raise ValueError(
-                f"{rel_path}:{chunk.start.line}: native chunk is {size} bytes, exceeding chunk_size={chunk_size}"
+                f"{rel_path}:{line_shift + chunk.start.line}: native chunk is {size} bytes, "
+                f"exceeding chunk_size={chunk_size}"
             )
-        sl = int(chunk.start.line)
-        el = inclusive_end_line(sl, int(chunk.end.line), int(chunk.end.column))
-        kept.append((sl, el, cs, ce, body))
+        sl = line_shift + int(chunk.start.line)
+        el = line_shift + inclusive_end_line(int(chunk.start.line), int(chunk.end.line), int(chunk.end.column))
+        kept.append((sl, el, char_offset + rel_cs, char_offset + rel_ce, body))
     if not kept:
         return ()
 
     if language is not None:
+        source = CodeSource(text, language=language) if line_shift > 0 else split_source
         line_spans = _compute_line_positions(lines)
         is_md = language == "markdown"
-        fm_end = leading_frontmatter_end(lines) if is_md else 0
+        full_fm_end = leading_frontmatter_end(lines) if is_md else 0
         anchors = [
-            _probe_chunk_anchor(lines, line_spans, source, sl, el, is_markdown=is_md, frontmatter_end=fm_end)
+            _probe_chunk_anchor(lines, line_spans, source, sl, el, is_markdown=is_md, frontmatter_end=full_fm_end)
             for sl, el, *_ in kept
         ]
     else:
         anchors = [None] * len(kept)
 
     islands = _assign_island_bounds(kept, anchors, lines)
+    fm_hash = fingerprint_str("\n".join(lines[:fm_end])).hex() if fm_end > 0 else ""
     out: list[SourceChunk] = []
     for (sl, el, cs, ce, body), (is_s, is_e, title) in zip(kept, islands, strict=True):
         source_hash = fingerprint_str("\n".join(lines[sl - 1 : el])).hex()
-        cid = compute_chunk_int_id(rel_path, sl, el, cs, ce, source_hash)
+        id_hash = f"{source_hash}:{fm_hash}" if fm_hash else source_hash
+        cid = compute_chunk_int_id(rel_path, sl, el, cs, ce, id_hash)
         out.append(SourceChunk(cid, rel_path, source_hash, sl, el, cs, ce, is_s, is_e, title, body))
     return tuple(out)
 
 
-@coco.fn(memo=True, version=10)
+@coco.fn(memo=True, version=11)
 async def _process_file(
     file: FileLike[Any],
     chunks_target: sqlite.TableTarget[ChunkRow],
@@ -381,10 +408,15 @@ async def _process_file(
     )
     if not pieces:
         return 0
+    is_wiki = is_wiki_rel_path(rel_path)
+    index_bodies = [strip_wiki_sources_for_indexing(p.body) if is_wiki else p.body for p in pieces]
     vecs = await asyncio.gather(
-        *(embedder.embed(format_doc_for_embedding(p.body, title=p.title, task_mode=task_mode)) for p in pieces)
+        *(
+            embedder.embed(format_doc_for_embedding(idx_body, title=p.title, task_mode=task_mode))
+            for p, idx_body in zip(pieces, index_bodies, strict=True)
+        )
     )
-    for piece, vec in zip(pieces, vecs, strict=True):
+    for piece, idx_body, vec in zip(pieces, index_bodies, vecs, strict=True):
         chunks_target.declare_row(
             row=ChunkRow(
                 chunk_id=piece.chunk_id,
@@ -403,7 +435,7 @@ async def _process_file(
         coco.declare_target_state(
             fts_target.target_state(
                 (piece.chunk_id,),
-                (normalize_fts_unicode61(piece.title), normalize_fts_unicode61(piece.body)),
+                (normalize_fts_unicode61(piece.title), normalize_fts_unicode61(idx_body)),
             )
         )
     return len(pieces)

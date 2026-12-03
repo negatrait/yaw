@@ -110,23 +110,23 @@ def _resolve_overlay_sources(
     corpus_root: Path,
     base_wiki_root: Path | None,
     raw_root: Path | None,
-) -> tuple[ywiki.WikiCardSource, ...]:
+) -> tuple[tuple[ywiki.WikiCardSource, ...], dict[int, int], dict[str, str]]:
     ranked = [(cid, 1.0) for cid in dict.fromkeys(int(c) for c in cited_ids) if base_index.pos_of(cid) is not None]
     if not ranked:
-        return ()
+        return (), {}, {}
     raw = yret.hydrate_chunk_ids(
         base_index, ranked, corpus_root, conn=base_conn, strict=False, wiki_root=base_wiki_root, raw_root=raw_root
     )
-    sources: list[ywiki.WikiCardSource] = []
-    for hp in ywiki.verify_wiki_passages_freshness(raw, corpus_root, base_wiki_root, raw_root=raw_root):
-        p = hp.pointer
+    fresh = [
+        hp
+        for hp in ywiki.verify_wiki_passages_freshness(raw, corpus_root, base_wiki_root, raw_root=raw_root)
         if (
             not hp.stale_on_disk
-            and not yc.is_wiki_rel_path(p.rel_posix_path)
-            and not yc.is_raw_rel_path(p.rel_posix_path)
-        ):
-            sources.append(ywiki.WikiCardSource(p.rel_path, p.start_line, p.end_line, p.source_hash))
-    return tuple(sources)
+            and not yc.is_wiki_rel_path(hp.pointer.rel_posix_path)
+            and not yc.is_raw_rel_path(hp.pointer.rel_posix_path)
+        )
+    ]
+    return ywiki.build_wiki_card_sources(fresh, doc_titles=base_index.doc_titles)
 
 
 def _build_overlay_index(
@@ -147,19 +147,42 @@ def _build_overlay_index(
     cited_ids: Sequence[int],
 ) -> tuple[sqlite3.Connection, yret.RetrievalIndex]:
     _copy_base_wiki_cards(base_wiki_root, overlay_wiki)
-    sources = _resolve_overlay_sources(base_conn, base_index, cited_ids, corpus_root, base_wiki_root, raw_root)
+    sources, source_chunk_map, source_titles = _resolve_overlay_sources(
+        base_conn, base_index, cited_ids, corpus_root, base_wiki_root, raw_root
+    )
     clean_slug = ywiki.validate_wiki_slug(slug)
-    ywiki.write_wiki_card(overlay_wiki, clean_slug, pref_label, rendered_body, sources=sources, kind=kind)
+    ywiki.write_wiki_card(
+        overlay_wiki,
+        clean_slug,
+        pref_label,
+        rendered_body,
+        sources=sources,
+        kind=kind,
+        source_chunk_map=source_chunk_map,
+        source_titles=source_titles,
+    )
     card_text = ywiki.read_wiki_card(overlay_wiki, clean_slug)
     lines = yc.split_lf_lines(card_text)
     rel_path = yc.make_wiki_rel_path(f"{clean_slug}.md")
-    sl, el = 1, max(1, len(lines))
-    cs, ce = 0, len(card_text)
+    fm_end = yc.leading_frontmatter_end(lines)
+    sl = next((ln for ln in range(fm_end + 1, len(lines) + 1) if lines[ln - 1].strip()), 1) if fm_end > 0 else 1
+    el = max(sl, len(lines))
+    cs = sum(len(lines[i]) + 1 for i in range(sl - 1)) if sl > 1 else 0
+    ce = len(card_text)
+    chunk_body = card_text[cs:ce]
     _, source_hash = yret.verify_source_fingerprint(
         corpus_root, rel_path, sl, el, "", wiki_root=overlay_wiki, raw_root=raw_root
     )
-    cid = yc.compute_chunk_int_id(rel_path, sl, el, cs, ce, source_hash)
-    emb_raw = embed_fn([yc.format_doc_for_embedding(card_text, title=pref_label, task_mode=task_mode)])
+    if fm_end > 0:
+        _, fm_hash = yret.verify_source_fingerprint(
+            corpus_root, rel_path, 1, fm_end, "", wiki_root=overlay_wiki, raw_root=raw_root
+        )
+        id_hash = f"{source_hash}:{fm_hash}"
+    else:
+        id_hash = source_hash
+    cid = yc.compute_chunk_int_id(rel_path, sl, el, cs, ce, id_hash)
+    index_body = yc.strip_wiki_sources_for_indexing(chunk_body)
+    emb_raw = embed_fn([yc.format_doc_for_embedding(index_body, title=pref_label, task_mode=task_mode)])
     emb_unit = yret.normalize_embedding_batch(
         emb_raw, expected_rows=1, expected_dim=base_index.dim, label="Overlay slip"
     )[0]
@@ -179,11 +202,11 @@ def _build_overlay_index(
         overlay_conn.execute(
             "INSERT INTO chunks (chunk_id, embedding_f16, rel_path, source_hash, start_line, end_line, "
             "char_start, char_end, ast_island_start, ast_island_end, title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (cid, emb_f16, rel_path, source_hash, sl, el, cs, ce, 1, 1, pref_label),
+            (cid, emb_f16, rel_path, source_hash, sl, el, cs, ce, sl, el, pref_label),
         )
         overlay_conn.execute(
             "INSERT OR REPLACE INTO chunk_fts(rowid, title, body) VALUES (?, ?, ?)",
-            (cid, yret.normalize_fts_unicode61(pref_label), yret.normalize_fts_unicode61(card_text)),
+            (cid, yret.normalize_fts_unicode61(pref_label), yret.normalize_fts_unicode61(index_body)),
         )
         overlay_conn.commit()
         artifacts = yret.compute_index_artifacts(overlay_conn, corpus_root, wiki_root=overlay_wiki, raw_root=raw_root)

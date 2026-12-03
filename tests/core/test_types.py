@@ -271,6 +271,7 @@ class TypesTests(unittest.TestCase):
 
     def test_retired_legacy_types_removed(self):
         expected_all = [
+            "CITATION_BLOCK_RE",
             "CTRL_CHAR_RE",
             "ChunkPointer",
             "DASH_RE",
@@ -313,6 +314,7 @@ class TypesTests(unittest.TestCase):
             "strip_inline_citations",
             "strip_raw_rel_path",
             "strip_wiki_rel_path",
+            "strip_wiki_sources_for_indexing",
         ]
         self.assertEqual(core_types.__all__, expected_all)
         for retired in (
@@ -547,3 +549,29 @@ class TypesTests(unittest.TestCase):
 
         self.assertEqual(extract_inline_chunk_ids("Fact [chunk_id=4, 7; chunk_id=4]."), [4, 7])
         self.assertEqual(strip_inline_citations("Fact [chunk_id=4, 7] ."), "Fact.")
+
+        wiki_body = (
+            "# Bridge Card\n\n"
+            "Summary bridge sentence [1] [2].\n\n"
+            "## Facts\n"
+            "- Bullet claim one [1].\n\n"
+            "## Sources\n"
+            '[1]: alpha.md#L1-L2 "Alpha"\n'
+            '[2]: beta.md#L3-L4 "Beta"\n'
+        )
+        stripped_wiki = core_types.strip_wiki_sources_for_indexing(wiki_body)
+        self.assertEqual(
+            stripped_wiki,
+            "# Bridge Card\n\nSummary bridge sentence.\n\n## Facts\n- Bullet claim one.",
+        )
+        self.assertNotIn("## Sources", stripped_wiki)
+        self.assertNotIn("alpha.md", stripped_wiki)
+        # Sources-only chunks yield empty indexing text instead of leaking source definitions
+        only_sources = '## Sources\n[1]: alpha.md#L1-L2 "Alpha"\n'
+        self.assertEqual(core_types.strip_wiki_sources_for_indexing(only_sources), "")
+        # Continuation source definitions are stripped while code spans preserve brackets
+        mixed = 'Check `items[0]` and ```python\narr[1]\n``` against policy [1].\n[5]: beta.md#L1-L2 "Beta"\n'
+        self.assertEqual(
+            core_types.strip_wiki_sources_for_indexing(mixed),
+            "Check `items[0]` and ```python\narr[1]\n``` against policy.",
+        )

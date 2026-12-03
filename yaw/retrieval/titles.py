@@ -201,6 +201,33 @@ def _flush_source_item(cur: dict[str, str], out: list[tuple[str, int, int, str]]
     return {}
 
 
+def _split_flow_yaml_items(inner: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    quote: str | None = None
+    escape = False
+    for idx, ch in enumerate(inner):
+        if escape:
+            escape = False
+            continue
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                escape = True
+            elif ch == quote:
+                if quote == "'" and idx + 1 < len(inner) and inner[idx + 1] == "'":
+                    escape = True
+                else:
+                    quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == ",":
+            parts.append(inner[start:idx])
+            start = idx + 1
+    parts.append(inner[start:])
+    return parts
+
+
 def _consume_source_line(
     stripped: str,
     indent: int,
@@ -212,7 +239,7 @@ def _consume_source_line(
         cur = _flush_source_item(cur, out)
         rest = stripped[1:].strip()
         if rest.startswith("{") and rest.endswith("}"):
-            for part in rest[1:-1].split(","):
+            for part in _split_flow_yaml_items(rest[1:-1]):
                 if (kv := _parse_yaml_kv(part)) is not None:
                     cur[kv[0]] = kv[1]
             cur = _flush_source_item(cur, out)
