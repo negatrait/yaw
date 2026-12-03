@@ -312,12 +312,13 @@ def _build_slip_observation(cfg: Any, idx: Any, corpus_root: Path) -> tuple[str,
     seen_headers = {int(c) for c in _CID_IN_PROMPT_RE.findall(slip_obs)}
     next_cids = [int(n) for n in re.findall(r"(?:next:|,)\s*(\d+)\s+\"[^\"]+\"\s+\(", slip_obs)]
     link_cids = [
-        int(m)
+        int(tok)
         for pair in re.findall(
-            r'(?:links:|,)\s*(\d+)(?:\s+"[^"]*")?\s*(?:->|~pmi\("[^"]*"\)~)\s*(\d+)(?:\s+"[^"]*")?',
+            r'(?:links:|,)\s*(#?\d+)(?:\s+"[^"]*")?\s*(?:->|~pmi\("[^"]*"\)~)\s*(#?\d+)(?:\s+"[^"]*")?',
             slip_obs,
         )
-        for m in pair
+        for tok in pair
+        if not tok.startswith("#")
     ]
     bare_only = [cid for cid in (*next_cids, *link_cids) if cid not in seen_headers]
     assert bare_only, f"Expected bare ID in next/links outside headers: {slip_obs}"

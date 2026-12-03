@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -14,6 +14,11 @@ import scipy.sparse as sp
 from numpy.typing import NDArray
 
 from yaw.core import ChunkPointer
+
+type CodeEdgeFn = Callable[
+    [int, str, Sequence[str], Sequence[tuple[int, int, int]], Mapping[str, int]],
+    Mapping[int, set[int]],
+]
 
 CACHE_LOCK = threading.Lock()
 CACHE_MAX_ENTRIES = 4_096

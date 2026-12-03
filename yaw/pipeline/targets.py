@@ -18,6 +18,7 @@ from cocoindex.connectorkits.fingerprint import fingerprint_object
 from cocoindex.connectors import sqlite
 
 from yaw.core import require_corpus_dir
+from yaw.pipeline.code_graph import build_code_edge_extractor
 from yaw.retrieval import (
     IVF_MIN_CHUNKS,
     clear_ivf_cache_for_conn,
@@ -404,7 +405,12 @@ def _plan_index_reconcile_on_conn(
                 return ("optimize_only" if optimize_fts is True else "noop"), n, prev_n, None
             pass1 = (p1_n, p1_dim, p1_vsha, p1_ssha, mean_vec)
         artifacts = compute_index_artifacts(
-            conn, resolved_root, wiki_root=resolved_wiki, raw_root=resolved_raw, pass1=pass1
+            conn,
+            resolved_root,
+            wiki_root=resolved_wiki,
+            raw_root=resolved_raw,
+            pass1=pass1,
+            code_edge_fn=build_code_edge_extractor(conn),
         )
         return "write", n, prev_n, artifacts
 

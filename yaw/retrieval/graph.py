@@ -26,7 +26,7 @@ from yaw.retrieval.titles import (
     hydrate_doc_chunks_iter,
     verified_wiki_source_docs,
 )
-from yaw.retrieval.types import CJK_RUN_RE, SENT_SPLIT_RE, WORD_TOK_RE, ChunkColumns, CitationGraph
+from yaw.retrieval.types import CJK_RUN_RE, SENT_SPLIT_RE, WORD_TOK_RE, ChunkColumns, CitationGraph, CodeEdgeFn
 
 _RADIX_BUCKETS = 64
 _RADIX_BUF_BYTES = 262_144
@@ -240,6 +240,104 @@ def _finalize_pmi_csr(
     return pmi_indptr, pmi_indices, cpmi_indptr, cpmi_indices, pmi_terms
 
 
+def _merge_capped_code_edges(
+    targets_by_chunk: dict[int, set[int]],
+    code_targets_by_doc: Mapping[int, Mapping[int, set[int]]],
+    path_idx: NDArray[np.uint32],
+    wiki_doc_indices: Collection[int],
+    nd: int,
+    n: int,
+) -> None:
+    citing_docs: dict[int, set[int]] = {}
+    clean_edges: list[tuple[int, int]] = []
+    for src_doc, chunk_map in code_targets_by_doc.items():
+        for u, dst_set in chunk_map.items():
+            if not (0 <= u < n) or int(path_idx[u]) != src_doc:
+                continue
+            for dst in dst_set:
+                if 0 <= dst < nd and dst != src_doc and dst not in wiki_doc_indices:
+                    citing_docs.setdefault(dst, set()).add(src_doc)
+                    clean_edges.append((u, dst))
+    db_code = max(4, math.ceil(math.sqrt(max(1, nd))))
+    allowed_dsts = {dst for dst, srcs in citing_docs.items() if len(srcs) <= db_code}
+    for u, dst in clean_edges:
+        if dst in allowed_dsts:
+            targets_by_chunk.setdefault(u, set()).add(dst)
+
+
+def _stream_doc_citation_targets(
+    conn: sqlite3.Connection,
+    cols: ChunkColumns,
+    dc_indptr: NDArray[np.int32],
+    dc_indices: NDArray[np.int32],
+    c_root: Path,
+    w_root: Path | None,
+    r_root: Path | None,
+    tbfw_clean: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]],
+    tk_to_docs: Mapping[tuple[str, ...], tuple[int, ...]],
+    wiki_doc_indices: set[int],
+    path_to_doc: Mapping[str, int],
+    verify_file_cache: FileCache,
+    verify_path_cache: dict[tuple[Path, str], Path],
+    code_edge_fn: CodeEdgeFn | None,
+) -> dict[int, set[int]]:
+    wiki_targets_by_doc: dict[int, set[int]] = {}
+    code_targets_by_doc: dict[int, Mapping[int, set[int]]] = {}
+
+    def _on_doc_lines(doc_pos: int, rel: str, lines: Sequence[str]) -> None:
+        if doc_pos in wiki_doc_indices:
+            wiki_targets_by_doc[doc_pos] = verified_wiki_source_docs(
+                lines,
+                doc_pos,
+                path_to_doc,
+                wiki_doc_indices,
+                c_root,
+                w_root,
+                r_root,
+                verify_file_cache,
+                verify_path_cache,
+            )
+        elif code_edge_fn is not None:
+            s_d, e_d = int(dc_indptr[doc_pos]), int(dc_indptr[doc_pos + 1])
+            chunk_spans = [
+                (int(u), int(cols.start_line[u]), int(cols.end_line[u])) for u in dc_indices[s_d:e_d].tolist()
+            ]
+            if edges := code_edge_fn(doc_pos, rel, lines, chunk_spans, path_to_doc):
+                code_targets_by_doc[doc_pos] = edges
+
+    targets_by_chunk: dict[int, set[int]] = {}
+    for doc_pos, _rel, _title, chunk_texts in hydrate_doc_chunks_iter(
+        conn,
+        cols,
+        dc_indptr,
+        dc_indices,
+        c_root,
+        wiki_root=w_root,
+        raw_root=r_root,
+        on_doc_lines=_on_doc_lines if (wiki_doc_indices or code_edge_fn is not None) else None,
+    ):
+        wiki_srcs = wiki_targets_by_doc.get(doc_pos)
+        is_wiki_doc = doc_pos in wiki_doc_indices
+        for u, raw_chunk in chunk_texts:
+            targets = collect_chunk_targets(raw_chunk, doc_pos, tbfw_clean, tk_to_docs) if tk_to_docs else set()
+            if is_wiki_doc:
+                if wiki_srcs is not None:
+                    targets.update(wiki_srcs)
+                targets.difference_update(wiki_doc_indices)
+            if targets:
+                targets_by_chunk[u] = targets
+    if code_targets_by_doc:
+        _merge_capped_code_edges(
+            targets_by_chunk,
+            code_targets_by_doc,
+            cols.path_idx,
+            wiki_doc_indices,
+            len(cols.distinct_paths),
+            int(cols.chunk_ids.size),
+        )
+    return targets_by_chunk
+
+
 def _build_citation_csr_streaming(
     conn: sqlite3.Connection,
     cols: ChunkColumns,
@@ -251,6 +349,7 @@ def _build_citation_csr_streaming(
     prop_nouns: frozenset[str],
     db: int,
     r_root: Path | None = None,
+    code_edge_fn: CodeEdgeFn | None = None,
 ) -> tuple[NDArray[np.int32], NDArray[np.int32], NDArray[np.int32], NDArray[np.int32]]:
     n = int(cols.chunk_ids.size)
     nd = len(cols.distinct_paths)
@@ -271,46 +370,30 @@ def _build_citation_csr_streaming(
     path_to_doc = {dp: i for i, dp in enumerate(cols.distinct_paths)}
     verify_file_cache: FileCache = {}
     verify_path_cache: dict[tuple[Path, str], Path] = {}
-    wiki_targets_by_doc: dict[int, set[int]] = {}
-
-    def _on_doc_lines(doc_pos: int, _rel: str, lines: Sequence[str]) -> None:
-        if doc_pos in wiki_doc_indices:
-            wiki_targets_by_doc[doc_pos] = verified_wiki_source_docs(
-                lines,
-                doc_pos,
-                path_to_doc,
-                wiki_doc_indices,
-                c_root,
-                w_root,
-                r_root,
-                verify_file_cache,
-                verify_path_cache,
-            )
 
     fwd_u: list[int] = []
     fwd_d: list[int] = []
-    if tk_to_docs:
-        for doc_pos, _rel, _title, chunk_texts in hydrate_doc_chunks_iter(
+    if tk_to_docs or code_edge_fn is not None:
+        targets_by_chunk = _stream_doc_citation_targets(
             conn,
             cols,
             dc_indptr,
             dc_indices,
             c_root,
-            wiki_root=w_root,
-            raw_root=r_root,
-            on_doc_lines=_on_doc_lines if wiki_doc_indices else None,
-        ):
-            wiki_srcs = wiki_targets_by_doc.get(doc_pos)
-            is_wiki_doc = doc_pos in wiki_doc_indices
-            for u, raw_chunk in chunk_texts:
-                targets = collect_chunk_targets(raw_chunk, doc_pos, tbfw_clean, tk_to_docs)
-                if is_wiki_doc:
-                    if wiki_srcs is not None:
-                        targets.update(wiki_srcs)
-                    targets.difference_update(wiki_doc_indices)
-                for di in targets:
-                    fwd_u.append(u)
-                    fwd_d.append(di)
+            w_root,
+            r_root,
+            tbfw_clean,
+            tk_to_docs,
+            wiki_doc_indices,
+            path_to_doc,
+            verify_file_cache,
+            verify_path_cache,
+            code_edge_fn,
+        )
+        for u, targets in targets_by_chunk.items():
+            for di in targets:
+                fwd_u.append(u)
+                fwd_d.append(di)
     elif wiki_doc_indices:
         collect_wiki_only_edges(
             cols,
@@ -512,6 +595,7 @@ def build_citation_graph(
     *,
     wiki_root: Path | str | None = None,
     raw_root: Path | str | None = None,
+    code_edge_fn: CodeEdgeFn | None = None,
 ) -> CitationGraph:
     """Stream chunks one file at a time and build CSR title-reference and 64-way radix PMI graphs."""
     c_root = require_corpus_dir(corpus_root)
@@ -531,7 +615,17 @@ def build_citation_graph(
         del surviving
         doc_titles_norm = {dp: dt for dp, dt in zip(cols.distinct_paths, doc_titles_tup, strict=True) if dt}
         fi, fx, ri, rx = _build_citation_csr_streaming(
-            conn, cols, dc_indptr, dc_indices, c_root, w_root, doc_titles_norm, prop_nouns, db, r_root
+            conn,
+            cols,
+            dc_indptr,
+            dc_indices,
+            c_root,
+            w_root,
+            doc_titles_norm,
+            prop_nouns,
+            db,
+            r_root,
+            code_edge_fn=code_edge_fn,
         )
     return CitationGraph(
         fi=fi,

@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Any, TypeGuard
 
 from yaw.core import HydratedPassage
@@ -110,12 +110,15 @@ def _build_next_entries(
     next_candidates: Sequence[tuple[int, float]] | None,
     index: RetrievalIndex | None,
     next_titles: Mapping[int, str] | None,
+    *,
+    exclude_cids: Collection[int] = (),
 ) -> list[dict[str, Any]]:
     if next_candidates is None or not bool(next_candidates):
         return []
     return [
         {"chunk_id": int(cid), "score": float(sc), "label": _resolve_next_label(int(cid), index, next_titles)}
         for cid, sc in next_candidates
+        if int(cid) not in exclude_cids
     ]
 
 
@@ -163,6 +166,7 @@ def build_recall_payload(
 ) -> dict[str, Any]:
     """Assemble the canonical sparse-by-truth recall payload with strictly in-RAM/SQLite-prefetched next labels."""
     results = [_serialize_result_item(rank, hp) for rank, hp in enumerate(passages, start=1)]
+    shown_cids = {int(item["chunk_id"]) for item in results}
     payload: dict[str, Any] = {"results": results}
 
     eff_log_bf, eff_cov, eff_next, eff_links, eff_uncov, eff_abs = _resolve_recall_fields(
@@ -175,7 +179,7 @@ def build_recall_payload(
         payload["coverage"] = float(eff_cov)
     if results and (gaps := _build_query_gaps(eff_uncov, eff_abs)):
         payload["query_gaps"] = gaps
-    if next_entries := _build_next_entries(eff_next, index, next_titles):
+    if next_entries := _build_next_entries(eff_next, index, next_titles, exclude_cids=shown_cids):
         payload["next"] = next_entries
     if (
         eff_links is not None
@@ -188,6 +192,19 @@ def build_recall_payload(
     return payload
 
 
+def _shown_ranks_from_ids(cids: Iterable[int]) -> dict[int, int]:
+    shown_ranks: dict[int, int] = {}
+    for rank, cid in enumerate(cids, start=1):
+        shown_ranks.setdefault(int(cid), rank)
+    return shown_ranks
+
+
+def _format_link_endpoint(cid: int, label: str, shown_ranks: Mapping[int, int] | None) -> str:
+    clean = sanitize_slip_label(label)
+    tok = f"#{shown_ranks[cid]}" if shown_ranks is not None and cid in shown_ranks else str(cid)
+    return f'{tok} "{clean}"' if clean and clean != str(cid) else tok
+
+
 def _format_link_part(
     kind: object,
     src: int,
@@ -196,12 +213,11 @@ def _format_link_part(
     *,
     src_label: str = "",
     dst_label: str = "",
+    shown_ranks: Mapping[int, int] | None = None,
 ) -> str | None:
     src_i, dst_i = int(src), int(dst)
-    clean_src = sanitize_slip_label(src_label)
-    clean_dst = sanitize_slip_label(dst_label)
-    src_part = f'{src_i} "{clean_src}"' if clean_src and clean_src != str(src_i) else str(src_i)
-    dst_part = f'{dst_i} "{clean_dst}"' if clean_dst and clean_dst != str(dst_i) else str(dst_i)
+    src_part = _format_link_endpoint(src_i, src_label, shown_ranks)
+    dst_part = _format_link_endpoint(dst_i, dst_label, shown_ranks)
     if kind == "cite":
         return f"{src_part} -> {dst_part}"
     if kind == "pmi":
@@ -211,11 +227,37 @@ def _format_link_part(
     raise ValueError(f"Unsupported recall link kind: {kind!r}")
 
 
+def _format_next_line(
+    raw_next: Sequence[Mapping[str, Any] | tuple[int, float]] | None,
+    *,
+    index: RetrievalIndex | None = None,
+    next_titles: Mapping[int, str] | None = None,
+    shown_ranks: Mapping[int, int] | None = None,
+) -> str | None:
+    if raw_next is None or not bool(raw_next):
+        return None
+    parts: list[str] = []
+    for item in raw_next:
+        if isinstance(item, Mapping):
+            cid = int(item["chunk_id"])
+            sc = float(item["score"])
+            label = sanitize_slip_label(str(item.get("label") or ""))
+        else:
+            cid_raw, sc_raw = item
+            cid, sc = int(cid_raw), float(sc_raw)
+            label = _resolve_next_label(cid, index, next_titles)
+        if shown_ranks is not None and cid in shown_ranks:
+            continue
+        parts.append(f'{cid} "{label}" ({sc:.3f})')
+    return f"next: {', '.join(parts)}" if parts else None
+
+
 def _format_links_line(
     raw_links: Sequence[Mapping[str, Any] | tuple[str, int, int, str]],
     *,
     index: RetrievalIndex | None = None,
     next_titles: Mapping[int, str] | None = None,
+    shown_ranks: Mapping[int, int] | None = None,
 ) -> str | None:
     parts: list[str] = []
     for link in raw_links:
@@ -229,7 +271,9 @@ def _format_links_line(
             src_i, dst_i = int(src), int(dst)
             src_lbl = _resolve_next_label(src_i, index, next_titles)
             dst_lbl = _resolve_next_label(dst_i, index, next_titles)
-        part = _format_link_part(kind, src_i, dst_i, term, src_label=src_lbl, dst_label=dst_lbl)
+        part = _format_link_part(
+            kind, src_i, dst_i, term, src_label=src_lbl, dst_label=dst_lbl, shown_ranks=shown_ranks
+        )
         if part is not None:
             parts.append(part)
     return f"links: {', '.join(parts)}" if parts else None
@@ -308,18 +352,28 @@ def format_passages_text(
         for hp in passages
     ]
     lines.append("\n\n".join(blocks))
+    shown_ranks = _shown_ranks_from_ids(hp.pointer.chunk_id for hp in passages)
 
-    if search_result is not None and search_result.next_candidates:
-        next_parts = [
-            f'{int(cid)} "{_resolve_next_label(int(cid), index, next_titles)}" ({float(sc):.3f})'
-            for cid, sc in search_result.next_candidates
-        ]
-        lines.append(f"next: {', '.join(next_parts)}")
+    if (
+        search_result is not None
+        and (
+            next_line := _format_next_line(
+                search_result.next_candidates, index=index, next_titles=next_titles, shown_ranks=shown_ranks
+            )
+        )
+        is not None
+    ):
+        lines.append(next_line)
 
     if (
         search_result is not None
         and search_result.links
-        and (links_line := _format_links_line(search_result.links, index=index, next_titles=next_titles)) is not None
+        and (
+            links_line := _format_links_line(
+                search_result.links, index=index, next_titles=next_titles, shown_ranks=shown_ranks
+            )
+        )
+        is not None
     ):
         lines.append(links_line)
 
@@ -357,16 +411,13 @@ def format_recall_text(payload: Mapping[str, Any], *, include_title: bool = Fals
         for src in (item["source"],)
     ]
     lines.append("\n\n".join(blocks))
+    shown_ranks = _shown_ranks_from_ids(int(item["chunk_id"]) for item in results)
 
-    if raw_next := payload.get("next"):
-        next_parts = [
-            f'{int(n["chunk_id"])} "{sanitize_slip_label(str(n.get("label", "")))}" ({float(n["score"]):.3f})'
-            for n in raw_next
-        ]
-        lines.append(f"next: {', '.join(next_parts)}")
+    if (next_line := _format_next_line(payload.get("next"), shown_ranks=shown_ranks)) is not None:
+        lines.append(next_line)
 
     raw_links = payload.get("links")
-    if raw_links and (links_line := _format_links_line(raw_links)) is not None:
+    if raw_links and (links_line := _format_links_line(raw_links, shown_ranks=shown_ranks)) is not None:
         lines.append(links_line)
 
     if payload.get("card_queued"):

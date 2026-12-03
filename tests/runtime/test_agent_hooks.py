@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.server
 import importlib
 import io
 import json
+import math
 import os
 import re
 import sqlite3
@@ -218,6 +220,7 @@ def test_workspace_plugin_manifest_mcp_hooks_skill_and_hygiene(tmp_path: Path) -
         HOOKS_JSON_PATH,
         HOOK_SCRIPT_PATH,
         SKILL_MD_PATH,
+        PROJECT_ROOT / "yaw" / "runtime" / "hook_transcript.py",
         PROJECT_ROOT / "yaw" / "runtime" / "session_hook.py",
     ):
         text = path.read_text(encoding="utf-8")
@@ -303,7 +306,8 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
         env_extra=env_live,
     )
     pre_msg = out_pre0["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "[chunk_id=" in pre_msg
+    assert "[#1 id=" in pre_msg
+    assert "score=" not in pre_msg
     assert "log_bf=" not in pre_msg
     assert "Pursuit telemetry:" not in pre_msg
     assert "apollo.md" in pre_msg
@@ -319,14 +323,14 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
                 "hookEventName": "PreInvocation",
                 "conversationId": "conv-dedup",
                 "invocationNum": 0,
-                "lastUserInput": "Check Apollo 11 orbital booster calibration",
+                "lastUserInput": "Check Apollo 11 orbital booster calibration api_key=sk-secret-99999999",
             },
             env_extra=env_live,
         )
         == {}
     )
 
-    # Intermediate agent tool rounds (invocationNum >= 1) stay silent even with new assistant transcript entries
+    # Intermediate agent tool rounds (invocationNum >= 1) with same query stay silent without error or >=2 backticks
     with transcript.open("a", encoding="utf-8") as fh:
         fh.write(
             json.dumps(
@@ -346,7 +350,7 @@ def test_hooks_end_to_end_over_live_streamable_http_mcp_and_offline_fail_open(
                     "conversationId": "conv-dedup",
                     "invocationNum": mid_inv,
                     "transcriptPath": str(transcript),
-                    "lastUserInput": "Apollo 11 lunar descent",
+                    "lastUserInput": "Check Apollo 11 orbital booster calibration api_key=sk-secret-99999999",
                 },
                 env_extra=env_live,
             )
@@ -735,8 +739,10 @@ def test_transcript_tail_seek_large_jsonl_and_utf8_boundary(tmp_path: Path, monk
         mod._extract_invocation_query(
             {"invocationNum": 3, "transcriptPath": str(transcript), "lastUserInput": "fallback query text"}
         )
-        == ""
+        == "fallback query text"
     )
+    assert mod._extract_invocation_query({"invocationNum": -1, "lastUserInput": "User prompt text"}) == ""
+    assert mod._extract_invocation_query({"invocationNum": True, "lastUserInput": "User prompt text"}) == ""
     assert (
         mod._extract_invocation_query({"invocationNum": 0, "lastUserInput": "User prompt text"}) == "User prompt text"
     )
@@ -1243,10 +1249,13 @@ def test_pre_invocation_graph_footer_gaps_and_headroom(
             ),
         ],
     }
-    msg, ids, _ = mod._format_pre_invocation_payload(sample_fresh, structured_content=sc_full)
+    msg, ids, _, resp_hashes = mod._format_pre_invocation_payload(sample_fresh, structured_content=sc_full)
     assert ids == [11]
+    assert resp_hashes == [mod._hash_normalized_text(sample_fresh[0]["text"])]
     assert len(msg) <= 6000
     assert msg.startswith("YAW relevant corpus context (verify disk paths/lines before citing):")
+    assert "[#1 id=11] apollo.md:1-4" in msg
+    assert "score=" not in msg
     assert "log_bf=" not in msg and "Pursuit telemetry:" not in msg
     assert "gaps: in corpus (not shown): zircaloy | not in corpus: quasarzx" in msg
     expected_next = (
@@ -1255,7 +1264,7 @@ def test_pre_invocation_graph_footer_gaps_and_headroom(
     )
     assert expected_next in msg
     assert "Already Injected" not in msg and "Overflow Fourth" not in msg
-    assert 'Graph links (citations & shared rare terms): 11 "Apollo" -> 21 "Booster Spec"' in msg
+    assert 'Graph links (citations & shared rare terms): #1 "Apollo" -> 21 "Booster Spec"' in msg
     assert '~pmi("rare6")~' in msg and '~pmi("rare7")~' not in msg
 
     # 2. Live PreInvocation over MCP returns readable corpus context without log_bf / Pursuit telemetry
@@ -1281,6 +1290,7 @@ def test_pre_invocation_graph_footer_gaps_and_headroom(
 
 def test_stop_hook_step_typed_and_role_schemas_gates_and_subagents(tmp_path: Path, monkeypatch: Any) -> None:
     mod = _load_hook_module()
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path / "plugin_data"))
     written_calls: list[dict[str, Any]] = []
 
     def _cap_write(_url: str, _method: str, params: dict[str, Any], *, timeout: float = 5.0) -> dict[str, Any]:
@@ -1517,7 +1527,7 @@ def test_hook_noise_filters_utf8_span_overlap_self_echo_and_chronological_stop(
     # 3. Dropped 2nd chunk under _MAX_PREINVOCATION_CHARS is NOT marked seen in DB, and UTF-8 stdin decodes cleanly
     big_chunk_1 = "Alpha chunk body " * 360
     small_chunk_2 = "Second chunk omitted when first fills budget"
-    fmt_msg, fmt_ids, fmt_spans = mod._format_pre_invocation_payload(
+    fmt_msg, fmt_ids, fmt_spans, fmt_resp_hashes = mod._format_pre_invocation_payload(
         [
             {
                 "chunk_id": 301,
@@ -1536,6 +1546,7 @@ def test_hook_noise_filters_utf8_span_overlap_self_echo_and_chronological_stop(
     )
     assert len(fmt_msg) <= mod._MAX_PREINVOCATION_CHARS
     assert fmt_ids == [301] and fmt_spans == [("a.md", 1, 5)]
+    assert fmt_resp_hashes == [mod._hash_normalized_text(big_chunk_1)]
 
     utf8_payload = json.dumps(
         {
@@ -1586,3 +1597,898 @@ def test_hook_noise_filters_utf8_span_overlap_self_echo_and_chronological_stop(
             }
         )
     assert len(written_slugs) == 2 and len(set(written_slugs)) == 2
+
+
+def _make_scripted_mcp_server(
+    responder: Any,
+) -> tuple[http.server.ThreadingHTTPServer, list[dict[str, Any]]]:
+    calls: list[dict[str, Any]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        @override
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req.get("method")
+            if method == "initialize":
+                body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-03-26"}})
+                raw = body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Mcp-Session-Id", "sess-scripted")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.send_header("Mcp-Session-Id", "sess-scripted")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            calls.append(req)
+            sc = responder(req)
+            raw = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"structuredContent": sc}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Mcp-Session-Id", "sess-scripted")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_DELETE(self) -> None:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    return http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler), calls
+
+
+def test_pre_invocation_mode1_and_seen_queries_dedup(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path / "plugin_data"))
+    transcript = tmp_path / "mode1_transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+
+    next_log_bf = math.log(1.5)
+    next_results: list[dict[str, Any]] = [
+        {
+            "chunk_id": 10,
+            "score": 0.5,
+            "text": "Weak match",
+            "source": {"rel_posix_path": "a.md", "start_line": 1, "end_line": 2},
+        }
+    ]
+    srv, calls = _make_scripted_mcp_server(lambda _req: {"log_bf": next_log_bf, "results": list(next_results)})
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("YAW_MCP_URL", f"http://127.0.0.1:{srv.server_port}/mcp")
+        for bad_inv in (-1, True):
+            assert (
+                mod._handle_pre_invocation(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "c1",
+                        "invocationNum": bad_inv,
+                        "lastUserInput": "Valid user question",
+                    }
+                )
+                == {}
+            )
+        assert len(calls) == 0
+
+        # Mode 1 evaluates turn 0 with top_k=4, max_chars=1600; below log(2) still records seen_queries
+        assert (
+            mod._handle_pre_invocation(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "conv-m1",
+                    "invocationNum": 0,
+                    "lastUserInput": "Inspect initial valve pressure",
+                    "transcriptPath": str(transcript),
+                }
+            )
+            == {}
+        )
+        assert len(calls) == 1
+        assert calls[0]["params"]["arguments"] == {
+            "query": "Inspect initial valve pressure",
+            "top_k": 4,
+            "fast": True,
+            "max_chars": 1600,
+        }
+
+        # Repeat same user query (at invocationNum=0 or 1) does NOT re-call Mode 1 via seen_queries dedup
+        next_log_bf = 3.0
+        assert (
+            mod._handle_pre_invocation(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "conv-m1",
+                    "invocationNum": 1,
+                    "lastUserInput": "Inspect initial valve pressure",
+                    "transcriptPath": str(transcript),
+                }
+            )
+            == {}
+        )
+        assert len(calls) == 1
+
+        # New user prompt at invocationNum > 0 fires Mode 1 cleanly
+        next_log_bf = math.log(2.5)
+        next_results = [
+            {
+                "chunk_id": 11,
+                "score": 0.88,
+                "text": "Orbital booster stage two nominal telemetry.",
+                "source": {"rel_posix_path": "booster.md", "start_line": 1, "end_line": 3},
+            }
+        ]
+        out_m1_gt0 = mod._handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-m1",
+                "invocationNum": 2,
+                "lastUserInput": "Check orbital booster stage two",
+                "transcriptPath": str(transcript),
+            }
+        )
+        assert "[#1 id=11] booster.md:1-3" in out_m1_gt0["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert len(calls) == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def _sample_read_entries() -> list[dict[str, Any]]:
+    return [
+        {"type": "USER_INPUT", "content": "Inspect retrieval architecture"},
+        {
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [
+                {"name": "read_file", "arguments": {"path": "./yaw/retrieval/Index.py"}},
+                {
+                    "name": "view_file",
+                    "arguments": json.dumps({"AbsolutePath": "D:\\work\\yaw-repo\\docs\\Architecture.md"}),
+                },
+                {
+                    "type": "function",
+                    "function": {"name": "Read", "arguments": '{"file_path": "/work/yaw-repo/yaw/core/types.py"}'},
+                },
+                {"name": "View", "arguments": {"target_file": "/outside/other/secret.py"}},
+                {
+                    "id": "rc-1",
+                    "name": "read_chunk",
+                    "arguments": {"chunk_id": 44, "rel_posix_path": "yaw/wiki/lint.py"},
+                },
+                {"id": "rc-2", "name": "read_chunk", "arguments": {"chunk_id": 45}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "name": "read_file", "input": {"rel_path": "raw:sessions/prior.md"}},
+                {
+                    "type": "text",
+                    "text": "Also check `yaw/retrieval/Index.py`, `yaw/retrieval/graph.py`, and `build_title_index`.",
+                },
+            ],
+        },
+        {
+            "type": "TOOL_RESULT",
+            "tool_call_id": "rc-2",
+            "name": "read_chunk",
+            "structuredContent": {"results": [{"chunk_id": 45, "source": {"rel_posix_path": "yaw/pipeline/flow.py"}}]},
+        },
+    ]
+
+
+def test_pre_invocation_mode2_backtick_pivot_and_log_bf_gating(tmp_path: Path, monkeypatch: Any) -> None:
+    from yaw.runtime.hook_transcript import extract_midturn_pivot_query
+
+    mod = _load_hook_module()
+    assert math.isclose(mod._MIN_MIDTURN_LOG_BF, math.log(4.0))
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path / "plugin_data"))
+
+    covered_user_msg = "Fix ValueError: invalid dimension in build_code_edge_extractor and `yaw/retrieval/graph.py`"
+    covered_entries = [
+        {"type": "USER_INPUT", "content": covered_user_msg},
+        {
+            "type": "TOOL_RESULT",
+            "content": "ValueError: invalid dimension in `yaw/retrieval/graph.py` via `build_code_edge_extractor`",
+        },
+    ]
+    assert extract_midturn_pivot_query(covered_entries, last_user_input=covered_user_msg, opened_paths=()) == ""
+
+    transcript = tmp_path / "mode2_backtick.jsonl"
+    transcript.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "USER_INPUT", "content": "Check orbital booster stage two"}),
+                json.dumps({"type": "PLANNER_RESPONSE", "content": "Checking `yaw/retrieval/graph.py` now."}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    next_log_bf = math.log(3.5)
+    next_results = [
+        {
+            "chunk_id": 21,
+            "score": 0.9,
+            "text": "Graph edge builder details.",
+            "source": {"rel_posix_path": "yaw/retrieval/graph.py", "start_line": 10, "end_line": 20},
+        }
+    ]
+    srv, calls = _make_scripted_mcp_server(lambda _req: {"log_bf": next_log_bf, "results": next_results})
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("YAW_MCP_URL", f"http://127.0.0.1:{srv.server_port}/mcp")
+        payload = {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-m2-bt",
+            "invocationNum": 1,
+            "lastUserInput": "",
+            "transcriptPath": str(transcript),
+        }
+        assert mod._handle_pre_invocation(payload) == {}
+        assert len(calls) == 0
+
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "Next inspect `yaw/retrieval/graph.py` and `build_code_edge_extractor` for edges.",
+                    }
+                )
+                + "\n"
+            )
+        assert mod._handle_pre_invocation({**payload, "invocationNum": 2}) == {}
+        assert len(calls) == 1
+        args = calls[0]["params"]["arguments"]
+        assert args["top_k"] == 3 and args["max_chars"] == 1200 and args["fast"] is True
+        assert "yaw/retrieval/graph.py" in args["query"] and "build_code_edge_extractor" in args["query"]
+
+        next_log_bf = math.log(6.0)
+        assert mod._handle_pre_invocation({**payload, "invocationNum": 3}) == {}
+        assert len(calls) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_pre_invocation_mode2_error_traceback_pivot_and_tail_read(tmp_path: Path, monkeypatch: Any) -> None:
+    from yaw.runtime.hook_transcript import read_recent_transcript_entries
+
+    mod = _load_hook_module()
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path / "plugin_data"))
+    transcript = tmp_path / "mode2_error.jsonl"
+    transcript.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "USER_INPUT", "content": "Check orbital booster stage two"}),
+                json.dumps(
+                    {
+                        "type": "TOOL_RESULT",
+                        "content": (
+                            "Traceback (most recent call last):\n"
+                            "sqlite3.OperationalError: no such table: chunk_fts\n"
+                            "FAILED tests/pipeline/test_fts.py::test_reconcile"
+                        ),
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    sc = {
+        "log_bf": math.log(4.5),
+        "results": [
+            {
+                "chunk_id": 22,
+                "score": 0.95,
+                "text": "reconcile_index_tables owns chunk_fts creation inside SQLite target.",
+                "source": {"rel_posix_path": "yaw/pipeline/targets.py", "start_line": 40, "end_line": 55},
+            }
+        ],
+    }
+    srv, calls = _make_scripted_mcp_server(lambda _req: sc)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("YAW_MCP_URL", f"http://127.0.0.1:{srv.server_port}/mcp")
+        out = mod._handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-m2-err",
+                "invocationNum": 4,
+                "lastUserInput": "",
+                "transcriptPath": str(transcript),
+            }
+        )
+        err_msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "[#1 id=22] yaw/pipeline/targets.py:40-55" in err_msg
+        assert len(calls) == 1
+        assert "OperationalError" in calls[0]["params"]["arguments"]["query"]
+        assert len(read_recent_transcript_entries(transcript, max_bytes=65536)) == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_extract_read_rel_paths_across_tools_and_path_formats() -> None:
+    from yaw.runtime.hook_transcript import extract_midturn_pivot_query, extract_read_rel_paths
+
+    posix_ws = Path("/work/yaw-repo")
+    win_ws = Path("D:/work/yaw-repo")
+    entries = _sample_read_entries()
+    opened = extract_read_rel_paths(entries, workspace_roots=(posix_ws, win_ws))
+    assert opened == {
+        "yaw/retrieval/index.py",
+        "docs/architecture.md",
+        "yaw/core/types.py",
+        "yaw/wiki/lint.py",
+        "raw:sessions/prior.md",
+        "yaw/pipeline/flow.py",
+    }
+    pivot = extract_midturn_pivot_query(entries, last_user_input="Inspect retrieval architecture", opened_paths=opened)
+    assert "yaw/retrieval/index.py" not in pivot.casefold()
+    assert "yaw/retrieval/graph.py" in pivot and "build_title_index" in pivot
+
+
+def test_pre_invocation_suppresses_opened_files_while_preserving_shared_titles(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    mod = _load_hook_module()
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path / "plugin_data"))
+    posix_ws, win_ws = Path("/work/yaw-repo"), Path("D:/work/yaw-repo")
+    sc_payload = {
+        "log_bf": 3.0,
+        "results": [
+            {
+                "chunk_id": 101,
+                "score": 0.95,
+                "text": "Already read index module.",
+                "source": {"rel_posix_path": "yaw/retrieval/index.py", "start_line": 1, "end_line": 20},
+            },
+            {
+                "chunk_id": 102,
+                "score": 0.89,
+                "text": "Unread graph module sharing generic title.",
+                "source": {"rel_posix_path": "yaw/retrieval/graph.py", "start_line": 1, "end_line": 20},
+            },
+            {
+                "chunk_id": 103,
+                "score": 0.85,
+                "text": "Unread search module.",
+                "source": {"rel_posix_path": "yaw/retrieval/search.py", "start_line": 5, "end_line": 15},
+            },
+        ],
+        "next": [
+            {"chunk_id": 101, "score": 0.95, "label": "Module Overview"},
+            {"chunk_id": 201, "score": 0.80, "label": "docs/architecture.md"},
+            {"chunk_id": 202, "score": 0.78, "label": "Module Overview"},
+        ],
+        "links": [
+            {"kind": "cite", "src": 102, "dst": 103, "src_label": "Module Overview", "dst_label": "Search Engine"},
+            {"kind": "cite", "src": 102, "dst": 101, "src_label": "Module Overview", "dst_label": "Module Overview"},
+            {
+                "kind": "pmi",
+                "src": 102,
+                "dst": 201,
+                "term": "dag",
+                "src_label": "Module Overview",
+                "dst_label": "docs/architecture.md",
+            },
+        ],
+    }
+
+    monkeypatch.setattr(mod, "_mcp_call", lambda *_a, **_kw: {"structuredContent": sc_payload})
+    sup_transcript = tmp_path / "sup_transcript.jsonl"
+    out = mod._handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-suppress",
+            "invocationNum": 0,
+            "cwd": str(posix_ws),
+            "workspaceRoots": [str(posix_ws), str(win_ws)],
+            "transcriptPath": str(sup_transcript),
+            "lastUserInput": "Explain graph and search relationship",
+        }
+    )
+    sup_transcript.write_text("\n".join(json.dumps(e) for e in _sample_read_entries()) + "\n", encoding="utf-8")
+    out2 = mod._handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-suppress-2",
+            "invocationNum": 0,
+            "cwd": str(posix_ws),
+            "workspaceRoots": [str(posix_ws), str(win_ws)],
+            "transcriptPath": str(sup_transcript),
+            "lastUserInput": "Explain graph and search relationship",
+        }
+    )
+    assert out != out2
+    msg = out2["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[#1 id=102] yaw/retrieval/graph.py:1-20" in msg
+    assert "[#2 id=103] yaw/retrieval/search.py:5-15" in msg
+    assert "yaw/retrieval/index.py" not in msg and "docs/architecture.md" not in msg
+    assert '202 "Module Overview"' in msg
+    assert '#1 "Module Overview" -> #2 "Search Engine"' in msg
+    assert "~pmi" not in msg
+
+
+def test_compact_hook_slip_and_hook_db_retention(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    plugin_data = tmp_path / "plugin_data"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+
+    sc = {
+        "log_bf": 3.5,
+        "results": [
+            {
+                "chunk_id": 501,
+                "score": 0.91,
+                "text": "First passage text.",
+                "source": {"rel_posix_path": "alpha.md", "start_line": 1, "end_line": 10},
+            },
+            {
+                "chunk_id": 502,
+                "score": 0.82,
+                "text": "Second passage text.",
+                "source": {"rel_posix_path": "beta.md", "start_line": 12, "end_line": 24},
+            },
+        ],
+        "links": [
+            {"kind": "cite", "src": 501, "dst": 502, "src_label": "Alpha", "dst_label": "Beta"},
+            {"kind": "cite", "src": 502, "dst": 999, "src_label": "Beta", "dst_label": "Gamma"},
+        ],
+    }
+    monkeypatch.setattr(mod, "_mcp_call", lambda *_a, **_kw: {"structuredContent": sc})
+    out = mod._handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-compact-1",
+            "invocationNum": 0,
+            "lastUserInput": "Summarize alpha and beta relationship",
+        }
+    )
+    msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[#1 id=501] alpha.md:1-10\nFirst passage text." in msg
+    assert "[#2 id=502] beta.md:12-24\nSecond passage text." in msg
+    assert '#1 "Alpha" -> #2 "Beta"' in msg
+    assert '#2 "Beta" -> 999 "Gamma"' in msg
+    assert "score=" not in msg and "log_bf=" not in msg and "Pursuit telemetry:" not in msg
+    assert len(msg) <= 6000
+
+    db_path = plugin_data / "hook_state.db"
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert {"seen_injections", "seen_spans", "seen_queries"}.issubset(tables)
+        stale_ts = time.time() - 8 * 86400
+        conn.execute(
+            "INSERT OR REPLACE INTO seen_queries(conv_id, query_hash, seen_at) VALUES (?, ?, ?)",
+            ("old-c", "deadbeef", stale_ts),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO seen_spans(conv_id, rel_path, start_line, end_line, seen_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("old-c", "old.md", 1, 2, stale_ts),
+        )
+        conn.commit()
+
+    mod._handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-compact-2",
+            "invocationNum": 0,
+            "lastUserInput": "Trigger pruning write on fresh conversation",
+        }
+    )
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        assert conn.execute("SELECT * FROM seen_queries WHERE conv_id = 'old-c'").fetchall() == []
+        assert conn.execute("SELECT * FROM seen_spans WHERE conv_id = 'old-c'").fetchall() == []
+
+
+def test_read_chunk_result_parsing_and_cross_os_windows_roots() -> None:
+    from yaw.runtime.hook_transcript import _candidate_root_strings, extract_read_rel_paths
+
+    win_root = Path("D:\\work\\yaw-repo")
+    posix_root = Path("/work/yaw-repo")
+    assert "D:/work/yaw-repo" in _candidate_root_strings(win_root)
+
+    entries: list[dict[str, Any]] = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "rc-46", "name": "read_chunk", "input": {"chunk_id": 46}},
+                {"type": "tool_use", "id": "rc-47", "name": "read_chunk", "input": {"chunk_id": 47}},
+                {"type": "tool_use", "id": "rc-48", "name": "read_chunk", "input": {"chunk_id": 48}},
+                {
+                    "type": "tool_use",
+                    "id": "rf-1",
+                    "name": "read_file",
+                    "input": {"path": "D:\\work\\yaw-repo\\docs\\guide.md"},
+                },
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "rc-46",
+                    "content": [
+                        {"type": "text", "text": "[chunk_id=46] (yaw/retrieval/search.py:1-10) score=1.000:\nbody"}
+                    ],
+                }
+            ],
+        },
+        {
+            "type": "TOOL_RESULT",
+            "tool_call_id": "rc-47",
+            "output": json.dumps(
+                {"results": [{"chunk_id": 47, "source": {"rel_posix_path": "yaw/retrieval/blob.py"}}]}
+            ),
+        },
+        {
+            "type": "TOOL_RESULT",
+            "tool_call_id": "rc-48",
+            "content": json.dumps({"rel_posix_path": "yaw/retrieval/rabitq.py"}),
+        },
+    ]
+    opened = extract_read_rel_paths(entries, workspace_roots=(win_root, posix_root))
+    assert opened == {
+        "yaw/retrieval/search.py",
+        "yaw/retrieval/blob.py",
+        "yaw/retrieval/rabitq.py",
+        "docs/guide.md",
+    }
+
+
+def test_read_chunk_colon_headers_and_nested_wrapper_results() -> None:
+    from yaw.runtime.hook_transcript import extract_read_rel_paths
+
+    entries: list[dict[str, Any]] = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "rc-49", "name": "read_chunk", "input": {"chunk_id": 49}},
+                {"type": "tool_use", "id": "rc-50", "name": "read_chunk", "input": {"chunk_id": 50}},
+                {"type": "tool_use", "id": "rc-51", "name": "read_chunk", "input": {"chunk_id": 51}},
+                {"type": "tool_use", "id": "rc-52", "name": "read_chunk", "input": {"chunk_id": 52}},
+            ],
+        },
+        {
+            "type": "TOOL_RESULT",
+            "tool_call_id": "rc-49",
+            "text": "[chunk_id=49] (raw:sessions/note.md:1-5) score=1.000:\nbody",
+        },
+        {
+            "type": "TOOL_RESULT",
+            "tool_call_id": "rc-50",
+            "output": {
+                "content": [{"type": "text", "text": "[chunk_id=50] (wiki:cards/topic.md:2-8) score=0.900:\nwiki"}]
+            },
+        },
+        {
+            "type": "TOOL_RESULT",
+            "tool_call_id": "rc-51",
+            "result": {"structuredContent": {"results": [{"source": {"rel_posix_path": "yaw/retrieval/graph.py"}}]}},
+        },
+        {
+            "type": "TOOL_RESULT",
+            "tool_call_id": "rc-52",
+            "result": {"text": "[chunk_id=52] (yaw/wiki/lint.py:1-5) score=0.800:\nlint"},
+        },
+    ]
+    assert extract_read_rel_paths(entries) == {
+        "raw:sessions/note.md",
+        "wiki:cards/topic.md",
+        "yaw/retrieval/graph.py",
+        "yaw/wiki/lint.py",
+    }
+
+
+def test_midturn_pivot_uses_transcript_user_input_when_payload_empty(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path / "plugin_data"))
+    transcript = tmp_path / "user_covered_transcript.jsonl"
+    transcript.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "USER_INPUT",
+                        "content": (
+                            "Fix ValueError: invalid dimension in "
+                            "`yaw/retrieval/graph.py` and `build_code_edge_extractor`"
+                        ),
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": (
+                            "Inspecting ValueError: invalid dimension in "
+                            "`yaw/retrieval/graph.py` via `build_code_edge_extractor`."
+                        ),
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(mod, "_mcp_call", lambda *_a, **_kw: calls.append({}) or {})
+    out = mod._handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-user-covered",
+            "invocationNum": 1,
+            "lastUserInput": "",
+            "transcriptPath": str(transcript),
+        }
+    )
+    assert out == {}
+    assert calls == []
+
+
+def test_legacy_hook_db_migration_adds_seen_queries_table(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    plugin_data = tmp_path / "plugin_data"
+    plugin_data.mkdir()
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+    db_path = plugin_data / "hook_state.db"
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        conn.execute(
+            "CREATE TABLE seen_injections("
+            "conv_id TEXT NOT NULL, chunk_id INTEGER NOT NULL, seen_at REAL NOT NULL, "
+            "PRIMARY KEY (conv_id, chunk_id))"
+        )
+        conn.execute(
+            "CREATE TABLE seen_spans("
+            "conv_id TEXT NOT NULL, rel_path TEXT NOT NULL, start_line INTEGER NOT NULL, "
+            "end_line INTEGER NOT NULL, seen_at REAL NOT NULL, "
+            "PRIMARY KEY (conv_id, rel_path, start_line, end_line))"
+        )
+        conn.execute("INSERT INTO seen_injections VALUES ('legacy-conv', 77, ?)", (time.time(),))
+        conn.commit()
+
+    sc = {
+        "log_bf": 3.0,
+        "results": [
+            {
+                "chunk_id": 88,
+                "score": 0.9,
+                "text": "Migrated passage body.",
+                "source": {"rel_posix_path": "alpha.md", "start_line": 1, "end_line": 4},
+            }
+        ],
+    }
+    monkeypatch.setattr(mod, "_mcp_call", lambda *_a, **_kw: {"structuredContent": sc})
+    out = mod._handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "legacy-conv",
+            "invocationNum": 0,
+            "lastUserInput": "Check migrated query deduplication",
+        }
+    )
+    assert "[#1 id=88] alpha.md:1-4" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "seen_queries" in tables
+        rows = conn.execute("SELECT query_hash FROM seen_queries WHERE conv_id = 'legacy-conv'").fetchall()
+        assert len(rows) == 1
+
+
+def test_seen_responses_intra_batch_and_cross_turn_hash_dedup(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    plugin_data = tmp_path / "plugin_data"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+    canonical_text = "Cryo Valve Helium Pressure:\n  Nominal 1.9 Kelvin.\n"
+    expected_hash = hashlib.sha256(b"cryo valve helium pressure: nominal 1.9 kelvin.").hexdigest()
+    assert mod._hash_normalized_text(canonical_text) == expected_hash
+    assert mod._hash_normalized_text("   \n\t ") == ""
+    assert mod._hash_query("  Check   Query ") == hashlib.sha256(b"check query").hexdigest()
+
+    def _mk(cid: int, text: str, path: str, sl: int) -> dict[str, Any]:
+        return {
+            "chunk_id": cid,
+            "score": 0.9,
+            "text": text,
+            "source": {"rel_posix_path": path, "start_line": sl, "end_line": sl + 2},
+        }
+
+    turn1_results = [
+        _mk(401, canonical_text, "docs/cryo_a.md", 1),
+        _mk(402, "  CRYO   VALVE helium   pressure:\tNominal 1.9 kelvin. ", "docs/cryo_copy.md", 10),
+        _mk(403, "Unique second passage about guidance bus.", "docs/guidance.md", 4),
+    ]
+    turn2_results = [_mk(901, "cryo valve   helium pressure:\nnominal 1.9 KELVIN.", "docs/cryo_mirror.md", 20)]
+    batch = [turn1_results, turn2_results]
+    monkeypatch.setattr(
+        mod, "_mcp_call", lambda *_a, **_kw: {"structuredContent": {"log_bf": 2.5, "results": batch.pop(0)}}
+    )
+
+    out1 = mod.handle_hook_event(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-resp-dedup",
+            "invocationNum": 0,
+            "lastUserInput": "Check cryo valve helium pressure",
+        }
+    )
+    msg1 = out1["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "docs/cryo_a.md:1-3" in msg1
+    assert "docs/cryo_copy.md" not in msg1
+    assert "docs/guidance.md:4-6" in msg1
+
+    with contextlib.closing(sqlite3.connect(str(plugin_data / "hook_state.db"))) as conn:
+        stored_hashes = {
+            r[0] for r in conn.execute("SELECT response_hash FROM seen_responses WHERE conv_id = 'conv-resp-dedup'")
+        }
+    assert stored_hashes == {expected_hash, mod._hash_normalized_text("Unique second passage about guidance bus.")}
+
+    out2 = mod.handle_hook_event(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-resp-dedup",
+            "invocationNum": 1,
+            "lastUserInput": "Check cryo valve mirror pressure",
+        }
+    )
+    assert out2 == {}
+
+
+def test_hash_ring_buffers_evict_fifo_at_128_per_conversation(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    plugin_data = tmp_path / "plugin_data"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+    assert mod._RING_BUFFER_MAX == 128
+
+    mod._record_seen_chunks(
+        "conv-other",
+        [],
+        query_hashes=["other-q-hash"],
+        response_hashes=["other-r-hash"],
+    )
+    q_hashes = [f"q-{i:03d}" for i in range(140)]
+    r_hashes = [f"r-{i:03d}" for i in range(140)]
+    mod._record_seen_chunks("conv-ring", [], query_hashes=q_hashes, response_hashes=r_hashes)
+
+    db_path = plugin_data / "hook_state.db"
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        kept_q = {r[0] for r in conn.execute("SELECT query_hash FROM seen_queries WHERE conv_id = 'conv-ring'")}
+        kept_r = {r[0] for r in conn.execute("SELECT response_hash FROM seen_responses WHERE conv_id = 'conv-ring'")}
+        other_q = {r[0] for r in conn.execute("SELECT query_hash FROM seen_queries WHERE conv_id = 'conv-other'")}
+        other_r = {r[0] for r in conn.execute("SELECT response_hash FROM seen_responses WHERE conv_id = 'conv-other'")}
+
+    assert kept_q == set(q_hashes[12:])
+    assert kept_r == set(r_hashes[12:])
+    assert other_q == {"other-q-hash"}
+    assert other_r == {"other-r-hash"}
+
+    mod._record_seen_chunks(
+        "conv-ring",
+        [],
+        query_hashes=["q-140", "q-141"],
+        response_hashes=["r-140", "r-141"],
+    )
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        kept_q2 = {r[0] for r in conn.execute("SELECT query_hash FROM seen_queries WHERE conv_id = 'conv-ring'")}
+        kept_r2 = {r[0] for r in conn.execute("SELECT response_hash FROM seen_responses WHERE conv_id = 'conv-ring'")}
+
+    assert kept_q2 == set(q_hashes[14:] + ["q-140", "q-141"])
+    assert kept_r2 == set(r_hashes[14:] + ["r-140", "r-141"])
+
+
+def test_legacy_hook_db_without_seen_responses_fails_open_and_migrates(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    plugin_data = tmp_path / "plugin_data"
+    plugin_data.mkdir()
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+    db_path = plugin_data / "hook_state.db"
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        conn.execute(
+            "CREATE TABLE seen_injections("
+            "conv_id TEXT NOT NULL, chunk_id INTEGER NOT NULL, seen_at REAL NOT NULL, "
+            "PRIMARY KEY (conv_id, chunk_id))"
+        )
+        conn.execute(
+            "CREATE TABLE seen_spans("
+            "conv_id TEXT NOT NULL, rel_path TEXT NOT NULL, start_line INTEGER NOT NULL, "
+            "end_line INTEGER NOT NULL, seen_at REAL NOT NULL, "
+            "PRIMARY KEY (conv_id, rel_path, start_line, end_line))"
+        )
+        conn.execute(
+            "CREATE TABLE seen_queries("
+            "conv_id TEXT NOT NULL, query_hash TEXT NOT NULL, seen_at REAL NOT NULL, "
+            "PRIMARY KEY (conv_id, query_hash))"
+        )
+        conn.commit()
+
+    assert mod._seen_responses("legacy-resp-conv") == set()
+    monkeypatch.setattr(
+        mod,
+        "_mcp_call",
+        lambda *_a, **_kw: {
+            "structuredContent": {
+                "log_bf": 3.0,
+                "results": [
+                    {
+                        "chunk_id": 501,
+                        "score": 0.9,
+                        "text": "Migrated response body.",
+                        "source": {"rel_posix_path": "beta.md", "start_line": 2, "end_line": 5},
+                    }
+                ],
+            }
+        },
+    )
+    out = mod.handle_hook_event(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "legacy-resp-conv",
+            "invocationNum": 0,
+            "lastUserInput": "Check legacy hook db migration",
+        }
+    )
+    assert "[#1 id=501] beta.md:2-5" in out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    expected_hash = mod._hash_normalized_text("Migrated response body.")
+    assert mod._seen_responses("legacy-resp-conv") == {expected_hash}
+
+
+def test_stop_hook_noop_fast_via_seen_responses_and_retry_on_write_failure(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    plugin_data = tmp_path / "plugin_data"
+    monkeypatch.setenv("PLUGIN_DATA", str(plugin_data))
+    responses: list[dict[str, Any] | None] = [None, {"isError": True}, {}, {}]
+    write_calls: list[dict[str, Any]] = []
+
+    def _cap_mcp(_url: str, _method: str, params: dict[str, Any], *, timeout: float = 5.0) -> dict[str, Any] | None:
+        _ = timeout
+        write_calls.append(params["arguments"])
+        return responses.pop(0)
+
+    monkeypatch.setattr(mod, "_mcp_call", _cap_mcp)
+    outcome_a = "Verified RaBitQ IVF snapshot fallback and WAL transaction invariants across all retrieval tests."
+    payload = {
+        "hookEventName": "Stop",
+        "conversationId": "conv-stop-dedup",
+        "lastUserInput": "Verify RaBitQ fallback",
+        "lastAssistantMessage": outcome_a,
+    }
+    for _ in range(3):  # None, isError, then success -> 3 write attempts
+        assert mod.handle_hook_event(payload) == {"decision": "allow"}
+    assert len(write_calls) == 3
+
+    # Repeat Stop for the same (conv_id, request, outcome) noops fast with zero MCP write
+    assert mod.handle_hook_event(payload) == {"decision": "allow"}
+    assert len(write_calls) == 3
+
+    # Different outcome for same conv_id still writes and persists into seen_responses
+    outcome_b = "Verified different outcome triggers fresh Stop session write and updates seen_responses."
+    assert mod.handle_hook_event({**payload, "lastAssistantMessage": outcome_b}) == {"decision": "allow"}
+    assert len(write_calls) == 4
+    expected_hashes = {
+        mod._hash_normalized_text(f"Verify RaBitQ fallback\n{outcome_a}"),
+        mod._hash_normalized_text(f"Verify RaBitQ fallback\n{outcome_b}"),
+    }
+    assert mod._seen_responses("conv-stop-dedup") == expected_hashes

@@ -185,6 +185,22 @@ Measured across paired cold-session `research` subagents (`4` non-path-leaking e
 
 - **Control Pilot Note (Zero-Theater):** When a separate control pair leaked all `4` exact file paths in the prompt, both arms finished in `4` turns / `6` tool calls and Arm ON added `+12,121` total input tokens (`122,897 -> 135,018`, `20.00 s -> 22.00 s`), confirming YAW's savings come specifically from eliminating unindexed discovery.
 
+### Post-1.0 Gate 8 v2: CocoIndex AST Code Graph & 2-Mode Mid-Session Hook Study
+- **Isolated Live `yaw/ + docs/` Index Audit (`1,648` chunks, `82` docs, `embeddinggemma-2`):** `total_edges = 745` (`py_to_py = 566`, `docs_to_yaw = 155`, `docs_to_docs = 24`, `other = 0`, `self_loops = 0`, `dup_edges = 0`, `wiki_loops = 0`); `expand_citation_neighbors` on `yaw/pipeline/targets.py` surfaced `yaw/retrieval/ivf.py`, `yaw/pipeline/targets.py`, and `yaw/retrieval/db.py`.
+- **Paired 2-Turn Cold-Session `research` Subagent A/B (`OFF` vs. `ON`, non-path-leaking):**
+
+| Metric | Arm OFF | Arm ON | Delta / Notes |
+| --- | --- | --- | --- |
+| Verified `file:line` accuracy (Turn 1 + Turn 2) | `100%` | `100%` | Tie across Turn 1 (AST code graph + hub cap) & Turn 2 (2-mode hooks + transcript suppression + `CoarseIvfIndex`/`slip.py`) |
+| Planner turns | `17` (`11` T1, `6` T2) | `13` (`8` T1, `5` T2) | **`-23.5%`** |
+| Discovery `run_command` calls | `8` (`6` T1, `2` T2) | `5` (`5` T1, `0` T2) | **`-37.5%`** overall (**`-100%`** on Turn 2: `2 -> 0`) |
+| Non-delivery tool calls | `25` (`16` T1, `9` T2) | `26` (`19` T1, `7` T2) | `+1` overall (`-2` on Turn 2) |
+| Uncached `input_tokens` | `163,669` (`100,811` T1, `62,858` T2) | `158,749` (`98,881` T1, `59,868` T2) | **`-3.0%`** |
+| Total input tokens (`input + cache_read`) | `1,244,503` | `1,210,760` | **`-2.7%`** overall (**`-14.7%`** on Turn 2: `810,675 -> 691,875`) |
+| Output tokens / active wall-clock | `11,097` / `89.0 s` | `14,298` / `94.0 s` | — |
+
+- **Live End-to-End HTTP `handle_hook_event` Latency (`n = 13`):** **`p50 = 86.14 ms`**, **`p95 = 92.54 ms`** (full Streamable HTTP session handshake + `hook_state.db` WAL + `embeddinggemma-2`); same-turn `seen_queries` dedup short-circuit = **`2.58 ms`**.
+
 ## 4. External Literature References
 
 - HippoRAG (`arXiv:2405.14831v3`): <https://arxiv.org/abs/2405.14831>

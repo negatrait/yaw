@@ -491,7 +491,7 @@ def test_extract_candidate_links_rarest_global_pmi_and_render(tmp_path: Path) ->
             ]
         }
         rendered_links = format_recall_text(direct_payload)
-        assert f'{int(idx.chunk_ids[p0])} ~pmi("rare phrase")~ {int(idx.chunk_ids[p2])}' in rendered_links
+        assert f'#1 ~pmi("rare phrase")~ {int(idx.chunk_ids[p2])}' in rendered_links
         labeled_payload = build_recall_payload((), index=idx_pmi, links=links_pmi) | {
             "results": direct_payload["results"]
         }
@@ -499,7 +499,7 @@ def test_extract_candidate_links_rarest_global_pmi_and_render(tmp_path: Path) ->
         assert labeled_payload["links"][0]["dst_label"]
         rendered_labeled = format_recall_text(labeled_payload)
         src_lbl = labeled_payload["links"][0]["src_label"]
-        assert f'{int(idx.chunk_ids[p0])} "{src_lbl}" ~pmi("rare phrase")~ ' in rendered_labeled
+        assert f'#1 "{src_lbl}" ~pmi("rare phrase")~ {int(idx.chunk_ids[p2])} ' in rendered_labeled
 
 
 def _build_hub_corpus(base: Path) -> tuple[YawConfig, RetrievalIndex, NDArray[np.float32]]:

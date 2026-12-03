@@ -562,8 +562,9 @@ def test_format_passages_text_parity_and_readonly_uri_escaping(tmp_path: Path) -
     expected = format_recall_text(payload_nt, include_title=True)
     direct = format_passages_text([hp], search_result=sr, next_titles=next_t, card_queued=True, include_title=True)
     assert direct == expected
-    assert '42 "Alpha Node" -> 99 "Beta Node"' in direct
-    assert '42 "Alpha Node" ~pmi("cryo")~ 99 "Beta Node"' in direct
+    assert '#1 "Alpha Node" -> 99 "Beta Node"' in direct
+    assert '#1 "Alpha Node" ~pmi("cryo")~ 99 "Beta Node"' in direct
+    assert payload_nt["links"][0]["src"] == 42 and payload_nt["links"][0]["dst"] == 99
     assert "[chunk_id=" not in direct.split("\nnext:", 1)[1]
     assert "gaps: in corpus (not shown): zircaloy | not in corpus: quasarzx" in direct
 

@@ -18,7 +18,7 @@ from yaw.retrieval.graph import build_citation_graph
 from yaw.retrieval.operators import build_dc_csr
 from yaw.retrieval.pointers import pack_doc_titles_blob
 from yaw.retrieval.rabitq import compute_rabitq_streaming
-from yaw.retrieval.types import CitationGraph, IndexArtifacts
+from yaw.retrieval.types import CitationGraph, CodeEdgeFn, IndexArtifacts
 
 _CITATION_GRAPH_MAGIC = b"YCG1"
 _CITATION_GRAPH_HDR_FMT = "<4s11I"
@@ -180,6 +180,7 @@ def compute_index_artifacts(
     raw_root: Path | str | None = None,
     batch_size: int = 16_384,
     pass1: tuple[int, int, str, str, NDArray[np.float32]] | None = None,
+    code_edge_fn: CodeEdgeFn | None = None,
 ) -> IndexArtifacts:
     """Stream RaBitQ packing and 64-way radix CitationGraph materialization under bounded RAM."""
     c_root = require_corpus_dir(corpus_root)
@@ -203,7 +204,7 @@ def compute_index_artifacts(
             "rabitq_index.mean_blob", np.ascontiguousarray(mean_vec, dtype="<f4").tobytes()
         )
         del codes, ip_norm, mean_vec
-        cg = build_citation_graph(conn, cols, c_root, wiki_root=w_root, raw_root=r_root)
+        cg = build_citation_graph(conn, cols, c_root, wiki_root=w_root, raw_root=r_root, code_edge_fn=code_edge_fn)
     doc_titles_map = {dp: dt for dp, dt in zip(cols.distinct_paths, cg.doc_titles, strict=True) if dt}
     doc_titles_blob = validate_sqlite_blob_size("citation_graph.doc_titles_blob", pack_doc_titles_blob(doc_titles_map))
     graph_blob = pack_citation_graph_blob(cg)

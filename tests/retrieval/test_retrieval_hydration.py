@@ -1167,3 +1167,147 @@ def test_is_source_drift_error_matches_only_strict_disk_drift_errors(tmp_path: P
     assert is_source_drift_error(bad_utf8) is False
     assert is_source_drift_error(wrong_code) is False
     assert is_source_drift_error(RuntimeError("Source fingerprint drift detected on disk for x")) is False
+
+
+def test_recall_slip_rank_links_and_next_dedup() -> None:
+    from yaw.qa import PASSAGE_HEAD_RE
+
+    hp1 = HydratedPassage(
+        pointer=ChunkPointer(chunk_id=101, rel_path="a.md", source_hash="h1", start_line=1, end_line=4, title="Alpha"),
+        text="Alpha body.",
+        score=0.95,
+    )
+    hp2 = HydratedPassage(
+        pointer=ChunkPointer(chunk_id=202, rel_path="b.md", source_hash="h2", start_line=2, end_line=6, title="Beta"),
+        text="Beta body.",
+        score=0.80,
+    )
+    next_titles = {101: "Alpha Node", 202: "Beta Node", 303: "Gamma Node"}
+
+    # Mixed next_candidates (one shown, one unfetched) and links (both shown, one shown, neither shown)
+    sr_mixed = SearchResult(
+        ranked=((101, 0.95), (202, 0.80)),
+        log_bf=2.0,
+        max_chunk_score=0.95,
+        top1_cosine=0.85,
+        d_eff=4.0,
+        n_candidates=3,
+        coverage=1.0,
+        next_candidates=((101, 0.70), (303, 0.60), (202, 0.50)),
+        links=(
+            ("cite", 101, 202, ""),
+            ("pmi", 202, 101, "thrust"),
+            ("cite", 101, 303, ""),
+            ("pmi", 303, 404, "nozzle"),
+        ),
+    )
+    payload_mixed = build_recall_payload((hp1, hp2), search_result=sr_mixed, next_titles=next_titles)
+    assert [n["chunk_id"] for n in payload_mixed["next"]] == [303]
+    assert [(lnk["kind"], lnk["src"], lnk["dst"]) for lnk in payload_mixed["links"]] == [
+        ("cite", 101, 202),
+        ("pmi", 202, 101),
+        ("cite", 101, 303),
+        ("pmi", 303, 404),
+    ]
+    assert all(isinstance(lnk["src"], int) and isinstance(lnk["dst"], int) for lnk in payload_mixed["links"])
+
+    rendered_from_payload = format_recall_text(payload_mixed)
+    rendered_direct = format_passages_text((hp1, hp2), search_result=sr_mixed, next_titles=next_titles)
+    assert rendered_direct == rendered_from_payload
+    assert [(int(cid), float(sc)) for cid, sc in PASSAGE_HEAD_RE.findall(rendered_direct)] == [
+        (101, 0.95),
+        (202, 0.8),
+    ]
+    assert 'next: 303 "Gamma Node" (0.600)\n' in rendered_direct
+    assert '101 "Alpha Node" (0.700)' not in rendered_direct
+    assert '202 "Beta Node" (0.500)' not in rendered_direct
+    assert (
+        'links: #1 "Alpha Node" -> #2 "Beta Node", '
+        '#2 "Beta Node" ~pmi("thrust")~ #1 "Alpha Node", '
+        '#1 "Alpha Node" -> 303 "Gamma Node", '
+        '303 "Gamma Node" ~pmi("nozzle")~ 404'
+    ) in rendered_direct
+
+    # When all next_candidates are already shown, omit "next" / "next:" cleanly
+    sr_all_shown_next = SearchResult(
+        ranked=((101, 0.95), (202, 0.80)),
+        log_bf=2.0,
+        max_chunk_score=0.95,
+        top1_cosine=0.85,
+        d_eff=4.0,
+        n_candidates=2,
+        coverage=1.0,
+        next_candidates=((101, 0.70), (202, 0.50)),
+        links=(("cite", 101, 202, ""),),
+    )
+    payload_no_next = build_recall_payload((hp1, hp2), search_result=sr_all_shown_next, next_titles=next_titles)
+    assert "next" not in payload_no_next
+    txt_no_next = format_recall_text(payload_no_next)
+    assert format_passages_text((hp1, hp2), search_result=sr_all_shown_next, next_titles=next_titles) == txt_no_next
+    assert "\nnext:" not in txt_no_next
+    assert 'links: #1 "Alpha Node" -> #2 "Beta Node"' in txt_no_next
+
+    # Direct format_recall_text on hand-built payload also deduplicates next against results
+    manual_txt = format_recall_text(
+        {
+            "results": payload_no_next["results"],
+            "next": [{"chunk_id": 101, "score": 0.9, "label": "Alpha Node"}],
+            "links": [{"kind": "pmi", "src": 101, "dst": 202, "term": "alloy"}],
+        }
+    )
+    assert "\nnext:" not in manual_txt
+    assert 'links: #1 ~pmi("alloy")~ #2' in manual_txt
+
+    # Duplicate chunk_id in passages pins first rank (#1) and preserves parity
+    hp1_dup = HydratedPassage(
+        pointer=ChunkPointer(chunk_id=101, rel_path="a.md", source_hash="h1", start_line=1, end_line=4, title="Alpha"),
+        text="Alpha duplicate.",
+        score=0.90,
+    )
+    sr_dup = SearchResult(
+        ranked=((101, 0.95), (101, 0.90), (202, 0.80)),
+        log_bf=2.0,
+        max_chunk_score=0.95,
+        top1_cosine=0.85,
+        d_eff=4.0,
+        n_candidates=3,
+        coverage=1.0,
+        next_candidates=((101, 0.70), (303, 0.60)),
+        links=(("cite", 101, 202, ""),),
+    )
+    dup_payload = build_recall_payload((hp1, hp1_dup, hp2), search_result=sr_dup, next_titles=next_titles)
+    dup_txt = format_recall_text(dup_payload)
+    assert format_passages_text((hp1, hp1_dup, hp2), search_result=sr_dup, next_titles=next_titles) == dup_txt
+    assert 'links: #1 "Alpha Node" -> #3 "Beta Node"' in dup_txt
+    assert 'next: 303 "Gamma Node" (0.600)' in dup_txt
+
+    # Hand-built payload with arbitrary "rank" values still uses 1-based position (#1, #2) and handles label=None
+    ranked_override_payload = {
+        "results": [
+            {**payload_no_next["results"][0], "rank": 3},
+            {**payload_no_next["results"][1], "rank": 7},
+        ],
+        "next": [{"chunk_id": 999, "score": 0.4, "label": None}],
+        "links": [{"kind": "cite", "src": 101, "dst": 202}],
+    }
+    override_txt = format_recall_text(ranked_override_payload)
+    assert "links: #1 -> #2" in override_txt
+    assert 'next: 999 "" (0.400)' in override_txt
+    assert '"None"' not in override_txt
+
+    # PMI link whose term sanitizes to empty string omits "links" in payload and "links:" in text
+    sr_empty_pmi = SearchResult(
+        ranked=((101, 0.95), (202, 0.80)),
+        log_bf=2.0,
+        max_chunk_score=0.95,
+        top1_cosine=0.85,
+        d_eff=4.0,
+        n_candidates=2,
+        coverage=1.0,
+        links=(("pmi", 101, 202, '""'),),
+    )
+    empty_pmi_payload = build_recall_payload((hp1, hp2), search_result=sr_empty_pmi, next_titles=next_titles)
+    assert "links" not in empty_pmi_payload
+    empty_pmi_txt = format_recall_text(empty_pmi_payload)
+    assert format_passages_text((hp1, hp2), search_result=sr_empty_pmi, next_titles=next_titles) == empty_pmi_txt
+    assert "\nlinks:" not in empty_pmi_txt
