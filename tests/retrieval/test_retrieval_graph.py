@@ -16,6 +16,7 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+import yaml
 from cocoindex.connectorkits.fingerprint import fingerprint_str
 from numpy.typing import NDArray
 
@@ -47,6 +48,7 @@ from yaw.retrieval import (
     hydrate_passage,
     hydrate_ranked_passages,
     open_readonly_db,
+    parse_yaml_frontmatter,
 )
 from yaw.retrieval.graph import build_citation_graph
 
@@ -1006,3 +1008,83 @@ def test_flow_yaml_comma_path_preserves_wiki_corpus_edge(tmp_path: Path) -> None
         card_pos = next(i for i in range(idx.size) if idx.rel_path_at(i) == "wiki:smith-jones-bridge.md")
         out_docs = set(cg.fx[int(cg.fi[card_pos]) : int(cg.fi[card_pos + 1])].tolist())
         assert idx.distinct_paths.index(comma_rel) in out_docs
+
+
+def test_parse_yaml_frontmatter_and_wiki_sources_edge_cases(tmp_path: Path) -> None:
+    from tests.core.arch_checks import _parse_yaml_frontmatter
+
+    assert parse_yaml_frontmatter("# Plain\nBody.\n") == ({}, "# Plain\nBody.\n")
+    assert parse_yaml_frontmatter("# Plain\r\nBody.\r\n") == ({}, "# Plain\r\nBody.\r\n")
+    assert parse_yaml_frontmatter("---\n---\n# After Empty\n") == ({}, "# After Empty\n")
+    assert parse_yaml_frontmatter("---\n---\n") == ({}, "")
+    assert parse_yaml_frontmatter("---\n\n---\nBody.\n") == ({}, "Body.\n")
+    assert parse_yaml_frontmatter("---\nkind: note\n---") == ({"kind": "note"}, "")
+    assert parse_yaml_frontmatter("---\r\nkind: note\r\n---\r\n# Title\r\n") == ({"kind": "note"}, "# Title\n")
+    assert parse_yaml_frontmatter("---\nkind: note\n---\n# Title\n\n---\n") == (
+        {"kind": "note"},
+        "# Title\n\n---\n",
+    )
+
+    quoted_doc = (
+        "---\n"
+        "kind: concept\n"
+        "sources:\n"
+        '  - {rel_path: "docs/a: b, c.md", start_line: 1, end_line: 3, source_hash: abc123}\n'
+        "relations:\n"
+        "  - {relation: implements, rel_path: docs/spec.md, start_line: 3, end_line: 5, source_hash: def456}\n"
+        "---\n\n"
+        "# Quoted Path\n"
+    )
+    meta, md_body = parse_yaml_frontmatter(quoted_doc, context="Test card")
+    assert meta["kind"] == "concept"
+    assert meta["sources"] == [{"rel_path": "docs/a: b, c.md", "start_line": 1, "end_line": 3, "source_hash": "abc123"}]
+    assert md_body == "\n# Quoted Path\n"
+
+    with pytest.raises(ValueError, match="Test card YAML frontmatter must be a mapping"):
+        parse_yaml_frontmatter("---\n- one\n- two\n---\n# H\n", context="Test card")
+    with pytest.raises(ValueError, match="Test card is missing closing YAML frontmatter"):
+        parse_yaml_frontmatter("---\nkind: note\n# H\n", context="Test card")
+    with pytest.raises(ValueError, match="Test card YAML frontmatter key 1 must be a string"):
+        parse_yaml_frontmatter("---\n1: val\n---\n# H\n", context="Test card")
+    with pytest.raises(ValueError, match="Test card YAML frontmatter key True must be a string"):
+        parse_yaml_frontmatter("---\non: true\n---\n# H\n", context="Test card")
+    with pytest.raises(yaml.YAMLError):
+        parse_yaml_frontmatter("---\nkind: [unterminated\n---\n# H\n", context="Test card")
+
+    bad_key_md = tmp_path / "bad_key.md"
+    bad_key_md.write_text("---\n1: val\n---\n# H\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="must be a string"):
+        _parse_yaml_frontmatter(bad_key_md)
+
+    assert retrieval_titles._parse_wiki_frontmatter_sources(split_lf_lines(quoted_doc)) == (
+        ("docs/a: b, c.md", 1, 3, "abc123"),
+        ("docs/spec.md", 3, 5, "def456"),
+    )
+    bool_start_doc = (
+        "---\n"
+        "sources:\n"
+        "  - rel_path: docs/a.md\n"
+        "    start_line: true\n"
+        "    end_line: 2\n"
+        "    source_hash: abc123\n"
+        "---\n# H\n"
+    )
+    assert retrieval_titles._parse_wiki_frontmatter_sources(split_lf_lines(bool_start_doc)) == ()
+    stale_bool_doc = (
+        "---\n"
+        "stale: true\n"
+        "sources:\n"
+        "  - {rel_path: docs/a.md, start_line: 1, end_line: 2, source_hash: abc123}\n"
+        "---\n# H\n"
+    )
+    assert retrieval_titles._parse_wiki_frontmatter_sources(split_lf_lines(stale_bool_doc)) == ()
+    stale_yes_doc = (
+        "---\n"
+        'stale: "yes"\n'
+        "sources:\n"
+        "  - {rel_path: docs/a.md, start_line: 1, end_line: 2, source_hash: abc123}\n"
+        "---\n# H\n"
+    )
+    assert retrieval_titles._parse_wiki_frontmatter_sources(split_lf_lines(stale_yes_doc)) == ()
+    bad_yaml_doc = "---\nkind: [unterminated\n---\n# H\n"
+    assert retrieval_titles._parse_wiki_frontmatter_sources(split_lf_lines(bad_yaml_doc)) == ()

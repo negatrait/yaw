@@ -6,7 +6,7 @@
 | Rules | [FOUNDATIONAL.md](../FOUNDATIONAL.md), [AGENTS.md](../AGENTS.md) |
 | Peers | [architecture.md](architecture.md), [mcp-and-wiki.md](mcp-and-wiki.md), [benchmarks.md](benchmarks.md) |
 
-YAW performs multi-hop hybrid retrieval strictly without generative LLMs (`yaw/retrieval/` imports only stdlib, `numpy`, `rabitqlib`, `scipy`, `sqlite3`, `yaw.core`, and `cocoindex.connectorkits.fingerprint.fingerprint_str`). All scoring formulas derive thresholds from corpus and query statistics (`log2 N`, `df`, Gram spectrum) without arbitrary scalar weights or hand-tuned stopword lists.
+YAW performs multi-hop hybrid retrieval strictly without generative LLMs (`yaw/retrieval/` imports only stdlib, `numpy`, `rabitqlib`, `scipy`, `sqlite3`, `yaml`, `yaw.core`, and `cocoindex.connectorkits.fingerprint.fingerprint_str`). All scoring formulas derive thresholds from corpus and query statistics (`log2 N`, `df`, Gram spectrum) without arbitrary scalar weights or hand-tuned stopword lists.
 
 ## 1. 1-Bit Extended SoA RaBitQ, Coarse 4-Bit IVF & Spherical-Null Beta Surprisal
 

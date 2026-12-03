@@ -72,7 +72,12 @@ if TYPE_CHECKING:
         format_recall_text,
         sanitize_slip_label,
     )
-    from yaw.retrieval.titles import build_title_index, extract_title_keys, match_title_keys
+    from yaw.retrieval.titles import (
+        build_title_index,
+        extract_title_keys,
+        match_title_keys,
+        parse_yaml_frontmatter,
+    )
     from yaw.retrieval.types import (
         CACHE_LOCK,
         IVF_MIN_CHUNKS,
@@ -140,6 +145,7 @@ _PUBLIC_API: dict[str, str] = {
     "normalize_embedding_batch": ".rabitq",
     "normalize_fts_unicode61": ".db",
     "open_readonly_db": ".db",
+    "parse_yaml_frontmatter": ".titles",
     "prepare_counterfactual_pass1": ".neighbors",
     "prepare_query_vector": ".diffusion",
     "prepare_search_rescore": ".search",
@@ -209,6 +215,7 @@ __all__ = [
     "normalize_embedding_batch",
     "normalize_fts_unicode61",
     "open_readonly_db",
+    "parse_yaml_frontmatter",
     "prepare_counterfactual_pass1",
     "prepare_query_vector",
     "prepare_search_rescore",

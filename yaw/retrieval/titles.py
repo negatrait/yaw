@@ -5,8 +5,10 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import yaml
 from numpy.typing import NDArray
 
 from yaw.core import (
@@ -14,8 +16,10 @@ from yaw.core import (
     ChunkPointer,
     YawRuntimeError,
     advance_markdown_fence,
+    is_strict_int,
     is_wiki_rel_path,
     leading_frontmatter_end,
+    normalize_lf,
     resolve_h1_at,
 )
 from yaw.retrieval.db import norm_entity_text
@@ -23,6 +27,8 @@ from yaw.retrieval.hydration import FileCache, hydrate_passage, read_corpus_file
 from yaw.retrieval.operators import build_dc_csr
 from yaw.retrieval.pointers import fetch_chunk_pointers
 from yaw.retrieval.types import CJK_RUN_RE, SENT_SPLIT_RE, WORD_TOK_RE, ChunkColumns
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 def extract_title_keys(
@@ -168,87 +174,61 @@ def collect_chunk_targets(
     return targets
 
 
-def _unquote_yaml_scalar(raw: str) -> str:
-    s = raw.strip()
-    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
-        inner = s[1:-1]
-        return inner.replace("''", "'") if s[0] == "'" else inner.replace('\\"', '"').replace("\\\\", "\\")
-    if " #" in s:
-        s = s.split(" #", 1)[0].rstrip()
-    return s
+def _load_yaml_mapping(raw_yaml: str, *, context: str = "Document") -> dict[str, Any]:
+    loaded: object = yaml.load(raw_yaml, Loader=_YAML_LOADER)
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{context} YAML frontmatter must be a mapping.")
+    meta: dict[str, Any] = {}
+    for raw_key, value in loaded.items():
+        key: object = raw_key
+        if not isinstance(key, str):
+            raise ValueError(f"{context} YAML frontmatter key {key!r} must be a string.")
+        meta[key] = value
+    return meta
 
 
-def _parse_yaml_kv(line: str) -> tuple[str, str] | None:
-    if ":" not in line:
+def _find_frontmatter_close(norm: str) -> int:
+    search_from = 3
+    n = len(norm)
+    while (close_pos := norm.find("\n---", search_from)) != -1:
+        end = close_pos + 4
+        if end == n or norm[end] == "\n":
+            return close_pos
+        search_from = end
+    return -1
+
+
+def parse_yaml_frontmatter(text: str, *, context: str = "Document") -> tuple[dict[str, Any], str]:
+    """Parse leading `---` YAML frontmatter into `(metadata, markdown_body)`."""
+    norm = normalize_lf(text)
+    if not norm.startswith("---\n"):
+        return {}, text
+    close_pos = _find_frontmatter_close(norm)
+    if close_pos == -1:
+        raise ValueError(f"{context} is missing closing YAML frontmatter '---'.")
+    raw_yaml = norm[4:close_pos] if close_pos >= 4 else ""
+    md_body = "" if close_pos + 4 == len(norm) else norm[close_pos + 5 :]
+    return _load_yaml_mapping(raw_yaml, context=context), md_body
+
+
+def _parse_source_entry(entry: object) -> tuple[str, int, int, str] | None:
+    if not isinstance(entry, dict):
         return None
-    key, val = line.split(":", 1)
-    k = key.strip()
-    return (k, _unquote_yaml_scalar(val)) if k else None
-
-
-def _finalize_source_item(cur: dict[str, str]) -> tuple[str, int, int, str] | None:
-    rel = cur.get("rel_path", "").replace("\\", "/").strip()
-    sl_s, el_s, sh = cur.get("start_line", ""), cur.get("end_line", ""), cur.get("source_hash", "")
-    if not rel or not sh or not sl_s.isdigit() or not el_s.isdigit():
+    rel_raw: object = entry.get("rel_path")
+    sl: object = entry.get("start_line")
+    el: object = entry.get("end_line")
+    sh_raw: object = entry.get("source_hash")
+    if not isinstance(rel_raw, str) or not isinstance(sh_raw, str):
         return None
-    sl, el = int(sl_s), int(el_s)
-    return (rel, sl, el, sh) if 1 <= sl <= el else None
-
-
-def _flush_source_item(cur: dict[str, str], out: list[tuple[str, int, int, str]]) -> dict[str, str]:
-    if cur and (item := _finalize_source_item(cur)) is not None:
-        out.append(item)
-    return {}
-
-
-def _split_flow_yaml_items(inner: str) -> list[str]:
-    parts: list[str] = []
-    start = 0
-    quote: str | None = None
-    escape = False
-    for idx, ch in enumerate(inner):
-        if escape:
-            escape = False
-            continue
-        if quote is not None:
-            if quote == '"' and ch == "\\":
-                escape = True
-            elif ch == quote:
-                if quote == "'" and idx + 1 < len(inner) and inner[idx + 1] == "'":
-                    escape = True
-                else:
-                    quote = None
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-        elif ch == ",":
-            parts.append(inner[start:idx])
-            start = idx + 1
-    parts.append(inner[start:])
-    return parts
-
-
-def _consume_source_line(
-    stripped: str,
-    indent: int,
-    src_indent: int,
-    cur: dict[str, str],
-    out: list[tuple[str, int, int, str]],
-) -> tuple[int, dict[str, str]]:
-    if stripped.startswith("-"):
-        cur = _flush_source_item(cur, out)
-        rest = stripped[1:].strip()
-        if rest.startswith("{") and rest.endswith("}"):
-            for part in _split_flow_yaml_items(rest[1:-1]):
-                if (kv := _parse_yaml_kv(part)) is not None:
-                    cur[kv[0]] = kv[1]
-            cur = _flush_source_item(cur, out)
-        elif (kv := _parse_yaml_kv(rest)) is not None:
-            cur[kv[0]] = kv[1]
-        return indent, cur
-    if indent > src_indent and (kv := _parse_yaml_kv(stripped)) is not None:
-        cur[kv[0]] = kv[1]
-    return src_indent, cur
+    rel = rel_raw.replace("\\", "/").strip()
+    sh = sh_raw.strip()
+    if not rel or not sh:
+        return None
+    if not is_strict_int(sl, min_value=1) or not is_strict_int(el, min_value=sl):
+        return None
+    return rel, sl, el, sh
 
 
 def _parse_wiki_frontmatter_sources(lines: Sequence[str]) -> tuple[tuple[str, int, int, str], ...]:
@@ -258,28 +238,18 @@ def _parse_wiki_frontmatter_sources(lines: Sequence[str]) -> tuple[tuple[str, in
     first_idx = next((i for i in range(fm_end) if lines[i].strip() == "---"), -1)
     if first_idx < 0 or first_idx + 1 >= fm_end - 1:
         return ()
-    in_sources = False
-    src_indent = -1
-    cur: dict[str, str] = {}
+    raw_yaml = "\n".join(lines[first_idx + 1 : fm_end - 1])
+    try:
+        meta = _load_yaml_mapping(raw_yaml, context="Wiki card")
+    except (ValueError, yaml.YAMLError):
+        return ()
+    stale = meta.get("stale")
+    if stale is True or (isinstance(stale, str) and stale.strip().lower() in ("true", "yes")):
+        return ()
     out: list[tuple[str, int, int, str]] = []
-    for raw_ln in lines[first_idx + 1 : fm_end - 1]:
-        stripped = raw_ln.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(raw_ln) - len(raw_ln.lstrip(" "))
-        if indent == 0 and not stripped.startswith("-"):
-            cur = _flush_source_item(cur, out)
-            kv = _parse_yaml_kv(stripped)
-            if kv is None:
-                in_sources = False
-                continue
-            if kv[0] == "stale" and kv[1].lower() in ("true", "yes"):
-                return ()
-            in_sources = kv[0] in ("sources", "relations") and kv[1] != "[]"
-            src_indent = -1
-        elif in_sources:
-            src_indent, cur = _consume_source_line(stripped, indent, src_indent, cur, out)
-    _flush_source_item(cur, out)
+    for key in ("sources", "relations"):
+        if isinstance(entries := meta.get(key), list):
+            out.extend(item for entry in entries if (item := _parse_source_entry(entry)) is not None)
     return tuple(out)
 
 

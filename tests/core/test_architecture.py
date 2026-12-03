@@ -728,7 +728,7 @@ class ArchitectureTests(unittest.TestCase):
             self.assertEqual(len(bad_attr_hits), 2)
 
     def test_rule12_wiki_and_yaml_markdown_boundaries(self):
-        """Verify L2 yaw.wiki boundaries and forbidden yaml/markdown_it imports in L1/L2."""
+        """Verify yaw.wiki boundaries and L1/L2 yaml/markdown_it rules (yaml allowed in retrieval/wiki)."""
         yaw_rules, _ = _build_rule12_specs(set(sys.stdlib_module_names))
         wiki_spec = yaw_rules["wiki"]
         retrieval_spec = yaw_rules["retrieval"]
@@ -779,8 +779,25 @@ class ArchitectureTests(unittest.TestCase):
                 )
                 self.assertGreater(len(hits), 0, f"Expected Rule 12 rejection in wiki for {snippet!r}")
 
-            for name, spec in (("retrieval", retrieval_spec), ("pipeline", pipeline_spec)):
-                for mod_idx, snippet in enumerate(("import yaml\n", "import markdown_it\n")):
+            ok_retrieval_yaml = tmp_path / "retrieval_yaml_ok.py"
+            ok_retrieval_yaml.write_text("import yaml\n", encoding="utf-8")
+            self.assertEqual(
+                _validate_import_boundary(
+                    ok_retrieval_yaml,
+                    retrieval_spec.allowed_top,
+                    retrieval_spec.allowed_yaw,
+                    retrieval_spec.forbidden,
+                    allowed_exact=retrieval_spec.allowed_exact,
+                    forbidden_prefixes=retrieval_spec.forbidden_prefixes,
+                ),
+                [],
+            )
+
+            for name, spec, bad_snippets in (
+                ("retrieval", retrieval_spec, ("import markdown_it\n",)),
+                ("pipeline", pipeline_spec, ("import yaml\n", "import markdown_it\n")),
+            ):
+                for mod_idx, snippet in enumerate(bad_snippets):
                     bad_mod = tmp_path / f"{name}_bad_{mod_idx}.py"
                     bad_mod.write_text(snippet, encoding="utf-8")
                     hits = _validate_import_boundary(

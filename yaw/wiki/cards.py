@@ -29,8 +29,8 @@ from yaw.core import (
     split_lf_lines,
     write_text_atomic,
 )
+from yaw.retrieval import parse_yaml_frontmatter
 
-_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 _YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 _CARD_YAML_ERRORS = (ValueError, yaml.YAMLError)
 VALID_RELATION_TYPES: frozenset[str] = frozenset({"implements", "supersedes", "contradicts"})
@@ -270,26 +270,10 @@ def render_wiki_card(
 
 
 def _split_card_frontmatter(text: str, rel_path: str) -> tuple[dict[str, Any], str]:
-    if not text.startswith("---\n"):
-        return {}, text
-    end_idx = text.find("\n---\n", 4)
-    if end_idx != -1:
-        raw_yaml = text[4:end_idx]
-        md_body = text[end_idx + 5 :]
-    elif text.rstrip("\n").endswith("\n---"):
-        end_eof = text.rfind("\n---")
-        raw_yaml = text[4:end_eof]
-        md_body = ""
-    else:
-        raise ValueError(f"Wiki card {rel_path!r} is missing closing YAML frontmatter '---'.")
-    loaded: object = yaml.load(raw_yaml, Loader=_YAML_LOADER)
-    if loaded is None:
-        return {}, md_body
-    if not isinstance(loaded, dict):
-        raise ValueError(f"Wiki card {rel_path!r} YAML frontmatter must be a mapping.")
-    if "title" in loaded:
+    meta, md_body = parse_yaml_frontmatter(text, context=f"Wiki card {rel_path!r}")
+    if "title" in meta:
         raise ValueError(f"Wiki card {rel_path!r} must store title as Markdown H1, not in YAML frontmatter.")
-    return {str(k): v for k, v in loaded.items()}, md_body
+    return meta, md_body
 
 
 def _validate_source_fields(src_rel: object, sl: object, el: object, sh: object, *, context: str) -> WikiCardSource:

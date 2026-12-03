@@ -11,6 +11,8 @@ from pathlib import Path
 
 import yaml
 
+from yaw.retrieval import parse_yaml_frontmatter
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 YAW_DIR = PROJECT_ROOT / "yaw"
 DOCS_DIR = PROJECT_ROOT / "docs"
@@ -66,23 +68,17 @@ _ALLOWED_DOMAIN_IMPORTS: dict[str, frozenset[str]] = {
 
 def _parse_yaml_frontmatter(md_path: Path) -> tuple[dict[str, object], str]:
     """Parse YAML frontmatter delimited by --- at the top of a Markdown file."""
+    rel = md_path.relative_to(PROJECT_ROOT) if md_path.is_relative_to(PROJECT_ROOT) else md_path
     text = md_path.read_text(encoding="utf-8")
-    if not text.startswith("---\n"):
-        raise AssertionError(f"{md_path.relative_to(PROJECT_ROOT)} is missing opening YAML frontmatter '---'")
-    end_idx = text.find("\n---\n", 4)
-    if end_idx == -1:
-        raise AssertionError(f"{md_path.relative_to(PROJECT_ROOT)} is missing closing YAML frontmatter '---'")
-    raw_yaml = text[4:end_idx]
-    body = text[end_idx + 5 :]
-    loaded: object = yaml.safe_load(raw_yaml)
-    if not isinstance(loaded, dict):
-        raise AssertionError(f"{md_path.relative_to(PROJECT_ROOT)} frontmatter did not parse to a mapping")
-    meta: dict[str, object] = {}
-    for key, value in loaded.items():
-        if not isinstance(key, str):
-            raise AssertionError(f"{md_path.relative_to(PROJECT_ROOT)} frontmatter key {key!r} is not a string")
-        meta[key] = value
-    return meta, body
+    if not text.startswith(("---\n", "---\r\n")):
+        raise AssertionError(f"{rel} is missing opening YAML frontmatter '---'")
+    try:
+        meta, body = parse_yaml_frontmatter(text, context=str(rel))
+    except (ValueError, yaml.YAMLError) as exc:
+        raise AssertionError(str(exc)) from exc
+    if not meta:
+        raise AssertionError(f"{rel} frontmatter did not parse to a mapping")
+    return dict(meta), body
 
 
 def _strip_fenced_lines(markdown_text: str) -> list[str]:
@@ -570,9 +566,9 @@ def _build_rule12_specs(
             {"dspy", "cocoindex", "sqlite3", "scripts"} | http_mods,
         ),
         "retrieval": _Rule12Spec(
-            stdlib | {"numpy", "rabitqlib", "scipy", "sqlite3", "yaw"},
+            stdlib | {"numpy", "rabitqlib", "scipy", "sqlite3", "yaml", "yaw"},
             {"yaw.core", "yaw.retrieval"},
-            {"dspy", "cocoindex", "yaml", "markdown_it", "scripts"} | http_mods,
+            {"dspy", "cocoindex", "markdown_it", "scripts"} | http_mods,
             # Narrow L1 carve-out: pure Rust BLAKE2b string hashing with zero Tokio/Env/App state.
             allowed_exact=frozenset({"cocoindex.connectorkits.fingerprint"}),
         ),
