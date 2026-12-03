@@ -507,7 +507,9 @@ def _build_hub_corpus(base: Path) -> tuple[YawConfig, RetrievalIndex, NDArray[np
     assert cfg.corpus_root is not None and cfg.db_path is not None
     cfg.corpus_root.mkdir(parents=True)
     (cfg.corpus_root / "hub.md").write_text(
-        "# Alpha Hub\n\n## Dual\nOrbital booster primary section one citing Beta Node telemetry details.\n\n"
+        "# Alpha Hub\n\n"
+        "Hub overview introducing the dual telemetry sections and calibration notes documented sequentially below.\n\n"
+        "## Dual\nOrbital booster primary section one citing Beta Node telemetry details.\n\n"
         "Orbital booster secondary section two confirming Beta Node calibration tolerances.\n",
         encoding="utf-8",
     )

@@ -389,6 +389,8 @@ def test_hydrate_passage_exact_and_ranked_maxp_island_expansion_and_drift(tmp_pa
     alpha_doc = cfg.corpus_root / "guide.md"
     alpha_doc.write_text(
         "# Doc Root\n\n"
+        "Lead overview paragraph padding so the root chunk closes cleanly well before the alpha section "
+        "heading begins.\n\n"
         "## Alpha Section\n\n"
         "Alpha line 1 explains orbital booster valve telemetry clearly.\n\n"
         "Alpha line 2 expands secondary manifold pressure calibration data.\n\n"

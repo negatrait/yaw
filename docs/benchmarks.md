@@ -104,6 +104,38 @@ Measured across all `4,970` gold-doc-disjoint queries (`994`/DS, no `embed_fn`, 
   - *4-Bit Chunk-Level Hop-0 (`vs. base_1bit_h64`, one-sided bootstrap `p`):* `base_1bit_h64` (`R@1=0.3619, R@2=0.6092, R@5=0.7996, R@10=0.9023, R@20=0.9337, MRR=0.8893`, `tot 27.29/43.44 ms`); `rb4_ivf_fast_h64` (`K=sqrt(N)`): `R@1=0.3633` (`+0.0014 [-0.0012, +0.0041], p=0.1554`), `R@2=0.6098` (`+0.0006, p=0.2959`), `R@5=0.7993` (`-0.0003`), `R@10=0.9021`, `R@20=0.9342` (`+0.0005, p=0.1684`), `MRR=0.8902` (`+0.0009, p=0.2584`), `tot 27.49/44.34 ms` (`+0.20 ms` `p50`); `oracle_f16_cor64`: `R@1=0.3648` (`+0.0029 [0.0000, +0.0059], p=0.0200`), `R@2=0.6101`, `R@5=0.7993`, `R@10=0.9026`, `R@20=0.9332`, `MRR=0.8917`, `tot 24.21/40.12 ms`. (`223,617` corpus sentences across `49,790` chunks = `4.49x`, confirming chunk-level 4-bit IVF at `449.5–463.5 B/chunk` avoids sentence-level disk bloat.)
   - *Zero-Parameter Rank-1 Mixing (`R1_soft_tv` vs. committed `base_h0a64_e1e_d1`, two-sided `p`):* `base` (`R@1=0.3619, R@2=0.6092, MRR=0.8893`, `tot 28.73/45.24 ms`) vs. `R1_soft_tv` ($p_{\text{hop}} = \text{TV}(\text{diff}, a_0)$, `5.47%` doc overrides): `R@1=0.3632` (`+0.0013 [-0.0008, +0.0034], p=0.2254`), `R@2=0.6087` (`-0.0005, p=0.3423`), `R@5=0.7995`, `R@10=0.9023`, `R@20=0.9337`, `MRR=0.8902` (`+0.0009, p=0.4063`), `tot 28.58/45.19 ms` — not adopted into production.
 
+### Track A Spectral Whitening & FSM Emission Gate (`Gate A1`, `4,970` Disjoint Qs, Rejected `0` Prod LOC)
+Evaluated across all `4,970` gold-doc-disjoint queries (`994`/DS, `embeddinggemma-2`, `D = 768`, `corpus_root=None`, `Keff=False`, `n_resamples = 2000`, `seed = 0`, **`0/250` parity mismatches**, `max_abs_metric_diff = 0.0` vs. live `yaw.retrieval.search_index`) to test Marchenko-Pastur soft spike attenuation ($W_{\text{MP}}^{1/4} = I - V_k \operatorname{diag}(1 - (\lambda_+/\lambda_i)^{1/4}) V_k^\top$ above $\lambda_+ = (1 + \sqrt{D/N})^2 / D$) and analytical Ledoit-Wolf shrinkage ($\Sigma_{\text{LW}}^{-1/4}$ toward $\mu I$) inside the `H0a64_E1e_D1` FSM. **Failed Gate A1** (`p < 0.01` macro lift, `0` per-dataset regressions, `< 2 ms` CPU `p50` overhead):
+
+- **Measured Corpus Eigenspectrum (`D = 768`, `D/N` Marchenko-Pastur & Ledoit-Wolf):**
+
+| Dataset (`N` chunks) | `d_eff_iso -> MP / LW d_eff` | MP Spikes ($> \lambda_+$) | $\lambda_+$ | $\lambda_{\max}$ | LW $\delta^*$ | MP / LW Build (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `2wikimultihopqa` (`6,980`) | `259.32 -> 366.19 / 434.82` | `125` | `0.002309` | `0.059046` | `0.018384` | `673.0 / 686.9` |
+| `hotpotqa` (`10,785`) | `314.40 -> 397.34 / 450.86` | `156` | `0.002090` | `0.030345` | `0.022451` | `888.4 / 984.7` |
+| `musique` (`12,512`) | `308.38 -> 396.65 / 450.05` | `157` | `0.002027` | `0.032360` | `0.018030` | `1041.4 / 1091.5` |
+| `nq` (`9,633`) | `298.90 -> 383.80 / 443.22` | `145` | `0.002141` | `0.035701` | `0.022686` | `901.5 / 924.0` |
+| `popqa` (`9,880`) | `286.92 -> 379.63 / 441.22` | `144` | `0.002129` | `0.037568` | `0.019145` | `1186.0 / 1194.7` |
+
+- **Pooled / Macro `4,970`-Q Gate A1 Comparison (`p1` one-sided / `p2` two-sided bootstrap vs. `A_iso_base`):**
+
+| Arm | `Recall@1` | `Recall@2` | `Recall@5` | `Recall@10` | `Recall@20` | `MRR` | Total `p50` (`p95`) / Whiten `p50` ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `A_iso_base` (`H0a64_E1e_D1`) | `0.3633` | `0.6098` | `0.7993` | `0.9020` | `0.9338` | `0.8902` | `27.43` (`51.84`) / `0.00` |
+| `A_global_mp_soft` | `0.3560` (`-0.0073, p2=0.0005`) | `0.6041` (`-0.0057, p2=0.0040`) | `0.7861` (`-0.0132, p2=0.0005`) | `0.8937` (`-0.0083, p2=0.0005`) | `0.9287` (`-0.0050, p2=0.0005`) | `0.8827` (`-0.0075, p2=0.0005`) | `26.72` (`50.36`, `-0.71`) / `0.08` |
+| `A_global_lw_p25` | `0.3547` (`-0.0086, p2=0.0005`) | `0.5997` (`-0.0101, p2=0.0005`) | `0.7831` (`-0.0162, p2=0.0005`) | `0.8926` (`-0.0094, p2=0.0005`) | `0.9281` (`-0.0057, p2=0.0005`) | `0.8804` (`-0.0098, p2=0.0005`) | `27.70` (`52.21`, `+0.26`) / `0.58` |
+| `A_frontier_dual_mp_sum` | `0.3585` (`-0.0047, p2=0.0035`) | `0.6100` (`+0.0002, p1=0.4428`) | `0.7945` (`-0.0048, p2=0.0010`) | `0.8947` (`-0.0073, p2=0.0005`) | `0.9286` (`-0.0052, p2=0.0005`) | `0.8846` (`-0.0056, p2=0.0020`) | `30.22` (`55.09`, `+2.79`) / `1.87` |
+| `A_frontier_dual_mp_fsm` | `0.3620` (`-0.0013, p1=0.9355`) | `0.6110` (`+0.0011, p1=0.0895`) | `0.8003` (`+0.0010, p1=0.0855`) | `0.9033` (`+0.0013, p1=0.0070`) | `0.9345` (`+0.0008, p1=0.1044`) | `0.8899` (`-0.0003, p1=0.6187`) | `30.06` (`53.85`, `+2.63`) / `1.88` |
+| `A_frontier_dual_lw_fsm` | `0.3614` (`-0.0018, p1=0.9675`) | `0.6112` (`+0.0014, p1=0.0725`) | `0.8001` (`+0.0008, p1=0.1614`) | `0.9032` (`+0.0011, p1=0.0205`) | `0.9349` (`+0.0012, p1=0.0385`) | `0.8896` (`-0.0006, p1=0.7031`) | `35.64` (`61.78`, `+8.21`) / `4.66` |
+| `A_fsm_hop_split_mp` | `0.3633` (`+0.0000, p1=1.0000`) | `0.6091` (`-0.0008, p1=0.8661`) | `0.7989` (`-0.0004, p1=0.8316`) | `0.9024` (`+0.0004, p1=0.0585`) | `0.9339` (`+0.0001, p1=0.3398`) | `0.8902` (`+0.0000, p1=0.3833`) | `29.73` (`54.04`, `+2.30`) / `2.33` |
+| `A_fsm_hop_split_lw` | `0.3633` (`+0.0000, p1=1.0000`) | `0.6093` (`-0.0005, p1=0.7346`) | `0.7984` (`-0.0010, p2=0.0255`) | `0.9020` (`-0.0000, p1=0.5597`) | `0.9336` (`-0.0001, p1=0.6367`) | `0.8900` (`-0.0002, p1=0.8071`) | `34.33` (`61.90`, `+6.90`) / `4.87` |
+| `A_cor_ablation` (`use_cor=False`) | `0.3445` (`-0.0188, p2=0.0005`) | `0.6053` (`-0.0045, p2=0.0050`) | `0.7986` (`-0.0007, p1=0.7626`) | `0.9030` (`+0.0009, p1=0.0845`) | `0.9348` (`+0.0011, p1=0.0480`) | `0.8702` (`-0.0200, p2=0.0005`) | `26.78` (`44.75`, `-0.65`) / `0.00` |
+
+- **Per-Dataset Failure Diagnosis:**
+  - *Global whitening (`A_global_mp_soft`, `A_global_lw_p25`):* Whitening improves multi-hop `musique` (`LW`: `+0.0089` `R@1` `p1=0.0055, p2=0.0080`; `+0.0159` `MRR` `p1=0.0005, p2=0.0010`) by compressing dominant entity-hub spikes, yet severely degrades entity/single-hop retrieval on `popqa` (MP `-0.0246` `R@1` / `-0.0478` `R@5`; `LW` `-0.0377` `R@1` / `-0.0568` `R@5`, `p2=0.0005`) and `nq` (MP `-0.0159` `R@1` / `-0.0150` `R@5`; `LW` `-0.0150` `R@1` / `-0.0150` `R@5`), where isotropic topic-hub covariance carries entity prior signal.
+  - *Frontier entropy-FSM (`A_frontier_dual_mp_fsm`, `A_frontier_dual_lw_fsm`):* Blending `sem_iso` and `sem_w` by normalized frontier Shannon entropy $\eta = H(p_{\text{iso}}) / \ln m_f$ plus whitened `D1` State-1 probing delivers `+0.0013` pooled `R@10` (`p1=0.0070, p2=0.0125`) and `musique` `+0.0062` `R@5` (`p1=0.0040, p2=0.0080`) / `+0.0109` `MRR` (`p2=0.0020`) while cutting `popqa` `R@1` loss to `-0.0060` (`p2=0.0165`), yet still fails `p < 0.01` on `R@1`/`R@5`/`MRR`, regresses `popqa` `R@5` (`-0.0035`, `0.6756 -> 0.6720`, `p2=0.0310`), and adds `+2.63 ms` (`+8.21 ms` `LW`) total `p50` above the `< 2 ms` gate.
+  - *Hop-split (`A_fsm_hop_split_mp`, `A_fsm_hop_split_lw`) & `A_cor_ablation`:* Freezing Hop-0 in isotropic space holds `R@1 = 0.3633` (`+0.0000` diff) by construction, but remains neutral/negative on `R@5` (`-0.0004` MP / `-0.0010` LW) at `+2.30` / `+6.90 ms` `p50`. Removing `_sharpen_hop0_frontier`'s rank-1 corroboration `cor_nats` (`A_cor_ablation`) lifts `2wikimultihopqa` `R@1` (`+0.0048, p1=0.0035`) but collapses `popqa` `R@1` by **`-0.1021`** (`0.3491 -> 0.2470`, `MRR -0.1111`, `p2=0.0005`), proving `cor_nats` is load-bearing for single-hop `popqa`.
+
 ### Coarse 4-Bit IVF & Blocked `rabitq_dot_lut` Scale Probe (`2026-12-01`)
 Measured in-process on Windows Python 3.14 (`D = 768`) against `rabitqlib 0.9.0` (`IvfIndex`, `nbits=4`, exact quantization) and `32,768`-blocked single-thread `rabitq_dot_lut`:
 

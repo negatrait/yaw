@@ -363,11 +363,12 @@ def test_symmetric_island_dedup_coalesces_subchunks(tmp_path: Path) -> None:
 
 
 def test_h1_behind_preface_populates_doc_titles_and_citations(tmp_path: Path) -> None:
-    pref_cfg = make_test_config(tmp_path / "pref_h1", chunk_size=40, chunk_overlap=0, min_chunk_size=10)
+    pref_cfg = make_test_config(tmp_path / "pref_h1", chunk_size=75, chunk_overlap=0, min_chunk_size=10)
     assert pref_cfg.corpus_root is not None and pref_cfg.db_path is not None
     pref_cfg.corpus_root.mkdir(parents=True)
     (pref_cfg.corpus_root / "pref.md").write_text(
-        "## Preface\n\nIntro notes before main heading.\n\n# Main Document Title\n\nBody text.\n",
+        "## Preface\n\nIntroductory preface notes placed ahead of the main heading.\n\n"
+        "# Main Document Title\n\nBody text.\n",
         encoding="utf-8",
     )
     (pref_cfg.corpus_root / "citing_pref.md").write_text(
@@ -377,6 +378,17 @@ def test_h1_behind_preface_populates_doc_titles_and_citations(tmp_path: Path) ->
     _index_corpus(pref_cfg)
     with contextlib.closing(open_readonly_db(pref_cfg.db_path)) as pref_conn:
         pref_idx = build_retrieval_index(pref_conn)
+        pref_ptrs = sorted(
+            fetch_chunk_pointers(
+                pref_conn,
+                pref_idx,
+                [i for i in range(pref_idx.size) if pref_idx.rel_path_at(i) == "pref.md"],
+            ).values(),
+            key=lambda p: p.start_line,
+        )
+        assert len(pref_ptrs) >= 2
+        assert pref_ptrs[0].title == "Preface"
+        assert any(p.title == "Main Document Title" and p.start_line > pref_ptrs[0].start_line for p in pref_ptrs[1:])
         assert pref_idx.doc_titles == {
             "pref.md": "Main Document Title",
             "citing_pref.md": "Referrer Note",
