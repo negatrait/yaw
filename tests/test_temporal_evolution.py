@@ -75,7 +75,15 @@ def test_temporal_evolution_bridge_drift_and_self_heal(tmp_path: Path) -> None:
                 assert "target.md" not in [r["source"]["rel_posix_path"] for r in p0["results"]]
                 assert p0.get("card_queued") is True and await yrt.wait_for_scout_idle(rt, timeout=20.0)
                 p1 = await yrt.arecall_payload(rt, q, top_k=5)
-                assert "target.md" in [r["source"]["rel_posix_path"] for r in p1["results"]]
+                idx_p1 = yrt.get_retrieval_index(rt)
+                t_cid = next(
+                    int(idx_p1.chunk_ids[i]) for i in range(idx_p1.size) if idx_p1.rel_path_at(i) == "target.md"
+                )
+                assert "wiki:bridge-card.md" in [r["source"]["rel_posix_path"] for r in p1["results"]]
+                assert any(r["source"]["rel_posix_path"] == "target.md" for r in p1["results"]) or any(
+                    int(n["chunk_id"]) == t_cid for n in p1.get("next", [])
+                )
+                assert any(lk["kind"] == "cite" and int(lk["dst"]) == t_cid for lk in p1.get("links", []))
                 gen1 = rt.index_generation
                 t_path.write_text(
                     "# Continuous Batching\nIteration scheduling uses 128-slot limit.\n", encoding="utf-8"

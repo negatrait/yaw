@@ -175,7 +175,7 @@ def test_qa_abstention_after_stale_view_and_ast_island_budget(tmp_path: Path) ->
                 assert exc_budget.value.code == "INVALID_INPUT"
 
                 tools = make_qa_tools(rt, allow_scout=False)
-                assert [inspect.signature(t.func).parameters["top_k"].default for t in tools[:3]] == [5, 6, 5]
+                assert [inspect.signature(t.func).parameters["top_k"].default for t in tools[:3]] == [None, 6, 5]
                 search_fn, grep_fn, _exp_fn, read_fn = (t.func for t in tools)
                 tight_search, tight_grep, _, _ = (t.func for t in make_qa_tools(rt, max_chars=220, allow_scout=False))
 

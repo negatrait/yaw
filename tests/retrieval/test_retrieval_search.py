@@ -113,7 +113,8 @@ def _verify_duplicate_span_coverage(tmp_path: Path) -> None:
         assert len(raw_top3_cids) == 3 and dup_cid in raw_top3_cids
         assert dedup_top3_cids != raw_top3_cids
         post, elig = _compute_exact_post(idx, q_vec, q, ro_conn)
-        expected_cov = float(post[[p for p, _, _ in dedup3]].sum() / max(float(post[elig].sum()), 1e-12))
+        dedup_eff = dedup_ranked_positions(idx, res.ranked, limit=res.explanatory_k, include_island=True)
+        expected_cov = float(post[[p for p, _, _ in dedup_eff]].sum() / max(float(post[elig].sum()), 1e-12))
         naive_cov = float(
             post[[p for c in raw_top3_cids if (p := idx.pos_of(c)) is not None]].sum()
             / max(float(post[elig].sum()), 1e-12)
@@ -193,7 +194,7 @@ def test_multihop_cyclic_diffusion_noisyor_dpp_maxp_and_staleness(tmp_path: Path
         nor_paths = [idx.rel_path_at(p) for cid, _ in res_nor.ranked if (p := idx.pos_of(cid)) is not None]
         assert {"doc_a.md", "doc_d.md"}.issubset(set(nor_paths))
 
-        # E1e Boolean-lattice reranking + MaxP deferral: multi-chunk doc must not starve backup.md
+        # Explanatory forest + MaxP deferral: multi-chunk doc must not starve backup.md
         q_boost = _EMBED_64(["orbital booster"])[0]
         res_boost = search_index(idx, q_boost, query_text="orbital booster", conn=ro_conn, top_k=50)
         top2 = hydrate_ranked_passages(idx, res_boost.ranked, cfg.corpus_root, conn=ro_conn, top_k=2)
@@ -338,7 +339,7 @@ def test_coverage_pool_k_parity_and_duplicate_span_top_k(tmp_path: Path) -> None
         assert idx.size == 56
         res_pool50 = search_index(idx, q_vec, query_text=q, conn=ro_conn, top_k=50)
         res_u5 = search_index(idx, q_vec, query_text=q, conn=ro_conn, top_k=5, pool_k=50)
-        assert res_u5.ranked == res_pool50.ranked
+        assert res_u5.ranked[: res_u5.explanatory_k] == res_pool50.ranked[: res_u5.explanatory_k]
         assert res_u5.n_candidates == res_pool50.n_candidates
 
         post, eligible = _compute_exact_post(idx, q_vec, q, ro_conn)
@@ -346,13 +347,15 @@ def test_coverage_pool_k_parity_and_duplicate_span_top_k(tmp_path: Path) -> None
         covs: list[float] = []
         for k in (2, 5, 10):
             rk = search_index(idx, q_vec, query_text=q, conn=ro_conn, top_k=k, pool_k=50)
-            top_pos = [p for p, _, _ in dedup_ranked_positions(idx, rk.ranked, limit=k, include_island=True)]
+            eff_k = rk.explanatory_k
+            assert 1 <= eff_k <= k
+            top_pos = [p for p, _, _ in dedup_ranked_positions(idx, rk.ranked, limit=eff_k, include_island=True)]
             expected_cov = float(post[top_pos].sum() / denom)
             assert 0.0 < rk.coverage <= 1.0
             assert rk.coverage == pytest.approx(expected_cov, abs=1e-12)
             assert len(rk.next_candidates) == 3
             covs.append(rk.coverage)
-        assert covs[0] < covs[1] < covs[2]
+        assert covs[0] <= covs[1] <= covs[2]
 
     _verify_duplicate_span_coverage(tmp_path)
 
@@ -654,26 +657,9 @@ def test_diffusion_operators_lut_rebuild_and_symmetric_cycle_convergence(tmp_pat
 
     assert not hasattr(retrieval_diffusion, "rerank_dpp_1bit")
     assert not hasattr(retrieval_diffusion, "rerank_twospace_orth")
+    assert not hasattr(retrieval_diffusion, "rerank_boolean_lattice")
     assert not hasattr(retrieval_diffusion, "rerank_boolean_lattice_with_telemetry")
-    assert retrieval_diffusion.rerank_boolean_lattice(
-        idx,
-        np.ones(idx.size, dtype=np.float32),
-        [0, 1],
-        q_hat=q1d,
-        top_k=1,
-        t_path=1.0,
-    ) == [0]
-    assert (
-        retrieval_diffusion.rerank_boolean_lattice(
-            idx,
-            np.ones(idx.size, dtype=np.float32),
-            [],
-            q_hat=q1d,
-            top_k=2,
-            t_path=1.0,
-        )
-        == []
-    )
+    assert not hasattr(retrieval_rescore, "resolve_lazy_keff_embeddings")
     assert split_chunk_sentences("This first sentence is long enough to keep. Tail.") == [
         "This first sentence is long enough to keep. Tail."
     ]
@@ -711,6 +697,8 @@ def test_rescore_frontier_blank_pmi_missing_files_and_null_blob_guard(tmp_path: 
         )
         assert retrieval_rescore.find_rarest_pmi_link(blank_pmi_cg, [0, 1], {0: 1, 1: 2}, {0: 0, 1: 1}) is None
 
+        vec_cache_1s: dict[int, NDArray[np.float32]] = {}
+        retrieval_diffusion.fetch_point_vectors(ro, idx, list(range(idx.size)), vec_cache_1s, strict=False)
         plan_1s = SentenceRescorePlan(
             q_hat=q1d,
             a0=np.zeros(idx.size, dtype=np.float32),
@@ -729,6 +717,7 @@ def test_rescore_frontier_blank_pmi_missing_files_and_null_blob_guard(tmp_path: 
             n_eff=idx.size,
             t_path=1.0,
             log_bf=0.0,
+            vec_cache=vec_cache_1s,
         )
         res_1d = finalize_search_rescore(idx, plan_1s, _EMBED_64(["single sentence"])[0])
         assert len(res_1d.ranked) >= 1
@@ -1008,7 +997,6 @@ def test_search_result_and_slip_query_gaps(tmp_path: Path) -> None:
         n_eff=idx.size,
         log_bf=-math.inf,
         q_hat=q1d,
-        t_path=1.0,
     )
     assert empty_sr.uncovered_terms == () and empty_sr.absent_terms == ()
 
@@ -1132,6 +1120,7 @@ def test_step1_candidate_selection_tiebreak_and_keff_d1_lockstep() -> None:
     )
     assert set(cand_ord[:3]) == {0, 1, 5}
     lex_plan = ((np.array([0, 5], dtype=np.int32), 1.5), (np.array([1, 2], dtype=np.int32), 1.2))
+    vec_cache6 = {i: vecs[i] for i in range(6)}
     plan = SentenceRescorePlan(
         q_hat=vecs[0],
         a0=a0_6,
@@ -1152,40 +1141,13 @@ def test_step1_candidate_selection_tiebreak_and_keff_d1_lockstep() -> None:
         log_bf=1.0,
         lex_features=lex_plan,
         d1_injected=(5,),
+        vec_cache=vec_cache6,
     )
     res_fin = finalize_search_rescore(idx6, plan, np.zeros((0, dim), dtype=np.float32))
     pos_fin = [idx6.pos_of(cid) for cid, _ in res_fin.ranked]
-    assert 5 in pos_fin[:3]
-    # Zero-span delta box passes, small positive delta_hi with lex_features passes, and large flip box rejects
-    assert retrieval_rescore._certify_keff_skip_box(
-        idx6,
-        plan,
-        np.zeros(2, dtype=np.float64),
-        np.zeros(2, dtype=np.float64),
-        retrieval_ranking.order_rescore_candidates,
-    )
-    assert retrieval_rescore._certify_keff_skip_box(
-        idx6,
-        plan,
-        np.zeros(2, dtype=np.float64),
-        np.array([0.05, 0.05], dtype=np.float64),
-        retrieval_ranking.order_rescore_candidates,
-    )
-    plan_flip = replace(
-        plan,
-        a0=np.array([0.40, 0.20, 0.10, 0.06, 0.04, 0.20], dtype=np.float32),
-        post=np.array([0.40, 0.25, 0.15, 0.05, 0.04, 0.20], dtype=np.float32),
-        sub=(0, 1, 5),
-        i_chunk=np.array([1.0, 0.8, 0.1], dtype=np.float64),
-        sent_offsets=(0, 0, 0, 0),
-        lex_features=((np.array([1, 5], dtype=np.int32), 1.2),),
-    )
-    box_flip = retrieval_rescore._build_keff_coupled_box(
-        plan_flip, np.zeros(3, dtype=np.float64), np.array([0.0, 0.5, 4.0], dtype=np.float64)
-    )
-    assert retrieval_rescore._certify_rerank_box(idx6, plan_flip, [0, 1, 5], box_flip) is False
+    assert 5 in pos_fin
 
-    # 3. Same-doc sibling of d1_injected with top_k > m_pool == n_dist keeps 0-diff lazy B&B vs exhaustive parity
+    # 3. Same-doc sibling of d1_injected preserves candidate set across single-batch finalize
     idx_sib = replace(
         idx6,
         path_idx=np.array([0, 1, 2, 2, 3], dtype=np.uint32)[:5],
@@ -1220,17 +1182,10 @@ def test_step1_candidate_selection_tiebreak_and_keff_d1_lockstep() -> None:
         t_path=1.0,
         log_bf=1.0,
         d1_injected=(3,),
+        vec_cache={i: vecs[i] for i in range(5)},
     )
     exh_sib = finalize_search_rescore(idx_sib, plan_sib, vecs_sent)
-    embed_map = {s: vecs_sent[k : k + 1] for k, s in enumerate(plan_sib.formatted_sentences)}
-    shrunk_sib, sent_sib = retrieval_rescore.resolve_lazy_keff_embeddings(
-        idx_sib,
-        plan_sib,
-        lambda texts: np.vstack([embed_map[t] for t in texts]),
-        retrieval_ranking.order_rescore_candidates,
-    )
-    lazy_sib = finalize_search_rescore(idx_sib, shrunk_sib, sent_sib)
-    assert lazy_sib.ranked == exh_sib.ranked
+    assert len(exh_sib.ranked) == 5 and all(math.isfinite(sc) for _, sc in exh_sib.ranked)
 
 
 def test_d1_ivf_unprobed_lexical_candidate_backfills_cosine(monkeypatch: pytest.MonkeyPatch) -> None:

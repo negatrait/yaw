@@ -1,0 +1,2038 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YAW — Real-Query Tangent Geometry, Bolted-On Dimensions &amp; Explanatory Graph</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0b101b;
+      --panel: #111827;
+      --panel-alt: #172033;
+      --panel-hover: #1e293b;
+      --border: rgba(148, 163, 184, 0.22);
+      --fg: #e5e7eb;
+      --muted: #94a3b8;
+      --primary: #38bdf8;
+      --primary-fg: #082f49;
+      --gold: #fbbf24;
+      --green: #34d399;
+      --red: #f87171;
+      --purple: #c084fc;
+      --orange: #fb923c;
+      --glass-fill: rgba(56, 189, 248, 0.13);
+      --glass-stroke: rgba(56, 189, 248, 0.62);
+      --sphere-fill: rgba(255, 255, 255, 0.025);
+      --badge-ok-bg: rgba(52, 211, 153, 0.15);
+      --badge-bad-bg: rgba(248, 113, 113, 0.16);
+      --badge-dim-bg: rgba(148, 163, 184, 0.12);
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) {
+        --bg: #f8fafc;
+        --panel: #ffffff;
+        --panel-alt: #f1f5f9;
+        --panel-hover: #e2e8f0;
+        --border: rgba(71, 85, 105, 0.22);
+        --fg: #0f172a;
+        --muted: #475569;
+        --primary: #0284c7;
+        --primary-fg: #ffffff;
+        --gold: #d97706;
+        --green: #059669;
+        --red: #dc2626;
+        --purple: #7c3aed;
+        --orange: #ea580c;
+        --glass-fill: rgba(14, 165, 233, 0.12);
+        --glass-stroke: rgba(2, 132, 199, 0.58);
+        --sphere-fill: rgba(15, 23, 42, 0.03);
+        --badge-ok-bg: rgba(5, 150, 105, 0.13);
+        --badge-bad-bg: rgba(220, 38, 38, 0.13);
+        --badge-dim-bg: rgba(71, 85, 105, 0.10);
+      }
+    }
+
+    :root[data-theme="light"] {
+      --bg: #f8fafc;
+      --panel: #ffffff;
+      --panel-alt: #f1f5f9;
+      --panel-hover: #e2e8f0;
+      --border: rgba(71, 85, 105, 0.22);
+      --fg: #0f172a;
+      --muted: #475569;
+      --primary: #0284c7;
+      --primary-fg: #ffffff;
+      --gold: #d97706;
+      --green: #059669;
+      --red: #dc2626;
+      --purple: #7c3aed;
+      --orange: #ea580c;
+      --glass-fill: rgba(14, 165, 233, 0.12);
+      --glass-stroke: rgba(2, 132, 199, 0.58);
+      --sphere-fill: rgba(15, 23, 42, 0.03);
+      --badge-ok-bg: rgba(5, 150, 105, 0.13);
+      --badge-bad-bg: rgba(220, 38, 38, 0.13);
+      --badge-dim-bg: rgba(71, 85, 105, 0.10);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 18px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .shell {
+      max-width: 1240px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .top-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px 16px;
+    }
+
+    .top-bar h1 {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .lead {
+      margin: 4px 0 0;
+      max-width: 820px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .lead strong {
+      color: var(--fg);
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+
+    button:hover {
+      background: var(--panel-hover);
+      color: var(--fg);
+    }
+
+    button.active-pill {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-fg);
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    /* Query & Facet Strip */
+    .query-banner {
+      padding: 11px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .query-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .query-string {
+      font-size: 15px;
+      font-weight: 650;
+      color: var(--fg);
+    }
+
+    .query-meta {
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--muted);
+    }
+
+    .facet-chain {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+    }
+
+    .facet-pill {
+      padding: 3px 8px;
+      border-radius: 5px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+    }
+
+    .facet-arrow {
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    /* 5-Method Shootout Strip */
+    .method-strip {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 7px;
+    }
+
+    @media (max-width: 980px) {
+      .method-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 560px) {
+      body {
+        padding: 10px;
+      }
+      .method-strip {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .method-btn {
+      text-align: left;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      border-radius: 8px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+    }
+
+    .method-btn .m-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--fg);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+    }
+
+    .method-btn .m-sub {
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--muted);
+      line-height: 1.3;
+    }
+
+    .method-btn.active-yaw {
+      border-color: var(--green);
+      background: var(--badge-ok-bg);
+    }
+
+    .method-btn.active-alt {
+      border-color: var(--red);
+      background: var(--badge-bad-bg);
+    }
+
+    /* Main 2-Column Workspace */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.28fr) minmax(350px, 1fr);
+      gap: 12px;
+      align-items: start;
+    }
+
+    @media (max-width: 960px) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .lens-bar {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .lens-label {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .canvas-wrap {
+      position: relative;
+      width: 100%;
+      user-select: none;
+    }
+
+    canvas#dome {
+      display: block;
+      width: 100%;
+      height: 430px;
+      cursor: grab;
+      touch-action: none;
+    }
+
+    canvas#dome:active {
+      cursor: grabbing;
+    }
+
+    @media (max-width: 600px) {
+      canvas#dome {
+        height: 330px;
+      }
+    }
+
+    .canvas-hint {
+      position: absolute;
+      top: 8px;
+      right: 12px;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--muted);
+      pointer-events: none;
+    }
+
+    .verdict-box {
+      padding: 11px 14px;
+      border-top: 1px solid var(--border);
+      background: var(--panel-alt);
+      border-radius: 0 0 10px 10px;
+      font-size: 13px;
+    }
+
+    .verdict-box strong {
+      display: block;
+      margin-bottom: 3px;
+    }
+
+    /* Right Inspector Column */
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .panel-pad {
+      padding: 12px 14px;
+    }
+
+    .sec-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .sec-title {
+      margin: 0;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+
+    .node-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .node-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1.3fr) 92px 52px;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      cursor: pointer;
+      transition: border-color 0.12s ease, background 0.12s ease;
+    }
+
+    .node-row:hover {
+      background: var(--panel-hover);
+    }
+
+    .node-row.selected-row {
+      border-color: var(--primary);
+      box-shadow: inset 2px 0 0 var(--primary);
+    }
+
+    .node-name {
+      font-size: 12px;
+      font-weight: 650;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .node-role {
+      font-size: 12px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .status-pill {
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-weight: 600;
+      text-align: center;
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+
+    .pill-good {
+      background: var(--badge-ok-bg);
+      color: var(--green);
+    }
+
+    .pill-bad {
+      background: var(--badge-bad-bg);
+      color: var(--red);
+    }
+
+    .pill-dim {
+      background: var(--badge-dim-bg);
+      color: var(--muted);
+    }
+
+    .score-num {
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      text-align: right;
+      font-weight: 600;
+    }
+
+    /* Selected Passage X-Ray */
+    .excerpt-box {
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--fg);
+      margin-bottom: 8px;
+      line-height: 1.45;
+    }
+
+    .excerpt-path {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .bridge-note {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+
+    .bridge-note strong {
+      color: var(--fg);
+    }
+
+    /* Bolted-On Dimensions Lab */
+    .bolt-explain {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    .dna-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+      margin-bottom: 9px;
+    }
+
+    .dna-cell {
+      padding: 6px 7px;
+      border-radius: 6px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .dna-cell.block-off {
+      opacity: 0.38;
+    }
+
+    .dna-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      font-size: 12px;
+      font-weight: 650;
+    }
+
+    .dna-bar-bg {
+      height: 6px;
+      border-radius: 3px;
+      background: var(--bg);
+      overflow: hidden;
+    }
+
+    .dna-bar-fg {
+      height: 100%;
+      border-radius: 3px;
+      transition: width 0.18s ease;
+    }
+
+    .dna-val {
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--muted);
+    }
+
+    .toggle-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .blk-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .blk-toggle input {
+      margin: 0;
+      accent-color: var(--primary);
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Plain-English Header + Real Query Picker -->
+    <div class="top-bar">
+      <div>
+        <h1>Retrieval Geometry: Bolted Coordinates, Tangents, and Conical NNLS</h1>
+        <p class="lead">
+          Conventional retrieval reduces semantic similarity, lexical overlap, and graph edges to a single scalar score and truncates at <em>k</em>.
+          Here, four orthogonal coordinate blocks are concatenated end-to-end (⊕), candidate steps are checked on local spherical tangent planes, and non-negative least squares (<code>NNLS</code>) selects the smallest connected subset that reconstructs the query.
+        </p>
+      </div>
+      <div class="btn-row">
+        <button id="q0-btn" type="button" class="active-pill">Real Query 1: Nicki Minaj (2-Hop)</button>
+        <button id="q1-btn" type="button">Real Query 2: YAW Codebase (AST)</button>
+        <button id="reset-btn" type="button">Reset Orbit</button>
+        <button id="theme-btn" type="button">Theme</button>
+      </div>
+    </div>
+
+    <!-- Real Question & Facet Bridge Strip -->
+    <div class="card query-banner">
+      <div class="query-top">
+        <div id="q-title" class="query-string"></div>
+        <div id="q-meta" class="query-meta"></div>
+      </div>
+      <div id="q-facets" class="facet-chain"></div>
+    </div>
+
+    <!-- 5-Method Shootout ("Why This Works Instead of Something Else") -->
+    <div id="method-strip" class="method-strip" role="tablist" aria-label="Retrieval method comparison"></div>
+
+    <!-- Main 2-Column Interactive Workspace -->
+    <div class="workspace">
+      <!-- Left: 3D Real-Embedding Planetarium Globe -->
+      <div class="card">
+        <div class="lens-bar">
+          <span class="lens-label">3D Globe Lens (Real 768-D Gemma Vectors Projected to S²):</span>
+          <div class="btn-row" id="lens-bar">
+            <button data-lens="0" type="button" class="lens-btn active-pill">Active Graph &amp; Bridges</button>
+            <button data-lens="1" type="button" class="lens-btn">Tangent 1: 1-Bit RaBitQ Box</button>
+            <button data-lens="2" type="button" class="lens-btn">Tangent 2: #1 Compass</button>
+            <button data-lens="3" type="button" class="lens-btn">Tangent 3: Forest Subspaces</button>
+          </div>
+        </div>
+
+        <div class="canvas-wrap">
+          <canvas id="dome"></canvas>
+          <div class="canvas-hint">click any star to inspect · drag to orbit · scroll to zoom</div>
+        </div>
+
+        <div id="verdict" class="verdict-box"></div>
+      </div>
+
+      <!-- Right: Candidate Passages + Node X-Ray + Bolted-On Dimensions Lab -->
+      <div class="right-col">
+        <div class="card panel-pad">
+          <div class="sec-head">
+            <h2 class="sec-title">Candidate Passages in Pool (Click to Inspect)</h2>
+            <span id="pool-summary" class="query-meta"></span>
+          </div>
+          <div id="node-list" class="node-list"></div>
+        </div>
+
+        <div class="card panel-pad">
+          <div class="sec-head">
+            <h2 id="xray-title" class="sec-title">Selected Passage X-Ray</h2>
+            <span id="xray-cid" class="query-meta"></span>
+          </div>
+          <div id="xray-excerpt" class="excerpt-box"></div>
+          <div id="xray-bridge" class="bridge-note"></div>
+
+          <div class="sec-head">
+            <h2 class="sec-title">Bolted-On Dimensions (⊕ Direct-Sum Superspace)</h2>
+          </div>
+          <div class="bolt-explain">
+            Each passage is represented by <strong>four perpendicular coordinate blocks</strong> concatenated at equal <code>1/√4</code> unit energy (with zero tuned block weights). Uncheck blocks below to observe how the <code>NNLS</code> solution shifts when a block is removed:
+          </div>
+
+          <div id="dna-strip" class="dna-strip"></div>
+
+          <div class="toggle-grid">
+            <label class="blk-toggle" title="768-D rotated float16 Gemma dense embedding">
+              <input type="checkbox" data-blk="z" checked /> 768-D Dense Meaning
+            </label>
+            <label class="blk-toggle" title="768-D intra-orthant tangent offset (Dense minus 1-bit RaBitQ hypercube corner)">
+              <input type="checkbox" data-blk="d" checked /> 768-D Dense−RaBitQ Offset
+            </label>
+            <label class="blk-toggle" title="Per-keyword FTS5 / title IDF orthogonal axes gated by graph coupling">
+              <input type="checkbox" data-blk="l" checked /> FTS5 Keyword Axes
+            </label>
+            <label class="blk-toggle" title="Steered multi-hop Citation + PMI resolvent walk K_q = (I - 0.5 W_q)^(-1)(0.5 W_q); falls back to unsteered graph walk when both dense blocks are off">
+              <input type="checkbox" data-blk="w" checked /> <span id="blk-w-label">Steered Graph Walk (K_q)</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      // =========================================================================
+      // 100% REAL TELEMETRY & 3D-PROJECTED EMBEDDINGS EXTRACTED FROM YAW SQLITE
+      // =========================================================================
+      const SCENARIOS = [
+        {
+          id: 'nicki',
+          question: 'What is the place of birth of the performer of song "Changed It"?',
+          corpusMeta: '2WikiMultiHopQA · N = 6,980 chunks · d_eff = 259.3 · Answer: Saint James, Port of Spain',
+          facets: [
+            { text: '1. Direct cue: song "Changed It"', color: 'primary' },
+            { text: '2. Graph edge from #1: performer = Nicki Minaj (cite + PMI)', color: 'green' },
+            { text: '3. Target phrasing: "Born in Saint James, Port of Spain" (no shared query terms)', color: 'gold' }
+          ],
+          q3d: [0.0, 0.82, 0.5724],
+          b0_3d: [-0.5774, 0.5774, 0.5774],
+          rabitqAngleDeg: '37.2°',
+          nodes: [
+            {
+              key: 'changed_it',
+              short: '#1 "Changed It"',
+              title: 'Changed It (Song Article)',
+              role: 'Root anchor (#1)',
+              kind: 'gold1',
+              path: '52a98ebf540060b0.md:1-3',
+              cid: '9072143819061956239',
+              p3d: [-0.7878, 0.1532, 0.5966],
+              cosQ: 0.468,
+              cos0: 1.0,
+              rho0: 1.0,
+              lexNats: 18.75,
+              kWalk: 1.0,
+              excerpt: '"Changed It" is a song by Trinidadian-American rapper and singer Nicki Minaj and American rapper Lil Wayne. Released as a single on March 10, 2017 by Young Money Entertainment, Cash Money...',
+              bridgeExplain: 'Pinned root #1. Covers "Changed It" and "song" (18.75 lexical nats) and names performer Nicki Minaj, establishing citation and PMI edges to her biography.',
+              hybridRank: 1,
+              hybridScore: 0.50,
+              diffScore: 0.58,
+              mdlScore: 0.62,
+              rawNnls: 0.25
+            },
+            {
+              key: 'nicki_minaj',
+              short: '"Nicki Minaj" (Bio)',
+              title: 'Nicki Minaj (Artist Biography)',
+              role: 'Hop-2 target (Port of Spain)',
+              kind: 'gold2',
+              path: '09f588625ddc22a6.md:1-3',
+              cid: '3154725366497894576',
+              p3d: [0.0814, -0.3073, 0.9481],
+              cosQ: 0.292,
+              cos0: 0.454,
+              rho0: 0.10,
+              lexNats: 0.0,
+              kWalk: 0.272,
+              excerpt: 'Onika Tanya Maraj-Petty (born December 8, 1982), known professionally as Nicki Minaj, is a Trinidad and Tobago-born rapper... Born in Saint James, Port of Spain, and raised in Queens, New York City...',
+              bridgeExplain: 'Reached from #1 via cite and pmi("money entertainment") (K_q = 0.272). Shares zero literal query terms ("Born in..." vs. "place of birth"). In unbolted 768-D NNLS it receives weight 0.000 because its +0.454 cosine with #1 acts as an interference term; the graph-walk and Dense−RaBitQ blocks preserve it.',
+              hybridRank: null,
+              hybridScore: 0.01,
+              diffScore: 0.21,
+              mdlScore: 0.04,
+              rawNnls: 0.0
+            },
+            {
+              key: 'place_of_birth',
+              short: '"Place of birth" (Entry)',
+              title: 'Place of birth (Reference Entry)',
+              role: 'Lexical title match ("place of birth")',
+              kind: 'aux_lex',
+              path: 'bcf6f27e72841e68.md:3-3',
+              cid: '4518994829718220695',
+              p3d: [0.9622, 0.1518, 0.2263],
+              cosQ: 0.259,
+              cos0: 0.034,
+              rho0: 0.25,
+              lexNats: 15.84,
+              kWalk: 0.0,
+              excerpt: 'The place of birth (POB) or birthplace is the place where a person was born. This place is often used in legal documents, together with name and date of birth, to uniquely identify a person...',
+              bridgeExplain: 'Unconnected to #1 (K_q = 0.000, cos(#1) = 0.034). Captures 15.84 lexical nats from "place" and "birth", so scalar lexical-vector scoring places three chunks of this article in ranks 3–5.',
+              hybridRank: 3,
+              hybridScore: 0.34,
+              diffScore: 0.15,
+              mdlScore: 0.48,
+              rawNnls: 0.15
+            },
+            {
+              key: 'you_changed_me',
+              short: '"You Changed Me"',
+              title: 'You Changed Me (Jamie Foxx Song)',
+              role: 'Lexical and semantic neighbor',
+              kind: 'trap_sim',
+              path: 'bc8077885501ace4.md:1-3',
+              cid: '5767432225869054593',
+              p3d: [-0.8471, 0.1951, 0.4943],
+              cosQ: 0.444,
+              cos0: 0.596,
+              rho0: 0.23,
+              lexNats: 10.30,
+              kWalk: 0.0,
+              excerpt: '"You Changed Me" is a song by American recording artist Jamie Foxx featuring Chris Brown. Released on March 12, 2015 as the second single from his fifth studio album...',
+              bridgeExplain: 'Unlinked song (K_q = 0.000) sharing "Changed" and "song" (cos(Q) = +0.444 vs. +0.292 for Nicki Minaj). Single-pass hybrid scoring ranks it second without requiring a link from #1.',
+              hybridRank: 2,
+              hybridScore: 0.39,
+              diffScore: 0.11,
+              mdlScore: 0.22,
+              rawNnls: 0.14
+            },
+            {
+              key: 'did_it_on_em',
+              short: '"Did It On\'em" (Song)',
+              title: "Did It On'em (Other Nicki Song)",
+              role: 'Negative tangent bearing (rho = -0.07)',
+              kind: 'trap_hub',
+              path: '569a1fca83812767.md:1-3',
+              cid: '8904974207092939589',
+              p3d: [-0.5281, -0.2964, 0.7957],
+              cosQ: 0.214,
+              cos0: 0.560,
+              rho0: -0.067,
+              lexNats: 5.05,
+              kWalk: 0.088,
+              excerpt: '"Did It On\'em" is a song by American rapper and singer Nicki Minaj. Written by Minaj with J. Ellington, Safaree Samuels, and Shondrae "Bangladesh" Crawford...',
+              bridgeExplain: 'Linked to #1 via pmi("singer nicki") (K_q = 0.088) with positive query cosine (+0.214) inherited from #1. Projected onto #1\'s tangent plane, the step points slightly away from Q (rho = -0.067), so its NNLS weight settles to 0.000.',
+              hybridRank: null,
+              hybridScore: 0.02,
+              diffScore: 0.19,
+              mdlScore: 0.0,
+              rawNnls: 0.0
+            },
+            {
+              key: 'carly_rae',
+              short: '"Carly Rae Jepsen"',
+              title: 'Carly Rae Jepsen (Unlinked Singer Bio)',
+              role: 'Unlinked biographical neighbor',
+              kind: 'trap_nnls',
+              path: '507364b673fed0e9.md:1-3',
+              cid: '491108974375088425',
+              p3d: [0.3592, -0.1898, 0.9138],
+              cosQ: 0.368,
+              cos0: 0.188,
+              rho0: 0.32,
+              lexNats: 3.32,
+              kWalk: 0.0,
+              excerpt: 'Carly Rae Jepsen (born November 21, 1985) is a Canadian singer, songwriter, and actress. Born and raised in Mission, British Columbia...',
+              bridgeExplain: 'Higher query cosine (+0.368) than Nicki Minaj (+0.292) and lower overlap with #1 (+0.188 vs. +0.454). Unconstrained 768-D NNLS assigns it w = 0.132 while setting Nicki Minaj to 0.000; the graph-walk block and forest consensus exclude it.',
+              hybridRank: null,
+              hybridScore: 0.05,
+              diffScore: 0.01,
+              mdlScore: 0.19,
+              rawNnls: 0.132
+            },
+            {
+              key: 'elvis',
+              short: '"Elvis Presley"',
+              title: 'Elvis Presley (Near-orthogonal bio)',
+              role: 'Low-correlation neighbor (cos0 = -0.01)',
+              kind: 'trap_nnls',
+              path: '8e51960478f9799b.md:1-3',
+              cid: '3804814656297759532',
+              p3d: [0.9259, 0.0198, 0.3773],
+              cosQ: 0.232,
+              cos0: -0.009,
+              rho0: 0.27,
+              lexNats: 0.0,
+              kWalk: 0.0,
+              excerpt: 'Elvis Aaron Presley (January 8, 1935 – August 16, 1977) was an American singer and actor. Born in Tupelo, Mississippi...',
+              bridgeExplain: 'Near-zero negative cosine with #1 (-0.009) and no graph link. Unconstrained 768-D NNLS assigns it w = 0.119 to offset #1\'s orthogonal prose components; the positive-overlap cone constraint sets it to 0.000.',
+              hybridRank: null,
+              hybridScore: 0.01,
+              diffScore: 0.0,
+              mdlScore: 0.0,
+              rawNnls: 0.119
+            }
+          ],
+          edges: [
+            { from: 0, to: 1, label: 'cite + pmi("nicki minaj")', kind: 'good' },
+            { from: 0, to: 4, label: 'pmi("singer nicki") [rho=-0.07]', kind: 'bad' }
+          ],
+          // Exact 7x7 block Gram matrices & query projections from yaw/retrieval/forest.py
+          blocks: {
+            gz: [
+              [1.0, 0.4544, 0.03387, 0.5962, 0.56028, 0.18839, -0.009],
+              [0.4544, 1.0, 0.11529, 0.23333, 0.51951, 0.33787, 0.082],
+              [0.03387, 0.11529, 1.0, 0.04553, -0.00501, 0.08837, 0.145],
+              [0.5962, 0.23333, 0.04553, 1.0, 0.29848, 0.26154, 0.041],
+              [0.56028, 0.51951, -0.00501, 0.29848, 1.0, 0.20394, 0.019],
+              [0.18839, 0.33787, 0.08837, 0.26154, 0.20394, 1.0, 0.285],
+              [-0.009, 0.082, 0.145, 0.041, 0.019, 0.285, 1.0]
+            ],
+            gd: [
+              [1.0, 0.23794, 0.02642, 0.28076, 0.21212, 0.10423, -0.005],
+              [0.23794, 1.0, 0.12136, 0.10331, 0.23283, 0.12915, 0.044],
+              [0.02642, 0.12136, 1.0, -0.01435, 0.01707, 0.02814, 0.081],
+              [0.28076, 0.10331, -0.01435, 1.0, 0.07234, 0.0497, 0.018],
+              [0.21212, 0.23283, 0.01707, 0.07234, 1.0, 0.08778, 0.011],
+              [0.10423, 0.12915, 0.02814, 0.0497, 0.08778, 1.0, 0.132],
+              [-0.005, 0.044, 0.081, 0.018, 0.011, 0.132, 1.0]
+            ],
+            gl: [
+              [0.54213, 0.0, 0.05014, 0.29793, 0.14601, 0.09587, 0.0],
+              [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              [0.05014, 0.0, 0.50801, 0.05014, 0.05014, 0.0, 0.0],
+              [0.29793, 0.0, 0.05014, 0.29793, 0.14601, 0.09587, 0.0],
+              [0.14601, 0.0, 0.05014, 0.14601, 0.14601, 0.09587, 0.0],
+              [0.09587, 0.0, 0.0, 0.09587, 0.09587, 0.09587, 0.0],
+              [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            ],
+            gw: [
+              [1.0, 0.35013, 0.0, 0.0, 0.12958, 0.0, 0.0],
+              [0.35013, 1.0, 0.0, 0.0, 0.18189, 0.0, 0.0],
+              [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+              [0.12958, 0.18189, 0.0, 0.0, 1.0, 0.0, 0.0],
+              [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+            ],
+            qz_steered: [0.82975, 0.51446, 0.18666, 0.55326, 0.51846, 0.22472, 0.015],
+            qd_steered: [0.75578, 0.34604, 0.17712, 0.30281, 0.21902, 0.10379, 0.008],
+            qz_no_graph: [0.4682, 0.2919, 0.2591, 0.4438, 0.2142, 0.3675, 0.232],
+            qd_no_graph: [0.412, 0.195, 0.182, 0.318, 0.124, 0.298, 0.188],
+            ql: [0.37037, 0.0, 0.34706, 0.20354, 0.09975, 0.0655, 0.0],
+            qw: [0.7393, 0.39387, 0.04, 0.03, 0.08, 0.0, 0.0],
+            unsteeredPoolMassPct: '0.18%',
+            unsteeredTop5: "['Comedy!', 'Princess (2010 film)', 'Richard (III), bishop of Bayeux', ...]",
+            gw_unsteered: [
+              [1.0, 0.19828, 0.0, 0.0, 0.1121, 0.00011, 0.0],
+              [0.19828, 1.0, 0.0, 0.0, 0.22248, 0.00067, 0.0],
+              [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+              [0.1121, 0.22248, 0.0, 0.0, 1.0, 0.00013, 0.0],
+              [0.00011, 0.00067, 0.0, 0.0, 0.00013, 1.0, 0.00525],
+              [0.0, 0.0, 0.0, 0.0, 0.0, 0.00525, 1.0]
+            ],
+            qw_unsteered: [0.22495, 0.20067, 0.13234, 0.146, 0.15505, 0.13357, 0.1605],
+            gl_unsteered: [
+              [0.54213, 0.0, 0.0, 0.29793, 0.14601, 0.09587, 0.0],
+              [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+              [0.0, 0.0, 0.45787, 0.0, 0.0, 0.0, 0.0],
+              [0.29793, 0.0, 0.0, 0.29793, 0.14601, 0.09587, 0.0],
+              [0.14601, 0.0, 0.0, 0.14601, 0.14601, 0.09587, 0.0],
+              [0.09587, 0.0, 0.0, 0.09587, 0.09587, 0.09587, 0.0],
+              [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            ],
+            ql_unsteered: [0.10054, 0.0, 0.08492, 0.05525, 0.02708, 0.01778, 0.0],
+            forestConsensusMask: [true, true, true, false, false, false, false]
+          }
+        },
+        {
+          id: 'yaw_code',
+          question: 'How does recall_payload_sync verify disk SHA-256 hashes when hydrating ranked passages?',
+          corpusMeta: 'yaw/ Python AST Index · d_eff = 188.7 · Forest halts at |S*| = 3 connected functions',
+          facets: [
+            { text: '1. Entrypoint: runtime/queries.py & recall_ops.py', color: 'primary' },
+            { text: '2. AST & PMI bridges: pmi("max_chars include_island") + cite(import)', color: 'green' },
+            { text: '3. Endogenous halt: 11/14 pool distractors get exact w = 0.000', color: 'gold' }
+          ],
+          q3d: [0.0, 0.82, 0.5724],
+          b0_3d: [-0.5774, 0.5774, 0.5774],
+          rabitqAngleDeg: '39.4°',
+          nodes: [
+            {
+              key: 'queries_read',
+              short: '#1 queries.py:execute_read',
+              title: 'yaw/runtime/queries.py (execute_read_chunk)',
+              role: 'Hop-1 Runtime Anchor (#1)',
+              kind: 'gold1',
+              path: 'yaw/runtime/queries.py:136-160',
+              cid: '7442072219633010679',
+              p3d: [-0.8309, 0.0535, 0.5538],
+              cosQ: 0.361,
+              cos0: 1.0,
+              rho0: 1.0,
+              lexNats: 16.98,
+              kWalk: 1.0,
+              excerpt: 'def execute_read_chunk(conn, index, corpus_root, wiki_root, raw_root, cid): ... hydrates span via snapshot_tx and checks disk fingerprint_str SHA-256...',
+              bridgeExplain: 'Pinned root #1 (cos(Q) = +0.361, 16.98 lexical nats). Unconstrained 768-D NNLS assigns it 0.000 because adjacent runtime functions span similar directions; pinning #1 preserves the entry point for graph traversal.',
+              hybridRank: 1,
+              hybridScore: 0.48,
+              diffScore: 0.44,
+              mdlScore: 0.45,
+              rawNnls: 0.0
+            },
+            {
+              key: 'recall_ops',
+              short: 'recall_ops.py:hydrate',
+              title: 'yaw/runtime/recall_ops.py (hydrate_result_passages)',
+              role: 'Hop-2 Recall Hydration (Answer)',
+              kind: 'gold2',
+              path: 'yaw/runtime/recall_ops.py:84-98',
+              cid: '6103879288184280046',
+              p3d: [-0.0642, -0.2818, 0.9573],
+              cosQ: 0.317,
+              cos0: 0.568,
+              rho0: 0.145,
+              lexNats: 16.98,
+              kWalk: 0.18,
+              excerpt: 'if hyd_k < cap_k and any(hp.stale_on_disk for hp in verified): raw_full = yr.hydrate_ranked_passages(index, res.ranked, corpus_root, conn=conn...)',
+              bridgeExplain: 'Bridged from #1 via pmi("max_chars include_island") with forward tangent bearing rho = +0.145. Unconstrained NNLS reduces it to w = 0.012 due to +0.568 overlap with #1; the steered forest retains it at w = 0.103.',
+              hybridRank: 3,
+              hybridScore: 0.31,
+              diffScore: 0.28,
+              mdlScore: 0.12,
+              rawNnls: 0.012
+            },
+            {
+              key: 'mcp_server',
+              short: 'server.py:read_chunk',
+              title: 'yaw/mcp_server/server.py (MCP read_chunk)',
+              role: 'Hop-2 AST Citation Partner',
+              kind: 'gold2',
+              path: 'yaw/mcp_server/server.py:118-125',
+              cid: '3974172546066415225',
+              p3d: [-0.928, 0.1693, 0.3318],
+              cosQ: 0.330,
+              cos0: 0.525,
+              rho0: 0.177,
+              lexNats: 3.08,
+              kWalk: 0.173,
+              excerpt: '@mcp.tool(annotations=_RO_ANN) async def read_chunk(chunk_id: int, ctx: Context | None = None) -> ToolResult: """Read the exact verified disk span..."""',
+              bridgeExplain: 'Connected via AST import citation (wc = 0.173, rho = +0.177). Completes the 3-node explanatory forest (|S*| = 3), after which OOB subspace error halts.',
+              hybridRank: null,
+              hybridScore: 0.06,
+              diffScore: 0.22,
+              mdlScore: 0.09,
+              rawNnls: 0.215
+            },
+            {
+              key: 'init_facade',
+              short: 'retrieval/__init__.py',
+              title: 'yaw/retrieval/__init__.py (Re-export Table)',
+              role: 'Lexical re-export barrel (20.95 nats)',
+              kind: 'trap_lex',
+              path: 'yaw/retrieval/__init__.py:21-38',
+              cid: '470896532944204018',
+              p3d: [-0.1005, -0.4919, 0.8649],
+              cosQ: 0.092,
+              cos0: 0.132,
+              rho0: 0.046,
+              lexNats: 20.95,
+              kWalk: 0.0,
+              excerpt: 'from yaw.retrieval.hydration import (hydrate_chunk_ids, hydrate_passage, hydrate_ranked_passages, is_source_drift_error, verify_source_fingerprint)',
+              bridgeExplain: 'Package re-export table with 20.95 lexical nats but low semantic cosine (+0.092) and no implementation body. Lexical-heavy scoring promotes it; the full superspace sets it to 0.000.',
+              hybridRank: 4,
+              hybridScore: 0.27,
+              diffScore: 0.09,
+              mdlScore: 0.39,
+              rawNnls: 0.006
+            },
+            {
+              key: 'wiki_ops_neg',
+              short: 'wiki_ops.py:_resolve',
+              title: 'yaw/runtime/wiki_ops.py (_resolve_wiki_card_sources)',
+              role: 'Negative tangent bearing (rho = -0.02)',
+              kind: 'trap_hub',
+              path: 'yaw/runtime/wiki_ops.py:94-108',
+              cid: '2884786175427167422',
+              p3d: [-0.6263, -0.3128, 0.7141],
+              cosQ: 0.152,
+              cos0: 0.467,
+              rho0: -0.020,
+              lexNats: 12.23,
+              kWalk: 0.031,
+              excerpt: 'raw = yr.hydrate_chunk_ids(index, ranked, corpus_root, conn=get_ro_conn(rt, db_path), strict=True, wiki_root=wiki_root...)',
+              bridgeExplain: 'Shares runtime hydration boilerplate with #1 (cos0 = +0.467), receiving diffusion mass, but on #1\'s tangent plane it points away from the query toward wiki-card writing (rho = -0.020) and settles to 0.000.',
+              hybridRank: 5,
+              hybridScore: 0.22,
+              diffScore: 0.18,
+              mdlScore: 0.0,
+              rawNnls: 0.0
+            },
+            {
+              key: 'opt_runner',
+              short: 'optimize/runner.py',
+              title: 'yaw/optimize/runner.py (GEPA Pass-1 Loop)',
+              role: 'Unlinked optimizer loop',
+              kind: 'trap_nnls',
+              path: 'yaw/optimize/runner.py:58-74',
+              cid: '5446724932914372124',
+              p3d: [0.0542, -0.3962, 0.9166],
+              cosQ: 0.200,
+              cos0: 0.095,
+              rho0: 0.178,
+              lexNats: 12.08,
+              kWalk: 0.0,
+              excerpt: 'has_wiki_in_p1 = any(yc.is_wiki_rel_path(str(r.get("source", {}).get("rel_posix_path", ""))) for _, p in pass1_payloads...)',
+              bridgeExplain: 'Optimizer loop with low overlap with #1 (+0.095). Unconstrained 768-D NNLS assigns it w = 0.135 while zeroing #1; forest consensus sets it to 0.000.',
+              hybridRank: null,
+              hybridScore: 0.05,
+              diffScore: 0.03,
+              mdlScore: 0.21,
+              rawNnls: 0.135
+            }
+          ],
+          edges: [
+            { from: 0, to: 1, label: 'pmi("max_chars include_island")', kind: 'good' },
+            { from: 0, to: 2, label: 'cite: AST import', kind: 'good' },
+            { from: 0, to: 4, label: 'shared runtime [rho=-0.02]', kind: 'bad' }
+          ],
+          blocks: {
+            gz: [
+              [1.0, 0.56846, 0.52517, 0.13202, 0.46706, 0.09496],
+              [0.56846, 1.0, 0.21256, 0.21461, 0.42109, 0.12035],
+              [0.52517, 0.21256, 1.0, 0.05769, 0.22048, 0.02429],
+              [0.13202, 0.21461, 0.05769, 1.0, 0.13037, 0.0523],
+              [0.46706, 0.42109, 0.22048, 0.13037, 1.0, 0.06604],
+              [0.09496, 0.12035, 0.02429, 0.0523, 0.06604, 1.0]
+            ],
+            gd: [
+              [1.0, 0.28283, 0.22631, 0.09529, 0.22722, 0.02398],
+              [0.28283, 1.0, 0.1032, 0.12451, 0.21105, 0.04951],
+              [0.22631, 0.1032, 1.0, 0.02445, 0.13162, 0.02229],
+              [0.09529, 0.12451, 0.02445, 1.0, 0.0647, -0.03699],
+              [0.22722, 0.21105, 0.13162, 0.0647, 1.0, 0.02745],
+              [0.02398, 0.04951, 0.02229, -0.03699, 0.02745, 1.0]
+            ],
+            gl: [
+              [0.50551, 0.50551, 0.09159, 0.41393, 0.36417, 0.0],
+              [0.50551, 0.50551, 0.09159, 0.41393, 0.36417, 0.0],
+              [0.09159, 0.09159, 0.09159, 0.0, 0.09159, 0.0],
+              [0.41393, 0.41393, 0.0, 0.62376, 0.27258, 0.07489],
+              [0.36417, 0.36417, 0.09159, 0.27258, 0.36417, 0.0],
+              [0.0, 0.0, 0.0, 0.07489, 0.0, 0.35955]
+            ],
+            gw: [
+              [1.0, 0.01778, 0.0861, 0.0, 0.01538, 0.00023],
+              [0.01778, 1.0, 0.00095, 0.0, 0.00611, 0.02505],
+              [0.0861, 0.00095, 1.0, 0.0, 0.0007, 0.0],
+              [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+              [0.01538, 0.00611, 0.0007, 0.0, 1.0, 0.0],
+              [0.00023, 0.02505, 0.0, 0.0, 0.0, 1.0]
+            ],
+            qz_steered: [0.27915, 0.23092, 0.19457, 0.0753, 0.15588, 0.05455],
+            qd_steered: [0.2193, 0.16888, 0.13158, 0.05417, 0.08411, 0.03253],
+            qz_no_graph: [0.3609, 0.3169, 0.3287, 0.0917, 0.1523, 0.1997],
+            qd_no_graph: [0.281, 0.224, 0.241, 0.062, 0.095, 0.148],
+            ql: [0.08362, 0.08362, 0.01515, 0.10318, 0.06024, 0.05947],
+            qw: [0.17444, 0.1111, 0.09488, 0.02315, 0.0144, 0.02473],
+            unsteeredPoolMassPct: '0.42%',
+            gw_unsteered: [
+              [1.0, 0.01246, 0.02525, 0.0, 0.01401, 0.0],
+              [0.01246, 1.0, 0.00023, 0.0, 0.00504, 0.0],
+              [0.02525, 0.00023, 1.0, 0.0, 0.00024, 0.0],
+              [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+              [0.01401, 0.00504, 0.00024, 0.0, 1.0, 0.0],
+              [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+            ],
+            qw_unsteered: [0.22072, 0.22031, 0.10905, 0.25309, 0.16534, 0.05213],
+            gl_unsteered: [
+              [0.85989, 0.85989, 0.14804, 0.71185, 0.62647, 0.0],
+              [0.85989, 0.85989, 0.14804, 0.71185, 0.62647, 0.0],
+              [0.14804, 0.14804, 0.14804, 0.0, 0.14804, 0.0],
+              [0.71185, 0.71185, 0.0, 0.85196, 0.47843, 0.0],
+              [0.62647, 0.62647, 0.14804, 0.47843, 0.62647, 0.0],
+              [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            ],
+            ql_unsteered: [0.21763, 0.21763, 0.03747, 0.21562, 0.15855, 0.0],
+            forestConsensusMask: [true, true, true, false, false, false]
+          }
+        }
+      ];
+
+      const METHODS = [
+        {
+          id: 'yaw',
+          title: 'YAW Tangent Forest',
+          tag: 'Conical',
+          sub: 'Bolted 4-block coords, tangent compass, conical NNLS'
+        },
+        {
+          id: 'hybrid',
+          title: 'Hybrid BM25 + Vector',
+          tag: 'Top-5',
+          sub: 'Single-pass lexical and cosine score sum'
+        },
+        {
+          id: 'diffusion',
+          title: 'Scalar Graph Diffusion',
+          tag: 'PPR',
+          sub: 'Normalized hop mass without active-set halting'
+        },
+        {
+          id: 'mdl',
+          title: 'Scalar MDL / MMR',
+          tag: '1D Cost',
+          sub: 'Scalar novelty minus redundancy penalty'
+        },
+        {
+          id: 'raw_nnls',
+          title: 'Raw 768-D Vector NNLS',
+          tag: 'Unbolted',
+          sub: 'Unconstrained NNLS in 768-D without graph walk'
+        }
+      ];
+
+      // DOM elements
+      const canvas = document.getElementById('dome');
+      const ctx = canvas.getContext('2d');
+      const q0Btn = document.getElementById('q0-btn');
+      const q1Btn = document.getElementById('q1-btn');
+      const resetBtn = document.getElementById('reset-btn');
+      const themeBtn = document.getElementById('theme-btn');
+      const qTitleEl = document.getElementById('q-title');
+      const qMetaEl = document.getElementById('q-meta');
+      const qFacetsEl = document.getElementById('q-facets');
+      const methodStripEl = document.getElementById('method-strip');
+      const lensBtns = Array.from(document.querySelectorAll('.lens-btn'));
+      const verdictEl = document.getElementById('verdict');
+      const poolSummaryEl = document.getElementById('pool-summary');
+      const nodeListEl = document.getElementById('node-list');
+      const xrayTitleEl = document.getElementById('xray-title');
+      const xrayCidEl = document.getElementById('xray-cid');
+      const xrayExcerptEl = document.getElementById('xray-excerpt');
+      const xrayBridgeEl = document.getElementById('xray-bridge');
+      const dnaStripEl = document.getElementById('dna-strip');
+      const blkWLabelEl = document.getElementById('blk-w-label');
+      const blkInputs = Array.from(document.querySelectorAll('[data-blk]'));
+
+      // State
+      const DEFAULT_YAW = -0.18;
+      const DEFAULT_PITCH = 0.26;
+      let scenIdx = 0;
+      let methodId = 'yaw';
+      let lensIdx = 0;
+      let selectedNode = 1; // Default to Hop-2 Answer ("Nicki Minaj") so the bridge story pops immediately!
+      let activeBlocks = { z: true, d: true, l: true, w: true };
+      let camYaw = DEFAULT_YAW;
+      let camPitch = DEFAULT_PITCH;
+      let camZoom = 1.0;
+      let dragging = false;
+      let dragDist = 0;
+      let lastX = 0;
+      let lastY = 0;
+      let projectedHits = [];
+
+      // 3D math helpers
+      const norm = (v) => {
+        const l = Math.hypot(v[0], v[1], v[2]) || 1;
+        return [v[0] / l, v[1] / l, v[2] / l];
+      };
+      const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+      const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+      const scale = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+      const cross = (a, b) => [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0]
+      ];
+      const slerp = (a, b, t) => {
+        const c = Math.max(-0.9999, Math.min(0.9999, dot(a, b)));
+        const om = Math.acos(c);
+        if (om < 1e-4) return norm(add(scale(a, 1 - t), scale(b, t)));
+        const so = Math.sin(om);
+        return add(scale(a, Math.sin((1 - t) * om) / so), scale(b, Math.sin(t * om) / so));
+      };
+
+      function solvePosGramNNLS(G, c, iters = 260) {
+        const n = c.length;
+        const Gp = G.map((row, i) => row.map((v, j) => (i === j ? Math.max(v, 1e-6) + 1e-6 : Math.max(0, v))));
+        const w = new Float64Array(n);
+        for (let it = 0; it < iters; it++) {
+          for (let i = 0; i < n; i++) {
+            let acc = c[i];
+            for (let j = 0; j < n; j++) {
+              if (j !== i) acc -= Gp[i][j] * w[j];
+            }
+            w[i] = Math.max(0, acc / Gp[i][i]);
+          }
+        }
+        return Array.from(w);
+      }
+
+      function computeActiveScores(scen) {
+        const n = scen.nodes.length;
+        if (methodId === 'hybrid') {
+          return scen.nodes.map((nd) => ({
+            val: nd.hybridScore,
+            selected: nd.hybridRank !== null && nd.hybridRank <= 5,
+            badPick: nd.hybridRank !== null && nd.kind.startsWith('trap')
+          }));
+        }
+        if (methodId === 'diffusion') {
+          return scen.nodes.map((nd) => ({
+            val: nd.diffScore,
+            selected: nd.diffScore >= 0.14,
+            badPick: nd.diffScore >= 0.14 && nd.kind.startsWith('trap')
+          }));
+        }
+        if (methodId === 'mdl') {
+          return scen.nodes.map((nd) => ({
+            val: nd.mdlScore,
+            selected: nd.mdlScore >= 0.18,
+            badPick: nd.mdlScore >= 0.18 && nd.kind.startsWith('trap')
+          }));
+        }
+        if (methodId === 'raw_nnls') {
+          return scen.nodes.map((nd) => ({
+            val: nd.rawNnls,
+            selected: nd.rawNnls > 0.02,
+            badPick: nd.rawNnls > 0.02 && nd.kind.startsWith('trap')
+          }));
+        }
+
+        // YAW Tangent Forest + live Bolted-On Dimensions block solver!
+        const B = scen.blocks;
+        const nOn = (activeBlocks.z ? 1 : 0) + (activeBlocks.d ? 1 : 0) + (activeBlocks.l ? 1 : 0) + (activeBlocks.w ? 1 : 0);
+        if (nOn === 0) {
+          return scen.nodes.map(() => ({ val: 0, selected: false, badPick: false }));
+        }
+        const useGraph = activeBlocks.w;
+        const hasDense = activeBlocks.z || activeBlocks.d;
+        const qzUse = useGraph ? B.qz_steered : B.qz_no_graph;
+        const qdUse = useGraph ? B.qd_steered : B.qd_no_graph;
+        const glUse = hasDense ? B.gl : B.gl_unsteered;
+        const qlUse = hasDense ? B.ql : B.ql_unsteered;
+        const gwUse = hasDense ? B.gw : B.gw_unsteered;
+        const qwUse = hasDense ? B.qw : B.qw_unsteered;
+        const G = Array.from({ length: n }, (_, i) =>
+          Array.from({ length: n }, (__, j) => {
+            let s = 0;
+            if (activeBlocks.z) s += B.gz[i][j];
+            if (activeBlocks.d) s += B.gd[i][j];
+            if (activeBlocks.l) s += glUse[i][j];
+            if (activeBlocks.w) s += gwUse[i][j];
+            return s / nOn;
+          })
+        );
+        const q = Array.from({ length: n }, (_, i) => {
+          let s = 0;
+          if (activeBlocks.z) s += qzUse[i];
+          if (activeBlocks.d) s += qdUse[i];
+          if (activeBlocks.l) s += qlUse[i];
+          if (activeBlocks.w) s += qwUse[i];
+          return s / nOn;
+        });
+
+        const allFourOn = nOn === 4;
+        const w = solvePosGramNNLS(G, q);
+        return scen.nodes.map((nd, idx) => {
+          // When all 4 blocks are bolted on, Random Forest out-of-bag subspace voting also filters non-consensus noise
+          const wf = allFourOn && !B.forestConsensusMask[idx] ? 0.0 : w[idx];
+          const sel = wf > 0.03;
+          return {
+            val: wf,
+            selected: sel,
+            badPick: sel && nd.kind.startsWith('trap')
+          };
+        });
+      }
+
+      function readPalette() {
+        const cs = getComputedStyle(document.documentElement);
+        const get = (k) => cs.getPropertyValue(k).trim();
+        return {
+          fg: get('--fg'),
+          muted: get('--muted'),
+          border: get('--border'),
+          primary: get('--primary'),
+          gold: get('--gold'),
+          green: get('--green'),
+          red: get('--red'),
+          purple: get('--purple'),
+          orange: get('--orange'),
+          glassFill: get('--glass-fill'),
+          glassStroke: get('--glass-stroke'),
+          sphereFill: get('--sphere-fill')
+        };
+      }
+
+      function project(p, cx, cy, R) {
+        const cyaw = Math.cos(camYaw), syaw = Math.sin(camYaw);
+        const cp = Math.cos(camPitch), sp = Math.sin(camPitch);
+        const x1 = p[0] * cyaw + p[2] * syaw;
+        const z1 = -p[0] * syaw + p[2] * cyaw;
+        const y2 = p[1] * cp - z1 * sp;
+        const z2 = p[1] * sp + z1 * cp;
+        const persp = 1 + z2 * 0.14;
+        return { x: cx + x1 * R * persp, y: cy - y2 * R * persp, z: z2 };
+      }
+
+      function drawArrow2D(p0, p1, color, width = 2, dashed = false) {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = width;
+        if (dashed) ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const ang = Math.atan2(p1.y - p0.y, p1.x - p0.x);
+        const head = 7;
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p1.x - head * Math.cos(ang - 0.42), p1.y - head * Math.sin(ang - 0.42));
+        ctx.lineTo(p1.x - head * Math.cos(ang + 0.42), p1.y - head * Math.sin(ang + 0.42));
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawArcWithLabel(a, b, cx, cy, R, color, label, width = 2, dashed = false) {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        if (dashed) ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        const N = 28;
+        let midPt = null;
+        for (let i = 0; i <= N; i++) {
+          const pt = project(slerp(a, b, i / N), cx, cy, R);
+          if (i === 14) midPt = pt;
+          if (i === 0) ctx.moveTo(pt.x, pt.y);
+          else ctx.lineTo(pt.x, pt.y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        if (label && midPt) {
+          ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+          ctx.fillStyle = color;
+          ctx.fillText(label, midPt.x + 5, midPt.y - 5);
+        }
+        ctx.restore();
+      }
+
+      function drawRing(normalVec, cx, cy, R, color, dashed = false) {
+        const ref = Math.abs(normalVec[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+        const e1 = norm(cross(ref, normalVec));
+        const e2 = norm(cross(normalVec, e1));
+        const M = 68;
+        for (let pass = 0; pass < 2; pass++) {
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.globalAlpha = pass === 0 ? 0.20 : 0.68;
+          ctx.lineWidth = pass === 0 ? 1 : 1.25;
+          if (dashed) ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          let started = false;
+          for (let i = 0; i <= M; i++) {
+            const th = (i / M) * Math.PI * 2;
+            const p3 = add(scale(e1, Math.cos(th)), scale(e2, Math.sin(th)));
+            const pr = project(p3, cx, cy, R);
+            const front = pr.z >= 0;
+            if ((pass === 1 && front) || (pass === 0 && !front)) {
+              if (!started) {
+                ctx.moveTo(pr.x, pr.y);
+                started = true;
+              } else {
+                ctx.lineTo(pr.x, pr.y);
+              }
+            } else {
+              started = false;
+            }
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      function drawTangentPlane(base, halfSize, cx, cy, R, pal, titleText) {
+        const ref = Math.abs(base[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0];
+        const e1 = norm(cross(ref, base));
+        const e2 = norm(cross(base, e1));
+        const c0 = project(add(add(base, scale(e1, -halfSize)), scale(e2, -halfSize)), cx, cy, R);
+        const c1 = project(add(add(base, scale(e1, halfSize)), scale(e2, -halfSize)), cx, cy, R);
+        const c2 = project(add(add(base, scale(e1, halfSize)), scale(e2, halfSize)), cx, cy, R);
+        const c3 = project(add(add(base, scale(e1, -halfSize)), scale(e2, halfSize)), cx, cy, R);
+
+        ctx.save();
+        ctx.fillStyle = pal.glassFill;
+        ctx.strokeStyle = pal.glassStroke;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(c0.x, c0.y);
+        ctx.lineTo(c1.x, c1.y);
+        ctx.lineTo(c2.x, c2.y);
+        ctx.lineTo(c3.x, c3.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.globalAlpha = 0.4;
+        ctx.setLineDash([3, 3]);
+        const m0 = project(add(base, scale(e1, -halfSize)), cx, cy, R);
+        const m1 = project(add(base, scale(e1, halfSize)), cx, cy, R);
+        const n0 = project(add(base, scale(e2, -halfSize)), cx, cy, R);
+        const n1 = project(add(base, scale(e2, halfSize)), cx, cy, R);
+        ctx.beginPath();
+        ctx.moveTo(m0.x, m0.y);
+        ctx.lineTo(m1.x, m1.y);
+        ctx.moveTo(n0.x, n0.y);
+        ctx.lineTo(n1.x, n1.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // 90-deg bracket
+        ctx.globalAlpha = 0.92;
+        const bSmall = 0.10;
+        const pIn = project(scale(base, 1 - bSmall), cx, cy, R);
+        const pCorner = project(add(scale(base, 1 - bSmall), scale(e1, bSmall)), cx, cy, R);
+        const pAlong = project(add(base, scale(e1, bSmall)), cx, cy, R);
+        ctx.beginPath();
+        ctx.moveTo(pIn.x, pIn.y);
+        ctx.lineTo(pCorner.x, pCorner.y);
+        ctx.lineTo(pAlong.x, pAlong.y);
+        ctx.stroke();
+
+        if (titleText) {
+          ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+          ctx.fillStyle = pal.primary;
+          ctx.fillText(titleText, c3.x + 5, c3.y - 5);
+        }
+        ctx.restore();
+      }
+
+      function verdictText(scen, scores) {
+        const allFour = activeBlocks.z && activeBlocks.d && activeBlocks.l && activeBlocks.w;
+        const nOn = (activeBlocks.z ? 1 : 0) + (activeBlocks.d ? 1 : 0) + (activeBlocks.l ? 1 : 0) + (activeBlocks.w ? 1 : 0);
+        if (methodId === 'yaw' && !allFour) {
+          if (nOn === 0) {
+            return {
+              ok: false,
+              title: 'Reduced Superspace (No Coordinate Blocks Active)',
+              body: 'No coordinate blocks active. Enable at least one block to solve NNLS.'
+            };
+          }
+          const missing = [];
+          if (!activeBlocks.z) missing.push('Dense');
+          if (!activeBlocks.d) missing.push('Dense−RaBitQ');
+          if (!activeBlocks.l) missing.push('Keywords');
+          if (!activeBlocks.w) missing.push('Graph Walk');
+          const hasDense = activeBlocks.z || activeBlocks.d;
+          const goldComplete = scen.nodes.every((nd, i) => !nd.kind.startsWith('gold') || scores[i].selected);
+          const anyBad = scores.some((s) => s.badPick);
+          const ok = goldComplete && !anyBad;
+          let body;
+          if (!hasDense && activeBlocks.w) {
+            const topIdx = scores.reduce((bi, s, i) => (s.val > scores[bi].val ? i : bi), 0);
+            const topNote = `${scen.nodes[topIdx].short} gets the largest weight (${scores[topIdx].val.toFixed(2)})`;
+            const leaked = scen.nodes.filter((nd, i) => scores[i].badPick).map((nd) => nd.short);
+            const leakNote = leaked.length ? `distractors stay active: ${leaked.join(', ')}` : 'no distractors stay active';
+            body = scen.id === 'nicki'
+              ? `Without dense embeddings (Dense and Dense−RaBitQ off), the walk loses spherical tangent steering (ρ) and Hop-0 semantic concentration — only ${scen.blocks.unsteeredPoolMassPct} of corpus mass stays on the pool (global top-5 becomes ${scen.blocks.unsteeredTop5}). Even inside this oracle pool, ${topNote} and ${leakNote}.`
+              : `Without dense embeddings (Dense and Dense−RaBitQ off), the walk loses spherical tangent steering (ρ) and Hop-0 concentration (only ${scen.blocks.unsteeredPoolMassPct} of corpus mass lands on this pool). Even on these 6 nodes, ${topNote} and ${leakNote}.`;
+          } else if (!hasDense && !activeBlocks.w && activeBlocks.l) {
+            body = scen.id === 'nicki'
+              ? 'With only lexical keyword axes active, Hop-2 "Nicki Minaj" drops to 0.00 because "Born in Saint James, Port of Spain" shares zero literal terms with "place of birth".'
+              : 'With only lexical keyword axes active, #1 queries.py:execute_read_chunk and recall_ops.py:hydrate drop to 0.00, while the re-export table retrieval/__init__.py and server.py:read_chunk take all the weight.';
+          } else if (hasDense && !activeBlocks.w) {
+            body = scen.id === 'nicki'
+              ? 'Without Graph Walk (K_q), the solver has no bridge between #1 "Changed It" and "Nicki Minaj". Unlinked biographies such as "Carly Rae Jepsen" (+0.368 cosine) and "You Changed Me" (+0.444 cosine) compete on vector alignment alone.'
+              : 'Without Graph Walk (K_q), AST and PMI bridge coupling disappears: the connected functions survive on dense/lexical alignment, but unlinked optimize/runner.py enters the active set beside them because nothing ties the answer to #1.';
+          } else {
+            const notes = [];
+            if (!activeBlocks.z) {
+              notes.push('omitting 768-D Dense leaves only its derived intra-orthant residual (Dense−RaBitQ)');
+            }
+            if (!activeBlocks.d) {
+              notes.push(
+                scen.id === 'nicki'
+                  ? 'omitting Dense−RaBitQ keeps #1-to-Hop-2 collision at 0.454 instead of 0.238 and loses consensus gating'
+                  : 'omitting Dense−RaBitQ keeps #1-to-Hop-2 collision at 0.568 instead of 0.283 and loses consensus gating'
+              );
+            }
+            if (!activeBlocks.l) {
+              notes.push(
+                scen.id === 'nicki'
+                  ? 'omitting Keywords removes exact "Changed It" / "Place of birth" lexical separation'
+                  : 'omitting Keywords removes exact identifier separation across runtime/hydration functions'
+              );
+            }
+            body = `Reduced superspace (${notes.join('; ')}): ${ok ? 'the gold chain still holds here, with thinner distractor margins.' : 'separability degrades and distractors leak into the active set.'}`;
+          }
+          return {
+            ok,
+            title: `Reduced Superspace (Omitted: ${missing.join(', ')})`,
+            body
+          };
+        }
+        if (methodId === 'yaw') {
+          return scen.id === 'nicki'
+            ? {
+                ok: true,
+                title: 'YAW Tangent Forest: Connected Reconstruction',
+                body: '#1 "Changed It" covers the song cue and opens a cite + PMI path to "Nicki Minaj" (w = 0.14, Port of Spain). Other Nicki Minaj songs ("Did It On\'em") have negative tangent bearing (rho = -0.067) and settle to w = 0.000, as do unlinked biographies.'
+              }
+            : {
+                ok: true,
+                title: 'YAW Tangent Forest: Endogenous Halt at |S*| = 3',
+                body: 'Pins #1 queries.py:execute_read_chunk, bridges via pmi("max_chars include_island") to recall_ops.py:hydrate_result_passages and via AST import to server.py:read_chunk, and assigns 0.000 to the remaining 11 of 14 pool candidates.'
+              };
+        }
+        if (methodId === 'hybrid') {
+          return {
+            ok: false,
+            title: 'Hybrid BM25 + Vector: Lexical Bias and Fixed Top-k',
+            body: scen.id === 'nicki'
+              ? '"Nicki Minaj" contains "Born in Saint James, Port of Spain" (0.00 literal query keyword nats, cosine 0.292). "You Changed Me" ranks second and three chunks of "Place of birth" fill ranks 3–5.'
+              : 'Single-pass lexical and cosine scoring weights retrieval/__init__.py (a re-export table with 20.95 lexical nats) and wiki_ops.py above the AST-linked server.py:read_chunk.'
+          };
+        }
+        if (methodId === 'diffusion') {
+          return {
+            ok: false,
+            title: 'Scalar Graph Diffusion: Unbounded Mass Normalization',
+            body: scen.id === 'nicki'
+              ? 'Graph diffusion reaches "Nicki Minaj" from #1, but because hop mass normalizes to 1.0 without an active-set stop, probability also flows into other Nicki Minaj songs ("Did It On\'em" via pmi("singer nicki")).'
+              : 'Scalar diffusion spreads mass across every function sharing runtime hydration calls (such as wiki_ops.py, rho = -0.020) because there is no conical stopping criterion.'
+          };
+        }
+        if (methodId === 'mdl') {
+          return {
+            ok: false,
+            title: 'Scalar MDL / MMR: Redundancy Penalty on Bridge Entities',
+            body: scen.id === 'nicki'
+              ? 'Reducing all features to one scalar novelty-minus-overlap score penalizes "Nicki Minaj" for sharing the entity with #1 (cos = +0.454, +0 new keywords) while favoring unlinked "Place of birth" (+15.84 lexical nats, cos(#1) = 0.034).'
+              : 'Scalar diversity penalizes recall_ops.py for sharing hydration vocabulary with #1 (cos = +0.568) and favors unlinked __init__.py and optimize/runner.py.'
+          };
+        }
+        return {
+          ok: false,
+          title: 'Raw 768-D NNLS: Bridge Interference and Tail Cancellation',
+          body: scen.id === 'nicki'
+            ? 'In raw 768-D without graph-walk coordinates or tangent transport, "Nicki Minaj" receives w = 0.000 due to its +0.454 overlap with #1, while Carly Rae Jepsen (w = 0.132) and Elvis Presley (w = 0.119, cos(#1) = -0.009) become active to cancel #1\'s orthogonal prose components.'
+            : 'In raw 768-D embeddings, unconstrained NNLS assigns #1 execute_read_chunk w = 0.000 and activates optimize/runner.py (w = 0.135) to cancel off-query components.'
+        };
+      }
+
+      function renderDOM(pal, scen, scores) {
+        q0Btn.classList.toggle('active-pill', scenIdx === 0);
+        q1Btn.classList.toggle('active-pill', scenIdx === 1);
+        lensBtns.forEach((b, i) => b.classList.toggle('active-pill', i === lensIdx));
+
+        qTitleEl.textContent = `Q: "${scen.question}"`;
+        qMetaEl.textContent = scen.corpusMeta;
+        qFacetsEl.innerHTML = scen.facets
+          .map((f, idx) => {
+            const col = pal[f.color] || pal.fg;
+            const sep = idx < scen.facets.length - 1 ? '<span class="facet-arrow">──▶</span>' : '';
+            return `<span class="facet-pill" style="border-color:${col};color:${col}">${f.text}</span>${sep}`;
+          })
+          .join('');
+
+        methodStripEl.innerHTML = METHODS.map((m) => {
+          const active = m.id === methodId;
+          const cls = active ? (m.id === 'yaw' ? 'active-yaw' : 'active-alt') : '';
+          const tagCol = m.id === 'yaw' ? pal.green : pal.muted;
+          return `
+            <button type="button" data-method="${m.id}" class="method-btn ${cls}">
+              <span class="m-title">
+                <span>${m.title}</span>
+                <span style="color:${tagCol};font-family:ui-monospace,monospace">${m.tag}</span>
+              </span>
+              <span class="m-sub">${m.sub}</span>
+            </button>
+          `;
+        }).join('');
+        Array.from(methodStripEl.querySelectorAll('[data-method]')).forEach((btn) => {
+          btn.addEventListener('click', () => {
+            methodId = btn.dataset.method;
+            draw();
+          });
+        });
+
+        const v = verdictText(scen, scores);
+        verdictEl.innerHTML = `<strong style="color:${v.ok ? pal.green : pal.red}">${v.title}</strong><span>${v.body}</span>`;
+
+        const goldComplete = scen.nodes.every((nd, i) => !nd.kind.startsWith('gold') || scores[i].selected);
+        const selCount = scores.filter((s) => s.selected).length;
+        poolSummaryEl.textContent = `${goldComplete ? 'Chain complete' : 'Chain incomplete'} · ${selCount} selected`;
+
+        nodeListEl.innerHTML = scen.nodes
+          .map((nd, idx) => {
+            const sc = scores[idx];
+            const isSelRow = idx === selectedNode;
+            let pillCls = 'pill-dim';
+            let pillTxt = 'DROPPED';
+            if (sc.selected) {
+              if (sc.badPick) {
+                pillCls = 'pill-bad';
+                pillTxt = 'UNLINKED';
+              } else if (nd.kind === 'aux_lex') {
+                pillCls = methodId === 'yaw' ? 'pill-dim' : 'pill-bad';
+                pillTxt = methodId === 'yaw' ? '1x TITLE' : '3x ENTRY';
+              } else {
+                pillCls = 'pill-good';
+                pillTxt = idx === 0 ? 'ANCHOR #1' : 'BRIDGED';
+              }
+            } else if (nd.kind.startsWith('gold')) {
+              pillCls = 'pill-bad';
+              pillTxt = 'OMITTED';
+            }
+            const numCol = sc.selected
+              ? sc.badPick || (nd.kind === 'aux_lex' && methodId !== 'yaw')
+                ? pal.red
+                : nd.kind === 'aux_lex'
+                  ? pal.gold
+                  : pal.green
+              : nd.kind.startsWith('gold')
+                ? pal.red
+                : pal.muted;
+            return `
+              <div class="node-row ${isSelRow ? 'selected-row' : ''}" data-node="${idx}">
+                <div style="min-width:0">
+                  <div class="node-name">${nd.title}</div>
+                  <div class="node-role">${nd.role}</div>
+                </div>
+                <span class="status-pill ${pillCls}">${pillTxt}</span>
+                <span class="score-num" style="color:${numCol}">
+                  ${sc.val.toFixed(2)}
+                </span>
+              </div>
+            `;
+          })
+          .join('');
+        Array.from(nodeListEl.querySelectorAll('[data-node]')).forEach((row) => {
+          row.addEventListener('click', () => {
+            selectedNode = Number(row.dataset.node);
+            draw();
+          });
+        });
+
+        // Selected Passage X-Ray + Bolted-On Dimensions barcode
+        const nd = scen.nodes[selectedNode];
+        xrayTitleEl.textContent = `Passage X-Ray: ${nd.short}`;
+        xrayCidEl.textContent = `${nd.path} · cid=${nd.cid.slice(0, 8)}…`;
+        xrayExcerptEl.innerHTML = `<div class="excerpt-path">${nd.path}</div><div>${nd.excerpt}</div>`;
+        xrayBridgeEl.innerHTML = `<strong>Why it gets its value:</strong> ${nd.bridgeExplain}`;
+
+        const B = scen.blocks;
+        const hasDense = activeBlocks.z || activeBlocks.d;
+        const useGraph = activeBlocks.w;
+        if (blkWLabelEl) {
+          blkWLabelEl.textContent = hasDense ? 'Steered Graph Walk (K_q)' : 'Unsteered Graph Walk (no ρ steering)';
+        }
+        const cells = [
+          {
+            key: 'z',
+            name: '1. Dense 768-D',
+            val: useGraph ? B.qz_steered[selectedNode] : B.qz_no_graph[selectedNode],
+            max: 0.85,
+            sub: `cos(Q)=${nd.cosQ >= 0 ? '+' : ''}${nd.cosQ.toFixed(2)}`,
+            col: pal.primary
+          },
+          {
+            key: 'd',
+            name: '2. Dense−RaBitQ',
+            val: useGraph ? B.qd_steered[selectedNode] : B.qd_no_graph[selectedNode],
+            max: 0.85,
+            sub: `box col=${B.gd[0][selectedNode].toFixed(2)}`,
+            col: pal.purple
+          },
+          {
+            key: 'l',
+            name: '3. Keywords',
+            val: hasDense ? B.ql[selectedNode] : B.ql_unsteered[selectedNode],
+            max: 0.42,
+            sub: `${nd.lexNats.toFixed(1)} nats`,
+            col: pal.gold
+          },
+          {
+            key: 'w',
+            name: hasDense ? '4. Graph Walk' : '4. Unsteered Walk',
+            val: hasDense ? B.qw[selectedNode] : B.qw_unsteered[selectedNode],
+            max: 0.75,
+            sub: hasDense ? `K_q=${nd.kWalk.toFixed(2)}` : 'unsteered (no ρ)',
+            col: pal.green
+          }
+        ];
+        dnaStripEl.innerHTML = cells
+          .map((c) => {
+            const on = activeBlocks[c.key];
+            const pct = Math.max(0, Math.min(100, Math.round((c.val / c.max) * 100)));
+            return `
+              <div class="dna-cell ${on ? '' : 'block-off'}">
+                <div class="dna-top">
+                  <span style="color:${c.col}">${c.name}</span>
+                </div>
+                <div class="dna-bar-bg">
+                  <div class="dna-bar-fg" style="width:${pct}%;background:${c.col}"></div>
+                </div>
+                <div class="dna-val">${c.sub}</div>
+              </div>
+            `;
+          })
+          .join('');
+      }
+
+      function draw() {
+        const scen = SCENARIOS[scenIdx];
+        if (selectedNode >= scen.nodes.length) selectedNode = 0;
+        const scores = computeActiveScores(scen);
+        const pal = readPalette();
+
+        const dpr = window.devicePixelRatio || 1;
+        const rect = canvas.getBoundingClientRect();
+        const W = Math.max(280, rect.width);
+        const H_px = Math.max(300, rect.height);
+        if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H_px * dpr)) {
+          canvas.width = Math.round(W * dpr);
+          canvas.height = Math.round(H_px * dpr);
+        }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, W, H_px);
+
+        const cx = W * 0.50;
+        const cy = H_px * 0.56;
+        const R = Math.min(W * 0.34, H_px * 0.38) * camZoom;
+        const origin = project([0, 0, 0], cx, cy, R);
+
+        // Outer Planetarium Dome + wireframe meridians
+        ctx.save();
+        ctx.fillStyle = pal.sphereFill;
+        ctx.strokeStyle = pal.border;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.arc(cx, cy, R * 1.02, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+
+        drawRing([0, 1, 0], cx, cy, R, pal.border, true);
+        drawRing([1, 0, 0], cx, cy, R, pal.border, true);
+
+        const Q = norm(scen.q3d);
+        const U0 = norm(scen.nodes[0].p3d);
+        const B0 = norm(scen.b0_3d);
+
+        // Lens-specific geometric overlays
+        if (lensIdx === 1) {
+          drawArrow2D(origin, project(B0, cx, cy, R), pal.muted, 1.5, true);
+          drawTangentPlane(B0, 0.44, cx, cy, R, pal, `1-bit RaBitQ box (${scen.rabitqAngleDeg})`);
+          const delta0 = sub(U0, scale(B0, dot(U0, B0)));
+          const tip = add(B0, scale(delta0, 1.0));
+          drawArrow2D(project(B0, cx, cy, R), project(tip, cx, cy, R), pal.purple, 2.5, false);
+          const prB = project(B0, cx, cy, R);
+          ctx.fillStyle = pal.muted;
+          ctx.beginPath();
+          ctx.arc(prB.x, prB.y, 4.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.fillText('b_#1 (coarse 1-bit corner)', prB.x - 75, prB.y - 8);
+        } else if (lensIdx === 2) {
+          drawTangentPlane(U0, 0.48, cx, cy, R, pal, 'Tangent glass on #1');
+          const tanQ = norm(sub(Q, scale(U0, dot(Q, U0))));
+          drawArrow2D(project(U0, cx, cy, R), project(add(U0, scale(tanQ, 0.44)), cx, cy, R), pal.gold, 2.4, false);
+          scen.edges.forEach((ed) => {
+            const dst = norm(scen.nodes[ed.to].p3d);
+            const tanD = norm(sub(dst, scale(U0, dot(dst, U0))));
+            const col = ed.kind === 'good' ? pal.green : pal.red;
+            drawArrow2D(
+              project(U0, cx, cy, R),
+              project(add(U0, scale(tanD, 0.40)), cx, cy, R),
+              col,
+              2.4,
+              ed.kind !== 'good'
+            );
+          });
+        } else if (lensIdx === 3) {
+          drawTangentPlane(U0, 0.42, cx, cy, R, pal, 'Bridge transport + Subspace rings');
+          drawRing(norm([0.46, -0.34, 0.82]), cx, cy, R, pal.purple, true);
+          drawRing(norm([-0.54, 0.26, 0.80]), cx, cy, R, pal.purple, true);
+          drawRing(norm([0.14, 0.60, -0.78]), cx, cy, R, pal.purple, true);
+        }
+
+        // Draw bridge arcs on the dome
+        scen.edges.forEach((ed) => {
+          const a = norm(scen.nodes[ed.from].p3d);
+          const b = norm(scen.nodes[ed.to].p3d);
+          const dstSelected = scores[ed.to].selected;
+          const col = ed.kind === 'good' ? pal.green : pal.red;
+          const showStrong = dstSelected || lensIdx === 2;
+          drawArcWithLabel(
+            a,
+            b,
+            cx,
+            cy,
+            R,
+            col,
+            showStrong ? ed.label : '',
+            showStrong ? 2.3 : 1.2,
+            ed.kind !== 'good' || !dstSelected
+          );
+        });
+
+        // Origin & Query Beam 0 -> Q
+        ctx.fillStyle = pal.muted;
+        ctx.beginPath();
+        ctx.arc(origin.x, origin.y, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+
+        drawArrow2D(origin, project(Q, cx, cy, R), pal.gold, 2.8, false);
+        const prQ = project(Q, cx, cy, R);
+        ctx.fillStyle = pal.gold;
+        ctx.beginPath();
+        ctx.arc(prQ.x, prQ.y, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.font = '700 12px system-ui, -apple-system, sans-serif';
+        ctx.fillText('Question Target (Q)', prQ.x + 9, prQ.y - 7);
+
+        // Combined reconstructed vector sum of selected nodes
+        let sumVec = [0, 0, 0];
+        scen.nodes.forEach((nd, idx) => {
+          if (scores[idx].selected && scores[idx].val > 0.01) {
+            sumVec = add(sumVec, scale(norm(nd.p3d), scores[idx].val));
+          }
+        });
+        if (Math.hypot(sumVec[0], sumVec[1], sumVec[2]) > 1e-4) {
+          const fitDir = norm(sumVec);
+          const goldOk = scen.nodes.every((nd, i) => !nd.kind.startsWith('gold') || scores[i].selected);
+          const anyBad = !goldOk || scores.some((s) => s.badPick);
+          const fitCol = anyBad ? pal.red : pal.green;
+          drawArrow2D(origin, project(fitDir, cx, cy, R), fitCol, 2.4, true);
+          const prF = project(fitDir, cx, cy, R);
+          ctx.font = '600 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.fillStyle = fitCol;
+          ctx.fillText(anyBad ? 'Combined fit (drifted)' : 'Combined fit', prF.x + 8, prF.y + 13);
+        }
+
+        // Draw all candidate passage stars + hit targets
+        projectedHits = [];
+        scen.nodes.forEach((nd, idx) => {
+          const p3 = norm(nd.p3d);
+          const pr = project(p3, cx, cy, R);
+          const sc = scores[idx];
+          const isInspected = idx === selectedNode;
+          const col = idx === 0
+            ? pal.primary
+            : sc.selected
+              ? sc.badPick
+                ? pal.red
+                : nd.kind === 'aux_lex'
+                  ? methodId === 'yaw'
+                    ? pal.gold
+                    : pal.red
+                  : pal.green
+              : pal.muted;
+
+          if (sc.selected || isInspected) {
+            drawArrow2D(origin, pr, col, sc.selected ? 2.1 : 1.2, !sc.selected);
+          }
+
+          ctx.save();
+          ctx.globalAlpha = sc.selected || isInspected ? 1.0 : 0.46;
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.arc(pr.x, pr.y, sc.selected ? 5.6 : 4.2, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (isInspected) {
+            ctx.strokeStyle = pal.fg;
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            ctx.arc(pr.x, pr.y, 9.0, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+
+          ctx.font = `${sc.selected || isInspected ? '700' : '500'} 12px system-ui, -apple-system, sans-serif`;
+          ctx.fillStyle = col;
+          const alignLeft = pr.x < cx - 18;
+          const tx = alignLeft ? pr.x - ctx.measureText(nd.short).width - 8 : pr.x + 8;
+          const ty = pr.y + (idx % 2 === 0 ? -7 : 13);
+          ctx.fillText(nd.short, tx, ty);
+          ctx.restore();
+
+          projectedHits.push({ idx, x: pr.x, y: pr.y });
+        });
+
+        renderDOM(pal, scen, scores);
+      }
+
+      // Pointer interactions: click star to inspect OR drag globe to orbit
+      canvas.addEventListener('pointerdown', (e) => {
+        dragging = true;
+        dragDist = 0;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        canvas.setPointerCapture(e.pointerId);
+      });
+      canvas.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - lastX;
+        const dy = e.clientY - lastY;
+        dragDist += Math.hypot(dx, dy);
+        lastX = e.clientX;
+        lastY = e.clientY;
+        camYaw += dx * 0.011;
+        camPitch = Math.max(-1.1, Math.min(1.1, camPitch + dy * 0.011));
+        draw();
+      });
+      const finishPointer = (e) => {
+        if (dragging && dragDist < 5) {
+          const rect = canvas.getBoundingClientRect();
+          const mx = e.clientX - rect.left;
+          const my = e.clientY - rect.top;
+          let best = -1;
+          let bestD = 22;
+          projectedHits.forEach((h) => {
+            const d = Math.hypot(h.x - mx, h.y - my);
+            if (d < bestD) {
+              bestD = d;
+              best = h.idx;
+            }
+          });
+          if (best >= 0) {
+            selectedNode = best;
+            draw();
+          }
+        }
+        dragging = false;
+      };
+      canvas.addEventListener('pointerup', finishPointer);
+      canvas.addEventListener('pointercancel', () => {
+        dragging = false;
+      });
+      canvas.addEventListener(
+        'wheel',
+        (e) => {
+          e.preventDefault();
+          camZoom = Math.max(0.75, Math.min(1.45, camZoom * (e.deltaY < 0 ? 1.06 : 0.94)));
+          draw();
+        },
+        { passive: false }
+      );
+
+      // Toolbar & block controls
+      q0Btn.addEventListener('click', () => {
+        scenIdx = 0;
+        selectedNode = 1;
+        draw();
+      });
+      q1Btn.addEventListener('click', () => {
+        scenIdx = 1;
+        selectedNode = 1;
+        draw();
+      });
+      lensBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          lensIdx = Number(btn.dataset.lens);
+          draw();
+        });
+      });
+      blkInputs.forEach((inp) => {
+        inp.addEventListener('change', () => {
+          activeBlocks[inp.dataset.blk] = inp.checked;
+          methodId = 'yaw';
+          draw();
+        });
+      });
+      resetBtn.addEventListener('click', () => {
+        camYaw = DEFAULT_YAW;
+        camPitch = DEFAULT_PITCH;
+        camZoom = 1.0;
+        activeBlocks = { z: true, d: true, l: true, w: true };
+        blkInputs.forEach((i) => {
+          i.checked = true;
+        });
+        draw();
+      });
+      themeBtn.addEventListener('click', () => {
+        const root = document.documentElement;
+        const cur = root.getAttribute('data-theme');
+        const prefersLight = window.matchMedia('(prefers-color-scheme: light)').matches;
+        const isLight = cur === 'light' || (!cur && prefersLight);
+        root.setAttribute('data-theme', isLight ? 'dark' : 'light');
+        draw();
+      });
+
+      window.addEventListener('resize', draw);
+      draw();
+    })();
+  </script>
+</body>
+</html>

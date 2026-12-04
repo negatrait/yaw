@@ -102,7 +102,7 @@ def _has_query_facet_deficit(
     q_tokens = _extract_facet_tokens(query)
     if not q_tokens or index.size <= 0:
         return False
-    covered = set(_extract_facet_tokens(" ".join(hp.text for hp in passages[:5] if is_fresh_passage(hp))))
+    covered = set(_extract_facet_tokens(" ".join(hp.text for hp in passages if is_fresh_passage(hp))))
     with CACHE_LOCK:
         dfs = {tok: int(index.vocab_doc_cache.get(tok, 0)) for tok in q_tokens}
     n_docs = float(max(1, index.size))
@@ -120,14 +120,14 @@ def _has_query_facet_deficit(
 
 def _has_tail_dispersion_miss(search_result: SearchResult, passages: Sequence[HydratedPassage]) -> bool:
     top20 = [(cid, max(0.0, float(sc))) for cid, sc in search_result.ranked[:20] if sc > 0.0]
-    k_top = min(5, len(passages))
+    k_top = max(5, len(passages))
     if top20:
         tot_mass = sum(sc for _, sc in top20)
         if tot_mass > 1e-12:
             ent = -sum((p := sc / tot_mass) * math.log(p) for _, sc in top20 if sc / tot_mass > 1e-15)
             k_eff_20 = math.exp(ent)
             tail_share = sum(sc for _, sc in top20[k_top:]) / tot_mass
-            if len(top20) > k_top and (k_eff_20 > max(2.0, float(k_top)) or tail_share >= 1.0 / math.e):
+            if len(top20) > k_top and (k_eff_20 > float(k_top) or tail_share >= 1.0 / math.e):
                 return True
     if search_result.coverage < 0.5 and search_result.next_candidates:
         fresh_scores = [max(0.0, hp.score) for hp in passages if is_fresh_passage(hp)]

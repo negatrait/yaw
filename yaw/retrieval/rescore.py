@@ -3,27 +3,24 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.optimize import nnls
 
 from yaw.core import (
     ChunkPointer,
-    EmbedFn,
     format_doc_for_embedding,
     is_wiki_rel_path,
     strip_wiki_sources_for_indexing,
 )
-from yaw.retrieval.diffusion import compute_lattice_bern_kl_nats, unpack_1bit_bool
 from yaw.retrieval.hydration import hydrate_passage
 from yaw.retrieval.rabitq import (
     normalize_embedding_batch,
     parametric_null_nats_vec,
-    rotate_vectors,
     transform_vectors,
 )
 from yaw.retrieval.slip import sanitize_slip_label
@@ -31,6 +28,7 @@ from yaw.retrieval.types import (
     CACHE_LOCK,
     SENT_SPLIT_RE,
     CitationGraph,
+    DiffusionOperators,
     RetrievalIndex,
     SentenceRescorePlan,
     trim_fifo_cache,
@@ -345,7 +343,7 @@ def prepare_keff_plan(
     raw_root: Path | str | None,
     embedding_task_mode: str,
     m_pool: int,
-    top_k: int,
+    top_k: int | None,
     rerank_k: int,
     n_eff: int,
     t_path: float,
@@ -356,6 +354,8 @@ def prepare_keff_plan(
     d1_injected: tuple[int, ...] = (),
     anchor_postings: Sequence[tuple[str, NDArray[np.int32]]] = (),
     absent_terms: Sequence[str] = (),
+    steered_ops: DiffusionOperators | None = None,
+    vec_cache: Mapping[int, NDArray[np.float32]] | None = None,
 ) -> SentenceRescorePlan | None:
     """Hydrate uncached multi-sentence candidates, prune inert sentences, and assemble `SentenceRescorePlan`."""
     cached_sent_vecs = _lookup_cached_sentences(idx, kept_sub, ptr_by_pos)
@@ -374,8 +374,9 @@ def prepare_keff_plan(
     if not formatted_sentences and not cached_sent_vecs:
         return None
     d_lo, d_hi = compute_keff_delta_bounds(idx, kept_sub, i_chunk, sent_offsets, cached_sent_vecs, q_hat)
+    eff_top_k = m_pool if top_k is None else top_k
     inert = _inert_keff_mask(
-        idx, post, a0, cand, kept_sub, t_path, d_lo, d_hi, max(top_k + 3, m_pool, rerank_k), d1_injected
+        idx, post, a0, cand, kept_sub, t_path, d_lo, d_hi, max(eff_top_k + 3, m_pool, rerank_k), d1_injected
     )
     skip_k = {
         k for k in range(len(kept_sub)) if sent_offsets[k + 1] > sent_offsets[k] and (d_hi[k] <= 1e-12 or inert[k])
@@ -410,6 +411,8 @@ def prepare_keff_plan(
         d1_injected=d1_injected,
         anchor_postings=tuple(anchor_postings),
         absent_terms=tuple(absent_terms),
+        steered_ops=steered_ops,
+        vec_cache=dict(vec_cache) if vec_cache is not None else {},
     )
 
 
@@ -455,13 +458,32 @@ def _bonferroni_deltas(
     return np.maximum(0.0, np.maximum(0.0, raw_n - log_lens) - i_chunk)
 
 
+def _record_conical_keff_vec(
+    s_u: NDArray[np.float32], q64: NDArray[np.float64], pos: int, out: dict[int, NDArray[np.float32]]
+) -> None:
+    if s_u.shape[0] < 2:
+        return
+    s64 = s_u.astype(np.float64, copy=False)
+    w_s, _ = nnls(s64.T, q64)
+    if float(w_s.sum()) <= 1e-8:
+        return
+    v_comb = s64.T @ w_s
+    if (vn := float(np.linalg.norm(v_comb))) > 1e-12:
+        out[pos] = (v_comb / vn).astype(np.float32)
+
+
 def apply_keff_rescore_mass(
-    idx: RetrievalIndex, plan: SentenceRescorePlan, sentence_embeddings: NDArray[np.float32] | Sequence[Sequence[float]]
+    idx: RetrievalIndex,
+    plan: SentenceRescorePlan,
+    sentence_embeddings: NDArray[np.float32] | Sequence[Sequence[float]],
+    *,
+    keff_vecs_out: dict[int, NDArray[np.float32]] | None = None,
 ) -> NDArray[np.float32]:
     """Compute Bonferroni sentence MaxSim mass-conserving Hop-0 posterior vector over `plan`."""
     unit_sents = validate_sentence_embeddings(sentence_embeddings, len(plan.formatted_sentences), idx.dim, idx.mean_vec)
     n_sub = len(plan.sub)
     all_c = unit_sents @ plan.q_hat if unit_sents.shape[0] > 0 else np.zeros(0, dtype=np.float32)
+    q64 = plan.q_hat.astype(np.float64, copy=False) if keff_vecs_out is not None else np.zeros(0, dtype=np.float64)
     c_arr, log_lens = np.zeros(n_sub, dtype=np.float64), np.zeros(n_sub, dtype=np.float64)
     has_sent = np.zeros(n_sub, dtype=bool)
     new_cached: list[tuple[tuple[int, str], NDArray[np.float16]]] = []
@@ -469,14 +491,19 @@ def apply_keff_rescore_mass(
         if (cached_mat := plan.cached_sent_vecs.get(p)) is not None:
             if cached_mat.shape[0] > 0:
                 has_sent[k] = True
-                c_arr[k] = max(0.0, float((cached_mat.astype(np.float32, copy=False) @ plan.q_hat).max()))
+                mat_f32 = cached_mat.astype(np.float32, copy=False)
+                c_arr[k] = max(0.0, float((mat_f32 @ plan.q_hat).max()))
                 log_lens[k] = math.log(float(cached_mat.shape[0]))
+                if keff_vecs_out is not None:
+                    _record_conical_keff_vec(mat_f32, q64, p, keff_vecs_out)
             continue
         s0, s1 = plan.sent_offsets[k], plan.sent_offsets[k + 1]
         if s1 > s0:
             has_sent[k] = True
             c_arr[k] = max(0.0, float(all_c[s0:s1].max()))
             log_lens[k] = math.log(float(s1 - s0))
+            if keff_vecs_out is not None:
+                _record_conical_keff_vec(unit_sents[s0:s1], q64, p, keff_vecs_out)
             if (ptr := plan.ptr_by_pos.get(p)) is not None:
                 new_cached.append(((int(ptr.chunk_id), ptr.source_hash), unit_sents[s0:s1].astype("<f2", copy=True)))
     if new_cached:
@@ -491,22 +518,48 @@ def apply_keff_rescore_mass(
     return post_s
 
 
+def _best_doc_chunk_pos(cg: CitationGraph, doc_idx: int, post: NDArray[np.float32] | None) -> int | None:
+    if doc_idx < 0 or doc_idx + 1 >= int(cg.dc_indptr.size):
+        return None
+    start, end = int(cg.dc_indptr[doc_idx]), int(cg.dc_indptr[doc_idx + 1])
+    if end <= start:
+        return None
+    positions = cg.dc_indices[start:end]
+    if post is None:
+        return int(positions[0])
+    valid = [int(p) for p in positions if 0 <= int(p) < int(post.size)]
+    return max(valid, key=lambda p: (float(post[p]), -p)) if valid else int(positions[0])
+
+
 def _collect_cite_links(
-    cg: CitationGraph, cand_pos: Sequence[int], pos_to_cid: Mapping[int, int], pos_to_doc: Mapping[int, int]
+    idx: RetrievalIndex,
+    cg: CitationGraph,
+    top_k_pos: Sequence[int],
+    cand_pos: Sequence[int],
+    pos_to_cid: Mapping[int, int],
+    pos_to_doc: Mapping[int, int],
+    post: NDArray[np.float32] | None,
 ) -> list[tuple[Literal["cite", "pmi"], int, int, str]]:
     doc_best: dict[int, int] = {}
     for p in cand_pos:
         doc_best.setdefault(pos_to_doc[p], p)
+    top_wiki = {u for u in top_k_pos if is_wiki_rel_path(idx.rel_path_at(u))}
     seen: set[tuple[int, int]] = set()
     links: list[tuple[Literal["cite", "pmi"], int, int, str]] = []
     for u in cand_pos:
         src_doc, src_cid = pos_to_doc[u], pos_to_cid[u]
         for di in cg.fx[int(cg.fi[u]) : int(cg.fi[u + 1])].tolist():
-            if di != src_doc and (v := doc_best.get(di)) is not None and v != u:
-                key = (src_cid, pos_to_cid[v])
-                if key not in seen:
-                    seen.add(key)
-                    links.append(("cite", key[0], key[1], ""))
+            if di == src_doc:
+                continue
+            v = doc_best.get(di)
+            if v is None and u in top_wiki:
+                v = _best_doc_chunk_pos(cg, di, post)
+            if v is None or v == u:
+                continue
+            key = (src_cid, pos_to_cid.get(v, int(idx.chunk_ids[v])))
+            if key not in seen:
+                seen.add(key)
+                links.append(("cite", key[0], key[1], ""))
     return links
 
 
@@ -555,7 +608,11 @@ def find_rarest_pmi_link(
 
 
 def extract_candidate_links(
-    idx: RetrievalIndex, top_k_pos: Sequence[int], next_pos: Sequence[int]
+    idx: RetrievalIndex,
+    top_k_pos: Sequence[int],
+    next_pos: Sequence[int],
+    *,
+    post: NDArray[np.float32] | None = None,
 ) -> tuple[tuple[Literal["cite", "pmi"], int, int, str], ...]:
     """Extract cross-document citation and rarest PMI links across top-k and next candidates."""
     cand_pos = [*top_k_pos, *next_pos]
@@ -563,401 +620,7 @@ def extract_candidate_links(
         return ()
     pos_to_cid = {p: int(idx.chunk_ids[p]) for p in cand_pos}
     pos_to_doc = {p: int(idx.path_idx[p]) for p in cand_pos}
-    links = _collect_cite_links(idx.citation_graph, cand_pos, pos_to_cid, pos_to_doc)
+    links = _collect_cite_links(idx, idx.citation_graph, top_k_pos, cand_pos, pos_to_cid, pos_to_doc, post)
     if (pmi_link := find_rarest_pmi_link(idx.citation_graph, cand_pos, pos_to_cid, pos_to_doc)) is not None:
         links.append(pmi_link)
     return tuple(links)
-
-
-@dataclass(frozen=True, slots=True)
-class _KeffCoupledBox:
-    post_cur: NDArray[np.float32]
-    d_all: NDArray[np.float64]
-    m_a0: float
-    sub_pos: dict[int, int]
-    l_lo: NDArray[np.float64]
-    l_hi: NDArray[np.float64]
-    top3_lo: tuple[int, ...]
-    top3_hi: tuple[int, ...]
-
-
-def _build_keff_coupled_box(
-    plan: SentenceRescorePlan, delta_lo: NDArray[np.float64], delta_hi: NDArray[np.float64]
-) -> _KeffCoupledBox:
-    sub_arr = np.asarray(plan.sub, dtype=np.intp)
-    d_all = plan.post.astype(np.float64, copy=True)
-    post_cur = plan.post.copy()
-    if sub_arr.size == 0:
-        empty = np.zeros(0, dtype=np.float64)
-        return _KeffCoupledBox(post_cur, d_all, 0.0, {}, empty, empty, (), ())
-    a0_sub = plan.a0[sub_arr].astype(np.float64)
-    m_a0 = float(a0_sub.sum())
-    d_sub = np.maximum(0.0, d_all[sub_arr] - 0.5 * a0_sub)
-    d_all[sub_arr] = d_sub
-    if m_a0 <= 1e-12:
-        empty = np.zeros(0, dtype=np.float64)
-        return _KeffCoupledBox(post_cur, d_all, 0.0, {}, empty, empty, (), ())
-    inv_t = 1.0 / max(float(plan.t_path), 1e-12)
-    log_a = np.log(np.maximum(a0_sub, 1e-30))
-    l_lo, l_hi = log_a + delta_lo * inv_t, log_a + delta_hi * inv_t
-    # Shift current posterior ONLY by l_lo.max() so large l_hi never underflows l_lo.
-    w_cur = np.exp(l_lo - float(l_lo.max()))
-    post_cur[sub_arr] = (d_sub + 0.5 * m_a0 * (w_cur / float(w_cur.sum()))).astype(np.float32)
-    return _KeffCoupledBox(
-        post_cur=post_cur,
-        d_all=d_all,
-        m_a0=m_a0,
-        sub_pos={u: k for k, u in enumerate(plan.sub)},
-        l_lo=l_lo,
-        l_hi=l_hi,
-        top3_lo=tuple(int(i) for i in np.argsort(l_lo)[::-1][:3]),
-        top3_hi=tuple(int(i) for i in np.argsort(l_hi)[::-1][:3]),
-    )
-
-
-def _z_rest_shifted(
-    l_rest: NDArray[np.float64], top3: tuple[int, ...], ka: int | None, kb: int | None, m_base: float
-) -> tuple[float, float]:
-    m_rest = next((float(l_rest[t]) for t in top3 if t != ka and t != kb), -math.inf)
-    m_denom = max(m_base, m_rest)
-    if m_rest <= -math.inf:
-        return 0.0, m_denom
-    mask = np.ones(l_rest.size, dtype=bool)
-    if ka is not None:
-        mask[ka] = False
-    if kb is not None:
-        mask[kb] = False
-    return float(np.exp(l_rest[mask] - m_denom).sum()), m_denom
-
-
-def _min_single_post(box: _KeffCoupledBox, a: int) -> float:
-    da = float(box.d_all[a])
-    if box.m_a0 <= 1e-12 or (ka := box.sub_pos.get(a)) is None:
-        return da
-    la = float(box.l_lo[ka])
-    z_rest, m_denom = _z_rest_shifted(box.l_hi, box.top3_hi, ka, None, la)
-    wa = math.exp(la - m_denom)
-    return da + 0.5 * box.m_a0 * (wa / (wa + z_rest))
-
-
-def _min_post_diff(box: _KeffCoupledBox, a: int, b: int, log_r: float = 0.0) -> float:
-    """Return exact global minimum of `post[a] - exp(log_r) * post[b]` in locally shifted log-space."""
-    if log_r > 700.0:
-        return -math.inf
-    r_mult = 1.0 if log_r == 0.0 else math.exp(log_r)
-    ka, kb = box.sub_pos.get(a), box.sub_pos.get(b)
-    da, db = float(box.d_all[a]), float(box.d_all[b])
-    if box.m_a0 <= 1e-12 or (ka is None and kb is None):
-        return da - r_mult * (max(db, 1e-30) if log_r != 0.0 else db)
-    la = float(box.l_lo[ka]) if ka is not None else -math.inf
-    lb = float(box.l_hi[kb]) if kb is not None else -math.inf
-    use_max_rest = (kb is None) or (ka is not None and la >= lb + log_r)
-    l_rest = box.l_hi if use_max_rest else box.l_lo
-    z_rest, m_denom = _z_rest_shifted(l_rest, box.top3_hi if use_max_rest else box.top3_lo, ka, kb, max(la, lb))
-    if kb is not None and (lb + log_r - m_denom) > 700.0:
-        return -math.inf
-    wa = math.exp(la - m_denom) if ka is not None else 0.0
-    wb = math.exp(lb - m_denom) if kb is not None else 0.0
-    r_wb = math.exp(lb + log_r - m_denom) if kb is not None else 0.0
-    return (da - r_mult * db) + 0.5 * box.m_a0 * ((wa - r_wb) / (wa + wb + z_rest))
-
-
-def _prioritize_keff_candidates(
-    idx: RetrievalIndex, plan: SentenceRescorePlan
-) -> tuple[NDArray[np.float64], NDArray[np.float64], list[int]]:
-    u_idx = [k for k in range(len(plan.sub)) if plan.sent_offsets[k + 1] > plan.sent_offsets[k]]
-    d_lo, d_hi = compute_keff_delta_bounds(
-        idx, plan.sub, plan.i_chunk, plan.sent_offsets, plan.cached_sent_vecs, plan.q_hat
-    )
-    box = _build_keff_coupled_box(plan, d_lo, d_hi)
-    cand_set = set(plan.cand)
-
-    def _overlaps(k: int) -> bool:
-        pv = plan.sub[k]
-        return (
-            pv in cand_set
-            and len(plan.cand) > 1
-            and any(
-                u != pv and _min_post_diff(box, pv, u) <= 1e-6 and _min_post_diff(box, u, pv) <= 1e-6 for u in plan.cand
-            )
-        )
-
-    return (
-        d_lo,
-        d_hi,
-        sorted(u_idx, key=lambda k: (0 if _overlaps(k) else 1, -float(box.post_cur[plan.sub[k]]), -float(d_hi[k]), k)),
-    )
-
-
-def _embed_lazy_keff_batch(
-    idx: RetrievalIndex,
-    plan: SentenceRescorePlan,
-    batch_k: Sequence[int],
-    embed_fn: EmbedFn,
-    d_lo: NDArray[np.float64],
-    d_hi: NDArray[np.float64],
-    raw_vecs: dict[int, NDArray[np.float32]],
-) -> None:
-    texts = [s for k in batch_k for s in plan.formatted_sentences[plan.sent_offsets[k] : plan.sent_offsets[k + 1]]]
-    raw_b = np.asarray(embed_fn(texts), dtype=np.float32)
-    unit_b = validate_sentence_embeddings(raw_b, len(texts), idx.dim, idx.mean_vec)
-    all_c = unit_b @ plan.q_hat if texts else np.zeros(0, dtype=np.float32)
-    off, c_vals, log_lens = 0, [], []
-    for k in batch_k:
-        n_s = plan.sent_offsets[k + 1] - plan.sent_offsets[k]
-        raw_vecs[k] = raw_b[off : off + n_s]
-        c_vals.append(max(0.0, float(all_c[off : off + n_s].max())) if n_s > 0 else 0.0)
-        log_lens.append(math.log(float(max(1, n_s))))
-        off += n_s
-    b_arr = np.asarray(batch_k, dtype=np.intp)
-    d_lo[b_arr] = d_hi[b_arr] = _bonferroni_deltas(
-        np.asarray(c_vals, dtype=np.float64), np.asarray(log_lens, dtype=np.float64), plan.i_chunk[b_arr], idx.d_eff
-    )
-
-
-def _all_pairs_locked(
-    winners: Sequence[int],
-    losers: Sequence[int],
-    sub_set: set[int],
-    lb: Mapping[int, float] | None,
-    ub: Mapping[int, float] | None,
-    box: _KeffCoupledBox | None,
-) -> bool:
-    for a in winners:
-        for b in losers:
-            if a == b or (a not in sub_set and b not in sub_set):
-                continue
-            ok = (
-                _min_post_diff(box, a, b) > 1e-6
-                if box is not None
-                else (lb is not None and ub is not None and lb[a] > ub[b] + 1e-6)
-            )
-            if not ok:
-                return False
-    return True
-
-
-def _tail_order_locked(
-    cand_ord: Sequence[int],
-    pool_n: int,
-    target: int,
-    sub_set: set[int],
-    lb: Mapping[int, float] | None,
-    ub: Mapping[int, float] | None,
-    box: _KeffCoupledBox | None,
-) -> bool:
-    if target <= pool_n:
-        return True
-    for i in range(pool_n, target - 1):
-        if not _all_pairs_locked((cand_ord[i],), (cand_ord[i + 1],), sub_set, lb, ub, box):
-            return False
-    return _all_pairs_locked(cand_ord[pool_n:target], cand_ord[target:], sub_set, lb, ub, box)
-
-
-def _d1_pool_order_locked(
-    idx: RetrievalIndex,
-    plan: SentenceRescorePlan,
-    cand_ord: Sequence[int],
-    pool_n: int,
-    target: int,
-    by_doc: Mapping[int, list[int]],
-    sub_set: set[int],
-    lb: Mapping[int, float] | None,
-    ub: Mapping[int, float] | None,
-    box: _KeffCoupledBox | None,
-) -> bool:
-    d1_set = frozenset(plan.d1_injected)
-    winners = [p for p in cand_ord[1:pool_n] if p not in d1_set]
-    if not _all_pairs_locked(winners, cand_ord[pool_n:], sub_set, lb, ub, box):
-        return False
-    active_set = set(cand_ord[: max(pool_n, target)])
-    pos_ord = {p: i for i, p in enumerate(cand_ord)}
-    for doc_chunks in by_doc.values():
-        if len(doc_chunks) <= 1 or not (active_set & set(doc_chunks)):
-            continue
-        leader = (
-            max(doc_chunks, key=lambda c: (float(box.post_cur[c]), float(plan.all_q_cos[c]), -int(idx.chunk_ids[c])))
-            if box is not None
-            else min(doc_chunks, key=lambda c: pos_ord[c])
-        )
-        if not _all_pairs_locked((leader,), [q for q in doc_chunks if q != leader], sub_set, lb, ub, box):
-            return False
-    return True
-
-
-def _pool_order_locked(
-    idx: RetrievalIndex,
-    cand_ord: Sequence[int],
-    n_dist: int,
-    pool_n: int,
-    target: int,
-    by_doc: Mapping[int, list[int]],
-    sub_set: set[int],
-    lb: Mapping[int, float] | None,
-    ub: Mapping[int, float] | None,
-    box: _KeffCoupledBox | None,
-) -> bool:
-    first_pass = cand_ord[:n_dist]
-    n_win_docs = n_dist if (pool_n > n_dist or target > n_dist) else pool_n
-    for p in first_pass[:n_win_docs]:
-        if not _all_pairs_locked((p,), by_doc[int(idx.path_idx[p])], sub_set, lb, ub, box):
-            return False
-    if pool_n <= n_dist:
-        losers: list[int] = []
-        for loser in first_pass[pool_n:]:
-            losers.extend(by_doc[int(idx.path_idx[loser])])
-        return _all_pairs_locked(cand_ord[1:pool_n], losers, sub_set, lb, ub, box)
-    return _all_pairs_locked(cand_ord[n_dist:pool_n], cand_ord[pool_n:], sub_set, lb, ub, box)
-
-
-def is_cand_order_locked(
-    idx: RetrievalIndex,
-    plan: SentenceRescorePlan,
-    cand_ord: Sequence[int],
-    n_dist: int,
-    lb: Mapping[int, float] | None = None,
-    ub: Mapping[int, float] | None = None,
-    *,
-    box: _KeffCoupledBox | None = None,
-) -> bool:
-    """Return True only when `#1` anchor, unordered `pool[:m_pool]` set, and any ordered tail cannot swap."""
-    if len(cand_ord) <= 1:
-        return True
-    sub_set = set(plan.sub)
-    if not _all_pairs_locked((cand_ord[0],), cand_ord[1:], sub_set, lb, ub, box):
-        return False
-    if plan.rerank_k <= 1:
-        return True
-    by_doc: dict[int, list[int]] = {}
-    for p in plan.cand:
-        by_doc.setdefault(int(idx.path_idx[p]), []).append(p)
-    pool_n, target = min(len(cand_ord), max(1, plan.m_pool)), min(len(cand_ord), plan.rerank_k)
-    pool_locked = (
-        _d1_pool_order_locked(idx, plan, cand_ord, pool_n, target, by_doc, sub_set, lb, ub, box)
-        if plan.d1_injected
-        else _pool_order_locked(idx, cand_ord, n_dist, pool_n, target, by_doc, sub_set, lb, ub, box)
-    )
-    if not pool_locked:
-        return False
-    return _tail_order_locked(cand_ord, pool_n, target, sub_set, lb, ub, box)
-
-
-def _pick_locked_rerank_candidate(
-    avail: NDArray[np.bool_],
-    orth: NDArray[np.float64],
-    log_cur: NDArray[np.float64],
-    pool: Sequence[int],
-    box: _KeffCoupledBox,
-    cids: NDArray[np.int64],
-) -> int | None:
-    cur_g = np.where(avail, log_cur + orth, -np.inf)
-    cands = np.flatnonzero(cur_g == float(cur_g.max()))
-    best = int(cands[0]) if cands.size == 1 else int(cands[np.argmin(cids[cands])])
-    best_pos = int(pool[best])
-    min_best = _min_single_post(box, best_pos)
-    for o in np.flatnonzero(avail).tolist():
-        if o == best:
-            continue
-        log_r = float(orth[o] - orth[best] + 1e-6)
-        if _min_post_diff(box, best_pos, int(pool[o]), log_r=log_r) <= 0.0:
-            return None
-        if log_r > 0.0 and (log_r > 700.0 or min_best <= math.exp(log_r) * 1e-30):
-            return None
-    return best
-
-
-def _certify_rerank_box(
-    idx: RetrievalIndex, plan: SentenceRescorePlan, pool: Sequence[int], box: _KeffCoupledBox
-) -> bool:
-    if (k_sel := min(plan.rerank_k, len(pool))) <= 1 or idx.rotator is None:
-        return True
-    m, pool_arr = len(pool), np.asarray(pool, dtype=np.intp)
-    q_rot = rotate_vectors(idx.rotator, np.asarray(plan.q_hat, dtype=np.float32).ravel())
-    b_q, s_vec = q_rot >= 0.0, np.abs(q_rot).astype(np.float64)
-    m_bool = unpack_1bit_bool(idx.codes, pool_arr, idx.dim) == b_q[None, :]
-    m_signed, cov_sem = m_bool.astype(np.float64) - 0.5, np.zeros(idx.dim, dtype=bool)
-    lex_b, lex_w = build_lex_incidence(pool, plan.lex_features)
-    cov = np.zeros(lex_w.size, dtype=bool) if lex_w.size > 0 else None
-    inv_t, cids, avail = 1.0 / max(float(plan.t_path), 1e-12), idx.chunk_ids[pool_arr], np.ones(m, dtype=bool)
-    log_cur = np.log(np.maximum(box.post_cur[pool_arr].astype(np.float64), 1e-30))
-    d_eff_f = float(idx.d_eff)
-    for step in range(k_sel):
-        if step == 0:
-            best = 0
-        else:
-            i_part = compute_lattice_bern_kl_nats(m_signed, s_vec, cov_sem, d_eff_f, idx.dim)
-            if cov is not None and bool((uncov := ~cov).any()):
-                i_part = i_part + (lex_b[:, uncov].astype(np.float64) @ lex_w[uncov])
-            picked = _pick_locked_rerank_candidate(avail, i_part * inv_t, log_cur, pool, box, cids)
-            if picked is None:
-                return False
-            best = picked
-        avail[best] = False
-        if step + 1 >= k_sel:
-            break
-        cov_sem |= m_bool[best]
-        if cov is not None:
-            cov |= lex_b[best]
-    return True
-
-
-def _certify_keff_skip_box(
-    idx: RetrievalIndex,
-    plan: SentenceRescorePlan,
-    delta_lo: NDArray[np.float64],
-    delta_hi: NDArray[np.float64],
-    order_fn: Callable[
-        [RetrievalIndex, NDArray[np.float32], NDArray[np.float32], Sequence[int], int, Sequence[int]],
-        tuple[list[int], int],
-    ],
-) -> bool:
-    if not bool(np.any(delta_hi > delta_lo + 1e-12)):
-        return True
-    box = _build_keff_coupled_box(plan, delta_lo, delta_hi)
-    cand_ord, n_dist = order_fn(idx, box.post_cur, plan.all_q_cos, plan.cand, plan.m_pool, plan.d1_injected)
-    return is_cand_order_locked(idx, plan, cand_ord, n_dist, box=box) and _certify_rerank_box(
-        idx, plan, cand_ord[: min(plan.m_pool, len(cand_ord))], box
-    )
-
-
-def _find_lazy_batch(
-    idx: RetrievalIndex,
-    plan: SentenceRescorePlan,
-    rem: list[int],
-    d_lo: NDArray[np.float64],
-    d_hi: NDArray[np.float64],
-    order_fn: Callable[
-        [RetrievalIndex, NDArray[np.float32], NDArray[np.float32], Sequence[int], int, Sequence[int]],
-        tuple[list[int], int],
-    ],
-) -> list[int]:
-    for b in range(1, len(rem)):
-        opt_hi = d_hi.copy()
-        opt_hi[rem[:b]] = d_lo[rem[:b]]
-        if _certify_keff_skip_box(idx, plan, d_lo, opt_hi, order_fn):
-            return rem[:b]
-    return rem if plan.rerank_k >= len(plan.cand) else rem[: max(1, min(len(rem) // 2, plan.rerank_k))]
-
-
-def resolve_lazy_keff_embeddings(
-    idx: RetrievalIndex,
-    plan: SentenceRescorePlan,
-    embed_fn: EmbedFn,
-    order_fn: Callable[
-        [RetrievalIndex, NDArray[np.float32], NDArray[np.float32], Sequence[int], int, Sequence[int]],
-        tuple[list[int], int],
-    ],
-) -> tuple[SentenceRescorePlan, NDArray[np.float32]]:
-    """Incrementally embed priority Keff candidates until remaining unembedded box is rank-invariant."""
-    d_lo, d_hi, rem = _prioritize_keff_candidates(idx, plan)
-    raw_vecs: dict[int, NDArray[np.float32]] = {}
-    while rem and not _certify_keff_skip_box(idx, plan, d_lo, d_hi, order_fn):
-        batch_k = _find_lazy_batch(idx, plan, rem, d_lo, d_hi, order_fn)
-        _embed_lazy_keff_batch(idx, plan, batch_k, embed_fn, d_lo, d_hi, raw_vecs)
-        rem = [k for k in rem if k not in raw_vecs]
-    if rem:
-        new_off, new_fmt = collapse_offsets(plan.sent_offsets, plan.formatted_sentences, set(rem))
-        plan = replace(plan, sent_offsets=new_off, formatted_sentences=new_fmt)
-    mats = [raw_vecs[k] for k in range(len(plan.sub)) if k in raw_vecs]
-    comb = np.vstack(mats).astype(np.float32, copy=False) if mats else np.zeros((0, idx.dim), dtype=np.float32)
-    return plan, comb

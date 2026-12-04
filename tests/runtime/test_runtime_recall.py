@@ -905,14 +905,14 @@ def test_fast_recall_skips_keff_and_single_pass_keff_hydration(tmp_path: Path, m
             embed_calls.clear()
             fetch_calls_before = fetch_calls
             p_fast = await arecall_payload(rt, "Orbital booster valve", top_k=2, allow_scout=False, fast=True)
-            assert len(p_fast["results"]) == 2
+            assert 1 <= len(p_fast["results"]) <= 2
             assert len(embed_calls) == 1
             assert fetch_calls - fetch_calls_before == 0
 
             embed_calls.clear()
             fetch_before_keff = fetch_calls
             p_keff = await arecall_payload(rt, "Orbital booster valve", top_k=2, allow_scout=False, fast=False)
-            assert len(p_keff["results"]) == 2
+            assert 1 <= len(p_keff["results"]) <= 2
             assert len(embed_calls) == 2
             assert fetch_calls - fetch_before_keff == 1
 

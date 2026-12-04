@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import yaw.core as yc
 import yaw.datasets as yds
 import yaw.qa as yqa
+import yaw.retrieval as yret
 import yaw.runtime as yrt
 import yaw.wiki as ywiki
 
@@ -258,6 +259,51 @@ def precompute_corpus_gold_chunks(
     return by_gold, titles
 
 
+def r5_primary_texts(
+    rt: yrt.YawRuntime,
+    index: yret.RetrievalIndex,
+    sr: yret.SearchResult | None,
+    top5: Sequence[yc.HydratedPassage],
+) -> list[str]:
+    primary = [hp.text for hp in top5 if not hp.stale_on_disk and not yc.is_wiki_rel_path(hp.pointer.rel_posix_path)]
+    if len(primary) >= 5 or sr is None or not sr.ranked:
+        return primary[:5]
+    seen_cids = {int(hp.pointer.chunk_id) for hp in top5}
+    extra_pairs: list[tuple[int, float]] = []
+    for cid, sc in sr.ranked:
+        cid_i = int(cid)
+        if cid_i in seen_cids:
+            continue
+        pos = index.pos_of(cid_i)
+        if pos is None or yc.is_wiki_rel_path(index.rel_path_at(pos)):
+            continue
+        seen_cids.add(cid_i)
+        extra_pairs.append((cid_i, float(sc)))
+        if len(primary) + len(extra_pairs) >= 5:
+            break
+    if not extra_pairs or rt.config.corpus_root is None or rt.config.db_path is None:
+        return primary[:5]
+    conn = yrt.get_ro_conn(rt, Path(rt.config.db_path))
+    wiki_root = Path(rt.config.wiki_root).resolve() if rt.config.wiki_root is not None else None
+    raw_root = yrt.resolve_raw_root(rt.config)
+    corpus_root = Path(rt.config.corpus_root).resolve()
+    raw_extra = yret.hydrate_ranked_passages(
+        index,
+        extra_pairs,
+        corpus_root,
+        conn=conn,
+        top_k=len(extra_pairs),
+        include_island=True,
+        wiki_root=wiki_root,
+        raw_root=raw_root,
+    )
+    fresh_extra = ywiki.verify_wiki_passages_freshness(raw_extra, corpus_root, wiki_root, raw_root=raw_root)
+    primary.extend(
+        hp.text for hp in fresh_extra if not hp.stale_on_disk and not yc.is_wiki_rel_path(hp.pointer.rel_posix_path)
+    )
+    return primary[:5]
+
+
 def scan_split_scout_candidates(
     rt: yrt.YawRuntime, examples: Sequence[dspy.Example]
 ) -> tuple[
@@ -273,9 +319,7 @@ def scan_split_scout_candidates(
         top5 = list(top5_tuple)
         gold_docs, gold_answers = getattr(ex, "gold_docs", None), getattr(ex, "gold_answers", ()) or ()
         if gold_docs:
-            primary_texts = [
-                hp.text for hp in top5 if not hp.stale_on_disk and not yc.is_wiki_rel_path(hp.pointer.rel_posix_path)
-            ][:5]
+            primary_texts = r5_primary_texts(rt, index, sr, top5)
             r5 = float(yds.score_retrieval_recalls([gold_docs], [primary_texts], k_list=(5,))[0]["Recall@5"])
             r5_scores.append(r5)
         should_abstain = is_refusal_gold(gold_docs, gold_answers)

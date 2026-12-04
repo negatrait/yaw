@@ -43,8 +43,10 @@ RECALL_POOL_MIN = 50
 IVF_MIN_CHUNKS = 4
 
 
-def recall_pool_k(top_k: int) -> int:
-    """Compute canonical MaxP/diffusion over-fetch pool size for `top_k`."""
+def recall_pool_k(top_k: int | None = None) -> int:
+    """Compute canonical MaxP/diffusion over-fetch pool size for `top_k` (`None` uses minimum floor)."""
+    if top_k is None:
+        return RECALL_POOL_MIN
     return max(int(top_k) * 4, RECALL_POOL_MIN)
 
 
@@ -208,6 +210,7 @@ class SearchResult:
     links: tuple[tuple[Literal["cite", "pmi"], int, int, str], ...] = ()
     uncovered_terms: tuple[str, ...] = ()
     absent_terms: tuple[str, ...] = ()
+    explanatory_k: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,7 +229,7 @@ class SentenceRescorePlan:
     sent_offsets: tuple[int, ...]
     formatted_sentences: tuple[str, ...]
     m_pool: int
-    top_k: int
+    top_k: int | None
     rerank_k: int
     n_eff: int
     t_path: float
@@ -240,6 +243,8 @@ class SentenceRescorePlan:
     d1_injected: tuple[int, ...] = ()
     anchor_postings: tuple[tuple[str, NDArray[np.int32]], ...] = ()
     absent_terms: tuple[str, ...] = ()
+    steered_ops: DiffusionOperators | None = None
+    vec_cache: Mapping[int, NDArray[np.float32]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

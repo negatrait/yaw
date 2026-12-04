@@ -405,6 +405,14 @@ def compute_rabitq_streaming(
     return n, dim, vec_sha, src_sha, freeze_column_buffers(col_bufs), mean_vec, codes, ip_norm, d_eff
 
 
+def unpack_1bit_bool(codes: NDArray[np.uint8], positions: NDArray[np.intp], dim: int) -> NDArray[np.bool_]:
+    """Unpack SoA 1-bit codes for `positions` into `(len(positions), dim)` boolean half-space signs."""
+    active_bytes = (dim + 7) // 8
+    sub = np.ascontiguousarray(codes[:active_bytes, positions].T, dtype=np.uint8)
+    bits = np.unpackbits(sub, axis=1, bitorder="little")
+    return (bits if bits.shape[1] == dim else bits[:, :dim]).astype(bool, copy=False)
+
+
 def sigmoid(x: float) -> float:
     """Numerically clamped logistic sigmoid."""
     if x >= 30.0:

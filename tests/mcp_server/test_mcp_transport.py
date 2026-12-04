@@ -32,9 +32,11 @@ async def _assert_mcp_happy_tools_and_resources(client: Client[Any], secret_key:
     rec = _assert_mcp_recall_tool_result(rec_res)
     assert isinstance(rec["log_bf"], float) and isinstance(rec["coverage"], float)
     results = rec["results"]
-    assert len(results) == 2
-    assert any(r["source"]["rel_posix_path"] == "multi.json" for r in results)
-    assert len({r["chunk_id"] for r in results}) == 2
+    assert 1 <= len(results) <= 2
+    shown_and_next = {r["source"]["rel_posix_path"] for r in results}
+    assert shown_and_next <= {"multi.json", "booster_backup.md"}
+    assert "multi.json" in shown_and_next or any(n.get("label") == "Booster Manual" for n in rec.get("next", []))
+    assert len({r["chunk_id"] for r in results}) == len(results)
     for rank_i, item in enumerate(results, start=1):
         assert item["rank"] == rank_i
         assert type(item["chunk_id"]) is int
@@ -67,7 +69,7 @@ async def _assert_mcp_happy_tools_and_resources(client: Client[Any], secret_key:
     long_q = "orbital booster " * 80
     assert len(long_q.encode("utf-8")) > 1024
     long_rec = (await client.call_tool("recall", {"query": long_q, "top_k": 2})).data
-    assert len(long_rec["results"]) == 2
+    assert 1 <= len(long_rec["results"]) <= 2
     return first_cid, alpha_cid
 
 

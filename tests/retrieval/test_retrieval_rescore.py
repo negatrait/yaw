@@ -1,4 +1,4 @@
-"""Unmocked tests for Keff sentence rescoring, frontier sharpening, Boolean-lattice pursuit, and KF1a."""
+"""Unmocked tests for Keff sentence rescoring, frontier sharpening, explanatory forest, and KF1a."""
 
 from __future__ import annotations
 
@@ -32,7 +32,6 @@ from yaw.retrieval import (
     SearchResult,
     SentenceRescorePlan,
     build_retrieval_index,
-    empty_retrieval_index,
     finalize_search_rescore,
     open_readonly_db,
     prepare_search_rescore,
@@ -241,65 +240,15 @@ def test_sharpen_hop0_frontier_breaks_argpartition_ties_by_chunk_id(tmp_path: Pa
                 assert float(sharp[p]) == float(a0[p])
 
 
-def test_rerank_boolean_lattice_set_cover_idempotence_bridge_and_degeneracies() -> None:
+def test_legacy_boolean_lattice_reranker_removed() -> None:
     assert not hasattr(retrieval_diffusion, "rerank_dpp_1bit")
     assert not hasattr(retrieval_diffusion, "rerank_twospace_orth")
+    assert not hasattr(retrieval_diffusion, "rerank_boolean_lattice")
+    assert not hasattr(retrieval_diffusion, "compute_lattice_bern_kl_nats")
     assert not hasattr(retrieval_diffusion, "rerank_boolean_lattice_with_telemetry")
+    assert not hasattr(retrieval_rescore, "resolve_lazy_keff_embeddings")
     assert "rerank_dpp_1bit" not in dir(retrieval_mod)
-
-    dim = 64
-    rot = retrieval_rabitq.build_rotator(dim)
-    e0 = np.zeros(dim, dtype=np.float32)
-    e0[0] = 1.0
-    e1 = np.zeros(dim, dtype=np.float32)
-    e1[1] = 1.0
-
-    # Case A: Orthogonal bridge (pool[2]=e1) beats exact duplicate (pool[1]=e0) even with lower post
-    v_bridge = np.stack([e0, e0, e1], axis=0)
-    codes_bridge, _ = retrieval_rabitq.pack_rabitq_soa(v_bridge, rot)
-    idx_bridge = replace(
-        empty_retrieval_index(),
-        chunk_ids=np.array([10, 20, 30], dtype=np.int64),
-        path_idx=np.array([0, 1, 2], dtype=np.uint32),
-        distinct_paths=("a.md", "b.md", "c.md"),
-        dim=dim,
-        d_eff=16.0,
-        codes=codes_bridge,
-        ip_norm=np.ones(3, dtype=np.float32),
-        rotator=rot,
-    )
-    q_bridge = ((e0 + e1) / math.sqrt(2.0)).astype(np.float32)
-    post_bridge = np.array([0.55, 0.25, 0.20], dtype=np.float32)
-    sel_bridge = retrieval_diffusion.rerank_boolean_lattice(
-        idx_bridge,
-        post_bridge,
-        [0, 1, 2],
-        q_hat=q_bridge,
-        top_k=2,
-        t_path=1.5,
-    )
-    assert sel_bridge == [0, 2]
-
-    # Case B: Exact idempotence when duplicates share step-0 half-spaces -> zero excess gain, tie-break by chunk_id
-    v_dup = np.stack([e0, e0, e0], axis=0)
-    codes_dup, _ = retrieval_rabitq.pack_rabitq_soa(v_dup, rot)
-    idx_tie = replace(
-        idx_bridge,
-        chunk_ids=np.array([10, 30, 20], dtype=np.int64),
-        codes=codes_dup,
-        d_eff=2.0,
-    )
-    post_tie = np.array([0.34, 0.33, 0.33], dtype=np.float32)
-    sel_tie = retrieval_diffusion.rerank_boolean_lattice(
-        idx_tie,
-        post_tie,
-        [0, 1, 2],
-        q_hat=e0,
-        top_k=3,
-        t_path=1.0,
-    )
-    assert sel_tie == [0, 2, 1]
-    assert retrieval_diffusion.rerank_boolean_lattice(idx_tie, post_tie, [1], q_hat=e0, top_k=3, t_path=1.0) == [1]
+    assert "rerank_boolean_lattice" not in dir(retrieval_mod)
 
 
 def test_sentence_rescore_plan_sqlite_free_finalize_cache_and_keff_skip(
@@ -427,86 +376,6 @@ def test_sentence_rescore_plan_sqlite_free_finalize_cache_and_keff_skip(
 
 
 def test_kf1a_lex_uncov_rerank_and_keff_plan_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # (a) Uncovered RSJ nats boost rare uncovered terms at step >= 1 and cov |= lex_b[best] clears reward
-    dim = 64
-    rot = retrieval_rabitq.build_rotator(dim)
-    e0 = np.zeros(dim, dtype=np.float32)
-    e0[0] = 1.0
-    v_dup = np.stack([e0, e0, e0, e0], axis=0)
-    codes_dup, _ = retrieval_rabitq.pack_rabitq_soa(v_dup, rot)
-    idx_lex = replace(
-        empty_retrieval_index(),
-        chunk_ids=np.array([10, 20, 30, 40], dtype=np.int64),
-        path_idx=np.array([0, 1, 2, 3], dtype=np.uint32),
-        distinct_paths=("a.md", "b.md", "c.md", "d.md"),
-        dim=dim,
-        d_eff=16.0,
-        codes=codes_dup,
-        ip_norm=np.ones(4, dtype=np.float32),
-        rotator=rot,
-    )
-    post_lex = np.array([0.40, 0.22, 0.19, 0.18], dtype=np.float32)
-    lex_mask = np.array(
-        [
-            [True, False],
-            [True, False],
-            [False, True],
-            [False, True],
-        ],
-        dtype=bool,
-    )
-    lex_weights = np.array([3.0, 2.5], dtype=np.float64)
-    sel_uncov = retrieval_diffusion.rerank_boolean_lattice(
-        idx_lex,
-        post_lex,
-        [0, 1, 2, 3],
-        q_hat=e0,
-        top_k=4,
-        t_path=1.0,
-        lex_mask=lex_mask,
-        lex_weights=lex_weights,
-    )
-    # Step 0 picks 0 (covers feat 0); step 1 boosts 2 via uncovered feat 1 over higher-post 1;
-    # step 2 sees feat 1 already covered by 2 so higher-post 1 beats 3.
-    assert sel_uncov == [0, 2, 1, 3]
-
-    # (c) Degenerate rerank_boolean_lattice inputs remain deterministic and finite
-    sel_none = retrieval_diffusion.rerank_boolean_lattice(
-        idx_lex, post_lex, [0, 1, 2, 3], q_hat=e0, top_k=4, t_path=1.0, lex_mask=None, lex_weights=None
-    )
-    sel_empty = retrieval_diffusion.rerank_boolean_lattice(
-        idx_lex,
-        post_lex,
-        [0, 1, 2, 3],
-        q_hat=e0,
-        top_k=4,
-        t_path=1.0,
-        lex_mask=np.zeros((4, 0), dtype=bool),
-        lex_weights=np.zeros(0, dtype=np.float64),
-    )
-    assert sel_none == [0, 1, 2, 3]
-    assert sel_empty == [0, 1, 2, 3]
-    assert retrieval_diffusion.rerank_boolean_lattice(
-        idx_lex,
-        post_lex,
-        [0, 1],
-        q_hat=e0,
-        top_k=1,
-        t_path=1.0,
-        lex_mask=lex_mask[:2],
-        lex_weights=lex_weights,
-    ) == [0]
-    assert retrieval_diffusion.rerank_boolean_lattice(
-        idx_lex,
-        post_lex,
-        [2],
-        q_hat=e0,
-        top_k=3,
-        t_path=1.0,
-        lex_mask=lex_mask[2:3],
-        lex_weights=lex_weights,
-    ) == [2]
-
     # Verify extract_lexical_features preserves exact len(pt) for q_trefs while deduping sorted int32
     feats = retrieval_rescore.extract_lexical_features(
         10,
@@ -548,18 +417,18 @@ def test_kf1a_lex_uncov_rerank_and_keff_plan_isolation(tmp_path: Path, monkeypat
         assert len(res_empty_q.ranked) == 3
         assert all(math.isfinite(sc) for _, sc in res_empty_q.ranked)
 
-        # Spy on rerank_boolean_lattice for fast/pre-Keff mode
+        # Spy on fit_explanatory_forest for fast/pre-Keff mode
         fast_lex_calls: list[tuple[tuple[int, ...], list[float]]] = []
-        orig_rerank = retrieval_ranking.rerank_boolean_lattice
+        orig_forest = retrieval_ranking.fit_explanatory_forest
 
-        def spy_rerank(*args: Any, **kwargs: Any) -> list[int]:
-            lm = kwargs.get("lex_mask")
-            lw = kwargs.get("lex_weights")
-            if lm is not None and lw is not None:
+        def spy_forest(*args: Any, **kwargs: Any) -> Any:
+            lex_inc = args[8] if len(args) > 8 else kwargs.get("lex_incidence")
+            if lex_inc is not None:
+                lm, lw = lex_inc
                 fast_lex_calls.append((lm.shape, lw.tolist()))
-            return orig_rerank(*args, **kwargs)
+            return orig_forest(*args, **kwargs)
 
-        monkeypatch.setattr(retrieval_ranking, "rerank_boolean_lattice", spy_rerank)
+        monkeypatch.setattr(retrieval_ranking, "fit_explanatory_forest", spy_forest)
         res_fast = search_index(idx, q_vec, query_text="orbital zyxbridge", conn=ro_conn, top_k=3, pool_k=4)
         assert len(res_fast.ranked) == 4
         assert len(fast_lex_calls) == 1 and len(fast_lex_calls[0][1]) >= 1
@@ -785,229 +654,6 @@ def test_apply_tangent_steer_ops_zero_t_path_and_rerank_incremental_parity_and_n
     assert steered_zero.m_fwd_t is not None and steered_zero.r_rev is not None
     assert np.all(np.isfinite(steered_zero.m_fwd_t.data))
     assert np.all(np.isfinite(steered_zero.r_rev.data))
-
-    # (d1) Incremental uint64 lexical + Boolean-lattice set-cover matches explicit full reference
-    rng = np.random.default_rng(17)
-    m, k_sel = 12, 6
-    v_raw = rng.standard_normal((m, dim)).astype(np.float32)
-    v_pool = (v_raw / np.linalg.norm(v_raw, axis=1, keepdims=True)).astype(np.float32)
-    q_raw = rng.standard_normal(dim).astype(np.float32)
-    q_hat = (q_raw / np.linalg.norm(q_raw)).astype(np.float32)
-    codes, _ = retrieval_rabitq.pack_rabitq_soa(v_pool, sym_rot)
-    pool = list(range(m))
-    idx_rerank = replace(
-        empty_retrieval_index(),
-        chunk_ids=np.arange(100, 100 + m, dtype=np.int64),
-        path_idx=np.arange(m, dtype=np.uint32),
-        distinct_paths=tuple(f"doc_{i}.md" for i in range(m)),
-        dim=dim,
-        d_eff=16.0,
-        codes=codes,
-        ip_norm=np.ones(m, dtype=np.float32),
-        rotator=sym_rot,
-    )
-    post = np.linspace(0.20, 0.02, m, dtype=np.float32)
-    lex_mask = rng.random((m, 4)) > 0.65
-    lex_weights = np.array([1.2, 0.8, 2.0, 0.5], dtype=np.float64)
-
-    sel_inc = retrieval_diffusion.rerank_boolean_lattice(
-        idx_rerank,
-        post,
-        pool,
-        q_hat=q_hat,
-        top_k=k_sel,
-        t_path=1.25,
-        lex_mask=lex_mask,
-        lex_weights=lex_weights,
-    )
-    assert sel_inc == _reference_boolean_lattice_rerank(
-        idx_rerank, post, pool, q_hat=q_hat, top_k=k_sel, t_path=1.25, lex_mask=lex_mask, lex_weights=lex_weights
-    )
-
-    # (d2) Non-finite gain from NaN lex_weights fails fast with CONSISTENCY_ERROR
-    bad_lex_mask = np.zeros((m, 2), dtype=bool)
-    bad_lex_mask[1, 0] = True
-    bad_lex_weights = np.array([np.nan, 1.0], dtype=np.float64)
-    with pytest.raises(YawRuntimeError) as exc_nan:
-        retrieval_diffusion.rerank_boolean_lattice(
-            idx_rerank,
-            post,
-            pool,
-            q_hat=q_hat,
-            top_k=3,
-            t_path=1.0,
-            lex_mask=bad_lex_mask,
-            lex_weights=bad_lex_weights,
-        )
-    assert exc_nan.value.code == "CONSISTENCY_ERROR"
-
-
-def _reference_boolean_lattice_rerank(
-    idx: Any,
-    post: np.ndarray,
-    pool: list[int],
-    *,
-    q_hat: np.ndarray,
-    top_k: int,
-    t_path: float,
-    lex_mask: np.ndarray | None,
-    lex_weights: np.ndarray | None,
-) -> list[int]:
-    m = len(pool)
-    k_sel = min(top_k, m)
-    if k_sel <= 1:
-        return list(pool[:k_sel])
-    pool_arr = np.asarray(pool, dtype=np.intp)
-    q_rot = retrieval_rabitq.rotate_vectors(idx.rotator, np.asarray(q_hat, dtype=np.float32).ravel())
-    b_q = q_rot >= 0.0
-    s_vec = np.abs(q_rot).astype(np.float64)
-    b_pool = retrieval_diffusion.unpack_1bit_bool(idx.codes, pool_arr, idx.dim)
-    m_bool = b_pool == b_q[None, :]
-    m_signed = m_bool.astype(np.float64) - 0.5
-    cov_sem = np.zeros(idx.dim, dtype=bool)
-    log_p = np.log(np.maximum(post[pool_arr].astype(np.float64), 1e-30))
-    avail = np.ones(m, dtype=bool)
-    cov = np.zeros(lex_weights.size, dtype=np.bool_) if lex_weights is not None and lex_weights.size > 0 else None
-    sel_ref: list[int] = []
-    for step in range(k_sel):
-        if step == 0:
-            best = 0
-        else:
-            i_part = np.zeros(m, dtype=np.float64)
-            uncov_sem = ~cov_sem
-            w_uncov = np.where(uncov_sem, s_vec, 0.0)
-            e_rem = float(w_uncov @ w_uncov)
-            if e_rem > 1e-12:
-                pos_ex = np.maximum(0.0, m_signed @ w_uncov)
-                i_part += (2.0 * (pos_ex * pos_ex) / e_rem) * (float(idx.d_eff) / float(idx.dim))
-            if lex_mask is not None and lex_weights is not None and cov is not None and bool((uncov := ~cov).any()):
-                i_part += lex_mask[:, uncov].astype(np.float64) @ lex_weights[uncov]
-            gains = np.where(avail, log_p + i_part / t_path, -np.inf)
-            cands = np.flatnonzero(gains == gains.max())
-            best = int(cands[0]) if cands.size == 1 else int(cands[np.argmin(idx.chunk_ids[pool_arr[cands]])])
-        avail[best] = False
-        sel_ref.append(pool[best])
-        if step + 1 >= k_sel:
-            break
-        cov_sem |= m_bool[best]
-        if cov is not None and lex_mask is not None:
-            cov |= lex_mask[best]
-    return sel_ref
-
-
-def test_boolean_lattice_bitmask_parity() -> None:
-    rng = np.random.default_rng(123)
-    dim = 64
-    rot = retrieval_rabitq.build_rotator(dim)
-    m, k_sel = 20, 10
-    for mode in ("collinear", "near_dup_1e7", "near_dup_1e4", "rank3", "zero_vecs"):
-        if mode == "collinear":
-            base = rng.standard_normal((3, dim)).astype(np.float32)
-            v_raw = rng.standard_normal((m, 3)).astype(np.float32) @ base
-            v_raw[1], v_raw[2] = v_raw[0], -v_raw[0]
-        elif mode == "near_dup_1e7":
-            base = rng.standard_normal((4, dim)).astype(np.float32)
-            v_raw = np.repeat(base, 5, axis=0) + 1e-7 * rng.standard_normal((m, dim)).astype(np.float32)
-        elif mode == "near_dup_1e4":
-            base = rng.standard_normal((4, dim)).astype(np.float32)
-            v_raw = np.repeat(base, 5, axis=0) + 1e-4 * rng.standard_normal((m, dim)).astype(np.float32)
-        elif mode == "rank3":
-            base = rng.standard_normal((3, dim)).astype(np.float32)
-            v_raw = (rng.standard_normal((m, 3)) @ base).astype(np.float32)
-        else:
-            v_raw = rng.standard_normal((m, dim)).astype(np.float32)
-            v_raw[1] = 0.0
-            v_raw[4] = 0.0
-        norms = np.linalg.norm(v_raw, axis=1, keepdims=True)
-        v_pool = np.where(norms > 1e-12, v_raw / np.maximum(norms, 1e-12), 0.0).astype(np.float32)
-        q_raw = rng.standard_normal(dim).astype(np.float32)
-        q_hat = (q_raw / np.linalg.norm(q_raw)).astype(np.float32)
-        codes, _ = retrieval_rabitq.pack_rabitq_soa(v_pool, rot)
-        idx = replace(
-            empty_retrieval_index(),
-            chunk_ids=np.arange(100, 100 + m, dtype=np.int64),
-            path_idx=np.arange(m, dtype=np.uint32),
-            distinct_paths=tuple(f"d_{i}.md" for i in range(m)),
-            dim=dim,
-            d_eff=16.0,
-            codes=codes,
-            ip_norm=np.ones(m, dtype=np.float32),
-            rotator=rot,
-        )
-        post = np.sort(rng.uniform(0.01, 0.3, size=m))[::-1].astype(np.float32)
-        pool = list(range(m))
-        for n_feat in (0, 8, 64, 72):
-            lex_mask = rng.random((m, n_feat)) > 0.7 if n_feat > 0 else None
-            lex_weights = rng.uniform(0.5, 4.0, size=n_feat) if n_feat > 0 else None
-            ref = _reference_boolean_lattice_rerank(
-                idx,
-                post,
-                pool,
-                q_hat=q_hat,
-                top_k=k_sel,
-                t_path=1.5,
-                lex_mask=lex_mask,
-                lex_weights=lex_weights,
-            )
-            got = retrieval_diffusion.rerank_boolean_lattice(
-                idx,
-                post,
-                pool,
-                q_hat=q_hat,
-                top_k=k_sel,
-                t_path=1.5,
-                lex_mask=lex_mask,
-                lex_weights=lex_weights,
-            )
-            assert got == ref, f"Mismatch on mode={mode} n_feat={n_feat}"
-
-    # k_sel == 1 and k_sel == 0 edge cases
-    e0 = np.zeros(dim, dtype=np.float32)
-    e0[0] = 1.0
-    e1 = np.zeros(dim, dtype=np.float32)
-    e1[1] = 1.0
-    v_k1 = np.stack([e0, e1], axis=0)
-    codes_k1, _ = retrieval_rabitq.pack_rabitq_soa(v_k1, rot)
-    idx_k1 = replace(
-        empty_retrieval_index(),
-        chunk_ids=np.array([10, 20], dtype=np.int64),
-        path_idx=np.array([0, 1], dtype=np.uint32),
-        distinct_paths=("a.md", "b.md"),
-        dim=dim,
-        d_eff=8.0,
-        codes=codes_k1,
-        ip_norm=np.ones(2, dtype=np.float32),
-        rotator=rot,
-    )
-    sel_k1 = retrieval_diffusion.rerank_boolean_lattice(
-        idx_k1,
-        np.array([0.7, 0.3], dtype=np.float32),
-        [0, 1],
-        q_hat=e0,
-        top_k=1,
-        t_path=1.0,
-        lex_mask=np.array([[True, False], [False, True]], dtype=bool),
-        lex_weights=np.array([3.0, 1.0], dtype=np.float64),
-    )
-    assert sel_k1 == [0]
-    sel_k0 = retrieval_diffusion.rerank_boolean_lattice(
-        idx_k1, np.array([0.7, 0.3], dtype=np.float32), [], q_hat=e0, top_k=2, t_path=1.0
-    )
-    assert sel_k0 == []
-
-    # Non-finite q_hat or missing rotator fails fast with CONSISTENCY_ERROR
-    bad_q = e0.copy()
-    bad_q[1] = np.nan
-    for bad_idx, q_in, p_in, tk_in in (
-        (idx_k1, bad_q, [0, 1], 2),
-        (idx_k1, bad_q, [0], 1),
-        (replace(idx_k1, rotator=None), e0, [0, 1], 2),
-    ):
-        with pytest.raises(YawRuntimeError) as exc_nf:
-            retrieval_diffusion.rerank_boolean_lattice(
-                bad_idx, np.array([0.7, 0.3], dtype=np.float32), p_in, q_hat=q_in, top_k=tk_in, t_path=1.0
-            )
-        assert exc_nf.value.code == "CONSISTENCY_ERROR"
 
 
 def test_keff_sentence_splitting_skips_wiki_sources_and_keeps_primary(tmp_path: Path) -> None:

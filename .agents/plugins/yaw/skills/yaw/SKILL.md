@@ -16,7 +16,7 @@ YAW treats files on disk as the sole ground truth. `.yaw/yaw.db` stores only poi
 
 | Need | Primary Interface | Fallback / CLI |
 | :--- | :--- | :--- |
-| Search codebase or indexed corpus | MCP tool `recall(query, top_k=5)` | `uv run --locked yaw recall "<query>" --top-k 5` |
+| Search codebase or indexed corpus | MCP tool `recall(query)` | `uv run --locked yaw recall "<query>"` |
 | Follow citation / PMI / AST neighbors | MCP tool `expand_neighbors(chunk_id, top_k=6)` | `yaw` MCP or `yaw qa` |
 | Read exact verified disk lines | MCP tool `read_chunk(chunk_id)` | Resource `yaw://chunk/{chunk_id}` |
 | Record synthesis or raw session note | MCP tool `write(slug, title, body, target, source_chunk_ids, kind)` | Plain Markdown under `wiki_root` / `raw_root` |

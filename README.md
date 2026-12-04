@@ -56,6 +56,18 @@ For workspace plugin integration (including the self-contained stdlib MCP sessio
 - **Wiki cards:** Notes under `.yaw/wiki` record the file paths, line ranges, and hashes they cite. `yaw lint` reports cards whose source files have changed; `yaw lint --fix` queues updates when a chat model is configured.
 - **Question answering:** With `qa_model` configured in `yaw.toml`, `yaw qa "<question>"` runs multi-step search with inline source citations.
 
+## How Retrieval Works
+
+Conventional search reduces semantic similarity, keyword matches, and links into one scalar score and truncates at a fixed `top-k`. When a question requires two steps (for instance, *"What is the place of birth of the performer of song Changed It?"*), the target biography (*"Born in Saint James, Port of Spain"*) often shares zero literal words with *"place of birth"*, while sharing many words with the song chunk that names the artist.
+
+YAW keeps the full geometry instead of collapsing it early:
+
+1. **Concatenated coordinate blocks ($\oplus$):** Each candidate passage is lifted into four equal-energy coordinate blocks—dense `embeddinggemma-2` directions, intra-orthant `Dense − RaBitQ` offsets, `FTS5` lexical axes, and the steered citation/PMI graph resolvent $K_q = (I - \tfrac{1}{2} W_q)^{-1}(\tfrac{1}{2} W_q)$.
+2. **Spherical tangent steering:** Along a graph edge $u \to v$, YAW projects onto the tangent plane orthogonal to $u$ to test whether the step moves toward the query rather than riding $u$'s coattails.
+3. **Conical `NNLS` halting:** A random forest of subspace trees solves positive-overlap `NNLS`, setting redundant duplicates and unlinked distractors to exact `0` weight so the returned set stops at the smallest connected explanation.
+
+Open the interactive [3D retrieval geometry visualization](docs/assets/planetarium_tangent_viz.html) in a browser to inspect real embeddings, tangent planes, and block ablations on both `2wikimultihopqa` and `yaw/` code queries.
+
 ## Documentation
 
 - [FOUNDATIONAL.md](FOUNDATIONAL.md) — Core design principles

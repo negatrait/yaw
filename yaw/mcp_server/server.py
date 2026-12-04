@@ -38,7 +38,8 @@ _RO_ANN = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": Tru
 _RW_ANN = {**_RO_ANN, "readOnlyHint": False}
 _MCP_INSTRUCTIONS = (
     "YAW Lazy Librarian MCP server (zero-LLM hybrid retrieval + disk-verified Markdown wiki). "
-    "recall(query, top_k=5, fast=False, max_chars=None) returns disk-verified slips with log_bf certainty, coverage, "
+    "recall(query, top_k=None, fast=False, max_chars=None) returns disk-verified slips for the explanatory graph "
+    "with log_bf certainty, coverage, "
     "next candidates, cite/pmi links, stale drift flags on drifted wiki cards, and card_queued ('scout: queued' "
     "in text) when background synthesis starts (fast=True skips Keff HTTP rescoring for sub-30ms recall; "
     "max_chars caps each hydrated passage). "
@@ -73,8 +74,16 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
     async def recall(
         query: Annotated[str, Field(min_length=1, description="Non-empty search query.")],
         top_k: Annotated[
-            int, Field(ge=1, le=MAX_RECALL_TOP_K, description=f"Max passages to return (1..{MAX_RECALL_TOP_K}).")
-        ] = 5,
+            int | None,
+            Field(
+                ge=1,
+                le=MAX_RECALL_TOP_K,
+                description=(
+                    f"Optional max nodes cap on the explanatory graph (1..{MAX_RECALL_TOP_K}; "
+                    "omit for arbitrary-n smallest graph)."
+                ),
+            ),
+        ] = None,
         fast: Annotated[
             bool, Field(description="Skip sentence-level Keff HTTP rescoring for sub-30ms fast recall.")
         ] = False,

@@ -37,10 +37,16 @@ if TYPE_CHECKING:
 
 MAX_RECALL_TOP_K = 20
 
+_SEARCH_DESC = {
+    "query": "Non-empty search query.",
+    "top_k": (
+        f"Optional max nodes cap on the explanatory graph (1..{MAX_RECALL_TOP_K}); omit for arbitrary-n smallest graph."
+    ),
+}
 _QUERY_DESC = {"query": "Non-empty search query.", "top_k": f"Max passages to return (1..{MAX_RECALL_TOP_K})."}
 _CHUNK_DESC = "Positive chunk ID from a [chunk_id=<int>] header, next:, or links:."
 RUNTIME_TOOL_ARG_DESCS: tuple[dict[str, str], ...] = (
-    _QUERY_DESC,
+    _SEARCH_DESC,
     _QUERY_DESC,
     {"chunk_id": _CHUNK_DESC, "top_k": _QUERY_DESC["top_k"]},
     {"chunk_id": _CHUNK_DESC},

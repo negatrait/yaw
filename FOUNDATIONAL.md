@@ -30,7 +30,7 @@ All production code obeys a strict monotonic layer DAG enforced by [test_archite
 ```text
 yaw/
 ├── core/        # L0: stdlib-only config, types, atomic I/O, 500-line FIFO logger
-├── retrieval/   # L1: Read-only WAL RaBitQ, FTS5, cyclic diffusion, Keff, Boolean-lattice rerank, disk hydration
+├── retrieval/   # L1: Read-only WAL RaBitQ, FTS5, cyclic diffusion, Keff, explanatory forest, disk hydration
 ├── datasets/    # L1: Content-addressed v2 dataset bundles, singleton disjoint slicing, & evaluation metrics
 ├── pipeline/    # L2: CocoIndex 1.2.0 AST chunking, LMDB memo, SQLite/FTS5/artifact reconciliation
 ├── wiki/        # L2: Provenance-verified SKOS-bridging Markdown cards, create_lm, compiled_scout.json loader, & yaw lint

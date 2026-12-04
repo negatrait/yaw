@@ -36,53 +36,85 @@ if TYPE_CHECKING:
     from yaw.retrieval import RetrievalIndex, SearchResult, SentenceRescorePlan
 
 
+def _resolve_hydrate_k(res: SearchResult, top_k: int | None) -> int:
+    hyd_k = res.explanatory_k if res.explanatory_k > 0 else (top_k if top_k is not None else 1)
+    return min(hyd_k, top_k) if top_k is not None else hyd_k
+
+
+def _select_with_stale_backfill(
+    hyd_k: int, cap_k: int, verified_full: tuple[HydratedPassage, ...]
+) -> tuple[HydratedPassage, ...]:
+    kept: list[HydratedPassage] = []
+    fresh_cnt = 0
+    for hp in verified_full[:cap_k]:
+        kept.append(hp)
+        if not hp.stale_on_disk:
+            fresh_cnt += 1
+            if fresh_cnt >= hyd_k:
+                break
+    return tuple(kept)
+
+
 def hydrate_result_passages(
     conn: sqlite3.Connection,
     index: RetrievalIndex,
     res: SearchResult,
     corpus_root: Path,
-    top_k: int,
+    top_k: int | None,
     wiki_root: Path | None,
     *,
     raw_root: Path | None = None,
     max_chars: int | None = None,
 ) -> tuple[tuple[HydratedPassage, ...], dict[int, str]]:
     """Hydrate ranked passages and verify wiki freshness alongside next-hop titles."""
+    hyd_k = _resolve_hydrate_k(res, top_k)
+    cap_k = len(res.ranked) if top_k is None else min(len(res.ranked), top_k)
     raw = yr.hydrate_ranked_passages(
         index,
         res.ranked,
         corpus_root,
         conn=conn,
-        top_k=top_k,
+        top_k=hyd_k,
         max_chars=max_chars,
         include_island=True,
         wiki_root=wiki_root,
         raw_root=raw_root,
     )
-    return yw.verify_wiki_passages_freshness(raw, corpus_root, wiki_root, raw_root=raw_root), yr.fetch_chunk_titles(
-        conn, index, [c for c, _ in res.next_candidates]
-    )
+    verified = yw.verify_wiki_passages_freshness(raw, corpus_root, wiki_root, raw_root=raw_root)
+    if hyd_k < cap_k and any(hp.stale_on_disk for hp in verified):
+        raw_full = yr.hydrate_ranked_passages(
+            index,
+            res.ranked,
+            corpus_root,
+            conn=conn,
+            top_k=cap_k,
+            max_chars=max_chars,
+            include_island=True,
+            wiki_root=wiki_root,
+            raw_root=raw_root,
+        )
+        verified_full = yw.verify_wiki_passages_freshness(raw_full, corpus_root, wiki_root, raw_root=raw_root)
+        verified = _select_with_stale_backfill(hyd_k, cap_k, verified_full)
+    return verified, yr.fetch_chunk_titles(conn, index, [c for c, _ in res.next_candidates])
 
 
-def _hydrate_keff_passages(
+def _hydrate_keff_slice(
     rt: YawRuntime,
     db_path: Path,
     index: RetrievalIndex,
     prepared: SentenceRescorePlan,
     res: SearchResult,
+    deduped: tuple[tuple[int, int, float], ...],
     corpus_root: Path,
-    top_k: int,
     wiki_root: Path | None,
     *,
-    raw_root: Path | None = None,
-    max_chars: int | None = None,
+    raw_root: Path | None,
+    max_chars: int | None,
+    fetch_next_titles: bool,
 ) -> tuple[tuple[HydratedPassage, ...], dict[int, str]]:
-    deduped = yr.dedup_ranked_positions(index, res.ranked, limit=top_k, include_island=True)
-    if not deduped:
-        return (), {}
     ptr_by_pos = dict(prepared.ptr_by_pos)
     missing_pos = [pos for pos, _, _ in deduped if pos not in ptr_by_pos]
-    next_cids = [c for c, _ in res.next_candidates]
+    next_cids = [c for c, _ in res.next_candidates] if fetch_next_titles else []
     next_titles: dict[int, str] = {}
     if missing_pos or next_cids:
         conn = get_ro_conn(rt, db_path)
@@ -124,9 +156,62 @@ def _hydrate_keff_passages(
     return yw.verify_wiki_passages_freshness(raw, corpus_root, wiki_root, raw_root=raw_root), next_titles
 
 
-def _validate_recall_args(query: str, top_k: int, max_chars: int | None, fast: bool, include_wiki: bool = True) -> str:
+def _hydrate_keff_passages(
+    rt: YawRuntime,
+    db_path: Path,
+    index: RetrievalIndex,
+    prepared: SentenceRescorePlan,
+    res: SearchResult,
+    corpus_root: Path,
+    top_k: int | None,
+    wiki_root: Path | None,
+    *,
+    raw_root: Path | None = None,
+    max_chars: int | None = None,
+) -> tuple[tuple[HydratedPassage, ...], dict[int, str]]:
+    hyd_k = _resolve_hydrate_k(res, top_k)
+    cap_k = len(res.ranked) if top_k is None else min(len(res.ranked), top_k)
+    deduped = yr.dedup_ranked_positions(index, res.ranked, limit=hyd_k, include_island=True)
+    if not deduped:
+        return (), {}
+    verified, next_titles = _hydrate_keff_slice(
+        rt,
+        db_path,
+        index,
+        prepared,
+        res,
+        deduped,
+        corpus_root,
+        wiki_root,
+        raw_root=raw_root,
+        max_chars=max_chars,
+        fetch_next_titles=True,
+    )
+    if hyd_k < cap_k and any(hp.stale_on_disk for hp in verified):
+        deduped_full = yr.dedup_ranked_positions(index, res.ranked, limit=cap_k, include_island=True)
+        verified_full, _ = _hydrate_keff_slice(
+            rt,
+            db_path,
+            index,
+            prepared,
+            res,
+            deduped_full,
+            corpus_root,
+            wiki_root,
+            raw_root=raw_root,
+            max_chars=max_chars,
+            fetch_next_titles=False,
+        )
+        verified = _select_with_stale_backfill(hyd_k, cap_k, verified_full)
+    return verified, next_titles
+
+
+def _validate_recall_args(
+    query: str, top_k: int | None, max_chars: int | None, fast: bool, include_wiki: bool = True
+) -> str:
     q = validate_text_input(query, "Query")
-    require_strict_int(top_k, "recall(): top_k", min_value=1, max_value=MAX_RECALL_TOP_K)
+    if top_k is not None:
+        require_strict_int(top_k, "recall(): top_k", min_value=1, max_value=MAX_RECALL_TOP_K)
     if max_chars is not None:
         require_strict_int(max_chars, "recall(): max_chars", min_value=0)
     if not isinstance(fast, bool):
@@ -147,7 +232,7 @@ def _prepare_recall_sync(
     wiki_root: Path | None,
     raw_root: Path | None,
     task_mode: str,
-    top_k: int,
+    top_k: int | None,
     max_chars: int | None,
     fast: bool,
     include_wiki: bool = True,
@@ -192,7 +277,7 @@ def _finalize_recall_sync(
     corpus_root: Path,
     wiki_root: Path | None,
     raw_root: Path | None,
-    top_k: int,
+    top_k: int | None,
     max_chars: int | None,
 ) -> tuple[SearchResult, tuple[HydratedPassage, ...], dict[int, str]]:
     res = yr.finalize_search_rescore(index, prepared, sent_vecs)
@@ -214,7 +299,7 @@ async def _arecall_core(
     rt: YawRuntime,
     query: str,
     *,
-    top_k: int = 5,
+    top_k: int | None = None,
     max_chars: int | None = None,
     fast: bool = False,
     _admitted: bool = False,
@@ -270,7 +355,7 @@ def recall_core_sync(
     rt: YawRuntime,
     query: str,
     *,
-    top_k: int = 5,
+    top_k: int | None = None,
     max_chars: int | None = None,
     fast: bool = False,
     _admitted: bool = False,
@@ -343,7 +428,7 @@ async def arecall_payload(
     rt: YawRuntime,
     query: str,
     *,
-    top_k: int = 5,
+    top_k: int | None = None,
     allow_scout: bool = True,
     max_chars: int | None = None,
     fast: bool = False,
@@ -362,7 +447,7 @@ def recall_payload_sync(
     rt: YawRuntime,
     query: str,
     *,
-    top_k: int = 5,
+    top_k: int | None = None,
     allow_scout: bool = True,
     max_chars: int | None = None,
     fast: bool = False,

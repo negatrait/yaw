@@ -54,6 +54,12 @@ def _require_positive_int(val: int, label: str, max_value: int | None = None) ->
     return val
 
 
+def _require_optional_positive_int(val: int | None, label: str, max_value: int | None = None) -> int | None:
+    if val is None:
+        return None
+    return _require_positive_int(val, label, max_value)
+
+
 def _run_tool_safe[T](fn: Callable[[], T]) -> T:
     try:
         return fn()
@@ -68,7 +74,7 @@ def _build_sync_readonly_tools(
     chunk_size: int,
     max_chars: int | None,
     include_title: bool,
-    search_runner: Callable[[str, int, int], str],
+    search_runner: Callable[[str, int | None, int], str],
     sparse_runner: Callable[
         [
             str,
@@ -89,9 +95,9 @@ def _build_sync_readonly_tools(
     passage_budget = max(chunk_size * 2, 2000) if max_chars is None else max_chars
     read_budget = max(passage_budget * 4, 8000)
 
-    def search_passages(query: str, top_k: int = 5) -> str:
-        """Hybrid semantic+keyword search returning ranked passages with next:/links: hop IDs."""
-        q, k = _require_query(query), _require_positive_int(top_k, "top_k", MAX_RECALL_TOP_K)
+    def search_passages(query: str, top_k: int | None = None) -> str:
+        """Hybrid semantic+keyword search returning explanatory-graph passages with next:/links: hop IDs."""
+        q, k = _require_query(query), _require_optional_positive_int(top_k, "top_k", MAX_RECALL_TOP_K)
         return _run_tool_safe(lambda: search_runner(q, k, passage_budget))
 
     def lexical_grep(query: str, top_k: int = 6) -> str:
@@ -160,7 +166,7 @@ def make_runtime_tools(
     def _active_session() -> str:
         return _TOOL_SESSION_KEY.get() or tools_session
 
-    def _search(q: str, k: int, budget: int) -> str:
+    def _search(q: str, k: int | None, budget: int) -> str:
         index, res, passages, next_titles, gen = recall_core_sync(rt, q, top_k=k, max_chars=budget, _admitted=_admitted)
         queued = handle_recall_scout_and_harvest(
             rt, q, index, res, passages, gen, allow_scout=allow_scout, session_key=_active_session()
@@ -212,7 +218,7 @@ def make_isolated_readonly_tools(
 ) -> tuple[Callable[..., str], Callable[..., str], Callable[..., str], Callable[..., str]]:
     """Build bounded sync read-only retrieval callables over an isolated SQLite + RetrievalIndex overlay."""
 
-    def _search(q: str, k: int, budget: int) -> str:
+    def _search(q: str, k: int | None, budget: int) -> str:
         if index.size == 0:
             return yr.NO_MATCHES_TEXT
         q_raw = embed_fn([format_query_for_embedding(q, task_mode)])

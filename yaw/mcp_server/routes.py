@@ -206,11 +206,11 @@ async def _dispatch_internal_json(
 
 
 async def _handle_internal_recall(active: YawRuntime, body: dict[str, Any]) -> dict[str, Any]:
-    raw_query, raw_top_k, raw_fast = body.get("query"), body.get("top_k", 5), body.get("fast", False)
+    raw_query, raw_top_k, raw_fast = body.get("query"), body.get("top_k"), body.get("fast", False)
     if not isinstance(raw_query, str):
         raise YawRuntimeError("INVALID_INPUT", "query must be a string.")
-    if not is_strict_int(raw_top_k, min_value=1, max_value=MAX_RECALL_TOP_K):
-        raise YawRuntimeError("INVALID_INPUT", f"top_k must be an integer in 1..{MAX_RECALL_TOP_K}.")
+    if raw_top_k is not None and not is_strict_int(raw_top_k, min_value=1, max_value=MAX_RECALL_TOP_K):
+        raise YawRuntimeError("INVALID_INPUT", f"top_k must be None or an integer in 1..{MAX_RECALL_TOP_K}.")
     if not isinstance(raw_fast, bool):
         raise YawRuntimeError("INVALID_INPUT", "fast must be a boolean.")
     return await yrt.arecall_payload(active, raw_query, top_k=raw_top_k, fast=raw_fast)

@@ -38,7 +38,6 @@ from yaw.retrieval.rescore import (
     extract_lexical_features,
     prepare_keff_plan,
     prune_inert_keff_candidates,
-    resolve_lazy_keff_embeddings,
     shannon_keff,
 )
 from yaw.retrieval.types import TANGENT_COS_CLIP, DiffusionOperators, RetrievalIndex, SearchResult, SentenceRescorePlan
@@ -63,13 +62,14 @@ def _validate_search_inputs(
     idx: RetrievalIndex,
     q_emb: _F32,
     conn: sqlite3.Connection | None,
-    top_k: int,
+    top_k: int | None,
     pool_k: int | None,
     path_glob: str | None,
     masked: Collection[str] | None,
     excl_cids: Sequence[int] | None,
 ) -> tuple[_Bool, list[int], int] | SearchResult:
-    require_strict_int(top_k, "top_k", min_value=1)
+    if top_k is not None:
+        require_strict_int(top_k, "top_k", min_value=1)
     if pool_k is not None:
         require_strict_int(pool_k, "pool_k", min_value=1)
     if conn is None:
@@ -217,6 +217,7 @@ def _score_query_evidence(
     float | None,
     tuple[tuple[str, NDArray[np.int32]], ...],
     tuple[str, ...],
+    DiffusionOperators,
 ]:
     all_elig, d_b, d_q, cache = n_eff == idx.size, max(4, math.ceil(math.sqrt(n_eff))), max(8, n_eff // 2), {}
     with snapshot_tx(conn, require_fts=True):
@@ -279,6 +280,7 @@ def _score_query_evidence(
         top1_cos,
         anchor_postings,
         tuple(absent_terms),
+        steered,
     )
 
 
@@ -483,13 +485,39 @@ def _select_keff_candidates(
     return _kept_keff_with_pointers(conn, idx, cand, sub, kept_sub, i_sub, strict)
 
 
+def _fetch_and_prune_pool_vectors(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    order: list[int],
+    m_pool: int,
+    cand: list[int],
+    kept_sub: list[int],
+    vec_cache: dict[int, _F32],
+    *,
+    strict: bool,
+) -> tuple[list[int], int, list[int], list[int]]:
+    pool_fetch = list(dict.fromkeys([*order[:m_pool], *cand]))
+    if not pool_fetch:
+        return order, m_pool, cand, kept_sub
+    fetch_point_vectors(conn, idx, pool_fetch, vec_cache, strict=strict)
+    if strict:
+        return order, m_pool, cand, kept_sub
+    kept_pool = [p for p in order[:m_pool] if p in vec_cache]
+    return (
+        kept_pool + order[m_pool:],
+        len(kept_pool),
+        [p for p in cand if p in vec_cache],
+        [p for p in kept_sub if p in vec_cache],
+    )
+
+
 def prepare_search_rescore(
     idx: RetrievalIndex,
     query_embedding: NDArray[np.float32],
     *,
     query_text: str = "",
     conn: sqlite3.Connection | None = None,
-    top_k: int = 10,
+    top_k: int | None = None,
     pool_k: int | None = None,
     path_glob: str | None = None,
     masked_rel_paths: Collection[str] | None = None,
@@ -523,7 +551,9 @@ def prepare_search_rescore(
         )
     )
     t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n_eff) + 1.0)))
-    rerank_k = pool_k if pool_k is not None else top_k
+    m_law = math.ceil(2.0 * math.log(float(n_eff) + 1.0))
+    eff_top_k = m_law if top_k is None else top_k
+    rerank_k = pool_k if pool_k is not None else eff_top_k
     with snapshot_tx(conn, require_fts=True):
         (
             q_hat,
@@ -537,6 +567,7 @@ def prepare_search_rescore(
             top1_cos,
             anchor_postings,
             absent_terms,
+            steered,
         ) = _score_query_evidence(
             idx,
             query_embedding,
@@ -563,13 +594,16 @@ def prepare_search_rescore(
             post,
             order,
             m_pool,
-            top_k,
+            eff_top_k,
             rerank_k,
             t_path,
             vec_cache,
             corpus_root is not None,
             strict,
             d1_injected=d1_injected,
+        )
+        order, m_pool, cand, kept_sub = _fetch_and_prune_pool_vectors(
+            conn, idx, order, m_pool, cand, kept_sub, vec_cache, strict=strict
         )
     if kept_sub and corpus_root is not None:
         plan = prepare_keff_plan(
@@ -600,6 +634,8 @@ def prepare_search_rescore(
             d1_injected=d1_injected,
             anchor_postings=anchor_postings,
             absent_terms=absent_terms,
+            steered_ops=steered,
+            vec_cache=vec_cache,
         )
         if plan is not None:
             if plan.formatted_sentences:
@@ -617,20 +653,22 @@ def prepare_search_rescore(
         n_eff=n_eff,
         log_bf=log_bf,
         q_hat=q_hat,
-        t_path=t_path,
         lex_features=lex_features,
         top1_cosine=top1_cos,
         include_wiki=include_wiki,
         anchor_postings=anchor_postings,
         absent_terms=absent_terms,
+        steered_ops=steered,
+        vec_cache=vec_cache,
     )
 
 
 def finalize_search_rescore(
     idx: RetrievalIndex, plan: SentenceRescorePlan, sentence_embeddings: NDArray[np.float32] | Sequence[Sequence[float]]
 ) -> SearchResult:
-    """Apply Bonferroni sentence MaxSim mass-conserving Hop-0 update and Boolean-lattice Bernoulli-KL rerank."""
-    post_s = apply_keff_rescore_mass(idx, plan, sentence_embeddings)
+    """Apply Bonferroni sentence MaxSim mass-conserving Hop-0 update and fit the explanatory forest."""
+    keff_vecs: dict[int, _F32] = {}
+    post_s = apply_keff_rescore_mass(idx, plan, sentence_embeddings, keff_vecs_out=keff_vecs)
     cand_ord, _ = order_rescore_candidates(idx, post_s, plan.all_q_cos, plan.cand, plan.m_pool, plan.d1_injected)
     new_order = cand_ord + list(plan.order[len(plan.cand) :])
     return build_search_result(
@@ -645,12 +683,14 @@ def finalize_search_rescore(
         n_eff=plan.n_eff,
         log_bf=plan.log_bf,
         q_hat=plan.q_hat,
-        t_path=plan.t_path,
         lex_features=plan.lex_features,
         top1_cosine=plan.top1_cosine,
         include_wiki=plan.include_wiki,
         anchor_postings=plan.anchor_postings,
         absent_terms=plan.absent_terms,
+        steered_ops=plan.steered_ops,
+        vec_cache=plan.vec_cache,
+        keff_vecs_by_pos=keff_vecs,
     )
 
 
@@ -660,7 +700,7 @@ def search_index(
     *,
     query_text: str = "",
     conn: sqlite3.Connection | None = None,
-    top_k: int = 10,
+    top_k: int | None = None,
     pool_k: int | None = None,
     path_glob: str | None = None,
     masked_rel_paths: Collection[str] | None = None,
@@ -673,7 +713,7 @@ def search_index(
     strict: bool = True,
     include_wiki: bool = True,
 ) -> SearchResult:
-    """Run M_EPIC4_KEFF retrieval with L4f sharpening, D1 residual augmentation, Keff MaxSim, and E1e rerank."""
+    """Run Tier-0 retrieval with Hop-0 sharpening, D1 residual injection, Keff MaxSim, and explanatory forest fit."""
     prepared = prepare_search_rescore(
         idx,
         query_embedding,
@@ -694,5 +734,5 @@ def search_index(
     if isinstance(prepared, SearchResult):
         return prepared
     assert embed_fn is not None
-    shrunk_plan, sent_vecs = resolve_lazy_keff_embeddings(idx, prepared, embed_fn, order_rescore_candidates)
-    return finalize_search_rescore(idx, shrunk_plan, sent_vecs)
+    sent_vecs = embed_fn(list(prepared.formatted_sentences))
+    return finalize_search_rescore(idx, prepared, sent_vecs)

@@ -635,7 +635,7 @@ def _verify_e2e_lexical_backfill(
 
     assert idx_small.diffusion_ops is not None and idx_small.rotator is not None
     elig_all = eligible_mask(idx_small)
-    _, _, _, all_q_cos_ivf, _, _, _, lex_feats, top1_cos_ivf, _, _ = retrieval_search._score_query_evidence(
+    _, _, _, all_q_cos_ivf, _, _, _, lex_feats, top1_cos_ivf, _, _, _ = retrieval_search._score_query_evidence(
         idx_small, q_mix, "zirconquasar", ro, elig_all, [], idx_small.size, 1.0, idx_small.diffusion_ops
     )
     exact_rare_cos = rabitq_cosine_lut_positions(

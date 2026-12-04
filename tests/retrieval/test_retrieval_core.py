@@ -17,7 +17,6 @@ import pytest
 import yaw.retrieval as retrieval_mod
 import yaw.retrieval.blob as retrieval_blob
 import yaw.retrieval.db as retrieval_db
-import yaw.retrieval.diffusion as retrieval_diffusion
 import yaw.retrieval.operators as retrieval_operators
 import yaw.retrieval.rabitq as retrieval_rabitq
 from tests.retrieval.retrieval_helpers import (
@@ -280,7 +279,7 @@ def test_p8_streaming_rabitq_d_eff_lut_and_columnar_index(tmp_path: Path) -> Non
     c17, _ = retrieval_rabitq.pack_rabitq_soa(x_u, rot64)
     q_rot = rng.standard_normal(64).astype(np.float32)
     dot_blk = retrieval_rabitq.rabitq_dot_lut(c17, q_rot, 64)
-    b_unpacked = retrieval_diffusion.unpack_1bit_bool(c17, np.arange(17_000, dtype=np.intp), 64)
+    b_unpacked = retrieval_rabitq.unpack_1bit_bool(c17, np.arange(17_000, dtype=np.intp), 64)
     x_sign = (b_unpacked.astype(np.float32) * np.float32(2.0) - np.float32(1.0)) * np.float32(1.0 / math.sqrt(64))
     dot_ref = (x_sign @ q_rot).astype(np.float32)
     assert np.allclose(dot_blk, dot_ref, atol=1e-5)
@@ -479,7 +478,7 @@ def test_rabitq_boundary_and_non_byte_aligned_dims() -> None:
     empty_c, empty_ip = retrieval_rabitq.pack_rabitq_soa(np.zeros((0, 10), dtype=np.float32), rot10)
     assert empty_c.shape == (8, 0) and empty_ip.shape == (0,)
     assert retrieval_rabitq.rabitq_dot_lut(empty_c, np.ones(10, dtype=np.float32), 10).size == 0
-    assert retrieval_diffusion.unpack_1bit_bool(empty_c, np.zeros(0, dtype=np.intp), 10).shape == (0, 10)
+    assert retrieval_rabitq.unpack_1bit_bool(empty_c, np.zeros(0, dtype=np.intp), 10).shape == (0, 10)
     assert not hasattr(retrieval_rabitq, "unpack_1bit_signed")
     assert retrieval_rabitq.pack_doc_1bit_codes(
         empty_c, 10, np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32), 0

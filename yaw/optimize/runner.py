@@ -47,30 +47,16 @@ def warm_trainset_wiki(rt: yrt.YawRuntime, trainset: Sequence[dspy.Example], sco
     """Reload compiled Scout if present, warm `trainset` queries via `recall_payload_sync`, and report Pass-2 R@5."""
     if scout_prog_path.is_file():
         yrt.reload_scout_predictor(rt, scout_prog_path)
-    pass1_payloads: list[tuple[Sequence[str], dict[str, Any]]] = []
-    any_queued = False
     for ex in trainset:
-        payload = yrt.recall_payload_sync(rt, str(ex.question), top_k=20, allow_scout=True)
-        if payload.get("card_queued"):
-            any_queued = True
-        if gd := getattr(ex, "gold_docs", None):
-            pass1_payloads.append((gd, payload))
+        yrt.recall_payload_sync(rt, str(ex.question), top_k=20, allow_scout=True)
     yrt.call_on_loop(rt, yrt.wait_for_scout_idle(rt, timeout=None))
-    has_wiki_in_p1 = any(
-        yc.is_wiki_rel_path(str(r.get("source", {}).get("rel_posix_path", "")))
-        for _, p in pass1_payloads
-        for r in p.get("results", ())
-    )
-    if not any_queued and not has_wiki_in_p1:
-        scores = [opt_ds.corpus_recall_5(payload, gd) for gd, payload in pass1_payloads]
-        return (sum(scores) / len(scores)) if scores else None
-    scores = [
-        opt_ds.corpus_recall_5(
-            yrt.recall_payload_sync(rt, str(ex.question), top_k=20, allow_scout=False, include_wiki=False), gd
-        )
-        for ex in trainset
-        if (gd := getattr(ex, "gold_docs", None))
-    ]
+    scores: list[float] = []
+    for ex in trainset:
+        if not (gd := getattr(ex, "gold_docs", None)):
+            continue
+        index, sr, top5, _, _ = yrt.recall_core_sync(rt, str(ex.question), top_k=5, include_wiki=False)
+        primary_texts = opt_ds.r5_primary_texts(rt, index, sr, top5)
+        scores.append(float(yds.score_retrieval_recalls([gd], [primary_texts], k_list=(5,))[0]["Recall@5"]))
     return (sum(scores) / len(scores)) if scores else None
 
 

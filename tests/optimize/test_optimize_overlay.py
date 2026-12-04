@@ -394,7 +394,7 @@ def test_corpus_recall_5_evaluates_five_primary_docs_when_wiki_ranks_first(tmp_p
     from yaw.optimize.datasets import collect_split_scout_examples as _collect_split_scout_examples
     from yaw.optimize.runner import warm_trainset_wiki as _warm_trainset_wiki
 
-    gold_docs = [f"Gold {i}\nAurora telemetry node{i} calibration." for i in range(5)]
+    gold_docs = [f"Gold {i}\nTelemetry node{i} calibration." for i in range(5)]
     payload = {
         "results": [
             {
@@ -416,23 +416,21 @@ def test_corpus_recall_5_evaluates_five_primary_docs_when_wiki_ranks_first(tmp_p
     assert _corpus_recall_5(payload, gold_docs) == pytest.approx(1.0)
 
     corpus = [
-        {"idx": f"gold_{i}", "title": f"Gold {i}", "text": f"Aurora telemetry node{i} calibration."} for i in range(5)
+        {"idx": f"gold_{i}", "title": f"Gold {i}", "text": f"Telemetry node{i} calibration."} for i in range(5)
     ] + [
         {
             "idx": f"dist_{i}",
             "title": f"Distractor {i}",
             "text": f"Unrelated warehouse{i % 4} manifest{i % 4} record {i}.",
         }
-        for i in range(16)
+        for i in range(60)
     ]
-    q_str = "qbridge99 zqzqhub77 aurora node0 node1 node2 node3 node4"
+    q_str = "qbridge99 node0 node1 node2 node3 node4"
     bundle = make_sample_bundle(
         tmp_path / "c5", "sample", corpus, [{"question": q_str, "answer": "node0", "gold_docs": gold_docs}]
     )
     topics = (
         ("qbridge99",),
-        ("zqzqhub77",),
-        ("aurora",),
         ("node0",),
         ("node1",),
         ("node2",),
@@ -471,13 +469,17 @@ def test_corpus_recall_5_evaluates_five_primary_docs_when_wiki_ranks_first(tmp_p
             cfg, live=True, wait_for_ready=True, ready_timeout=None, embed_fn=_embed, enable_scout=False
         ) as rt:
             idx = yrt.get_retrieval_index(rt)
-            gold0_cid = next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i).endswith("gold_0.md"))
+            gold_cids = tuple(
+                next(int(idx.chunk_ids[i]) for i in range(idx.size) if idx.rel_path_at(i).endswith(f"gold_{g}.md"))
+                for g in range(5)
+            )
+            cites = " ".join(f"[chunk_id={c}]" for c in gold_cids)
             await yrt.write_wiki_and_sync(
                 rt,
                 slug="aurora-hub",
-                title="Qbridge99 Zqzqhub77 Aurora Calibration Hub",
-                body=f"Qbridge99 zqzqhub77 aurora calibration bridge [chunk_id={gold0_cid}].",
-                source_chunk_ids=(gold0_cid,),
+                title="Qbridge99 Hub",
+                body=f"Qbridge99 qbridge99 bridge {cites}.",
+                source_chunk_ids=gold_cids,
                 kind="synthesis",
                 wait_for_sync=True,
             )
@@ -1107,14 +1109,18 @@ def test_scout_candidates_include_ranks_9_to_20_and_separate_sparse_top5(tmp_pat
     )
 
     corpus = [
-        {"idx": f"doc_{i:02d}", "title": f"Beacon Doc {i:02d}", "text": f"Aurora beacon telemetry sector {i:02d}."}
+        {
+            "idx": f"doc_{i:02d}",
+            "title": f"Beacon Doc {i:02d}",
+            "text": f"Aurora beacon telemetry sector{i:02d} summary.",
+        }
         for i in range(16)
     ]
     questions = [
         {
-            "question": "Aurora beacon zqzqtailprobe",
-            "answer": "sector 00",
-            "gold_docs": ["Beacon Doc 00\nAurora beacon telemetry sector 00."],
+            "question": "Aurora beacon sector00 sector01 sector02 sector03 sector04 zqzqtailprobe",
+            "answer": "sector00",
+            "gold_docs": ["Beacon Doc 00\nAurora beacon telemetry sector00 summary."],
         }
     ]
     bundle = make_sample_bundle(tmp_path / "tail16", "sample", corpus, questions)
@@ -1135,12 +1141,20 @@ def test_scout_candidates_include_ranks_9_to_20_and_separate_sparse_top5(tmp_pat
     ).with_inputs("question")
 
     async def _run() -> tuple[str, str, set[int], set[int]]:
+        topics = (
+            ("aurora", "beacon", "telemetry"),
+            ("sector00",),
+            ("sector01",),
+            ("sector02",),
+            ("sector03",),
+            ("sector04",),
+        )
         async with yrt.runtime_lifespan(
             cfg,
             live=False,
             wait_for_ready=True,
             ready_timeout=None,
-            embed_fn=lambda ts: topic_embed(ts, dim=16, topics=(("aurora", "beacon", "telemetry"),)),
+            embed_fn=lambda ts: topic_embed(ts, dim=24, topics=topics),
             enable_scout=False,
         ) as rt:
 
@@ -1148,27 +1162,19 @@ def test_scout_candidates_include_ranks_9_to_20_and_separate_sparse_top5(tmp_pat
                 cands, _ = _scan_split_scout_candidates(rt, [ex])
                 assert len(cands) == 1
                 _, top5, tail_cands, _ = cands[0]
-                assert len(tail_cands) == 11
+                assert 2 <= len(top5) <= 5
+                assert len(top5) + len(tail_cands) == 16
                 precomputed = _precompute_corpus_gold_chunks(rt, list(questions[0]["gold_docs"]))
                 full_exs = _assemble_scout_examples(rt, cands, precomputed, chunk_size=500)
                 assert len(full_exs) == 1
 
-                # Stale 2 of top-5 so fresh_top has only 3 passages; tail must stay strictly in Ranks 6-20.
-                sparse_top5 = [
-                    top5[0],
-                    replace(top5[1], stale_on_disk=True),
-                    replace(top5[2], stale_on_disk=True),
-                    *top5[3:],
-                ]
+                # Stale 1 of top-k so fresh_top stays sparse; tail must remain strictly in Ranks 6-20.
+                sparse_top5 = [top5[0], replace(top5[1], stale_on_disk=True), *top5[2:]]
                 sparse_exs = _assemble_scout_examples(
                     rt, [(ex, sparse_top5, tail_cands, False)], precomputed, chunk_size=500
                 )
                 assert len(sparse_exs) == 1
-                fresh_top_ids = {
-                    int(top5[0].pointer.chunk_id),
-                    int(top5[3].pointer.chunk_id),
-                    int(top5[4].pointer.chunk_id),
-                }
+                fresh_top_ids = {int(hp.pointer.chunk_id) for hp in sparse_top5 if not hp.stale_on_disk}
                 tail_ids = {int(cid) for cid, _ in tail_cands}
                 return str(full_exs[0].passages), str(sparse_exs[0].passages), fresh_top_ids, tail_ids
 

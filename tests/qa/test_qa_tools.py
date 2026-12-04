@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import re
 import threading
@@ -194,17 +195,22 @@ def test_qa_tools_honor_top_k_up_to_max_recall_cap(tmp_path: Path) -> None:
     many_cfg.corpus_root.mkdir(parents=True)
     for i in range(13):
         (many_cfg.corpus_root / f"doc_{i:02d}.md").write_text(
-            f"# ManyDoc {i}\nSharedManyToken document body number {i}.\n",
+            f"# ManyDoc {i}\nSharedManyToken facet{i:02d} document body number {i}.\n",
             encoding="utf-8",
         )
+    emb = functools.partial(
+        topic_embed, dim=32, topics=tuple((f"facet{i:02d}",) for i in range(13)), weight=3.0, noise_scale=0.001
+    )
+    q_many = "SharedManyToken " + " ".join(f"facet{i:02d}" for i in range(13))
 
     async def _run_many() -> None:
-        async with _open_qa_runtime(many_cfg, lm=None) as m_rt:
+        async with _open_qa_runtime(many_cfg, lm=None, embed_fn=emb) as m_rt:
             m_idx = get_retrieval_index(m_rt)
             m_search, m_grep, m_expand, _ = make_qa_tools(m_rt)
 
             def _check_12() -> None:
-                assert len(_CID_IN_PROMPT_RE.findall(m_search(query="SharedManyToken", top_k=12))) == 12
+                assert 1 <= len(_CID_IN_PROMPT_RE.findall(m_search(query=q_many, top_k=12))) <= 12
+                assert 1 <= len(_CID_IN_PROMPT_RE.findall(m_search(query=q_many, top_k=2))) <= 2
                 assert len(_CID_IN_PROMPT_RE.findall(m_grep(query="SharedManyToken", top_k=12))) == 12
                 assert len(_CID_IN_PROMPT_RE.findall(m_expand(chunk_id=int(m_idx.chunk_ids[0]), top_k=12))) == 12
 

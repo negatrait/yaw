@@ -86,7 +86,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_recall = sub.add_parser("recall", parents=[common], help="Run daemon-backed zero-LLM passage recall")
     p_recall.add_argument("query", help="Search query")
-    p_recall.add_argument("--top-k", type=int, default=5, help=f"Maximum passages to return (1-{MAX_RECALL_TOP_K})")
+    p_recall.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help=(
+            f"Optional max nodes cap on the explanatory graph (1-{MAX_RECALL_TOP_K}; "
+            "omit for arbitrary-n smallest graph)"
+        ),
+    )
 
     p_qa = sub.add_parser("qa", parents=[common], help="Run daemon-backed ReAct multi-hop question answering")
     p_qa.add_argument("question", help="Question to answer")
@@ -175,7 +183,8 @@ def _dispatch_query_command(args: argparse.Namespace, cfg: YawConfig) -> tuple[A
 
     if args.command == "recall":
         clean_q = require_non_empty_str(args.query, "query")
-        require_strict_int(args.top_k, "recall(): top_k", min_value=1, max_value=MAX_RECALL_TOP_K)
+        if args.top_k is not None:
+            require_strict_int(args.top_k, "recall(): top_k", min_value=1, max_value=MAX_RECALL_TOP_K)
         payload = daemon_post_json(cfg, "/_internal/recall", {"query": clean_q, "top_k": args.top_k}, timeout=60.0)
         return payload, format_recall_text(payload)
     payload = daemon_post_json(

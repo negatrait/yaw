@@ -56,6 +56,10 @@ def test_gate1_should_queue_recall_scout_facet_and_dispersion_triggers(
         _, sr_disp, pass_disp, _, _ = await rt_recall._arecall_core(rt, "Orbital booster specification", top_k=5)
         assert should_queue_scout(sr_disp, pass_disp, query="Orbital booster specification", index=idx) is True
 
+        _, sr_trunc, pass_trunc, _, _ = await rt_recall._arecall_core(rt, "Orbital booster specification", top_k=1)
+        assert len(pass_trunc) == 1
+        assert should_queue_scout(sr_trunc, pass_trunc, query="Orbital booster specification", index=idx) is True
+
     runner.run(_run())
 
 
