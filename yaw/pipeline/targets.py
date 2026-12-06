@@ -31,7 +31,7 @@ from yaw.retrieval import (
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 FTS_MODE = "chunk_fts_u61_vocab"
-_RABITQ_COLS = frozenset(
+_EMBEDDING_META_COLS = frozenset(
     {
         "id",
         "n_chunks",
@@ -40,9 +40,6 @@ _RABITQ_COLS = frozenset(
         "task_mode",
         "vec_sha256",
         "source_sha256",
-        "n_words",
-        "codes_blob",
-        "ip_norm_blob",
         "mean_blob",
         "d_eff_shannon",
     }
@@ -281,7 +278,7 @@ def open_managed_db(db_path: Path | str) -> sqlite.ManagedConnection:
 def _create_index_tables(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
-        CREATE TABLE IF NOT EXISTS "rabitq_index" (
+        CREATE TABLE IF NOT EXISTS "embedding_meta" (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             n_chunks INTEGER NOT NULL,
             dim INTEGER NOT NULL,
@@ -289,9 +286,6 @@ def _create_index_tables(conn: sqlite3.Connection) -> None:
             task_mode TEXT NOT NULL,
             vec_sha256 TEXT NOT NULL,
             source_sha256 TEXT NOT NULL,
-            n_words INTEGER NOT NULL,
-            codes_blob BLOB NOT NULL,
-            ip_norm_blob BLOB NOT NULL,
             mean_blob BLOB NOT NULL,
             d_eff_shannon REAL NOT NULL
         )
@@ -321,36 +315,40 @@ _FTS_OPTIMIZE_MIN_DELTA = 64
 def _persisted_artifact_state(
     conn: sqlite3.Connection, n_chunks: int, embedding_model: str, task_mode: str
 ) -> tuple[bool, tuple[int, str, str] | None, int | None]:
-    if not _RABITQ_COLS.issubset(_table_cols(conn, "rabitq_index")):
+    if not _EMBEDDING_META_COLS.issubset(_table_cols(conn, "embedding_meta")):
         return False, None, None
     if not _CITATION_GRAPH_COLS.issubset(_table_cols(conn, "citation_graph")):
         return False, None, None
     if n_chunks == 0:
-        has_r = conn.execute('SELECT 1 FROM "rabitq_index" WHERE id = 1').fetchone() is not None
+        has_m = conn.execute('SELECT 1 FROM "embedding_meta" WHERE id = 1').fetchone() is not None
         has_g = conn.execute('SELECT 1 FROM "citation_graph" WHERE id = 1').fetchone() is not None
-        return (not has_r and not has_g), None, None
-    r_row = conn.execute(
+        has_legacy = (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rabitq_index'").fetchone()
+            is not None
+        )
+        return (not has_m and not has_g and not has_legacy), None, None
+    m_row = conn.execute(
         "SELECT n_chunks, dim, embedding_model, task_mode, vec_sha256, source_sha256, "
-        'length(codes_blob), length(ip_norm_blob), length(mean_blob) FROM "rabitq_index" WHERE id = 1'
+        'length(mean_blob) FROM "embedding_meta" WHERE id = 1'
     ).fetchone()
     g_row = conn.execute(
         "SELECT n_chunks, vec_sha256, source_sha256, length(doc_titles_blob), length(graph_blob) "
         'FROM "citation_graph" WHERE id = 1'
     ).fetchone()
     if (
-        r_row is None
+        m_row is None
         or g_row is None
-        or int(r_row[1]) <= 0
-        or (str(r_row[2]), str(r_row[3])) != (embedding_model, task_mode)
-        or str(g_row[1]) != str(r_row[4])
-        or str(g_row[2]) != str(r_row[5])
-        or min(int(r_row[6]), int(r_row[7]), int(r_row[8]), int(g_row[3]), int(g_row[4])) <= 0
+        or int(m_row[1]) <= 0
+        or (str(m_row[2]), str(m_row[3])) != (embedding_model, task_mode)
+        or str(g_row[1]) != str(m_row[4])
+        or str(g_row[2]) != str(m_row[5])
+        or min(int(m_row[6]), int(g_row[3]), int(g_row[4])) <= 0
     ):
         return False, None, None
-    prev_n = int(r_row[0])
+    prev_n = int(m_row[0])
     if prev_n != n_chunks or int(g_row[0]) != n_chunks:
         return False, None, prev_n
-    return False, (int(r_row[1]), str(r_row[4]), str(r_row[5])), prev_n
+    return False, (int(m_row[1]), str(m_row[4]), str(m_row[5])), prev_n
 
 
 def _should_optimize_fts(n: int, prev_n: int | None, optimize_fts: bool | None) -> bool:
@@ -425,17 +423,18 @@ def _write_reconciled_tables(
 ) -> None:
     if optimize_fts:
         _optimize_chunk_fts(conn)
-    for tbl, req_cols in (("rabitq_index", _RABITQ_COLS), ("citation_graph", _CITATION_GRAPH_COLS)):
+    conn.execute('DROP TABLE IF EXISTS "rabitq_index"')
+    for tbl, req_cols in (("embedding_meta", _EMBEDDING_META_COLS), ("citation_graph", _CITATION_GRAPH_COLS)):
         cur_cols = _table_cols(conn, tbl)
         if cur_cols and not req_cols.issubset(cur_cols):
             conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
     _create_index_tables(conn)
     conn.execute(
         """
-        INSERT OR REPLACE INTO "rabitq_index" (
+        INSERT OR REPLACE INTO "embedding_meta" (
             id, n_chunks, dim, embedding_model, task_mode, vec_sha256, source_sha256,
-            n_words, codes_blob, ip_norm_blob, mean_blob, d_eff_shannon
-        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            mean_blob, d_eff_shannon
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             artifacts.n_chunks,
@@ -444,9 +443,6 @@ def _write_reconciled_tables(
             task_mode,
             artifacts.vec_sha256,
             artifacts.source_sha256,
-            artifacts.n_words,
-            artifacts.codes_blob,
-            artifacts.ip_norm_blob,
             artifacts.mean_blob,
             artifacts.d_eff_shannon,
         ),
@@ -473,7 +469,7 @@ def _heal_noop_ivf_cache_on_conn(conn: sqlite3.Connection, n: int) -> None:
         return
     with snapshot_tx(conn, require_fts=False):
         row = conn.execute(
-            'SELECT n_chunks, dim, vec_sha256, mean_blob, d_eff_shannon FROM "rabitq_index" WHERE id = 1'
+            'SELECT n_chunks, dim, vec_sha256, mean_blob, d_eff_shannon FROM "embedding_meta" WHERE id = 1'
         ).fetchone()
         if row is not None:
             sync_ivf_cache_from_conn(
@@ -503,8 +499,9 @@ def _apply_reconcile_action(
         return changed
     if action == "clear":
         with conn_mgr.transaction() as conn:
+            conn.execute('DROP TABLE IF EXISTS "rabitq_index"')
             _create_index_tables(conn)
-            r_del = conn.execute('DELETE FROM "rabitq_index" WHERE id = 1').rowcount
+            r_del = conn.execute('DELETE FROM "embedding_meta" WHERE id = 1').rowcount
             g_del = conn.execute('DELETE FROM "citation_graph" WHERE id = 1').rowcount
         if ivf_conn is not None:
             clear_ivf_cache_for_conn(ivf_conn)
@@ -537,7 +534,7 @@ def reconcile_index_tables(
     raw_root: Path | str | None = None,
     optimize_fts: bool | None = None,
 ) -> bool:
-    """Materialize `rabitq_index` + `citation_graph` and optimize FTS5 on initial, large-delta, or explicit runs."""
+    """Materialize `embedding_meta` + `citation_graph` and optimize FTS5 on initial, large-delta, or explicit runs."""
     resolved_root = require_corpus_dir(corpus_root)
     resolved_wiki = require_corpus_dir(wiki_root) if wiki_root is not None else None
     resolved_raw = require_corpus_dir(raw_root) if raw_root is not None else None

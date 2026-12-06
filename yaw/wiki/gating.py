@@ -115,7 +115,7 @@ def _has_query_facet_deficit(
         total_bits += w_bits
         if tok not in covered:
             missing_bits += w_bits
-    return total_bits > 0.0 and (missing_bits >= 0.25 * total_bits or missing_bits >= 1.0)
+    return total_bits > 0.0 and (missing_bits >= (1.0 / math.e) * total_bits or missing_bits >= 1.0)
 
 
 def _has_tail_dispersion_miss(search_result: SearchResult, passages: Sequence[HydratedPassage]) -> bool:
@@ -133,7 +133,7 @@ def _has_tail_dispersion_miss(search_result: SearchResult, passages: Sequence[Hy
         fresh_scores = [max(0.0, hp.score) for hp in passages if is_fresh_passage(hp)]
         top_mean = sum(fresh_scores) / max(1, len(fresh_scores))
         max_next = max((sc for _, sc in search_result.next_candidates), default=0.0)
-        return top_mean <= 0.0 or max_next >= 0.25 * top_mean
+        return top_mean <= 0.0 or max_next >= (1.0 / math.e) * top_mean
     return False
 
 

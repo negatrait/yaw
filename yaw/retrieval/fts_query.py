@@ -6,13 +6,14 @@ import operator
 import re
 import sqlite3
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Collection, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
 
 from yaw.retrieval.db import iter_sql_in_batches
-from yaw.retrieval.types import CACHE_LOCK, RetrievalIndex, trim_fifo_cache
+from yaw.retrieval.types import CACHE_LOCK, CACHE_MAX_ENTRIES, RetrievalIndex, trim_fifo_cache
 
 EMPTY_I32: NDArray[np.int32] = np.zeros(0, dtype=np.int32)
 _ASCII_NORM_TRANS = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
@@ -151,6 +152,46 @@ def match_postings(
     return matched, False
 
 
+def _filter_cached_postings(
+    cached: NDArray[np.int32], eligible: NDArray[np.bool_], is_all: bool, row_limit: int | None
+) -> tuple[NDArray[np.int32], bool]:
+    hits = cached if is_all else cached[eligible[cached]]
+    if row_limit is not None and hits.size >= row_limit:
+        return EMPTY_I32, True
+    return hits, False
+
+
+def lru_match_postings(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    eligible: NDArray[np.bool_],
+    expr: str,
+    cache: OrderedDict[str, NDArray[np.int32]],
+    *,
+    row_limit: int | None = None,
+    all_eligible: bool | None = None,
+) -> tuple[NDArray[np.int32], bool]:
+    """LRU-cached wrapper over `match_postings` for unfiltered FTS5 expressions."""
+    is_all = bool(eligible.all()) if all_eligible is None else all_eligible
+    with CACHE_LOCK:
+        cached = cache.get(expr)
+        if cached is not None:
+            cache.move_to_end(expr)
+    if cached is not None:
+        return _filter_cached_postings(cached, eligible, is_all, row_limit)
+    cache_all = row_limit is None and not is_all
+    out, truncated = match_postings(conn, idx, eligible, expr, row_limit=row_limit, all_eligible=is_all or cache_all)
+    if (is_all or cache_all) and not truncated:
+        with CACHE_LOCK:
+            cache[expr] = out
+            cache.move_to_end(expr)
+            while len(cache) > CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
+        if cache_all:
+            return out[eligible[out]], False
+    return out, truncated
+
+
 def lookup_u61_postings(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
@@ -163,6 +204,7 @@ def lookup_u61_postings(
     row_limit: int | None = None,
     oversized_keys: set[tuple[str, bool, bool]],
     all_eligible: bool,
+    lru_cache: OrderedDict[str, NDArray[np.int32]] | None = None,
 ) -> NDArray[np.int32]:
     """Cached unicode61 FTS5 postings lookup supporting CJK bigrams and prefix stems."""
     if not term:
@@ -180,7 +222,12 @@ def lookup_u61_postings(
     else:
         expr = fts_quote(term)
 
-    out, truncated = match_postings(conn, idx, eligible, expr, row_limit=row_limit, all_eligible=all_eligible)
+    if lru_cache is not None:
+        out, truncated = lru_match_postings(
+            conn, idx, eligible, expr, lru_cache, row_limit=row_limit, all_eligible=all_eligible
+        )
+    else:
+        out, truncated = match_postings(conn, idx, eligible, expr, row_limit=row_limit, all_eligible=all_eligible)
     if truncated:
         oversized_keys.add(cache_key)
         return EMPTY_I32
@@ -209,9 +256,11 @@ def fetch_vocab_docs(conn: sqlite3.Connection, terms: Sequence[str], target: dic
         ).fetchall():
             fetched[str(term_s)] = int(doc_cnt)
     with CACHE_LOCK:
+        preloaded = len(target) > CACHE_MAX_ENTRIES
         for k in missing:
             target.setdefault(k, fetched.get(k, 0))
-        trim_fifo_cache(target)
+        if not preloaded:
+            trim_fifo_cache(target)
 
 
 def umlaut_primary_variants(tok: str) -> list[str]:

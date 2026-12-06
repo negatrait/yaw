@@ -62,9 +62,9 @@ Conventional search reduces semantic similarity, keyword matches, and links into
 
 YAW keeps the full geometry instead of collapsing it early:
 
-1. **Concatenated coordinate blocks ($\oplus$):** Each candidate passage is lifted into four equal-energy coordinate blocks—dense `embeddinggemma-2` directions, intra-orthant `Dense − RaBitQ` offsets, `FTS5` lexical axes, and the steered citation/PMI graph resolvent $K_q = (I - \tfrac{1}{2} W_q)^{-1}(\tfrac{1}{2} W_q)$.
-2. **Spherical tangent steering:** Along a graph edge $u \to v$, YAW projects onto the tangent plane orthogonal to $u$ to test whether the step moves toward the query rather than riding $u$'s coattails.
-3. **Conical `NNLS` halting:** A random forest of subspace trees solves positive-overlap `NNLS`, setting redundant duplicates and unlinked distractors to exact `0` weight so the returned set stops at the smallest connected explanation.
+1. **5-channel Hilbert superspace (`HRSS-BF` + `H_hyper`):** Coarse 4-bit `.ivf` sidecars scan the corpus with targeted `<f2>` lexical/neighbor backfill, lifting candidates into a Gram-SNR-weighted 5-channel Hilbert tensor—rotated `<f2>` semantics, pool-centered directions, `FTS5` lexical anchors, cite-only graph conductance, and query-time multi-doc hyperedges (`H_hyper`).
+2. **Signed Hilbert steering & multi-ray pursuit:** Along citation and PMI edges $u \to v$, `apply_hilbert_steer_ops` applies signed rational tangent weights (`1 + mi^2` vs `1 / (1 + mi^2)`) across parallel orthogonal query rays and title-reference packets (`transport_superspace_matrix`) in a single SQLite snapshot.
+3. **14-tree `AG(3,2)` Conical NNLS forest:** Rooted Affine Biplane subspace trees (`fit_explanatory_forest`) with OOB uniform-null halting vote consensus active nodes (`>= 0.5`), solve one final exact Conical `NNLS` refit (`solve_gram_nnls_fast`), and order results topologically (`_topo_weight_order`) so retrieval stops at the smallest connected explanation.
 
 Open the interactive [3D retrieval geometry visualization](docs/assets/planetarium_tangent_viz.html) in a browser to inspect real embeddings, tangent planes, and block ablations on both `2wikimultihopqa` and `yaw/` code queries.
 

@@ -60,7 +60,7 @@ def build_heal_item_sync(
     card_wiki_rel = make_wiki_rel_path(card_rel)
     conn = get_ro_conn(rt, db_path)
     with yr.snapshot_tx(conn, require_fts=True):
-        res = yr.prepare_search_rescore(
+        res = yr.search_index(
             index,
             q_vec,
             query_text=card_title,
@@ -70,10 +70,8 @@ def build_heal_item_sync(
             corpus_root=None,
             wiki_root=wiki_root,
             raw_root=raw_root,
-            embedding_task_mode=rt.config.embedding_task_mode,
             strict=False,
         )
-        assert not isinstance(res, yr.SentenceRescorePlan)
         filtered = [
             (cid, sc)
             for cid, sc in res.ranked

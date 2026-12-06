@@ -26,7 +26,7 @@ Verify `git branch` and `git status` before editing, and check [architecture.md]
 
 - **Environment & Hygiene:** Python `>=3.12,<3.15`; run `uv sync --locked` and `uv run --locked`. Write temporary/runtime artifacts only to ignored `.yaw/`, `outputs/`, or temp dirs; never mutate corpus files without explicit intent. Log via `yaw/core/logger.py` (`FIFOLineRotatingHandler`, 500-line FIFO).
 - **Live Process Truth:** Editing code on disk does **not** reload resident `yaw daemon` or `watchdog` processes. Stop stale daemons and verify fresh timestamps/rows before claiming live runtime behavior.
-- **Mandatory Critic Audit:** Before committing non-trivial changes, dispatch `critic` (`Model="flash"`) with an unguided prompt naming the changed scope/spec and `git diff`—never pass leading checklists. Fix all findings before committing.
+- **Mandatory Critic Audit:** Before committing non-trivial changes, dispatch `critic` (using the inherited model) with an unguided prompt naming the changed scope/spec and `git diff`—never pass leading checklists. Fix all findings before committing.
 
 ## Mandatory Quality Gates & CLI
 
@@ -44,7 +44,7 @@ git diff --check
 - `uv run --locked yaw init [--corpus PATH]`: auto-detect inference / API key, create `.yaw/raw` + `.yaw/wiki`, and write `yaw.toml` atomically.
 - `uv run --locked yaw doctor [--json]`: verify inference, embedding dims, SQLite WAL/FTS5, daemon readiness, and MCP `initialize`.
 - `uv run --locked yaw daemon {run|start|stop|status}`: Streamable HTTP FastMCP + live CocoIndex daemon.
-- `uv run --locked yaw recall "<query>" --top-k 5 [--fast] [--json]`: daemon-backed Tier-0 zero-LLM recall (`POST /_internal/recall`; fails fast with `[NOT_READY]` when daemon is stopped).
+- `uv run --locked yaw recall "<query>" [--top-k N] [--json]`: daemon-backed Tier-0 zero-LLM recall (`POST /_internal/recall`; `--fast` is retired from the CLI; fails fast with `[NOT_READY]` when daemon is stopped).
 - `uv run --locked yaw qa "<question>" [--json]`: daemon-backed Tier-1 `dspy.ReAct` QA (`POST /_internal/qa`).
 - `uv run --locked yaw lint [--fix [--max-cards N]] [--json]`: read-only provenance check for `wiki_root` cards (`--fix` queues bounded re-scouts via `POST /_internal/heal`).
 - `uv run --locked yaw consolidate [--max-cards N] [--apply] [--json]`: inspect or queue cross-document PMI blind-spot synthesis via `POST /_internal/consolidate`.

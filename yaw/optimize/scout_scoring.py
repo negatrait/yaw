@@ -90,8 +90,9 @@ def compute_shannon_vocab_bridge(
     if not targets:
         return 1.0
     lbl_toks = _u61_tokens(f"{clean_pref} {' '.join(alt_labels)}")
-    with yret.snapshot_tx(conn, require_fts=True):
-        yret.fetch_vocab_docs(conn, sorted(targets), index.vocab_doc_cache)
+    if not index.vocab_terms:
+        with yret.snapshot_tx(conn, require_fts=True):
+            yret.fetch_vocab_docs(conn, sorted(targets), index.vocab_doc_cache)
     n_docs = max(1, index.size)
     with yret.CACHE_LOCK:
         target_bits = {
@@ -129,25 +130,23 @@ def _get_query_capture_ref(
 
     q_raw = np.asarray(embed_fn([yc.format_query_for_embedding(query, task_mode)]), dtype=np.float32).reshape(-1)
     q_hat = yret.prepare_query_vector(index, q_raw)
-    corpus_mask = np.array([not p.startswith(yc.WIKI_REL_PREFIX) for p in index.distinct_paths], dtype=bool)[
-        index.path_idx
-    ]
+    corpus_mask = yret.resolve_nonwiki_mask(index)
     corpus_pos = np.flatnonzero(corpus_mask)
     if corpus_pos.size == 0:
         topk_nats = np.zeros(0, dtype=np.float64)
     else:
-        all_cos, _ = yret.compute_query_cosines_with_probed(index, q_hat, elig=corpus_mask, n_eff=int(corpus_pos.size))
-        m_cand = min(20, int(corpus_pos.size))
-        cand_pos = corpus_pos[np.argsort(-all_cos[corpus_pos], kind="stable")[:m_cand]].tolist()
         vec_cache: dict[int, NDArray[np.float32]] = {}
         with yret.snapshot_tx(conn, require_fts=False):
+            all_cos, _ = yret.compute_stage1_cosines(
+                conn, index, q_hat, vec_cache, elig=corpus_mask, n_eff=int(corpus_pos.size)
+            )
+            m_cand = min(20, int(corpus_pos.size))
+            cand_pos = corpus_pos[np.argsort(-all_cos[corpus_pos], kind="stable")[:m_cand]].tolist()
             yret.fetch_point_vectors(conn, index, cand_pos, vec_cache)
         v_mat = np.vstack([vec_cache[p] for p in cand_pos]).astype(np.float64, copy=False)
         exact_cos = np.clip(v_mat @ q_hat.astype(np.float64), 0.0, 1.0)
         topk_cos = np.sort(exact_cos)[::-1][: min(5, exact_cos.size)]
-        topk_nats = yret.eval_pos_beta_nats_lut(
-            topk_cos, index.d_eff, index.sem_beta_lut, index.sem_beta_lut_diff, index.sem_beta_scale
-        )
+        topk_nats = yret.hilbert_proj_nats(topk_cos, index.d_eff)
     ref = (q_hat, topk_nats)
     if query_cache is not None:
         if cache_lock is not None:
@@ -170,7 +169,7 @@ def compute_query_capture(
     query_cache: dict[str, tuple[NDArray[np.float32], NDArray[np.float64]]] | None,
     cache_lock: threading.Lock | None,
 ) -> float:
-    """Measure query-card Beta log-BF capture ratio against top-5 primary corpus chunks."""
+    """Measure query-card Hilbert projection capture ratio against top-5 primary corpus chunks."""
     import numpy as np
 
     if index.size == 0:
@@ -185,15 +184,7 @@ def compute_query_capture(
     pos_topk = topk_nats[topk_nats > 1e-12]
     if pos_topk.size == 0:
         return 1.0
-    card_nats = float(
-        yret.eval_pos_beta_nats_lut(
-            np.array([card_cos], dtype=np.float64),
-            index.d_eff,
-            index.sem_beta_lut,
-            index.sem_beta_lut_diff,
-            index.sem_beta_scale,
-        )[0]
-    )
+    card_nats = float(yret.hilbert_proj_nats(card_cos, index.d_eff))
     return float(np.mean(np.minimum(1.0, card_nats / pos_topk)))
 
 

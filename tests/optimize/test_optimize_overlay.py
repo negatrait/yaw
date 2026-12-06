@@ -46,7 +46,10 @@ def test_goal_c_wiki_card_never_inflates_corpus_recall_without_lifting_corpus_do
             {
                 "idx": f"pad_{i}",
                 "title": f"Static Padding {i}",
-                "text": f"Static buffer {tag} prompt slot capacity {i}.",
+                "text": (
+                    f"Static buffer {tag} {'prompt' if i < 4 else 'lengths'} "
+                    f"{'extra0' if i % 2 == 0 else 'extra1'} slot capacity {i}."
+                ),
             }
             for i, tag in enumerate(("alpha", "beta", "gamma", "delta", "epsilon", "omicron", "rho", "sigma"))
         ],
@@ -554,6 +557,8 @@ def test_pass2_overlay_metric_rewards_bridge_and_penalizes_eviction_and_bloat(tm
             return 200, tool_reply(
                 "Answer", [{"name": "submit", "args": {"answer": f"99 MHz [chunk_id={m.group(1)}]"}}]
             )
+        if m := re.search(r"->\s*(\d+)\s+(?:\\?\")Bridge Target(?:\\?\")", blob):
+            return 200, tool_reply("Search", [{"name": "read_chunk", "args": {"chunk_id": int(m.group(1))}}])
         cids = re.findall(r"\[chunk_id=(\d+)\]", blob)
         cite = f" [chunk_id={cids[0]}]" if cids else ""
         return 200, tool_reply("Answer", [{"name": "submit", "args": {"answer": f"42 Hz{cite}"}}])

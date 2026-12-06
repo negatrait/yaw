@@ -14,10 +14,10 @@ from numpy.typing import NDArray
 
 from yaw.core import YawRuntimeError, require_corpus_dir
 from yaw.retrieval.db import snapshot_tx
+from yaw.retrieval.geometry import compute_geometry_streaming
 from yaw.retrieval.graph import build_citation_graph
 from yaw.retrieval.operators import build_dc_csr
 from yaw.retrieval.pointers import pack_doc_titles_blob
-from yaw.retrieval.rabitq import compute_rabitq_streaming
 from yaw.retrieval.types import CitationGraph, CodeEdgeFn, IndexArtifacts
 
 _CITATION_GRAPH_MAGIC = b"YCG1"
@@ -182,28 +182,21 @@ def compute_index_artifacts(
     pass1: tuple[int, int, str, str, NDArray[np.float32]] | None = None,
     code_edge_fn: CodeEdgeFn | None = None,
 ) -> IndexArtifacts:
-    """Stream RaBitQ packing and 64-way radix CitationGraph materialization under bounded RAM."""
+    """Stream geometry fingerprinting and 64-way radix CitationGraph materialization under bounded RAM."""
     c_root = require_corpus_dir(corpus_root)
     w_root = require_corpus_dir(wiki_root) if wiki_root is not None else None
     r_root = require_corpus_dir(raw_root) if raw_root is not None else None
     with snapshot_tx(conn, require_fts=False):
-        n, dim, vec_sha, src_sha, cols, mean_vec, codes, ip_norm, d_shannon = compute_rabitq_streaming(
+        n, dim, vec_sha, src_sha, cols, mean_vec, d_shannon = compute_geometry_streaming(
             conn, batch_size=batch_size, pass1=pass1
         )
         if n == 0:
             empty = hashlib.sha256(b"").hexdigest()
-            return IndexArtifacts(0, 0, empty, empty, 0, b"", b"", b"", 0.0, b"", b"")
-        w = (dim + 63) // 64
-        codes_blob = validate_sqlite_blob_size(
-            "rabitq_index.codes_blob", np.ascontiguousarray(codes, dtype=np.uint8).tobytes()
-        )
-        ip_norm_blob = validate_sqlite_blob_size(
-            "rabitq_index.ip_norm_blob", np.ascontiguousarray(ip_norm, dtype="<f4").tobytes()
-        )
+            return IndexArtifacts(0, 0, empty, empty, b"", 0.0, b"", b"")
         mean_blob = validate_sqlite_blob_size(
-            "rabitq_index.mean_blob", np.ascontiguousarray(mean_vec, dtype="<f4").tobytes()
+            "embedding_meta.mean_blob", np.ascontiguousarray(mean_vec, dtype="<f4").tobytes()
         )
-        del codes, ip_norm, mean_vec
+        del mean_vec
         cg = build_citation_graph(conn, cols, c_root, wiki_root=w_root, raw_root=r_root, code_edge_fn=code_edge_fn)
     doc_titles_map = {dp: dt for dp, dt in zip(cols.distinct_paths, cg.doc_titles, strict=True) if dt}
     doc_titles_blob = validate_sqlite_blob_size("citation_graph.doc_titles_blob", pack_doc_titles_blob(doc_titles_map))
@@ -213,9 +206,6 @@ def compute_index_artifacts(
         dim=dim,
         vec_sha256=vec_sha,
         source_sha256=src_sha,
-        n_words=w,
-        codes_blob=codes_blob,
-        ip_norm_blob=ip_norm_blob,
         mean_blob=mean_blob,
         d_eff_shannon=float(d_shannon),
         doc_titles_blob=doc_titles_blob,

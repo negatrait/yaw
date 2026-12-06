@@ -106,10 +106,10 @@ def test_arecall_awaits_dspy_batch_embedder_acall_under_l3_semaphores(
         srv.server_close()
 
 
-def test_async_arecall_keff_uses_acall_never_sync_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_async_arecall_uses_single_acall_never_sync_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     srv, state = start_wire_replay_server()
     try:
-        cfg = replace(_cfg(tmp_path / "keff_async"), base_url=state["base_url"])
+        cfg = replace(_cfg(tmp_path / "recall_async"), base_url=state["base_url"])
         assert cfg.corpus_root is not None
         cfg.corpus_root.mkdir(parents=True)
         for k in range(4):
@@ -134,15 +134,12 @@ def test_async_arecall_keff_uses_acall_never_sync_call(tmp_path: Path, monkeypat
                 monkeypatch.setattr(
                     rt.embed_fn,
                     "__call__",
-                    lambda _texts: pytest.fail(
-                        "arecall_payload Keff must not call sync __call__ on OpenAIBatchEmbedder"
-                    ),
+                    lambda _texts: pytest.fail("arecall_payload must not call sync __call__ on OpenAIBatchEmbedder"),
                 )
                 payload = await arecall_payload(rt, "orbital booster valve specification", top_k=3)
                 assert len(payload["results"]) == 3
-                assert len(acall_calls) == 2
+                assert len(acall_calls) == 1
                 assert len(acall_calls[0]) == 1
-                assert len(acall_calls[1]) >= 2
 
         asyncio.run(_run())
     finally:
@@ -585,13 +582,15 @@ def test_gate_g2_skos_vocabulary_gap_citation_edge_and_pass2_lift(tmp_path: Path
         ortho = ("glacier fjord", "cobalt quartz", "obsidian arctic")
         for i in range(9):
             (cfg.corpus_root / f"distractor_{i}.md").write_text(
-                f"# Static Padding Notes {i}\nUneven buffer padding wastes static slot capacity {ortho[i % 3]} {i}.\n",
+                f"# Static Padding Notes {i}\n"
+                f"Uneven variable buffer padding wastes static slot capacity {ortho[i % 3]} {i}.\n",
                 encoding="utf-8",
             )
-        (cfg.corpus_root / "distractor_9.md").write_text(
-            "# Archive Record 9\nUnrelated archive telemetry mineral log 9.\n",
-            encoding="utf-8",
-        )
+        for i in range(6):
+            (cfg.corpus_root / f"distractor_{9 + i}.md").write_text(
+                f"# Archive Record {9 + i}\nUnrelated archive telemetry mineral log {9 + i}.\n",
+                encoding="utf-8",
+            )
 
         async def _run() -> None:
             async with runtime_lifespan(
@@ -873,8 +872,10 @@ def test_raw_root_offline_drift_marks_dependent_wiki_stale_and_blocks_cite(tmp_p
     asyncio.run(_run())
 
 
-def test_fast_recall_skips_keff_and_single_pass_keff_hydration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import yaw.retrieval.search as yr_search
+def test_single_http_recall_and_fast_flag_preserves_hydration_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaw.runtime.recall_ops as yr_recall
 
     cfg = seed_corpus_dir(
         tmp_path,
@@ -890,31 +891,32 @@ def test_fast_recall_skips_keff_and_single_pass_keff_hydration(tmp_path: Path, m
         embed_calls.append(list(texts))
         return topic_embed(texts)
 
-    fetch_calls = 0
-    orig_fetch = yr_search.fetch_chunk_pointers
+    hydrate_calls = 0
+    orig_hydrate = yr_recall.hydrate_result_passages
 
-    def _counting_fetch(*args: Any, **kwargs: Any) -> Any:
-        nonlocal fetch_calls
-        fetch_calls += 1
-        return orig_fetch(*args, **kwargs)
+    def _counting_hydrate(*args: Any, **kwargs: Any) -> Any:
+        nonlocal hydrate_calls
+        hydrate_calls += 1
+        return orig_hydrate(*args, **kwargs)
 
-    monkeypatch.setattr(yr_search, "fetch_chunk_pointers", _counting_fetch)
+    monkeypatch.setattr(yr_recall, "hydrate_result_passages", _counting_hydrate)
 
     async def _run() -> None:
         async with runtime_lifespan(cfg, live=False, wait_for_ready=True, embed_fn=_counting_embed, lm=None) as rt:
             embed_calls.clear()
-            fetch_calls_before = fetch_calls
-            p_fast = await arecall_payload(rt, "Orbital booster valve", top_k=2, allow_scout=False, fast=True)
+            hyd_before = hydrate_calls
+            p_fast = await arecall_payload(rt, "Orbital booster valve", top_k=2, allow_scout=True, fast=True)
             assert 1 <= len(p_fast["results"]) <= 2
             assert len(embed_calls) == 1
-            assert fetch_calls - fetch_calls_before == 0
+            assert hydrate_calls - hyd_before == 1
+            assert not p_fast.get("card_queued", False)
 
             embed_calls.clear()
-            fetch_before_keff = fetch_calls
-            p_keff = await arecall_payload(rt, "Orbital booster valve", top_k=2, allow_scout=False, fast=False)
-            assert 1 <= len(p_keff["results"]) <= 2
-            assert len(embed_calls) == 2
-            assert fetch_calls - fetch_before_keff == 1
+            hyd_before_std = hydrate_calls
+            p_std = await arecall_payload(rt, "Orbital booster valve", top_k=2, allow_scout=False, fast=False)
+            assert 1 <= len(p_std["results"]) <= 2
+            assert len(embed_calls) == 1
+            assert hydrate_calls - hyd_before_std == 1
 
     asyncio.run(_run())
 

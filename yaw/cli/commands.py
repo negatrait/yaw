@@ -12,19 +12,18 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from yaw.cli.http_client import connect_host_and_header, http_json, parse_mcp_sse_or_json, probe_http_json_url
+from yaw.cli.http_client import (
+    connect_host_and_header,
+    http_json,
+    parse_mcp_sse_or_json,
+    probe_http_json_url,
+    require_non_empty_str,
+)
 from yaw.core import YawConfig, YawRuntimeError, load_config, redact_secrets, require_path, write_text_atomic
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_LLAMACPP_URL = "http://127.0.0.1:8888"
 _EMBED_MODEL_HINTS = ("embed", "bge", "minilm", "nomic", "e5")
-
-
-def require_non_empty_str(val: str, name: str) -> str:
-    """Validate a non-empty stripped string or raise `INVALID_INPUT`."""
-    if not isinstance(val, str) or not (clean := val.strip()):
-        raise YawRuntimeError("INVALID_INPUT", f"{name} must be a non-empty string.")
-    return clean
 
 
 def format_lint_text(report: dict[str, Any]) -> str:

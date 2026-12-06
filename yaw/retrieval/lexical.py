@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from collections.abc import Collection
+from bisect import bisect_left
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -69,6 +70,7 @@ def _lookup_anchor_term(
         row_limit=row_limit,
         oversized_keys=ctx.oversized,
         all_eligible=ctx.all_eligible,
+        lru_cache=ctx.idx.anchor_postings_cache,
     )
 
 
@@ -98,6 +100,28 @@ def _vocab_prunes_variant(ctx: _AnchorCtx, w: str) -> bool:
         ctx.oversized.add(pkey)
         return True
     return False
+
+
+def _vocab_prefix_scan(idx: RetrievalIndex, prefix: str) -> list[tuple[str, int]]:
+    terms = idx.vocab_terms
+    docs = idx.vocab_docs
+    i = bisect_left(terms, prefix)
+    out: list[tuple[str, int]] = []
+    while i < len(terms) and terms[i].startswith(prefix):
+        out.append((terms[i], docs[i]))
+        i += 1
+    return out
+
+
+def _vocab_prefix_sum(idx: RetrievalIndex, prefix: str) -> int:
+    terms = idx.vocab_terms
+    docs = idx.vocab_docs
+    i = bisect_left(terms, prefix)
+    total = 0
+    while i < len(terms) and terms[i].startswith(prefix):
+        total += docs[i]
+        i += 1
+    return total
 
 
 def _prefix_df(pref_terms: list[tuple[str, int]], prefix: str) -> int:
@@ -134,11 +158,15 @@ def _find_best_decomp_split(
         if _prefix_df(pref_terms, u61_vocab_key(w[:a])) < min_split_df:
             continue
         rk = u61_vocab_key(w[a:])
-        r_cnt_row = ctx.conn.execute(
-            "SELECT COALESCE(SUM(doc), 0) FROM main.chunk_vocab WHERE term >= ? AND term < ?",
-            (rk, rk + "\U0010ffff"),
-        ).fetchone()
-        if (int(r_cnt_row[0]) if r_cnt_row is not None else 0) < min_split_df:
+        if ctx.idx.vocab_terms:
+            r_cnt = _vocab_prefix_sum(ctx.idx, rk)
+        else:
+            r_cnt_row = ctx.conn.execute(
+                "SELECT COALESCE(SUM(doc), 0) FROM main.chunk_vocab WHERE term >= ? AND term < ?",
+                (rk, rk + "\U0010ffff"),
+            ).fetchone()
+            r_cnt = int(r_cnt_row[0]) if r_cnt_row is not None else 0
+        if r_cnt < min_split_df:
             continue
         left_pts = _lookup_anchor_term(ctx, w[:a], prefix=True, row_limit=ctx.word_row_limit)
         if int(left_pts.size) < min_split_df or (
@@ -163,11 +191,14 @@ def _decomp_word(ctx: _AnchorCtx, w: str, pts: NDArray[np.int32]) -> bool:
     if (ctx.max_df_filter is not None and full_df > ctx.max_df_filter) or not w.isalnum():
         return False
     pref4 = u61_vocab_key(w[:4])
-    pref_rows = ctx.conn.execute(
-        "SELECT term, doc FROM main.chunk_vocab WHERE term >= ? AND term < ?",
-        (pref4, pref4 + "\U0010ffff"),
-    ).fetchall()
-    pref_terms = [(str(r[0]), int(r[1])) for r in pref_rows]
+    if ctx.idx.vocab_terms:
+        pref_terms = _vocab_prefix_scan(ctx.idx, pref4)
+    else:
+        pref_rows = ctx.conn.execute(
+            "SELECT term, doc FROM main.chunk_vocab WHERE term >= ? AND term < ?",
+            (pref4, pref4 + "\U0010ffff"),
+        ).fetchall()
+        pref_terms = [(str(r[0]), int(r[1])) for r in pref_rows]
     if not pref_terms:
         return False
 
@@ -244,7 +275,7 @@ def _collect_word_anchors(
     ctx: _AnchorCtx, words: list[str], *, absent_out: list[str] | None = None
 ) -> dict[str, NDArray[np.int32]]:
     unique_words = list(dict.fromkeys(words))
-    if ctx.vocab_doc_counts is not None and unique_words:
+    if ctx.vocab_doc_counts is not None and unique_words and not ctx.idx.vocab_terms:
         probe_terms: list[str] = []
         for raw_w in unique_words:
             cand_vs = umlaut_primary_variants(raw_w)
@@ -432,8 +463,56 @@ def extract_title_references(
     )
     if not filtered:
         return []
-    fetch_vocab_docs(conn, probe_terms, idx.vocab_doc_cache)
+    if not idx.vocab_terms:
+        fetch_vocab_docs(conn, probe_terms, idx.vocab_doc_cache)
     return _score_title_candidates(filtered, idx.vocab_doc_cache, n_eff, d_query, d_bridge)
+
+
+def extract_lexical_features(
+    n_eff: int,
+    q_anchors: Sequence[tuple[str, NDArray[np.int32]]],
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+) -> tuple[tuple[NDArray[np.int32], float], ...]:
+    """Convert FTS anchor and title-reference hits into `(sorted_positions, rsj_nats)` features."""
+    num = float(n_eff) + 1.0
+    features = [(pts, math.log(num / (float(pts.size) + 0.5))) for _, pts in q_anchors if pts.size > 0]
+    features.extend(
+        (np.unique(np.asarray(pt, dtype=np.int32)), math.log(num / (float(len(pt)) + 0.5)))
+        for _, pt, _, _ in q_trefs
+        if pt
+    )
+    return tuple(features)
+
+
+def accumulate_lexical_nats(size: int, lex_features: Sequence[tuple[NDArray[np.int32], float]]) -> NDArray[np.float64]:
+    """Sum per-feature RSJ nats into a dense vector of length `size`."""
+    lex_n = np.zeros(size, dtype=np.float64)
+    for pts, weight in lex_features:
+        lex_n[pts] += weight
+    return lex_n
+
+
+def sorted_pos_intersection(
+    pts: NDArray[np.int32], target_sorted: NDArray[np.int32], target_ord: NDArray[np.intp]
+) -> NDArray[np.intp]:
+    """Return indices into the original unsorted target positions matching sorted posting array `pts`."""
+    if pts.size == 0 or target_sorted.size == 0:
+        return np.zeros(0, dtype=np.intp)
+    ins = np.searchsorted(pts, target_sorted)
+    hm = (ins < pts.size) & (pts[np.minimum(ins, pts.size - 1)] == target_sorted)
+    return target_ord[hm]
+
+
+def collect_anchor_postings(
+    q_anch: Sequence[tuple[str, NDArray[np.int32]]],
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+) -> tuple[tuple[str, NDArray[np.int32]], ...]:
+    """Combine FTS anchors and title-reference position arrays for candidate gap attribution."""
+    out = [(lbl, pts) for lbl, pts in q_anch if pts.size > 0]
+    for title_lbl, pt, _, _ in q_trefs:
+        if pt:
+            out.append((f"title:{title_lbl}", np.unique(np.asarray(pt, dtype=np.int32))))
+    return tuple(out)
 
 
 def lexical_search(

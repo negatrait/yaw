@@ -762,8 +762,8 @@ def test_live_post_ready_index_not_ready_fallback_and_consistency_guard(tmp_path
 
                 # 1. Transient post-ready INDEX_NOT_READY falls back to prior idx0 without advancing index_generation
                 with contextlib.closing(sqlite3.connect(db_path)) as rw_conn:
-                    orig_vsha = str(rw_conn.execute("SELECT vec_sha256 FROM rabitq_index WHERE id = 1").fetchone()[0])
-                    rw_conn.execute("UPDATE rabitq_index SET vec_sha256 = 'transient_stale_sha' WHERE id = 1")
+                    orig_vsha = str(rw_conn.execute("SELECT vec_sha256 FROM embedding_meta WHERE id = 1").fetchone()[0])
+                    rw_conn.execute("UPDATE embedding_meta SET vec_sha256 = 'transient_stale_sha' WHERE id = 1")
                     rw_conn.commit()
                 fallback_idx = reload_retrieval_index(rt)
                 assert fallback_idx is idx0
@@ -772,7 +772,7 @@ def test_live_post_ready_index_not_ready_fallback_and_consistency_guard(tmp_path
                 # 2. Restore fingerprint and introduce CONSISTENCY_ERROR -> NEVER swallowed by reload_retrieval_index
                 with contextlib.closing(sqlite3.connect(db_path)) as rw_conn:
                     rw_conn.execute(
-                        "UPDATE rabitq_index SET vec_sha256 = ?, codes_blob = X'0001' WHERE id = 1",
+                        "UPDATE embedding_meta SET vec_sha256 = ?, mean_blob = X'0001' WHERE id = 1",
                         (orig_vsha,),
                     )
                     rw_conn.commit()

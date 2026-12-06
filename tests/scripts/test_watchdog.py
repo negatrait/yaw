@@ -27,7 +27,7 @@ def _create_yaw_db(db_path: Path, num_chunks: int) -> None:
             "title, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 1')"
         )
         conn.execute("CREATE VIRTUAL TABLE chunk_vocab USING fts5vocab(chunk_fts, 'row')")
-        conn.execute("CREATE TABLE rabitq_index (id INTEGER PRIMARY KEY CHECK (id = 1))")
+        conn.execute("CREATE TABLE embedding_meta (id INTEGER PRIMARY KEY CHECK (id = 1))")
         conn.execute("CREATE TABLE citation_graph (id INTEGER PRIMARY KEY CHECK (id = 1))")
         for idx in range(1, num_chunks + 1):
             vec = np.array([1.0 if i == (idx % 4) else 0.0 for i in range(4)], dtype="<f2").tobytes()
@@ -103,7 +103,7 @@ def test_snapshot_reads_real_sqlite_fts_locks_json_and_metrics(tmp_path: Path, p
         "chunk_vocab",
         "chunks",
         "citation_graph",
-        "rabitq_index",
+        "embedding_meta",
     ]
     assert snap["databases"]["optimize_yaw.db"]["chunks"] == 1
     assert snap["locks"] == {

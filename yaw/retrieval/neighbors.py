@@ -15,21 +15,26 @@ from numpy.typing import NDArray
 from yaw.core import YawRuntimeError, is_raw_rel_path, is_wiki_rel_path, require_strict_int
 from yaw.retrieval.db import norm_entity_text, snapshot_tx
 from yaw.retrieval.diffusion import (
-    apply_tangent_steer_ops,
-    backfill_probed_cosines,
-    compute_query_cosines_with_probed,
-    diffuse_citation,
+    apply_hilbert_steer_ops,
+    compute_exact_cosines,
+    compute_stage1_cosines,
     fetch_point_vectors,
     prepare_query_vector,
+    transport_superspace_matrix,
 )
-from yaw.retrieval.fts_query import eligible_mask
-from yaw.retrieval.hydration import hydrate_passage
-from yaw.retrieval.lexical import extract_multilingual_anchors, extract_title_references, lexical_search
+from yaw.retrieval.fts_query import eligible_mask, fetch_vocab_docs, u61_vocab_key
+from yaw.retrieval.geometry import hilbert_proj_nats
+from yaw.retrieval.hydration import hydrate_passage, resolve_roots
+from yaw.retrieval.lexical import (
+    accumulate_lexical_nats,
+    extract_lexical_features,
+    extract_multilingual_anchors,
+    extract_title_references,
+    lexical_search,
+)
 from yaw.retrieval.operators import build_diffusion_operators
 from yaw.retrieval.pointers import fetch_chunk_pointers
-from yaw.retrieval.rabitq import eval_pos_beta_nats_lut
-from yaw.retrieval.rescore import accumulate_lexical_nats, extract_lexical_features, resolve_roots
-from yaw.retrieval.types import TANGENT_COS_CLIP, DiffusionOperators, RetrievalIndex
+from yaw.retrieval.types import WORD_TOK_RE, DiffusionOperators, RetrievalIndex
 
 
 def _validate_neighbor_inputs(
@@ -56,6 +61,56 @@ def _validate_neighbor_inputs(
     return (pos, eligible, elig_pos) if elig_pos.size else None
 
 
+def _diffuse_neighbor_scores(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    pos: int,
+    eligible: NDArray[np.bool_],
+    elig_pos: NDArray[np.intp],
+    all_u_cos: NDArray[np.float32],
+    lex_items: Sequence[tuple[int, float]],
+    n_elig_total: int,
+) -> NDArray[np.float64]:
+    cos_scores = all_u_cos[elig_pos].astype(np.float64)
+    sem_nats = hilbert_proj_nats(cos_scores, idx.d_eff)
+    scores = np.zeros(idx.size, dtype=np.float64)
+    scores[elig_pos] = sem_nats
+    for p, lv in lex_items:
+        scores[p] += lv
+
+    elig_with_src = eligible.copy()
+    elig_with_src[pos] = True
+    assert idx.citation_graph is not None
+    with snapshot_tx(conn, require_fts=True):
+        ops = (
+            idx.diffusion_ops
+            if (idx.diffusion_ops is not None and int(elig_with_src.sum()) == idx.size)
+            else build_diffusion_operators(
+                idx.citation_graph,
+                idx.path_idx,
+                chunk_ids=idx.chunk_ids,
+                conn=conn,
+                mean_vec=idx.mean_vec,
+                eligible=elig_with_src,
+                base_ops=idx.diffusion_ops,
+            )
+        )
+    steered_ops = apply_hilbert_steer_ops(ops, np.where(elig_with_src, all_u_cos, np.float32(0.0)), idx.d_eff, idx.size)
+    sem_full = np.zeros(idx.size, dtype=np.float64)
+    sem_full[elig_pos] = sem_nats
+    sem_full[pos] = float(sem_nats.max()) if elig_pos.size > 0 else 0.0
+    gate_mat = (1.0 + sem_full)[:, None].astype(np.float32)
+    seed = np.zeros((idx.size, 1), dtype=np.float32)
+    seed[pos, 0] = 1.0
+    p_diff = transport_superspace_matrix(steered_ops, seed, gate_mat, elig_with_src.astype(np.float32), n_elig_total)[
+        :, 0
+    ]
+    diff_pos = elig_pos[p_diff[elig_pos] > 0.0]
+    if diff_pos.size:
+        scores[diff_pos] += np.log1p(float(n_elig_total) * p_diff[diff_pos].astype(np.float64))
+    return scores
+
+
 def expand_citation_neighbors(
     idx: RetrievalIndex,
     chunk_id: int,
@@ -68,7 +123,7 @@ def expand_citation_neighbors(
     path_glob: str | None = None,
     masked_rel_paths: Collection[str] | None = None,
 ) -> list[tuple[int, float]]:
-    """Expand isotropic 1-bit cosines, lexical IDF, tangent-steered citation diffusion, and AST-island nats."""
+    """Expand exact `<f2>` / 4-bit IVF cosines, lexical IDF, Hilbert-steered diffusion, and AST-island nats."""
     validated = _validate_neighbor_inputs(idx, chunk_id, conn, top_k, path_glob, masked_rel_paths)
     if validated is None:
         return []
@@ -81,18 +136,13 @@ def expand_citation_neighbors(
         src_ptr = fetch_chunk_pointers(conn, idx, [pos])[pos]
         fetch_point_vectors(conn, idx, [pos], vec_cache)
     src_hp = hydrate_passage(
-        src_ptr,
-        c_root,
-        strict=True,
-        path_cache=idx.resolved_path_cache,
-        wiki_root=w_root,
-        raw_root=r_root,
+        src_ptr, c_root, strict=True, path_cache=idx.resolved_path_cache, wiki_root=w_root, raw_root=r_root
     )
     n_elig_total = int(elig_pos.size) + 1
     lex_cap = min(int(elig_pos.size), max(top_k, math.ceil(2.0 * math.log(float(n_elig_total) + 1.0))))
     with snapshot_tx(conn, require_fts=True):
-        all_u_cos, probed_ids = compute_query_cosines_with_probed(
-            idx, vec_cache[pos], elig=eligible, n_eff=int(elig_pos.size)
+        all_u_cos, probed_ids = compute_stage1_cosines(
+            conn, idx, vec_cache[pos], vec_cache, elig=eligible, n_eff=int(elig_pos.size), strict=True
         )
         lex_hits = lexical_search(
             idx,
@@ -103,62 +153,13 @@ def expand_citation_neighbors(
             masked_rel_paths=masked_rel_paths,
             max_df_filter=max(8, n_elig_total // 2),
         )
-    lex_items = [(p, float(lv)) for cid, lv in lex_hits if (p := idx.pos_of(cid)) is not None and eligible[p]]
-    if probed_ids is not None and lex_items:
-        lex_pos_arr = np.asarray([p for p, _ in lex_items], dtype=np.int32)
-        backfill_probed_cosines(idx, vec_cache[pos], all_u_cos, probed_ids, ((lex_pos_arr, 1.0),))
-    cos_scores = all_u_cos[elig_pos].astype(np.float64)
+        lex_items = [(p, float(lv)) for cid, lv in lex_hits if (p := idx.pos_of(cid)) is not None and eligible[p]]
+        if probed_ids is not None and (lex_items or idx.ivf_index is not None):
+            exact_need = np.asarray(sorted({pos, *(p for p, _ in lex_items)}), dtype=np.intp)
+            exact_u = compute_exact_cosines(conn, idx, vec_cache[pos], vec_cache, exact_need, strict=True)
+            all_u_cos[exact_need] = exact_u[exact_need]
 
-    sem_nats = eval_pos_beta_nats_lut(
-        np.clip(cos_scores.astype(np.float64), 0.0, TANGENT_COS_CLIP),
-        idx.d_eff,
-        idx.sem_beta_lut,
-        idx.sem_beta_lut_diff,
-        idx.sem_beta_scale,
-    )
-    scores = np.zeros(idx.size, dtype=np.float64)
-    scores[elig_pos] = sem_nats
-    for p, lv in lex_items:
-        scores[p] += lv
-
-    elig_with_src = eligible.copy()
-    elig_with_src[pos] = True
-    t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n_elig_total) + 1.0)))
-    ops = (
-        idx.diffusion_ops
-        if int(elig_with_src.sum()) == idx.size
-        else build_diffusion_operators(
-            idx.citation_graph,
-            idx.path_idx,
-            codes=idx.codes,
-            dim=idx.dim,
-            d_eff=idx.d_eff,
-            eligible=elig_with_src,
-            base_ops=idx.diffusion_ops,
-        )
-    )
-    if idx.ivf_index is not None:
-        backfill_probed_cosines(
-            idx,
-            vec_cache[pos],
-            all_u_cos,
-            np.zeros(0, dtype=np.intp),
-            ((np.array([pos], dtype=np.int32), 1.0),),
-        )
-    ops = apply_tangent_steer_ops(ops, np.where(elig_with_src, all_u_cos, np.float32(0.0)), idx.d_eff, idx.size, t_path)
-    sem_full = np.zeros(idx.size, dtype=np.float64)
-    sem_full[elig_pos] = sem_nats
-    sem_full[pos] = float(sem_nats.max()) if elig_pos.size > 0 else 0.0
-    sem_scaled = sem_full / t_path
-    mx_sem = float(sem_scaled[elig_with_src].max())
-    l_vec = np.where(elig_with_src, np.exp(sem_scaled - mx_sem), 0.0).astype(np.float32)
-    seed = np.zeros(idx.size, dtype=np.float32)
-    seed[pos] = 1.0
-    p_diff = diffuse_citation(ops, seed, l_vec, elig_with_src.astype(np.float32), n_elig_total)
-    diff_pos = elig_pos[p_diff[elig_pos] > 0.0]
-    if diff_pos.size:
-        scores[diff_pos] += np.log1p(float(n_elig_total) * p_diff[diff_pos].astype(np.float64))
-
+    scores = _diffuse_neighbor_scores(conn, idx, pos, eligible, elig_pos, all_u_cos, lex_items, n_elig_total)
     is_pos, ie_pos = int(idx.ast_island_start[pos]), int(idx.ast_island_end[pos])
     if (is_pos, ie_pos) != (1, 1):
         same_island = elig_pos[
@@ -181,59 +182,67 @@ def expand_citation_neighbors(
 
 @dataclass(frozen=True, slots=True)
 class CounterfactualPass1:
-    """Pass-1 query evidence, tangent-steered operators, and diffusion posterior for a counterfactual re-rank."""
+    """Pass-1 query evidence, Hilbert-steered operators, and diffusion posterior for a counterfactual re-rank."""
 
     q_hat: NDArray[np.float32]
     steered_ops: DiffusionOperators
     a0: NDArray[np.float32]
-    l_vec: NDArray[np.float32]
+    gate_mat: NDArray[np.float32]
     post_1: NDArray[np.float32]
     q_anchors: tuple[tuple[str, NDArray[np.int32]], ...]
-    t_path: float
-    ev_max: float
-    ex_sum: float
+    absent_tokens: tuple[str, ...]
+    e_sup_max: float
     d_query: int
 
 
 def prepare_counterfactual_pass1(
     idx: RetrievalIndex, conn: sqlite3.Connection, query: str, query_embedding: NDArray[np.float32]
 ) -> CounterfactualPass1:
-    """Compute unmasked Pass-1 Hop-0 evidence and tangent-steered citation diffusion for `query`."""
+    """Compute unmasked Pass-1 Hop-0 evidence and Hilbert-steered citation diffusion for `query`."""
     if idx.size == 0 or idx.diffusion_ops is None:
         raise YawRuntimeError("CONSISTENCY_ERROR", "Counterfactual re-rank requires a non-empty diffusion index.")
     n = idx.size
     q_hat = prepare_query_vector(idx, query_embedding)
-    all_q_cos, probed_ids = compute_query_cosines_with_probed(idx, q_hat)
-    t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n) + 1.0)))
     eligible = np.ones(n, dtype=bool)
     d_query, d_bridge = max(8, n // 2), max(4, math.ceil(math.sqrt(n)))
+    vec_cache: dict[int, NDArray[np.float32]] = {}
     with snapshot_tx(conn, require_fts=True):
+        all_q_cos, _ = compute_stage1_cosines(conn, idx, q_hat, vec_cache, strict=True)
         q_eff = norm_entity_text(query)
         q_anchors = extract_multilingual_anchors(
             conn, idx, eligible, q_eff, max_df_filter=d_query, all_eligible=True, n_eff=n
         )
         q_trefs = extract_title_references(q_eff, idx, conn, eligible, n, d_query, d_bridge, all_eligible=True)
+        raw_toks = list(dict.fromkeys(u61_vocab_key(t.lower()) for t in WORD_TOK_RE.findall(q_eff) if len(t) >= 2))
+        if raw_toks:
+            if not idx.vocab_terms:
+                fetch_vocab_docs(conn, raw_toks, idx.vocab_doc_cache)
+            dfs = {t: int(idx.vocab_doc_cache.get(t, 0)) for t in raw_toks}
+            absent_tokens = tuple(t for t in raw_toks if dfs.get(t, 0) == 0)
+        else:
+            absent_tokens = ()
     lex_feats = extract_lexical_features(n, q_anchors, q_trefs)
-    if probed_ids is not None and lex_feats:
-        backfill_probed_cosines(idx, q_hat, all_q_cos, probed_ids, lex_feats)
-    sem_n = eval_pos_beta_nats_lut(
-        np.clip(all_q_cos.astype(np.float64), 0.0, TANGENT_COS_CLIP),
-        idx.d_eff,
-        idx.sem_beta_lut,
-        idx.sem_beta_lut_diff,
-        idx.sem_beta_scale,
-    )
+    sem_n = hilbert_proj_nats(all_q_cos, idx.d_eff)
     lex_n = accumulate_lexical_nats(n, lex_feats)
-    ev = (sem_n + lex_n) / t_path
-    ev_max = float(ev.max())
-    ex = np.exp(ev - ev_max)
-    ex_sum = max(float(ex.sum()), 1e-12)
-    a0 = (ex / ex_sum).astype(np.float32)
-    steered_ops = apply_tangent_steer_ops(idx.diffusion_ops, all_q_cos, idx.d_eff, n, t_path)
-    sem_sc = sem_n / t_path
-    l_vec = np.exp(sem_sc - float(sem_sc.max())).astype(np.float32)
-    post_1 = diffuse_citation(steered_ops, a0, l_vec, None, n)
-    return CounterfactualPass1(q_hat, steered_ops, a0, l_vec, post_1, tuple(q_anchors), t_path, ev_max, ex_sum, d_query)
+    e_sup = (sem_n + lex_n).astype(np.float32)
+    e_sup_max = max(float(e_sup.max()), 1e-12)
+    a0_raw = e_sup
+    a0_nrm = float(np.linalg.norm(a0_raw))
+    a0 = (a0_raw / a0_nrm).astype(np.float32) if a0_nrm > 1e-12 else a0_raw
+    steered_ops = apply_hilbert_steer_ops(idx.diffusion_ops, all_q_cos, idx.d_eff, n)
+    gate_mat = (1.0 + e_sup)[:, None].astype(np.float32)
+    post_1 = transport_superspace_matrix(steered_ops, a0[:, None], gate_mat, None, n)[:, 0]
+    return CounterfactualPass1(
+        q_hat=q_hat,
+        steered_ops=steered_ops,
+        a0=a0,
+        gate_mat=gate_mat,
+        post_1=post_1,
+        q_anchors=tuple(q_anchors),
+        absent_tokens=absent_tokens,
+        e_sup_max=e_sup_max,
+        d_query=d_query,
+    )
 
 
 def _primary_doc_order(idx: RetrievalIndex, post: NDArray[np.float32]) -> tuple[list[int], dict[int, float]]:
@@ -326,30 +335,27 @@ def eval_counterfactual_rerank(
     pass1 = prepare_counterfactual_pass1(idx, conn, query, query_embedding)
     w_hat = prepare_query_vector(idx, card_embedding)
     cos_w = float(np.clip(w_hat @ pass1.q_hat, 0.0, 1.0))
-    sem_w = float(
-        eval_pos_beta_nats_lut(
-            np.array([cos_w], dtype=np.float64), idx.d_eff, idx.sem_beta_lut, idx.sem_beta_lut_diff, idx.sem_beta_scale
-        )[0]
-    )
+    sem_w = float(hilbert_proj_nats(cos_w, idx.d_eff))
     card_cf = f"{title}\n{body}".casefold()
+    card_toks = {u61_vocab_key(w.lower()) for w in WORD_TOK_RE.findall(card_cf)}
     lex_w = sum(
         math.log((float(idx.size) + 1.0) / (float(pts.size) + 1.5))
         for label, pts in pass1.q_anchors
         if pts.size and label.split(":", 1)[-1] in card_cf
-    )
+    ) + sum(math.log((float(idx.size) + 2.0) / 1.5) for t in pass1.absent_tokens if t in card_toks)
     if sem_w + lex_w <= 0.0:
         return False
-    w_ex = math.exp(min(50.0, (sem_w + lex_w) / pass1.t_path - pass1.ev_max))
-    w_mass = w_ex / (pass1.ex_sum + w_ex)
+    e_card = sem_w + lex_w
+    w_mass = e_card / (e_card + max(pass1.e_sup_max, 1e-12))
     bridge_vec = np.zeros(idx.size, dtype=np.float32)
     for p in cited_pos:
-        bridge_vec[p] = max(float(pass1.l_vec[p]), 1e-6)
-    if (b_sum := float(bridge_vec.sum())) > 1e-12:
-        bridge_vec /= b_sum
-    a0_cf = ((1.0 - w_mass) * pass1.a0 + 0.5 * w_mass * bridge_vec).astype(np.float32)
-    if (s_cf := float(a0_cf.sum())) > 1e-12:
-        a0_cf /= s_cf
-    post_2 = diffuse_citation(pass1.steered_ops, a0_cf, pass1.l_vec, None, idx.size)
+        bridge_vec[p] = max(float(pass1.gate_mat[p, 0]), 1.0)
+    if (b_nrm := float(np.linalg.norm(bridge_vec))) > 1e-12:
+        bridge_vec /= b_nrm
+    a0_cf = ((1.0 - w_mass) * pass1.a0 + w_mass * bridge_vec).astype(np.float32)
+    if (cf_nrm := float(np.linalg.norm(a0_cf))) > 1e-12:
+        a0_cf /= cf_nrm
+    post_2 = transport_superspace_matrix(pass1.steered_ops, a0_cf[:, None], pass1.gate_mat, None, idx.size)[:, 0]
     return _has_counterfactual_lift(idx, pass1, post_2, cited_pos)
 
 

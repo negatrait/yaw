@@ -493,7 +493,7 @@ def test_live_pipeline_shutdown_joins_inflight_reconcile_before_closing_db(
         release_reconcile.set()
     assert reconcile_errors == []
     with _open_ro(cfg.db_path) as conn:
-        assert conn.execute("SELECT n_chunks FROM rabitq_index WHERE id = 1").fetchone()[0] == 1
+        assert conn.execute("SELECT n_chunks FROM embedding_meta WHERE id = 1").fetchone()[0] == 1
 
 
 def test_session_catchup_lifespan_and_error_propagation(tmp_path: Path) -> None:

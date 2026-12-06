@@ -5,16 +5,13 @@ from __future__ import annotations
 import builtins
 import contextlib
 import hashlib
-import http.server
 import json
 import math
 import sqlite3
 import threading
-import urllib.request
-from collections.abc import Generator
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast, override
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -51,7 +48,6 @@ from yaw.retrieval import (
     fetch_chunk_titles,
     fetch_point_vectors,
     fetch_vocab_docs,
-    finalize_search_rescore,
     format_passages_text,
     format_recall_text,
     hydrate_chunk_ids,
@@ -59,7 +55,6 @@ from yaw.retrieval import (
     hydrate_ranked_passages,
     is_source_drift_error,
     open_readonly_db,
-    prepare_search_rescore,
     resolve_hydrated_line_span,
     sanitize_slip_label,
     search_index,
@@ -800,7 +795,7 @@ def test_raw_root_hydration_sha256_verification_and_search(tmp_path: Path) -> No
             verify_source_fingerprint(cfg.corpus_root, "raw:session.md", 1, 2, expected_sha)
         assert exc_vf_raw.value.code == "CONSISTENCY_ERROR"
 
-        # Search + Keff + neighbor expansion with raw_root
+        # Search + neighbor expansion with raw_root
         q_vec = _EMBED_64(["obsidian telemetry bridge"])[0]
         sr = search_index(
             idx,
@@ -808,7 +803,6 @@ def test_raw_root_hydration_sha256_verification_and_search(tmp_path: Path) -> No
             query_text="obsidian telemetry bridge",
             conn=ro,
             top_k=5,
-            embed_fn=_EMBED_64,
             corpus_root=cfg.corpus_root,
             wiki_root=wiki_dir,
             raw_root=raw_dir,
@@ -834,69 +828,8 @@ def test_raw_root_hydration_sha256_verification_and_search(tmp_path: Path) -> No
         assert matched is False and actual_sha != expected_sha
 
 
-@contextlib.contextmanager
-def _loopback_embedding_server() -> Generator[tuple[Any, dict[str, Any]]]:
-    stats: dict[str, Any] = {"requests": 0, "sentences": 0, "batches": []}
-    lock = threading.Lock()
-
-    class _EmbedHandler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length") or "0")
-            req = json.loads(self.rfile.read(length).decode("utf-8"))
-            inputs = list(req["input"])
-            vecs = _EMBED_64(inputs)
-            with lock:
-                stats["requests"] += 1
-                stats["sentences"] += len(inputs)
-                stats["batches"].append(len(inputs))
-            body = json.dumps(
-                {"data": [{"index": i, "embedding": vecs[i].astype(float).tolist()} for i in range(len(inputs))]}
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        @override
-        def log_message(self, format: str, *args: Any) -> None:
-            _ = (format, args)
-
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EmbedHandler)
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    thread.start()
-    url = f"http://127.0.0.1:{srv.server_address[1]}/v1/embeddings"
-
-    def _http_embed(texts: list[str]) -> NDArray[np.float32]:
-        payload = json.dumps({"input": list(texts)}).encode("utf-8")
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))["data"]
-        rows = [row["embedding"] for row in sorted(data, key=lambda r: int(r["index"]))]
-        return np.asarray(rows, dtype=np.float32)
-
-    try:
-        yield _http_embed, stats
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=5.0)
-
-
-def _assert_zero_diff_parity(left_res: SearchResult, right_res: SearchResult, *, check_scores: bool = True) -> None:
-    assert [cid for cid, _ in left_res.ranked] == [cid for cid, _ in right_res.ranked]
-    if check_scores:
-        for (_, s_left), (_, s_right) in zip(left_res.ranked, right_res.ranked, strict=True):
-            assert math.isclose(s_left, s_right, rel_tol=0.0, abs_tol=1e-6)
-    assert left_res.explanatory_k == right_res.explanatory_k
-    assert [cid for cid, _ in left_res.next_candidates] == [cid for cid, _ in right_res.next_candidates]
-    assert left_res.links == right_res.links
-    assert left_res.uncovered_terms == right_res.uncovered_terms
-    assert left_res.absent_terms == right_res.absent_terms
-
-
-def test_keff_single_batch_parity_across_search_and_rescore(tmp_path: Path) -> None:
-    cfg = make_test_config(tmp_path / "keff_batch_parity", chunk_size=900, chunk_overlap=0, min_chunk_size=10)
+def test_hrss_shared_cache_hydration_and_zero_extra_http(tmp_path: Path) -> None:
+    cfg = make_test_config(tmp_path / "hrss_shared_cache", chunk_size=900, chunk_overlap=0, min_chunk_size=10)
     assert cfg.corpus_root is not None and cfg.db_path is not None
     cfg.corpus_root.mkdir(parents=True)
 
@@ -918,42 +851,37 @@ def test_keff_single_batch_parity_across_search_and_rescore(tmp_path: Path) -> N
         )
     _index_corpus(cfg)
 
-    with (
-        contextlib.closing(open_readonly_db(cfg.db_path)) as ro,
-        _loopback_embedding_server() as (http_embed, stats),
-    ):
-        idx_plan = build_retrieval_index(ro)
-        idx_search = build_retrieval_index(ro)
-        assert not idx_plan.sent_vec_cache and not idx_search.sent_vec_cache
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
         q_text = "orbital booster OBV-420 calibration valve"
         q_vec = _EMBED_64([q_text])[0]
-
-        plan = prepare_search_rescore(
-            idx_plan, q_vec, query_text=q_text, conn=ro, top_k=3, pool_k=6, corpus_root=cfg.corpus_root
-        )
-        assert not isinstance(plan, SearchResult)
-        assert plan.lex_features
-        exh_sentences = len(plan.formatted_sentences)
-        assert exh_sentences >= 8
-        exh_vecs = http_embed(list(plan.formatted_sentences))
-        exh_res = finalize_search_rescore(idx_plan, plan, exh_vecs)
-        assert int(stats["requests"]) == 1 and int(stats["sentences"]) == exh_sentences
-
-        stats["requests"] = 0
-        stats["sentences"] = 0
-        stats["batches"].clear()
+        shared_files: dict[str, Any] = {}
+        shared_ptrs: dict[int, Any] = {}
         search_res = search_index(
-            idx_search,
+            idx,
             q_vec,
             query_text=q_text,
             conn=ro,
             top_k=3,
             pool_k=6,
-            embed_fn=http_embed,
             corpus_root=cfg.corpus_root,
+            file_cache=shared_files,
+            ptr_cache=shared_ptrs,
         )
-        assert int(stats["requests"]) == 1 and int(stats["sentences"]) == exh_sentences
-        _assert_zero_diff_parity(search_res, exh_res, check_scores=True)
+        assert isinstance(search_res, SearchResult)
+        assert search_res.ranked and search_res.explanatory_k >= 1
+        assert shared_files and shared_ptrs
+        passages = hydrate_ranked_passages(
+            idx,
+            search_res.ranked,
+            cfg.corpus_root,
+            conn=ro,
+            top_k=search_res.explanatory_k,
+            include_island=True,
+            file_cache=shared_files,
+            ptr_by_pos=shared_ptrs,
+        )
+        assert passages and all(not hp.stale_on_disk for hp in passages)
 
 
 def test_hydrate_passage_preserves_matched_chunk_when_island_exceeds_max_chars(tmp_path: Path) -> None:

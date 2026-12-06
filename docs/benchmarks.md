@@ -31,6 +31,28 @@ uv run --locked python -m scripts.watchdog --once [--artifact-dir PATH]
 
 ## 3. Verified Measurements
 
+### `HRSS-BF + H_hyper` 14-Tree `AG(3,2)` Conical NNLS Forest (`4,970` Qs, One-Shot)
+Evaluated on the parameter-free 5-channel `HRSS-BF` + `H_hyper` + rooted 14-tree `AG(3,2)` Conical NNLS forest (`0` `_INV_E^k` blend numerology, `0` `Keff`, `0` 1-bit `rabitq_index`, 4-bit `.ivf` sidecars at `471.4 B/chunk` weighted, `1`-HTTP query embedding `embed_calls/Q == 1`) under `--mode retrieval --full-corpus --disjoint --no-enable-scout` (`embeddinggemma-2` 768-dim, `994` gold-doc-disjoint queries/dataset = `4,970` total across `49,787` chunks, `integrity.passed = true` and `dpr_fallback_count = 0` on all 5 runs):
+
+![YAW HRSS-BF + H_hyper 4,970-Query Disjoint Benchmark](assets/retrieval_benchmarks.svg)
+
+| Dataset (`docs`) | Chunks | `R@1` | `R@2` | `R@5` | `R@10` | `R@20` | `DPR R@5 / R@20` | `k_mean` (`p50`, `max`) | `MRR*` | `AllGold` | E2E `p50 / p95` (ms) | `idx / eval` (s) | Disk `B/chunk` (`SQLite + .ivf`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2wikimultihopqa` (`6,119`) | `6,980` | `0.4336` | `0.7606` | `0.9170` | `0.9547` | `0.9570` | `0.7113 / 0.7860` | `10.06` (`10`, `13`) | `0.9860` | `0.8773` | `64.6 / 90.8` | `4.32 / 126.96` | `4,128.9` (`3,646.5 + 482.5`) |
+| `hotpotqa` (`9,811`) | `10,785` | `0.4663` | `0.8642` | `0.9567` | `0.9799` | `0.9829` | `0.9044 / 0.9628` | `9.87` (`10`, `14`) | `0.9534` | `0.9688` | `75.7 / 106.0` | `6.84 / 175.24` | `4,106.6` (`3,636.5 + 470.1`) |
+| `musique` (`11,656`) | `12,511` | `0.3258` | `0.5003` | `0.6677` | `0.7533` | `0.7583` | `0.5397 / 0.7099` | `10.27` (`10`, `13`) | `0.8522` | `0.5201` | `82.5 / 115.4` | `8.23 / 167.66` | `3,962.7` (`3,497.2 + 465.5`) |
+| `nq` (`9,633`) | `9,633` | `0.2460` | `0.3958` | `0.6501` | `0.8475` | `0.8694` | `0.6937 / 0.9773` | `10.44` (`10`, `13`) | `0.7785` | `0.6308` | `71.3 / 86.7` | `6.73 / 181.92` | `4,331.5` (`3,859.6 + 471.9`) |
+| `popqa` (`8,676`) | `9,878` | `0.2978` | `0.4462` | `0.6700` | `0.7420` | `0.7445` | `0.5040 / 0.5946` | `10.15` (`10`, `13`) | `0.7665` | `0.4950` | `75.6 / 103.5` | `5.84 / 142.69` | `4,017.6` (`3,545.7 + 471.8`) |
+| **Macro / Weighted** | **`49,787`** | **`0.3539`** | **`0.5934`** | **`0.7723`** | **`0.8555`** | **`0.8624`** | `0.6706 / 0.8061` | **`10.16`** (`-49.2%` vs `20`) | **`0.8673`** | **`0.6984`** | **`64.6–82.5 / 86.7–115.4`** | **`31.96 / 794.47`** | **`4,099.4`** (`3,628.0 + 471.4`) |
+
+- **`MRR*` Note:** `report.json` persists payload `retrieved_chunk_ids` (`k_mean = 10.16`); `MRR*` was reconstructed from `chunks` byte spans + `doc_matches_gold` (reconstructed `R@5` vs `report.json` `R@5`: `0.9077 / 0.9170`, `0.9437 / 0.9567`, `0.6566 / 0.6677`, `0.6371 / 0.6501`, `0.6685 / 0.6700`).
+- **`paired_bootstrap_test` vs. `2026-12-04` (`e1567d8e16`, `Keff` Explanatory Forest `k_mean = 5.42`, `n_resamples = 2000, seed = 0`, one-sided `H1: cand > base`, pooled `4,970` Qs):**
+  - `Recall@5`: **`+0.0212`** (`0.7511 -> 0.7723`, `95% CI [+0.0156, +0.0268]`, **`p = 0.0005`**; `+703/-491/=3776` Qs; `popqa +0.1056 p = 0.0005`, `nq +0.0212 p = 0.0020`, `hotpotqa +0.0045`).
+  - `Recall@10`: **`+0.0832`** (`0.7722 -> 0.8555`, `CI [+0.0771, +0.0894]`, **`p = 0.0005`**; `+1115/-216/=3639` Qs; all 5 datasets positive & significant: `nq +0.1837`, `popqa +0.1776`, `musique +0.0246`, `hotpotqa +0.0206`, `2wiki +0.0096 p = 0.0255`).
+  - `Recall@20`: **`+0.0880`** (`0.7744 -> 0.8624`, `CI [+0.0818, +0.0942]`, **`p = 0.0005`**; `+1145/-208/=3617` Qs; all 5 positive & significant: `nq +0.2055`, `popqa +0.1801`, `hotpotqa +0.0226`, `musique +0.0209`, `2wiki +0.0111 p = 0.0105`).
+  - `Recall@1 / Recall@2`: `-0.0153` (`0.3692 -> 0.3539`, `hotpotqa +0.0025`, `+207/-374/=4389`) and `-0.0163` (`0.6097 -> 0.5934`, `hotpotqa +0.0126 p = 0.0400`, `+379/-587/=4004`).
+- **Warm `198`-Q Disjoint `dev` Probe (`N = 7,322, dim = 768, include_wiki = False`, `1` HTTP/Q):** Payload `R@1 = 0.6892, R@2 = 0.8140, R@5 = 0.9047, R@10 = 0.9611, R@20 = 0.9611`, `R20 R@20 = 0.9856`, `MRR = 0.9542`, `AllGold = 0.9034`, `k_mean = 9.74`, **`TOTAL warm p50 = 19.86–20.02 ms`** (`p95 = 25.57–27.03 ms`, `top_k = 20`).
+
 ### `0.9.0` 5-Rung Tier-0 Disjoint Ablation (`4,970` Queries, `embeddinggemma-2`, 768-dim)
 Macro mean across `2wikimultihopqa`, `hotpotqa`, `popqa`, `nq`, and `musique` (`994` gold-doc-disjoint queries each, `1.2 KB/chunk` SQLite footprint):
 
@@ -47,6 +69,8 @@ Macro mean across `2wikimultihopqa`, `hotpotqa`, `popqa`, `nq`, and `musique` (`
 - **Earlier `[325, 625)` Sealed 5-DS Holdout (`300`/DS = `1,500` Qs) & `[0, 25)` Parity Gate (`25`/DS):** `M_EPIC4_KEFF` achieved `Pool Recall@5 = 0.8044` (`49.8 / 88.4 ms` p50/p95, `MRR = 0.9057`) on `[325, 625)` and `Recall@{1, 2, 5} = 0.4074 / 0.6786 / 0.8282` on `[0, 25)`.
 
 ### `0.9.0` 4-Stage `dspy.GEPA`, 7-Dataset Pass-1 -> Pass-2 QA & Step D (`gemma-4-e4b`)
+
+![YAW 0.9.0 4-Stage dspy.GEPA Compilation and 7-Dataset Lift](assets/gepa_and_qa_lift.svg)
 - **4-Stage GEPA (`165 train + 33 val` disjoint split):**
   - Stage 2 Gold Digger Scout (`36 train / 7 val`, `39` candidates): val score **`0.4065 -> 0.5785` (`+42.3%`)**.
   - Stage 3 Trainset Wiki Warmup (measured prior to the `corpus_recall_5` `top_k=20` parity fix): `0.9033 -> 0.9006`.
@@ -99,7 +123,7 @@ Real-space sub+superspace random forest + conical `NNLS` ([retrieval-math.md](re
 
 - **vs. `1.0.0-rc1` (fixed `k=20`):** macro `R@1 +0.0013`, `R@2 +0.0026`, `R@5 -0.0480`, `R@20 -0.1544`; returned context `-72.9%` (`20.0 -> 5.42`). Lower `R@5+` is by construction: the forest halts once the query cone is explained (`92.2%` of `popqa` and `50.1%` of `nq` queries return `< 5` chunks).
 - **vs. `HippoRAG 2`:** `R@2` ahead on `2wikimultihopqa` (`+0.0305`), `hotpotqa` (`+0.0166`), `popqa` (`+0.0198`); behind on `nq` (`-0.0395`) and `musique` (`-0.0318`); macro `R@2` `-0.0009`, `R@5` `-0.0311`. Not yet a macro win.
-- Next: isolate sentence `Keff` and the four superspace blocks on `dev` before changing production code (post-1.0 plan).
+- Follow-up: Stage 2 sentence `Keff` and 1-bit `rabitq_index` were subsequently retired in favor of the `HRSS-BF + H_hyper` architecture benchmarked at the top of Section 3.
 
 ### Post-1.0 Phase 2 FSM Factorial (`H0a64_E1e_D1` Lock-In, `4,970` Disjoint Qs, CPU Retrieval Path)
 Measured across all `4,970` gold-doc-disjoint queries (`994`/DS, no `embed_fn`, `n_resamples = 2000` paired bootstrap vs. `e07f391` baseline, `0/250` production parity mismatches vs. `yaw.retrieval.search_index`):

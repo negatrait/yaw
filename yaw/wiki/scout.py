@@ -41,7 +41,7 @@ SCOUT_MAX_BODY_BYTES = 900
 _VALID_SCOUT_KINDS: frozenset[str] = frozenset({"concept", "synthesis", "contradiction", "note"})
 _ITEM_SPLIT_RE = re.compile(r"[,;\n]+")
 _PLACEHOLDER_ITEMS: frozenset[str] = frozenset({"none", "n/a", "na", "null"})
-_PASSAGE_HEAD_RE = re.compile(r"^\[chunk_id=(\d+)\]\s+\([^)\n]+\)\s+score=([-+]?\d+(?:\.\d+)?):$", re.MULTILINE)
+PASSAGE_HEAD_RE = re.compile(r"^\[chunk_id=(\d+)\]\s+\([^)\n]+\)\s+score=([-+]?\d+(?:\.\d+)?):$", re.MULTILINE)
 _SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _FACTS_HDR_RE = re.compile(r"(?im)^##\s+Facts\s*(?:\n|$)")
 
@@ -191,36 +191,37 @@ def build_scout_predictor(
     return predictor
 
 
-def _field(obj: Any, key: str, default: Any = None) -> Any:
+def read_obj_field(obj: Any, key: str, default: Any = None) -> Any:
+    """Read `key` from a mapping or attribute object with `default` fallback."""
     return obj.get(key, default) if isinstance(obj, Mapping) else getattr(obj, key, default)
 
 
 def iter_tool_observations(history_msgs: Sequence[Any]) -> Iterator[str]:
     """Yield successful text results from live or serialized DSPy ToolCalls."""
     for msg in history_msgs:
-        if (tc := _field(msg, "tool_calls")) is None:
+        if (tc := read_obj_field(msg, "tool_calls")) is None:
             continue
-        calls = _field(tc, "tool_calls") or ()
-        tcr = _field(tc, "tool_call_results")
-        results = tcr if isinstance(tcr, list | tuple) else _field(tcr, "tool_call_results")
+        calls = read_obj_field(tc, "tool_calls") or ()
+        tcr = read_obj_field(tc, "tool_call_results")
+        results = tcr if isinstance(tcr, list | tuple) else read_obj_field(tcr, "tool_call_results")
         if not results:
             continue
-        by_id = {cid: _field(c, "name", "") for c in calls if (cid := _field(c, "id")) is not None}
+        by_id = {cid: read_obj_field(c, "name", "") for c in calls if (cid := read_obj_field(c, "id")) is not None}
         for i, res in enumerate(results):
-            pos_name = _field(calls[i], "name", "") if i < len(calls) else ""
-            name = _field(res, "name") or by_id.get(_field(res, "tool_call_id")) or pos_name
-            val = _field(res, "value")
-            if name == "submit" or _field(res, "is_error") or not isinstance(val, str):
+            pos_name = read_obj_field(calls[i], "name", "") if i < len(calls) else ""
+            name = read_obj_field(res, "name") or by_id.get(read_obj_field(res, "tool_call_id")) or pos_name
+            val = read_obj_field(res, "value")
+            if name == "submit" or read_obj_field(res, "is_error") or not isinstance(val, str):
                 continue
             yield val
 
 
 def extract_observed_chunk_ids(pred: Any) -> tuple[int, ...]:
     """Return deduplicated `[chunk_id=<int>]` identifiers observed in non-error ReAct tool results."""
-    history_msgs = _field(_field(pred, "history"), "messages") or ()
+    history_msgs = read_obj_field(read_obj_field(pred, "history"), "messages") or ()
     seen: dict[int, None] = {}
     for val in iter_tool_observations(history_msgs):
-        for m in _PASSAGE_HEAD_RE.finditer(val):
+        for m in PASSAGE_HEAD_RE.finditer(val):
             if not val[m.end() :].lstrip().startswith("[STALE ON DISK]"):
                 seen[int(m.group(1))] = None
     return tuple(seen)

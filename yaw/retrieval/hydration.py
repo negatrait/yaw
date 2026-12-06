@@ -344,6 +344,20 @@ def verify_source_fingerprint(
     return actual == expected_hash, actual
 
 
+def _resolve_opt_root(root: Path | str | None) -> Path | None:
+    if root is None:
+        return None
+    return root if isinstance(root, Path) and root.is_absolute() else Path(root).resolve()
+
+
+def resolve_roots(
+    corpus_root: Path | str, wiki_root: Path | str | None, raw_root: Path | str | None = None
+) -> tuple[Path, Path | None, Path | None]:
+    """Resolve `corpus_root` and optional `wiki_root`/`raw_root` to absolute `Path` instances."""
+    c_root = corpus_root if isinstance(corpus_root, Path) and corpus_root.is_absolute() else Path(corpus_root).resolve()
+    return c_root, _resolve_opt_root(wiki_root), _resolve_opt_root(raw_root)
+
+
 def _hydrate_entries(
     idx: RetrievalIndex,
     entries: Sequence[tuple[int, float]],
@@ -356,8 +370,9 @@ def _hydrate_entries(
     strict: bool = False,
     wiki_root: Path | None = None,
     raw_root: Path | None = None,
+    file_cache: FileCache | None = None,
 ) -> tuple[HydratedPassage, ...]:
-    file_cache: FileCache = {}
+    cache = file_cache if file_cache is not None else {}
     out: list[HydratedPassage] = []
     for pos, score in entries:
         if (ptr := ptr_by_pos.get(pos)) is None:
@@ -372,7 +387,7 @@ def _hydrate_entries(
                 include_island=include_island,
                 full_span=full_span,
                 strict=strict,
-                file_cache=file_cache,
+                file_cache=cache,
                 path_cache=idx.resolved_path_cache,
                 wiki_root=wiki_root,
                 raw_root=raw_root,
@@ -393,6 +408,8 @@ def hydrate_ranked_passages(
     full_span: bool = False,
     wiki_root: Path | None = None,
     raw_root: Path | None = None,
+    file_cache: FileCache | None = None,
+    ptr_by_pos: Mapping[int, ChunkPointer] | None = None,
 ) -> tuple[HydratedPassage, ...]:
     """Apply MaxP span/island deduplication and hydrate up to `top_k` passages from disk."""
     if conn is None:
@@ -401,18 +418,25 @@ def hydrate_ranked_passages(
     deduped = dedup_ranked_positions(idx, ranked_chunks, limit=top_k, include_island=include_island)
     if not deduped:
         return ()
-    with snapshot_tx(conn, require_fts=False):
-        ptr_by_pos = fetch_chunk_pointers(conn, idx, [pos for pos, _, _ in deduped], strict=False)
+    need_pos = [pos for pos, _, _ in deduped]
+    if ptr_by_pos is None or any(pos not in ptr_by_pos for pos in need_pos):
+        missing = need_pos if ptr_by_pos is None else [pos for pos in need_pos if pos not in ptr_by_pos]
+        with snapshot_tx(conn, require_fts=False):
+            fetched = fetch_chunk_pointers(conn, idx, missing, strict=False)
+        merged_ptrs = fetched if ptr_by_pos is None else {**ptr_by_pos, **fetched}
+    else:
+        merged_ptrs = ptr_by_pos
     return _hydrate_entries(
         idx,
         [(pos, sc) for pos, _cid, sc in deduped],
-        ptr_by_pos,
+        merged_ptrs,
         corpus_root,
         max_chars=limit,
         include_island=include_island,
         full_span=full_span,
         wiki_root=wiki_root,
         raw_root=raw_root,
+        file_cache=file_cache,
     )
 
 

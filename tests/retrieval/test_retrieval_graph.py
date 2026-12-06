@@ -22,9 +22,9 @@ from numpy.typing import NDArray
 
 import yaw.pipeline.targets as pipeline_targets
 import yaw.retrieval.blob as retrieval_blob
+import yaw.retrieval.geometry as retrieval_geometry
 import yaw.retrieval.graph as retrieval_graph
 import yaw.retrieval.pointers as retrieval_pointers
-import yaw.retrieval.rabitq as retrieval_rabitq
 import yaw.retrieval.titles as retrieval_titles
 from tests.retrieval.retrieval_helpers import (
     _index_corpus,
@@ -686,8 +686,8 @@ def test_shannon_d_eff_low_n_parity_and_null_conn_pointer_guard() -> None:
     low_n /= np.linalg.norm(low_n, axis=1, keepdims=True)
     x64 = low_n.astype(np.float64)
     assert math.isclose(
-        retrieval_rabitq.compute_shannon_d_eff(low_n),
-        retrieval_rabitq.compute_shannon_d_eff_from_gram(x64.T @ x64, 5, 64),
+        retrieval_geometry.compute_shannon_d_eff(low_n),
+        retrieval_geometry.compute_shannon_d_eff_from_gram(x64.T @ x64, 5, 64),
         rel_tol=1e-9,
         abs_tol=1e-9,
     )

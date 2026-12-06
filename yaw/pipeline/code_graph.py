@@ -12,10 +12,9 @@ from cocoindex.ops.code import CodeMatch, CodePattern, CodeSource, index_terms
 from cocoindex.ops.text import detect_code_language
 
 from yaw.core import advance_markdown_fence, is_raw_rel_path, is_wiki_rel_path
-from yaw.retrieval import CodeEdgeFn
+from yaw.retrieval import CodeEdgeFn, is_markdown_path
 
 _DATA_SUFFIXES = (".json", ".toml", ".yaml", ".yml")
-_MARKDOWN_SUFFIXES = (".md", ".markdown", ".mdx")
 _PY_SUFFIXES = (".py", ".pyi")
 _JS_TS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
 _JS_INDEX_EXTS = (".ts", ".tsx", ".js", ".jsx")
@@ -83,10 +82,6 @@ def _is_ignored_rel(rel: str) -> bool:
 
 def _is_data_path(rel: str) -> bool:
     return rel.lower().endswith(_DATA_SUFFIXES)
-
-
-def _is_markdown_rel(rel: str) -> bool:
-    return rel.lower().endswith(_MARKDOWN_SUFFIXES)
 
 
 def _extract_declared_symbol(title: str) -> str | None:
@@ -550,7 +545,7 @@ def build_code_edge_extractor(conn: sqlite3.Connection) -> CodeEdgeFn:
             cached_index = _build_path_index(path_to_doc)
         pidx = cached_index
 
-        if _is_markdown_rel(norm_rel):
+        if is_markdown_path(norm_rel):
             return _extract_markdown_edges(norm_rel, doc_pos, lines, spans, pidx, selective_syms)
 
         lang = detect_code_language(filename=norm_rel)

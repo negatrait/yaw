@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import shutil
 import sqlite3
 import tempfile
@@ -193,7 +194,7 @@ def _build_overlay_index(
         base_conn.backup(overlay_conn)
         eff_model = embedding_model
         if eff_model is None and (
-            r_row := overlay_conn.execute("SELECT embedding_model FROM rabitq_index WHERE id = 1").fetchone()
+            r_row := overlay_conn.execute("SELECT embedding_model FROM embedding_meta WHERE id = 1").fetchone()
         ):
             eff_model = str(r_row[0])
         for (old_id,) in overlay_conn.execute("SELECT chunk_id FROM chunks WHERE rel_path = ?", (rel_path,)).fetchall():
@@ -211,9 +212,9 @@ def _build_overlay_index(
         overlay_conn.commit()
         artifacts = yret.compute_index_artifacts(overlay_conn, corpus_root, wiki_root=overlay_wiki, raw_root=raw_root)
         overlay_conn.execute(
-            "INSERT OR REPLACE INTO rabitq_index (id, n_chunks, dim, embedding_model, task_mode, vec_sha256, "
-            "source_sha256, n_words, codes_blob, ip_norm_blob, mean_blob, d_eff_shannon) "
-            "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO embedding_meta (id, n_chunks, dim, embedding_model, task_mode, vec_sha256, "
+            "source_sha256, mean_blob, d_eff_shannon) "
+            "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 artifacts.n_chunks,
                 artifacts.dim,
@@ -221,9 +222,6 @@ def _build_overlay_index(
                 task_mode,
                 artifacts.vec_sha256,
                 artifacts.source_sha256,
-                artifacts.n_words,
-                artifacts.codes_blob,
-                artifacts.ip_norm_blob,
                 artifacts.mean_blob,
                 artifacts.d_eff_shannon,
             ),
@@ -257,11 +255,9 @@ def _eval_retrieval_top20(
     query: str,
     gold_docs: Sequence[str] | None,
     *,
-    embed_fn: yc.EmbedFn,
     corpus_root: Path,
     wiki_root: Path | None,
     raw_root: Path | None,
-    task_mode: str,
 ) -> tuple[dict[str, float], dict[str, int | None]]:
     res = yret.search_index(
         index,
@@ -270,11 +266,9 @@ def _eval_retrieval_top20(
         conn=conn,
         top_k=20,
         pool_k=yret.recall_pool_k(20),
-        embed_fn=embed_fn,
         corpus_root=corpus_root,
         wiki_root=wiki_root,
         raw_root=raw_root,
-        embedding_task_mode=task_mode,
         include_wiki=False,
     )
     raw = yret.hydrate_ranked_passages(
@@ -321,11 +315,9 @@ def _eval_pass_snapshot(
         q_vec,
         query,
         gold_docs,
-        embed_fn=embed_fn,
         corpus_root=corpus_root,
         wiki_root=wiki_root,
         raw_root=raw_root,
-        task_mode=task_mode,
     )
     em, f1 = (
         _eval_isolated_qa(
@@ -567,5 +559,6 @@ def score_pass2_report(
         e2e = r_mean
     else:
         return min(1.0, max(0.0, proxy_mean * size_ok * slug_ok)), summary
-    blended = (0.75 * e2e + 0.25 * proxy_mean) * size_ok * slug_ok
+    inv_e = math.exp(-1.0)
+    blended = ((1.0 - inv_e) * e2e + inv_e * proxy_mean) * size_ok * slug_ok
     return min(1.0, max(0.0, blended)), summary

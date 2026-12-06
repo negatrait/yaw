@@ -66,13 +66,14 @@ def test_declarative_five_table_schema_edit_and_delete(tmp_path: Path) -> None:
     session = start_pipeline(cfg, embed_fn=tracked_hash_embed, live=False)
     try:
         update_pipeline_once(session)
+        assert cfg.db_path is not None
         with _open_ro(cfg.db_path) as conn:
             assert list_user_tables(conn) == (
                 "chunk_fts",
                 "chunk_vocab",
                 "chunks",
                 "citation_graph",
-                "rabitq_index",
+                "embedding_meta",
             )
             all_names = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master").fetchall()}
             assert "yaw_stage1" not in all_names
@@ -115,7 +116,7 @@ def test_declarative_five_table_schema_edit_and_delete(tmp_path: Path) -> None:
             assert vec_a.shape == (16,) and np.all(np.isfinite(vec_a))
             assert abs(float(np.linalg.norm(vec_a)) - 1.0) < 5e-3
 
-            # Verify FTS5 + fts5vocab + single-row rabitq_index & citation_graph
+            # Verify FTS5 + fts5vocab + single-row embedding_meta & citation_graph
             fts_hits = conn.execute("SELECT rowid, title FROM chunk_fts WHERE chunk_fts MATCH 'lunar'").fetchall()
             assert [r[0] for r in fts_hits] == [rows[0][0]]
             fts_title_hits = conn.execute(
@@ -126,14 +127,14 @@ def test_declarative_five_table_schema_edit_and_delete(tmp_path: Path) -> None:
             assert vocab_row is not None and int(vocab_row[0]) == 1
 
             r_row = conn.execute(
-                "SELECT n_chunks, dim, embedding_model, task_mode, n_words, "
-                "length(codes_blob), length(ip_norm_blob), length(mean_blob), d_eff_shannon "
-                "FROM rabitq_index WHERE id = 1"
+                "SELECT n_chunks, dim, embedding_model, task_mode, "
+                "length(mean_blob), d_eff_shannon "
+                "FROM embedding_meta WHERE id = 1"
             ).fetchone()
             assert r_row is not None
-            assert tuple(r_row[:5]) == (2, 16, cfg.embedding_model, cfg.embedding_task_mode, 1)
-            assert tuple(r_row[5:8]) == (8 * 2, 4 * 2, 16 * 4)
-            assert float(r_row[8]) >= 2.0
+            assert tuple(r_row[:4]) == (2, 16, cfg.embedding_model, cfg.embedding_task_mode)
+            assert int(r_row[4]) == 16 * 4
+            assert float(r_row[5]) >= 2.0
 
             g_row = conn.execute(
                 "SELECT n_chunks, length(doc_titles_blob), length(graph_blob) FROM citation_graph WHERE id = 1"
@@ -156,6 +157,7 @@ def test_declarative_five_table_schema_edit_and_delete(tmp_path: Path) -> None:
         doc_b.unlink()
         update_pipeline_once(session)
 
+        assert cfg.db_path is not None
         with _open_ro(cfg.db_path) as conn:
             rows_after = conn.execute("SELECT chunk_id, rel_path FROM chunks").fetchall()
             assert len(rows_after) == 1
@@ -164,15 +166,16 @@ def test_declarative_five_table_schema_edit_and_delete(tmp_path: Path) -> None:
             assert conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'lunar'").fetchall() == []
             thruster_hits = conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'thrusters'").fetchall()
             assert [r[0] for r in thruster_hits] == [rows_after[0][0]]
-            assert conn.execute("SELECT n_chunks FROM rabitq_index WHERE id = 1").fetchone()[0] == 1
+            assert conn.execute("SELECT n_chunks FROM embedding_meta WHERE id = 1").fetchone()[0] == 1
             assert conn.execute("SELECT n_chunks FROM citation_graph WHERE id = 1").fetchone()[0] == 1
 
-        # Deleting remaining file clears chunks, rabitq_index, and citation_graph cleanly
+        # Deleting remaining file clears chunks, embedding_meta, and citation_graph cleanly
         doc_a.unlink()
         update_pipeline_once(session)
+        assert cfg.db_path is not None
         with _open_ro(cfg.db_path) as conn:
             assert conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == 0
-            assert conn.execute("SELECT count(*) FROM rabitq_index").fetchone()[0] == 0
+            assert conn.execute("SELECT count(*) FROM embedding_meta").fetchone()[0] == 0
             assert conn.execute("SELECT count(*) FROM citation_graph").fetchone()[0] == 0
     finally:
         close_pipeline(session)
@@ -244,11 +247,11 @@ def test_microbatch_64_plus_64_equals_128_invariance(tmp_path: Path) -> None:
         vocab_b = conn_b.execute("SELECT term, doc, cnt FROM chunk_vocab ORDER BY term").fetchall()
         assert vocab_a == vocab_b
 
-        rab_a = conn_a.execute("SELECT * FROM rabitq_index").fetchall()
-        rab_b = conn_b.execute("SELECT * FROM rabitq_index").fetchall()
+        rab_a = conn_a.execute("SELECT * FROM embedding_meta").fetchall()
+        rab_b = conn_b.execute("SELECT * FROM embedding_meta").fetchall()
         assert len(rab_a) == 1 and rab_a == rab_b
-        assert rab_a[0][1] == 128 and rab_a[0][2] == 70 and rab_a[0][7] == 2  # n_words == (70 + 63) // 64
-        assert len(bytes(rab_a[0][8])) == 2 * 8 * 128
+        assert rab_a[0][1] == 128 and rab_a[0][2] == 70
+        assert len(bytes(rab_a[0][7])) == 70 * 4
 
         cg_a = conn_a.execute("SELECT * FROM citation_graph").fetchall()
         cg_b = conn_b.execute("SELECT * FROM citation_graph").fetchall()
@@ -288,6 +291,7 @@ def test_memo_hit_and_cross_file_batching(tmp_path: Path) -> None:
         assert len(batch_sizes) <= 3
         assert max(batch_sizes) <= cfg.embed_batch_size
 
+        assert cfg.db_path is not None
         with _open_ro(cfg.db_path) as conn:
             sel = "SELECT chunk_id, embedding_f16, rel_path FROM chunks ORDER BY chunk_id"
             rows_before = conn.execute(sel).fetchall()
@@ -302,6 +306,7 @@ def test_memo_hit_and_cross_file_batching(tmp_path: Path) -> None:
         update_pipeline_once(sess)
         assert len(batch_sizes) == calls_after_first  # 0 new embedder calls on unchanged memo hit
 
+        assert cfg.db_path is not None
         with _open_ro(cfg.db_path) as conn:
             rows_after = conn.execute(sel).fetchall()
             fts_after = conn.execute(
@@ -349,7 +354,7 @@ def test_openai_batch_embedder_restart_memo_hit_and_model_change_invalidation(tm
             assert np.allclose(
                 np.frombuffer(rows_first[0][2], dtype="<f2").astype(np.float32), [1.0, 0.0, 0.0, 0.0], atol=1e-3
             )
-            assert conn.execute("SELECT embedding_model FROM rabitq_index WHERE id = 1").fetchone()[0] == "model-a"
+            assert conn.execute("SELECT embedding_model FROM embedding_meta WHERE id = 1").fetchone()[0] == "model-a"
 
         # 1. Restart with same model hits CocoIndex memo (0 new embeddings) and preserves DB/FTS rows
         s2 = start_pipeline(cfg_a, embed_fn=OpenAIBatchEmbedder(cfg_a), live=False)
@@ -389,7 +394,7 @@ def test_openai_batch_embedder_restart_memo_hit_and_model_change_invalidation(tm
         with _open_ro(cfg_b.db_path) as conn:
             blob_b = conn.execute("SELECT embedding_f16 FROM chunks").fetchone()[0]
             assert np.allclose(np.frombuffer(blob_b, dtype="<f2").astype(np.float32), [0.0, 1.0, 0.0, 0.0], atol=1e-3)
-            assert conn.execute("SELECT embedding_model FROM rabitq_index WHERE id = 1").fetchone()[0] == "model-b"
+            assert conn.execute("SELECT embedding_model FROM embedding_meta WHERE id = 1").fetchone()[0] == "model-b"
 
 
 def test_default_excluded_patterns_prune_root_and_nested_cocoindex_dirs(tmp_path: Path) -> None:
@@ -554,12 +559,13 @@ def test_targets_edge_and_schema_reconcile(tmp_path: Path) -> None:
             is False
         )
 
-        # Recreate missing columns in rabitq_index and citation_graph -> reconcile drops & rebuilds cleanly
+        # Recreate missing columns in embedding_meta & citation_graph, plus legacy rabitq_index -> rebuilds cleanly
         doc.write_text("# Alpha\nRestored telemetry.\n", encoding="utf-8")
         update_pipeline_once(sess)
         with sess.conn_mgr.transaction() as conn:
-            conn.execute('DROP TABLE "rabitq_index"')
-            conn.execute('CREATE TABLE "rabitq_index" (id INTEGER PRIMARY KEY)')
+            conn.execute('CREATE TABLE IF NOT EXISTS "rabitq_index" (id INTEGER PRIMARY KEY)')
+            conn.execute('DROP TABLE "embedding_meta"')
+            conn.execute('CREATE TABLE "embedding_meta" (id INTEGER PRIMARY KEY)')
             conn.execute('DROP TABLE "citation_graph"')
             conn.execute('CREATE TABLE "citation_graph" (id INTEGER PRIMARY KEY)')
         assert (
@@ -571,6 +577,13 @@ def test_targets_edge_and_schema_reconcile(tmp_path: Path) -> None:
             )
             is True
         )
+        assert cfg.db_path is not None
+        with _open_ro(cfg.db_path) as conn:
+            assert (
+                conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rabitq_index'").fetchone()
+                is None
+            )
+            assert conn.execute("SELECT n_chunks FROM embedding_meta WHERE id = 1").fetchone()[0] == 1
     finally:
         close_pipeline(sess)
 
@@ -673,10 +686,11 @@ def test_raw_root_empty_corpus_indexing_and_memo_isolation(tmp_path: Path) -> No
         assert "Raw telemetry capture" in embed_calls[0]
         embed_calls.clear()
 
+        assert cfg.db_path is not None
         with _open_ro(cfg.db_path) as conn:
             rels = [str(r[0]) for r in conn.execute("SELECT rel_path FROM chunks ORDER BY rel_path").fetchall()]
             assert rels == ["raw:notes.md"]
-            assert conn.execute("SELECT n_chunks FROM rabitq_index WHERE id = 1").fetchone()[0] == 1
+            assert conn.execute("SELECT n_chunks FROM embedding_meta WHERE id = 1").fetchone()[0] == 1
             assert conn.execute("SELECT n_chunks FROM citation_graph WHERE id = 1").fetchone()[0] == 1
 
         # Adding colliding corpus_root/notes.md & wiki_root/notes.md must not re-embed unchanged raw:notes.md
@@ -686,6 +700,7 @@ def test_raw_root_empty_corpus_indexing_and_memo_isolation(tmp_path: Path) -> No
         assert len(embed_calls) == 2
         assert all("Raw telemetry capture" not in t for t in embed_calls)
 
+        assert cfg.db_path is not None
         with _open_ro(cfg.db_path) as conn:
             rels = [str(r[0]) for r in conn.execute("SELECT rel_path FROM chunks ORDER BY rel_path").fetchall()]
             assert rels == ["notes.md", "raw:notes.md", "wiki:notes.md"]

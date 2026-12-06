@@ -570,7 +570,7 @@
         <h1>Retrieval Geometry: Bolted Coordinates, Tangents, and Conical NNLS</h1>
         <p class="lead">
           Conventional retrieval reduces semantic similarity, lexical overlap, and graph edges to a single scalar score and truncates at <em>k</em>.
-          Here, four orthogonal coordinate blocks are concatenated end-to-end (⊕), candidate steps are checked on local spherical tangent planes, and non-negative least squares (<code>NNLS</code>) selects the smallest connected subset that reconstructs the query.
+          In YAW, 4-bit <code>.ivf</code> sidecars drive full-corpus Stage I/II geometry while SQLite <code>&lt;f2&gt;</code> <code>embedding_f16</code> chunk embeddings hydrate the <code>M &lt;= 128</code> superspace pool and static citation edges (eliminating 1-bit <code>rabitq_index</code> double-storage). Here, four orthogonal coordinate blocks are concatenated end-to-end (⊕), candidate steps are checked on local spherical tangent planes, and non-negative least squares (<code>NNLS</code>) selects the smallest connected subset that reconstructs the query.
         </p>
       </div>
       <div class="btn-row">
@@ -637,16 +637,16 @@
             <h2 class="sec-title">Bolted-On Dimensions (⊕ Direct-Sum Superspace)</h2>
           </div>
           <div class="bolt-explain">
-            Each passage is represented by <strong>four perpendicular coordinate blocks</strong> concatenated at equal <code>1/√4</code> unit energy (with zero tuned block weights). Uncheck blocks below to observe how the <code>NNLS</code> solution shifts when a block is removed:
+            Each passage in this archived 2-scenario trace is represented by <strong>four perpendicular coordinate blocks</strong> concatenated at equal <code>1/√4</code> unit energy (with zero tuned block weights; both dense blocks rely on SQLite <code>&lt;f2&gt;</code> <code>embedding_f16</code> chunk embeddings, while 4-bit <code>.ivf</code> sidecars replace 1-bit <code>rabitq_index</code> double-storage for full-corpus Stage I/II). Uncheck blocks below to observe how the <code>NNLS</code> solution shifts when a block is removed:
           </div>
 
           <div id="dna-strip" class="dna-strip"></div>
 
           <div class="toggle-grid">
-            <label class="blk-toggle" title="768-D rotated float16 Gemma dense embedding">
-              <input type="checkbox" data-blk="z" checked /> 768-D Dense Meaning
+            <label class="blk-toggle" title="768-D rotated float16 (SQLite &lt;f2&gt; embedding_f16) Gemma chunk embedding">
+              <input type="checkbox" data-blk="z" checked /> 768-D Dense Meaning (&lt;f2&gt;)
             </label>
-            <label class="blk-toggle" title="768-D intra-orthant tangent offset (Dense minus 1-bit RaBitQ hypercube corner)">
+            <label class="blk-toggle" title="768-D intra-orthant tangent offset (SQLite &lt;f2&gt; chunk embedding minus archived 1-bit RaBitQ corner; superseded in HRSS-BF by 4-bit .ivf sidecars + &lt;f2&gt; pool hydration)">
               <input type="checkbox" data-blk="d" checked /> 768-D Dense−RaBitQ Offset
             </label>
             <label class="blk-toggle" title="Per-keyword FTS5 / title IDF orthogonal axes gated by graph coupling">
@@ -1517,7 +1517,7 @@
           } else {
             const notes = [];
             if (!activeBlocks.z) {
-              notes.push('omitting 768-D Dense leaves only its derived intra-orthant residual (Dense−RaBitQ)');
+              notes.push('omitting the primary 768-D Dense (&lt;f2&gt;) block still relies on chunk &lt;f2&gt; embeddings through the derived Dense−RaBitQ residual');
             }
             if (!activeBlocks.d) {
               notes.push(

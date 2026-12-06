@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -331,45 +331,53 @@ def validate_relations(
     )
 
 
-def _parse_card_sources(raw_sources: object, rel_path: str) -> tuple[WikiCardSource, ...]:
-    if raw_sources is None:
+def _parse_card_entries[T](
+    raw_entries: object,
+    rel_path: str,
+    field_name: str,
+    entry_label: str,
+    validator: Callable[[dict[str, Any], str], T],
+) -> tuple[T, ...]:
+    if raw_entries is None:
         return ()
-    if not isinstance(raw_sources, list):
-        raise ValueError(f"Wiki card {rel_path!r} frontmatter 'sources' must be a list.")
+    if not isinstance(raw_entries, list):
+        raise ValueError(f"Wiki card {rel_path!r} frontmatter {field_name!r} must be a list.")
     ctx = f"Wiki card {rel_path!r}"
-    parsed: list[WikiCardSource] = []
-    for item in raw_sources:
+    parsed: list[T] = []
+    for item in raw_entries:
         if not isinstance(item, dict):
-            raise ValueError(f"{ctx} source entry must be a mapping.")
-        parsed.append(
-            _validate_source_fields(
-                item.get("rel_path"), item.get("start_line"), item.get("end_line"), item.get("source_hash"), context=ctx
-            )
-        )
+            raise ValueError(f"{ctx} {entry_label} entry must be a mapping.")
+        parsed.append(validator(item, ctx))
     return tuple(parsed)
+
+
+def _parse_card_sources(raw_sources: object, rel_path: str) -> tuple[WikiCardSource, ...]:
+    return _parse_card_entries(
+        raw_sources,
+        rel_path,
+        "sources",
+        "source",
+        lambda item, ctx: _validate_source_fields(
+            item.get("rel_path"), item.get("start_line"), item.get("end_line"), item.get("source_hash"), context=ctx
+        ),
+    )
 
 
 def _parse_card_relations(raw_relations: object, rel_path: str) -> tuple[WikiCardRelation, ...]:
-    if raw_relations is None:
-        return ()
-    if not isinstance(raw_relations, list):
-        raise ValueError(f"Wiki card {rel_path!r} frontmatter 'relations' must be a list.")
-    ctx = f"Wiki card {rel_path!r}"
-    parsed: list[WikiCardRelation] = []
-    for item in raw_relations:
-        if not isinstance(item, dict):
-            raise ValueError(f"{ctx} relation entry must be a mapping.")
-        parsed.append(
-            _validate_relation_fields(
-                item.get("relation"),
-                item.get("rel_path"),
-                item.get("start_line"),
-                item.get("end_line"),
-                item.get("source_hash"),
-                context=ctx,
-            )
-        )
-    return tuple(parsed)
+    return _parse_card_entries(
+        raw_relations,
+        rel_path,
+        "relations",
+        "relation",
+        lambda item, ctx: _validate_relation_fields(
+            item.get("relation"),
+            item.get("rel_path"),
+            item.get("start_line"),
+            item.get("end_line"),
+            item.get("source_hash"),
+            context=ctx,
+        ),
+    )
 
 
 def _extract_card_h1(md_body: str, rel_path: str) -> tuple[str, str]:

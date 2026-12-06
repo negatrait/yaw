@@ -324,7 +324,7 @@ def test_full_native_benchmark_reports_real_ingestion_retrieval_and_restart_reus
     db_file = tmp_path / "index" / "yaw.db"
     assert db_file.is_file()
     with contextlib.closing(open_readonly_db(db_file)) as conn:
-        assert list_user_tables(conn) == ("chunk_fts", "chunk_vocab", "chunks", "citation_graph", "rabitq_index")
+        assert list_user_tables(conn) == ("chunk_fts", "chunk_vocab", "chunks", "citation_graph", "embedding_meta")
 
     req_idx_before = len(requests)
     resumed: dict[str, Any] = {}
@@ -421,7 +421,7 @@ def test_benchmark_main_persists_success_or_failure_with_disjoint_probe_queries(
                     "chunk_vocab",
                     "chunks",
                     "citation_graph",
-                    "rabitq_index",
+                    "embedding_meta",
                 )
                 assert conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] > 1
     else:
@@ -1181,7 +1181,7 @@ def test_recall_include_wiki_false_pulls_primary_top_k_after_wiki_diffusion(tmp_
     import yaw.runtime as yrt
     from tests.wire_replay import make_test_config, topic_embed
 
-    topics = (("alpha", "beta"), ("gamma", "delta"))
+    topics = (("alpha", "beta"), ("gamma", "delta"), *[(f"bg{k}",) for k in range(12)])
     cfg = make_test_config(
         tmp_path,
         wiki_root=tmp_path / "wiki",
@@ -1194,8 +1194,10 @@ def test_recall_include_wiki_false_pulls_primary_top_k_after_wiki_diffusion(tmp_
     cfg.corpus_root.mkdir(parents=True)
     cfg.wiki_root.mkdir(parents=True)
 
-    for i in range(6):
+    for i in range(2):
         (cfg.corpus_root / f"d_{i}.md").write_text(f"# Doc {i}\nAlpha beta note {i}.\n", encoding="utf-8")
+    for k in range(12):
+        (cfg.corpus_root / f"bg_{k}.md").write_text(f"# Bg {k}\nbg{k} background topic {k}.\n", encoding="utf-8")
     target_txt = "# Bridge Target\nGamma delta resolution fact.\n"
     (cfg.corpus_root / "target.md").write_text(target_txt, encoding="utf-8")
     target_hash = fingerprint_str(target_txt.rstrip("\n")).hex()
@@ -1218,6 +1220,7 @@ def test_recall_include_wiki_false_pulls_primary_top_k_after_wiki_diffusion(tmp_
 
     async def _run() -> None:
         async with yrt.runtime_lifespan(cfg, live=True, wait_for_ready=True, embed_fn=emb, enable_scout=False) as rt:
+            idx = yrt.get_retrieval_index(rt)
             with_wiki = await yrt.arecall_payload(rt, "alpha beta", top_k=5, allow_scout=False, include_wiki=True)
             with_paths = [r["source"]["rel_posix_path"] for r in with_wiki["results"]]
             assert "wiki:bridge-card.md" in with_paths
@@ -1226,13 +1229,17 @@ def test_recall_include_wiki_false_pulls_primary_top_k_after_wiki_diffusion(tmp_
 
             no_wiki = await yrt.arecall_payload(rt, "alpha beta", top_k=5, allow_scout=False, include_wiki=False)
             no_paths = [r["source"]["rel_posix_path"] for r in no_wiki["results"]]
+            no_next_paths = [
+                idx.rel_path_at(pos)
+                for n in no_wiki.get("next", ())
+                if (pos := idx.pos_of(int(n["chunk_id"]))) is not None
+            ]
             assert 1 <= len(no_paths) <= 5
             assert all(not p.startswith("wiki:") for p in no_paths)
-            assert "target.md" in no_paths
+            assert "target.md" in no_next_paths
             res_ids = {int(r["chunk_id"]) for r in no_wiki["results"]}
             next_ids = {int(n["chunk_id"]) for n in no_wiki.get("next", ())}
             assert res_ids.isdisjoint(next_ids)
-            idx = yrt.get_retrieval_index(rt)
             assert all(
                 (pos := idx.pos_of(cid)) is not None and not idx.rel_path_at(pos).startswith("wiki:")
                 for cid in next_ids
@@ -1256,28 +1263,41 @@ def test_recall_include_wiki_false_pulls_primary_top_k_after_wiki_diffusion(tmp_
                 )
                 assert len(sr.ranked) >= 5
                 assert sr.n_candidates == len(sr.ranked)
-                assert all(
-                    (pos := idx.pos_of(cid)) is not None and not idx.rel_path_at(pos).startswith("wiki:")
-                    for cid, _ in sr.ranked
-                )
+                sr_paths = [idx.rel_path_at(p) for cid, _ in sr.ranked if (p := idx.pos_of(cid)) is not None]
+                assert "target.md" in sr_paths[:5]
+                assert all(not p.startswith("wiki:") for p in sr_paths)
 
-            from yaw.retrieval.ranking import _filter_and_backfill_ranked
-            from yaw.retrieval.search import _top1_probed_cosine
+            from yaw.retrieval.forest import ExplanatoryForest
+            from yaw.retrieval.ranking import assemble_search_result, resolve_top1_cosine
 
             tied_q_cos = np.array(
                 [0.99 if idx.rel_path_at(i).startswith("wiki:") else 0.3 for i in range(idx.size)], dtype=np.float32
             )
-            probed_all = np.arange(idx.size, dtype=np.intp)
-            assert _top1_probed_cosine(idx, tied_q_cos, probed_all, include_wiki=False) == pytest.approx(0.3)
-            flat_post = np.full(idx.size, 0.5, dtype=np.float32)
+            elig_all = np.ones(idx.size, dtype=bool)
+            assert resolve_top1_cosine(
+                idx, tied_q_cos, elig_all, all_elig=True, include_wiki=False, top1_cosine=None
+            ) == pytest.approx(0.3)
+            flat_field = np.full(idx.size, 0.5, dtype=np.float32)
             non_wiki_pos = [i for i in range(idx.size) if not idx.rel_path_at(i).startswith("wiki:")]
             wiki_pos = next(i for i in range(idx.size) if idx.rel_path_at(i).startswith("wiki:"))
-            ranked_seed = ((int(idx.chunk_ids[wiki_pos]), 0.9), (int(idx.chunk_ids[non_wiki_pos[0]]), 0.5))
-            eff_r, _ = _filter_and_backfill_ranked(
-                idx, flat_post, [wiki_pos, *non_wiki_pos], ranked_seed, limit=5, include_wiki=False
+            sr_nw = assemble_search_result(
+                idx,
+                elig_all,
+                idx.size,
+                flat_field,
+                flat_field,
+                flat_field,
+                tied_q_cos,
+                None,
+                (),
+                (),
+                ExplanatoryForest((wiki_pos, non_wiki_pos[0]), 2, True, (), ()),
+                top_k=5,
+                pool_k=5,
+                include_wiki=False,
             )
-            assert len(eff_r) >= 5
-            assert all(eff_r[k][1] > eff_r[k + 1][1] for k in range(len(eff_r) - 1))
+            assert len(sr_nw.ranked) >= 5
+            assert all(sr_nw.ranked[k][1] > sr_nw.ranked[k + 1][1] for k in range(len(sr_nw.ranked) - 1))
 
             with pytest.raises(YawRuntimeError) as exc_info:
                 await yrt.arecall_payload(rt, "alpha beta", top_k=5, allow_scout=False, include_wiki=cast(Any, "bad"))

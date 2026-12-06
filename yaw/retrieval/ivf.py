@@ -21,7 +21,7 @@ from rabitqlib import FormatError, IvfIndex
 
 from yaw.core import YawRuntimeError, is_strict_int, write_text_atomic, write_via_temp_atomic
 from yaw.retrieval.db import decode_f16_batch, iter_sql_in_batches, snapshot_tx, validate_chunk_embedding_bytes
-from yaw.retrieval.rabitq import transform_vectors
+from yaw.retrieval.geometry import transform_vectors
 from yaw.retrieval.types import IVF_MIN_CHUNKS, CoarseIvfIndex
 
 IVF_MIN_DIM = 64
@@ -231,8 +231,8 @@ def _finalize_coarse_ivf(
         n_chunks=n,
         dim=dim,
         num_clusters=num_clusters,
-        default_nprobe=min(num_clusters, max(16, math.ceil(2.0 * math.sqrt(num_clusters)))),
-        default_k=min(n, max(512, 2 * num_clusters)),
+        default_nprobe=min(num_clusters, max(4, math.ceil(2.0 * math.sqrt(num_clusters)))),
+        default_k=n,
         point_to_pos=point_to_pos,
     )
 
@@ -425,7 +425,7 @@ def _compute_delta_plan(
         added_indices = np.flatnonzero(~already_live)
 
     mean_shift = float(np.linalg.norm(mean_vec.astype(np.float64) - meta.mean_vec.astype(np.float64)))
-    if mean_shift > 0.1 / math.sqrt(max(2.0, d_eff)):
+    if mean_shift > math.exp(-2.0) / math.sqrt(max(2.0, d_eff)):
         return None
     if (meta.n_tombstones + int(removed_pids.size)) > max(64, n_chunks // 10):
         return None
@@ -769,24 +769,11 @@ def build_coarse_ivf_index_from_conn(
     return _finalize_coarse_ivf(idx, n_chunks, dim, num_clusters)
 
 
-def ivf_query_cosines(
+def _map_ivf_hits(
     ivf: CoarseIvfIndex,
-    q_hat: NDArray[np.float32],
-    *,
-    k: int | None = None,
-    nprobe: int | None = None,
+    ids_1d: NDArray[np.intp],
+    dists_1d: NDArray[np.float32],
 ) -> tuple[NDArray[np.float32], NDArray[np.intp]]:
-    """Probe `ivf` and return `(zero_filled_cosines, valid_probed_ids)`."""
-    k_eff = ivf.default_k if k is None else min(ivf.n_chunks, max(1, int(k)))
-    nprobe_eff = ivf.default_nprobe if nprobe is None else min(ivf.num_clusters, max(1, int(nprobe)))
-    ids, dists = ivf.index.search(
-        np.ascontiguousarray(q_hat[None, :], dtype=np.float32),
-        k=k_eff,
-        nprobe=nprobe_eff,
-        num_threads=1,
-    )
-    ids_1d = np.asarray(ids[0], dtype=np.intp)
-    dists_1d = np.asarray(dists[0], dtype=np.float32)
     base_mask = (ids_1d >= 0) & np.isfinite(dists_1d)
     raw_ids = ids_1d[base_mask]
     raw_dists = dists_1d[base_mask]
@@ -803,6 +790,51 @@ def ivf_query_cosines(
         valid_ids = raw_ids[pos_mask]
         valid_dists = raw_dists[pos_mask]
     cos = np.clip(1.0 - valid_dists, -1.0, 1.0).astype(np.float32, copy=False)
+    return cos, valid_ids
+
+
+def ivf_query_cosines(
+    ivf: CoarseIvfIndex,
+    q_hat: NDArray[np.float32],
+    *,
+    k: int | None = None,
+    nprobe: int | None = None,
+) -> tuple[NDArray[np.float32], NDArray[np.intp]]:
+    """Probe `ivf` and return `(zero_filled_cosines, valid_probed_ids)`."""
+    k_eff = ivf.default_k if k is None else min(ivf.n_chunks, max(1, int(k)))
+    nprobe_eff = ivf.default_nprobe if nprobe is None else min(ivf.num_clusters, max(1, int(nprobe)))
+    ids, dists = ivf.index.search(
+        np.ascontiguousarray(q_hat[None, :], dtype=np.float32),
+        k=k_eff,
+        nprobe=nprobe_eff,
+        num_threads=1,
+    )
+    cos, valid_ids = _map_ivf_hits(ivf, np.asarray(ids[0], dtype=np.intp), np.asarray(dists[0], dtype=np.float32))
     out = np.zeros(ivf.n_chunks, dtype=np.float32)
     out[valid_ids] = cos
     return out, valid_ids
+
+
+def ivf_query_cosines_batch(
+    ivf: CoarseIvfIndex,
+    q_batch: NDArray[np.float32],
+    *,
+    k: int | None = None,
+    nprobe: int | None = None,
+) -> tuple[NDArray[np.float32], list[NDArray[np.intp]]]:
+    """Probe `ivf` for a batch of rays and return `(dense_cos_matrix, valid_ids_per_ray)`."""
+    q_mat = np.ascontiguousarray(q_batch, dtype=np.float32)
+    if q_mat.ndim != 2 or q_mat.shape[0] == 0:
+        return np.zeros((0, ivf.n_chunks), dtype=np.float32), []
+    n_rays = q_mat.shape[0]
+    n_threads = min(n_rays, 4) if n_rays > 1 else 1
+    k_eff = ivf.default_k if k is None else min(ivf.n_chunks, max(1, int(k)))
+    nprobe_eff = ivf.default_nprobe if nprobe is None else min(ivf.num_clusters, max(1, int(nprobe)))
+    ids, dists = ivf.index.search(q_mat, k=k_eff, nprobe=nprobe_eff, num_threads=n_threads)
+    out = np.zeros((n_rays, ivf.n_chunks), dtype=np.float32)
+    valid_list: list[NDArray[np.intp]] = []
+    for r in range(n_rays):
+        cos, valid_ids = _map_ivf_hits(ivf, np.asarray(ids[r], dtype=np.intp), np.asarray(dists[r], dtype=np.float32))
+        out[r, valid_ids] = cos
+        valid_list.append(valid_ids)
+    return out, valid_list

@@ -2,7 +2,7 @@
 
 ## 1. Purpose
 
-`yaw` is a local-first persistent memory and multi-hop retrieval Librarian built on one plain SQLite database (`.yaw/yaw.db` with 5 tables: `chunks`, `chunk_fts`, `chunk_vocab`, `rabitq_index`, `citation_graph`).
+`yaw` is a local-first persistent memory and multi-hop retrieval Librarian built on one plain SQLite database (`.yaw/yaw.db` with 5 tables: `chunks`, `chunk_fts`, `chunk_vocab`, `embedding_meta`, `citation_graph`).
 
 - **Tier 0 — Primary Librarian Surface (`recall`, MCP):** Queries local corpora with **zero generative LLM dependency** (`yaw/retrieval/`, `yaw/runtime/`), returning disk-verified spans, multi-hop citation/PMI evidence routes, and CocoIndex `fingerprint_str` staleness checks (`"sha256:..."` slip `content_hash`).
 - **Tier 1 — Daemon QA, Lazy SKOS Scouting & Optimization Harness (`qa`, `optimize dspy`):** Optional local SLM reader (`dspy.ReAct` + `dspy.GEPA`, `temperature=1.0` unconditionally) over `YawRuntime`-delegated disk-hydration tools (`yaw/qa.py`, `yaw/optimize/`), plus non-blocking SKOS-bridging `wiki_root` card synthesis (`yaw/wiki/`).
@@ -10,8 +10,8 @@
 
 ## 2. Epistemic Hierarchy (Zero-Theater Persistent Memory Contract)
 
-1. **Corpus Files on Disk Are Ground Truth:** `yaw.db` stores only pointer spans (`rel_path`, 1-indexed lines, byte/char offsets, AST islands), `source_hash` digests, `<f2>` `embedding_f16` vectors, `FTS5` lexical tokens, and compact `rabitq_index` / `citation_graph` artifacts—never authoritative copies of corpus prose. Every hydrated passage re-verifies physical bytes on disk.
-2. **Librarian Wiki Cards Carry Receipts (`yaw/wiki/`):** Human- or scout-curated Markdown cards under `wiki_root` carry explicit flow-YAML provenance (`sources`, `source_hash`) indexed under `wiki:` prefixes alongside high-density structured SKOS-bridging Markdown (`scope` disambiguation, `## Facts` `[chunk_id=<int>]` bullets compiled to CommonMark `[n]` footnotes + `## Sources` excluded from embeddings/FTS5/`Keff`, and `## Aliases` `skos:altLabel` terms grounded in verified `sources` / `index.doc_titles`, optionally compiled into `yaw/compiled_scout.json` or `.yaw/compiled_scout.json` with zero new SQLite tables). All read surfaces lazily verify returned `wiki:` cards against physical disk via the same provenance helper as read-only `yaw lint` (flagging drifted cards `stale_on_disk=True`, `text=""` even in Tier-0), and live Tier-1 scouting never clobbers fresh existing cards or fabricates `[chunk_id=<int>]` citations.
+1. **Corpus Files on Disk Are Ground Truth:** `yaw.db` stores only pointer spans (`rel_path`, 1-indexed lines, byte/char offsets, AST islands), `source_hash` digests, `<f2>` `embedding_f16` vectors, `FTS5` lexical tokens, and compact `embedding_meta` / `citation_graph` artifacts (paired with derived 4-bit `.ivf.<gen>.rabitq` sidecars for full-corpus Stage I/II geometry, with zero 1-bit `rabitq_index` double-storage)—never authoritative copies of corpus prose. Every hydrated passage re-verifies physical bytes on disk.
+2. **Librarian Wiki Cards Carry Receipts (`yaw/wiki/`):** Human- or scout-curated Markdown cards under `wiki_root` carry explicit flow-YAML provenance (`sources`, `source_hash`) indexed under `wiki:` prefixes alongside high-density structured SKOS-bridging Markdown (`scope` disambiguation, `## Facts` `[chunk_id=<int>]` bullets compiled to CommonMark `[n]` footnotes + `## Sources` excluded from embeddings/FTS5, and `## Aliases` `skos:altLabel` terms grounded in verified `sources` / `index.doc_titles`, optionally compiled into `yaw/compiled_scout.json` or `.yaw/compiled_scout.json` with zero new SQLite tables). All read surfaces lazily verify returned `wiki:` cards against physical disk via the same provenance helper as read-only `yaw lint` (flagging drifted cards `stale_on_disk=True`, `text=""` even in Tier-0), and live Tier-1 scouting never clobbers fresh existing cards or fabricates `[chunk_id=<int>]` citations.
 3. **External Hook Separation:** `yaw` exposes filesystem watching + Streamable HTTP MCP and never couples to a specific agent harness plugin. Projected session logs or external hooks write Markdown into a watched folder cleanly outside `yaw/`.
 
 ## 3. Non-Goals & Retired Stack
@@ -30,7 +30,7 @@ All production code obeys a strict monotonic layer DAG enforced by [test_archite
 ```text
 yaw/
 ├── core/        # L0: stdlib-only config, types, atomic I/O, 500-line FIFO logger
-├── retrieval/   # L1: Read-only WAL RaBitQ, FTS5, cyclic diffusion, Keff, explanatory forest, disk hydration
+├── retrieval/   # L1: Read-only WAL 4-bit IVF, FTS5, pure-Hilbert superspace geometry & transport (geometry.py), explanatory forest, disk hydration (1-HTTP query recall; 0 1-bit RaBitQ/Keff)
 ├── datasets/    # L1: Content-addressed v2 dataset bundles, singleton disjoint slicing, & evaluation metrics
 ├── pipeline/    # L2: CocoIndex 1.2.0 AST chunking, LMDB memo, SQLite/FTS5/artifact reconciliation
 ├── wiki/        # L2: Provenance-verified SKOS-bridging Markdown cards, create_lm, compiled_scout.json loader, & yaw lint

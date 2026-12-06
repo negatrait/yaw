@@ -658,10 +658,21 @@ def test_fast_recall_tool_and_internal_heal_route(tmp_path: Path) -> None:
                     )
                     assert capped_res.data["results"] and len(capped_res.data["results"][0]["text"]) <= 40
 
-                    # fast=True skips sentence Keff embedding roundtrip (1 embed call for query only)
+                    # Single query-only embed HTTP call regardless of fast; fast=True suppresses Scout queueing
                     call_counts["embed"] = 0
-                    fast_res = await client.call_tool("recall", {"query": "orbital booster", "top_k": 2, "fast": True})
+                    fast_res = await client.call_tool(
+                        "recall", {"query": "orbital lunar cryo", "top_k": 2, "fast": True}
+                    )
                     assert fast_res.data["results"]
+                    assert "card_queued" not in fast_res.data
+                    assert call_counts["embed"] == 1
+
+                    call_counts["embed"] = 0
+                    full_res = await client.call_tool(
+                        "recall", {"query": "orbital lunar cryo", "top_k": 2, "fast": False}
+                    )
+                    assert full_res.data["results"]
+                    assert full_res.data["card_queued"] is True
                     assert call_counts["embed"] == 1
 
                     # /_internal/recall supports fast=True and validates fast is bool
@@ -674,7 +685,7 @@ def test_fast_recall_tool_and_internal_heal_route(tmp_path: Path) -> None:
                     ).status_code == 400
 
                     # Write a wiki card citing alpha, then drift alpha on disk
-                    cid = int(fast_res.data["results"][0]["chunk_id"])
+                    cid = int(r_fast.json()["results"][0]["chunk_id"])
                     await client.call_tool(
                         "write",
                         {

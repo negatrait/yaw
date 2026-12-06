@@ -164,16 +164,21 @@ async def admit_query_async(rt: YawRuntime, op_name: str) -> AsyncGenerator[None
         yield
 
 
+def _prepare_read_tuple(rt: YawRuntime) -> tuple[RetrievalIndex, Path, Path, Path | None]:
+    ensure_ready(rt)
+    db_path, corpus_root, wiki_root = resolve_rt_paths(rt)
+    return get_retrieval_index(rt), db_path, corpus_root, wiki_root
+
+
 @contextlib.asynccontextmanager
 async def admit_runtime_read(
     rt: YawRuntime, op_name: str, *, _admitted: bool = False
 ) -> AsyncGenerator[tuple[RetrievalIndex, Path, Path, Path | None]]:
     """Verify runtime readiness, admit query capacity, and yield `(index, db_path, corpus_root, wiki_root)`."""
-    ensure_ready(rt)
-    db_path, corpus_root, wiki_root = resolve_rt_paths(rt)
+    read_tuple = _prepare_read_tuple(rt)
     admit_cm = contextlib.nullcontext() if _admitted else admit_query_async(rt, op_name)
     async with admit_cm:
-        yield get_retrieval_index(rt), db_path, corpus_root, wiki_root
+        yield read_tuple
 
 
 @contextlib.contextmanager
@@ -181,11 +186,10 @@ def admit_sync_read(
     rt: YawRuntime, op_name: str, *, _admitted: bool = False
 ) -> Generator[tuple[RetrievalIndex, Path, Path, Path | None]]:
     """Verify readiness synchronously, admit query capacity, and yield `(index, db_path, corpus_root, wiki_root)`."""
-    ensure_ready(rt)
-    db_path, corpus_root, wiki_root = resolve_rt_paths(rt)
+    read_tuple = _prepare_read_tuple(rt)
     cm = contextlib.nullcontext() if _admitted else _acquire_query_slot(rt, op_name)
     with cm:
-        yield get_retrieval_index(rt), db_path, corpus_root, wiki_root
+        yield read_tuple
 
 
 @contextlib.asynccontextmanager

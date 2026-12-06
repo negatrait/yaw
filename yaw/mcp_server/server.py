@@ -21,7 +21,6 @@ from starlette.middleware import Middleware as StarletteMiddleware
 import yaw.runtime as yrt
 from yaw.core import YawConfig, YawRuntimeError, is_strict_int, strip_host_brackets
 from yaw.mcp_server.routes import (
-    MAX_RECALL_TOP_K,
     YawErrorMiddleware,
     register_http_routes,
     require_active_rt,
@@ -29,6 +28,7 @@ from yaw.mcp_server.routes import (
     status_payload,
 )
 from yaw.mcp_server.security import GuardState, HttpSecurityMiddleware, validate_bind_parts, validate_server_bind
+from yaw.runtime import MAX_RECALL_TOP_K
 
 if TYPE_CHECKING:
     from yaw.runtime import YawRuntime
@@ -41,8 +41,8 @@ _MCP_INSTRUCTIONS = (
     "recall(query, top_k=None, fast=False, max_chars=None) returns disk-verified slips for the explanatory graph "
     "with log_bf certainty, coverage, "
     "next candidates, cite/pmi links, stale drift flags on drifted wiki cards, and card_queued ('scout: queued' "
-    "in text) when background synthesis starts (fast=True skips Keff HTTP rescoring for sub-30ms recall; "
-    "max_chars caps each hydrated passage). "
+    "in text) when background synthesis starts (fast=True suppresses background Scout wiki queueing for this recall "
+    "request; max_chars caps each hydrated passage). "
     "Follow next/links with expand_neighbors(chunk_id, top_k=6) or read_chunk(chunk_id), and persist durable "
     "syntheses or raw notes via write(slug, title, body, target='wiki', source_chunk_ids=None, relations=None, "
     "kind='note', wait_for_sync=True). "
@@ -85,7 +85,7 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
             ),
         ] = None,
         fast: Annotated[
-            bool, Field(description="Skip sentence-level Keff HTTP rescoring for sub-30ms fast recall.")
+            bool, Field(description="Suppress background Scout wiki queueing for this recall request.")
         ] = False,
         max_chars: Annotated[
             int | None, Field(ge=1, description="Optional per-passage character cap preserving matched chunk lines.")

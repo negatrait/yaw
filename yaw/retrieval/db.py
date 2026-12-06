@@ -19,7 +19,7 @@ from yaw.core import DASH_RE, YawRuntimeError, is_strict_int
 from yaw.retrieval.types import CJK_RUN_RE, POSS_RE, ChunkColumns, empty_chunk_columns
 
 _REQUIRED_INDEX_TABLES: frozenset[str] = frozenset(
-    {"chunks", "chunk_fts", "chunk_vocab", "rabitq_index", "citation_graph"}
+    {"chunks", "chunk_fts", "chunk_vocab", "embedding_meta", "citation_graph"}
 )
 
 
@@ -147,7 +147,13 @@ def open_readonly_db(db_path: Path | str) -> sqlite3.Connection:
         factory=_LockedConnection,
     )
     try:
-        for pragma in ("busy_timeout=30000", "cache_size=-65536", "temp_store=MEMORY", "query_only=ON"):
+        for pragma in (
+            "busy_timeout=30000",
+            "cache_size=-65536",
+            "temp_store=MEMORY",
+            "mmap_size=268435456",
+            "query_only=ON",
+        ):
             conn.execute(f"PRAGMA {pragma}")
     except Exception:
         conn.close()
@@ -310,6 +316,44 @@ def freeze_column_buffers(bufs: ColumnBuffers) -> ChunkColumns:
     )
 
 
+def _process_fingerprint_batch(
+    rows: list[Any],
+    dim: int | None,
+    sum_vec: Any,
+    col_bufs: Any,
+    vec_h: Any,
+    src_h: Any,
+    compute_mean: bool,
+) -> tuple[int, Any]:
+    buf = bytearray() if compute_mean else None
+    for r in rows:
+        cid = int(r[0])
+        row_dim, ebytes = validate_chunk_embedding_bytes(r[1], cid, dim)
+        if dim is None:
+            dim = row_dim
+            if compute_mean:
+                sum_vec = np.zeros(dim, dtype=np.float64)
+        hash_chunk_metadata(r, cid, ebytes, vec_h, src_h)
+        if buf is not None:
+            buf.extend(ebytes)
+        if col_bufs is not None:
+            append_column_row(
+                col_bufs,
+                cid,
+                str(r[2]),
+                int(r[4]),
+                int(r[5]),
+                int(r[6]),
+                int(r[7]),
+                int(r[8]),
+                int(r[9]),
+            )
+    assert dim is not None
+    if buf is not None:
+        sum_vec += decode_f16_batch(buf, len(rows), dim).sum(axis=0, dtype=np.float64)
+    return dim, sum_vec
+
+
 def compute_db_fingerprints_and_mean(
     conn: sqlite3.Connection,
     *,
@@ -333,32 +377,7 @@ def compute_db_fingerprints_and_mean(
     n = 0
 
     while rows := cur.fetchmany(batch_size):
-        buf = bytearray() if compute_mean else None
-        for r in rows:
-            cid = int(r[0])
-            row_dim, ebytes = validate_chunk_embedding_bytes(r[1], cid, dim)
-            if dim is None:
-                dim = row_dim
-                if compute_mean:
-                    sum_vec = np.zeros(dim, dtype=np.float64)
-            hash_chunk_metadata(r, cid, ebytes, vec_h, src_h)
-            if buf is not None:
-                buf.extend(ebytes)
-            if col_bufs is not None:
-                append_column_row(
-                    col_bufs,
-                    cid,
-                    str(r[2]),
-                    int(r[4]),
-                    int(r[5]),
-                    int(r[6]),
-                    int(r[7]),
-                    int(r[8]),
-                    int(r[9]),
-                )
-        if buf is not None and dim is not None:
-            batch_f32 = decode_f16_batch(buf, len(rows), dim)
-            sum_vec += batch_f32.sum(axis=0, dtype=np.float64)
+        dim, sum_vec = _process_fingerprint_batch(rows, dim, sum_vec, col_bufs, vec_h, src_h, compute_mean)
         n += len(rows)
 
     if n == 0:

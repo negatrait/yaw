@@ -17,8 +17,8 @@ import pytest
 import yaw.retrieval as retrieval_mod
 import yaw.retrieval.blob as retrieval_blob
 import yaw.retrieval.db as retrieval_db
+import yaw.retrieval.geometry as retrieval_geometry
 import yaw.retrieval.operators as retrieval_operators
-import yaw.retrieval.rabitq as retrieval_rabitq
 from tests.retrieval.retrieval_helpers import (
     _EMBED_64,
     _index_corpus,
@@ -32,26 +32,24 @@ from yaw.retrieval import (
     build_recall_payload,
     build_retrieval_index,
     compute_db_fingerprints_and_mean,
+    compute_geometry_streaming,
     compute_index_artifacts,
-    compute_rabitq_streaming,
     empty_retrieval_index,
-    eval_pos_beta_nats_lut,
     expand_citation_neighbors,
     extract_title_keys,
     fetch_chunk_pointers,
     fetch_chunk_titles,
     format_recall_text,
+    grouped_l1_normalize,
     hydrate_ranked_passages,
     lexical_search,
     normalize_fts_unicode61,
     open_readonly_db,
-    rabitq_cosine_lut_positions,
-    rabitq_dot_lut,
     search_index,
     snapshot_tx,
     transform_vectors,
 )
-from yaw.retrieval.rabitq import build_rabitq_lut, build_rotator, pack_rabitq_soa, rotate_vectors
+from yaw.retrieval.geometry import build_rotator, rotate_vectors
 
 
 def test_retrieval_module_isolation_and_unicode61_normalization() -> None:
@@ -139,7 +137,7 @@ def test_index_not_ready_for_unmaterialized_stale_or_mismatched_metadata(tmp_pat
         assert exc_mode.value.code == "INDEX_NOT_READY"
 
     with contextlib.closing(sqlite3.connect(cfg.db_path)) as rw_conn:
-        rw_conn.execute("UPDATE rabitq_index SET vec_sha256 = 'stale_sha' WHERE id = 1")
+        rw_conn.execute("UPDATE embedding_meta SET vec_sha256 = 'stale_sha' WHERE id = 1")
         rw_conn.commit()
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
         with pytest.raises(YawRuntimeError) as exc_stale:
@@ -147,7 +145,7 @@ def test_index_not_ready_for_unmaterialized_stale_or_mismatched_metadata(tmp_pat
         assert exc_stale.value.code == "INDEX_NOT_READY"
 
     with contextlib.closing(sqlite3.connect(cfg.db_path)) as rw_conn:
-        rw_conn.execute("DROP TABLE rabitq_index")
+        rw_conn.execute("DROP TABLE embedding_meta")
         rw_conn.commit()
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
         with pytest.raises(YawRuntimeError) as exc_drop_r:
@@ -176,9 +174,9 @@ def test_missing_fts_vocab_corrupt_blobs_and_conn_none_raise_consistency_error(t
             expand_citation_neighbors(idx, int(idx.chunk_ids[0]), corpus_root=cfg.corpus_root, conn=None)
         assert exc_e_none.value.code == "CONSISTENCY_ERROR"
 
-    # Corrupt rabitq_index codes_blob -> CONSISTENCY_ERROR
+    # Corrupt embedding_meta mean_blob -> CONSISTENCY_ERROR
     with contextlib.closing(sqlite3.connect(cfg.db_path)) as rw_conn:
-        rw_conn.execute("UPDATE rabitq_index SET codes_blob = X'0001' WHERE id = 1")
+        rw_conn.execute("UPDATE embedding_meta SET mean_blob = X'0001' WHERE id = 1")
         rw_conn.commit()
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
         with pytest.raises(YawRuntimeError) as exc_blob:
@@ -207,7 +205,7 @@ def test_missing_fts_vocab_corrupt_blobs_and_conn_none_raise_consistency_error(t
         assert exc_fts_l.value.code == "CONSISTENCY_ERROR"
 
 
-def test_p8_streaming_rabitq_d_eff_lut_and_columnar_index(tmp_path: Path) -> None:
+def test_p8_streaming_geometry_d_eff_and_columnar_index(tmp_path: Path) -> None:
     # 1. Exact streaming vs brute-force parity across N in {0, 1, 64, 2500}
     for n_rows in (0, 1, 64, 2500):
         db_p = tmp_path / f"stream_{n_rows}.db"
@@ -218,13 +216,11 @@ def test_p8_streaming_rabitq_d_eff_lut_and_columnar_index(tmp_path: Path) -> Non
             assert fp_small[:4] == fp_big[:4]
             assert np.array_equal(fp_small[4].chunk_ids, fp_big[4].chunk_ids)
 
-            r_small = compute_rabitq_streaming(conn, batch_size=7)
-            r_big = compute_rabitq_streaming(conn, batch_size=16_384)
+            r_small = compute_geometry_streaming(conn, batch_size=7)
+            r_big = compute_geometry_streaming(conn, batch_size=16_384)
             assert r_small[:4] == r_big[:4]
-            assert np.array_equal(r_small[6], r_big[6])
             assert np.allclose(r_small[5], r_big[5], atol=1e-6)
-            assert np.allclose(r_small[7], r_big[7], atol=1e-6)
-            assert math.isclose(r_small[8], r_big[8], rel_tol=1e-6, abs_tol=1e-6)
+            assert math.isclose(r_small[6], r_big[6], rel_tol=1e-6, abs_tol=1e-6)
 
             if n_rows > 0:
                 mean_ref = raw_f32.mean(axis=0).astype(np.float32) if n_rows >= 2 else np.zeros(64, dtype=np.float32)
@@ -234,12 +230,8 @@ def test_p8_streaming_rabitq_d_eff_lut_and_columnar_index(tmp_path: Path) -> Non
                 pos_e = eig[eig > 1e-12]
                 probs = pos_e / float(pos_e.sum())
                 d_eff_svd = max(2.0, math.exp(-float(np.sum(probs * np.log(probs))))) if n_rows >= 2 else 64.0
-                rot = retrieval_rabitq.build_rotator(64)
-                codes_ref, ip_ref = retrieval_rabitq.pack_rabitq_soa(unit_ref, rot)
-                assert np.array_equal(r_small[6], codes_ref)
                 assert np.allclose(r_small[5], mean_ref, atol=1e-6)
-                assert np.allclose(r_small[7], ip_ref, atol=1e-5)
-                assert math.isclose(r_small[8], d_eff_svd, rel_tol=1e-6, abs_tol=1e-6)
+                assert math.isclose(r_small[6], d_eff_svd, rel_tol=1e-6, abs_tol=1e-6)
 
     # 2. Fail-fast consistency checks (NaN, bad byte length, missing chunk in fetch_chunk_pointers)
     nan_db = tmp_path / "stream_nan.db"
@@ -251,7 +243,7 @@ def test_p8_streaming_rabitq_d_eff_lut_and_columnar_index(tmp_path: Path) -> Non
         rw.commit()
     with contextlib.closing(open_readonly_db(nan_db)) as ro:
         with pytest.raises(YawRuntimeError) as exc_nan:
-            compute_rabitq_streaming(ro, batch_size=3)
+            compute_geometry_streaming(ro, batch_size=3)
         assert exc_nan.value.code == "CONSISTENCY_ERROR"
 
     bad_dim_db = tmp_path / "stream_dim.db"
@@ -261,30 +253,10 @@ def test_p8_streaming_rabitq_d_eff_lut_and_columnar_index(tmp_path: Path) -> Non
         rw.commit()
     with contextlib.closing(open_readonly_db(bad_dim_db)) as ro:
         with pytest.raises(YawRuntimeError) as exc_dim:
-            compute_rabitq_streaming(ro, batch_size=3)
+            compute_geometry_streaming(ro, batch_size=3)
         assert exc_dim.value.code == "CONSISTENCY_ERROR"
 
-    # 3. Cached Beta LUT & L1-blocked rabitq_dot_lut parity across multi-block (N=17000) and tail cosines
-    d_test = 18.5
-    lut, lut_diff, scale = retrieval_rabitq.build_beta_nats_lut(d_test)
-    cos_grid = np.linspace(0.0, 0.99999, 513, dtype=np.float64)
-    approx_nats = eval_pos_beta_nats_lut(cos_grid, d_test, lut, lut_diff, scale)
-    exact_nats = retrieval_rabitq.parametric_null_nats_vec(cos_grid, d_test)
-    assert np.allclose(approx_nats, exact_nats, atol=1e-6)
-
-    rng = np.random.default_rng(77)
-    x_u = rng.standard_normal((17_000, 64)).astype(np.float32)
-    x_u /= np.linalg.norm(x_u, axis=1, keepdims=True)
-    rot64 = retrieval_rabitq.build_rotator(64)
-    c17, _ = retrieval_rabitq.pack_rabitq_soa(x_u, rot64)
-    q_rot = rng.standard_normal(64).astype(np.float32)
-    dot_blk = retrieval_rabitq.rabitq_dot_lut(c17, q_rot, 64)
-    b_unpacked = retrieval_rabitq.unpack_1bit_bool(c17, np.arange(17_000, dtype=np.intp), 64)
-    x_sign = (b_unpacked.astype(np.float32) * np.float32(2.0) - np.float32(1.0)) * np.float32(1.0 / math.sqrt(64))
-    dot_ref = (x_sign @ q_rot).astype(np.float32)
-    assert np.allclose(dot_blk, dot_ref, atol=1e-5)
-
-    # 4. Zero-copy read-only idx.codes, O(log N) pos_of boundaries, & missing-row fetch_chunk_pointers
+    # 3. Preloaded vocab, O(log N) pos_of boundaries, & missing-row fetch_chunk_pointers
     cfg = make_test_config(tmp_path / "col_idx", chunk_size=300, chunk_overlap=0, min_chunk_size=20)
     assert cfg.corpus_root is not None and cfg.db_path is not None
     cfg.corpus_root.mkdir(parents=True)
@@ -293,8 +265,8 @@ def test_p8_streaming_rabitq_d_eff_lut_and_columnar_index(tmp_path: Path) -> Non
     _index_corpus(cfg)
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
         idx = build_retrieval_index(ro_conn)
-        assert idx.codes.flags.writeable is False
-        assert idx.codes.base is not None
+        assert idx.vocab_terms and len(idx.vocab_terms) == len(idx.vocab_docs)
+        assert idx.doc_out_deg is not None and idx.nonwiki_mask is not None
         assert idx.pos_of(int(idx.chunk_ids[0]) - 1) is None
         assert idx.pos_of(int(idx.chunk_ids[-1]) + 1) is None
         assert idx.pos_of(int(idx.chunk_ids[2])) == 2
@@ -377,7 +349,7 @@ def test_index_and_citation_graph_blob_corruption_guards(tmp_path: Path) -> None
     empty_corp.mkdir()
     with contextlib.closing(open_readonly_db(zero_chunks_db)) as ro:
         arts = compute_index_artifacts(ro, empty_corp)
-        assert arts.n_chunks == 0 and arts.codes_blob == b""
+        assert arts.n_chunks == 0 and arts.mean_blob == b""
 
     assert retrieval_operators.build_dc_csr(np.zeros(0, dtype=np.uint32), 0)[0].tolist() == [0]
     assert extract_title_keys("   ") == []
@@ -403,17 +375,10 @@ def test_index_and_citation_graph_blob_corruption_guards(tmp_path: Path) -> None
 
     sql_mutations: list[tuple[str, tuple[Any, ...], str]] = [
         ("DROP TABLE citation_graph", (), "INDEX_NOT_READY"),
-        ("DELETE FROM rabitq_index", (), "INDEX_NOT_READY"),
+        ("DELETE FROM embedding_meta", (), "INDEX_NOT_READY"),
         ("DELETE FROM citation_graph", (), "INDEX_NOT_READY"),
-        ("UPDATE rabitq_index SET n_words = 99 WHERE id = 1", (), "CONSISTENCY_ERROR"),
-        ("UPDATE rabitq_index SET ip_norm_blob = X'00' WHERE id = 1", (), "CONSISTENCY_ERROR"),
-        ("UPDATE rabitq_index SET mean_blob = X'00' WHERE id = 1", (), "CONSISTENCY_ERROR"),
-        ("UPDATE rabitq_index SET d_eff_shannon = 1.0 WHERE id = 1", (), "CONSISTENCY_ERROR"),
-        (
-            "UPDATE rabitq_index SET ip_norm_blob = ? WHERE id = 1",
-            (np.zeros(idx.size, dtype="<f4").tobytes(),),
-            "CONSISTENCY_ERROR",
-        ),
+        ("UPDATE embedding_meta SET mean_blob = X'00' WHERE id = 1", (), "CONSISTENCY_ERROR"),
+        ("UPDATE embedding_meta SET d_eff_shannon = 1.0 WHERE id = 1", (), "CONSISTENCY_ERROR"),
         ("UPDATE citation_graph SET vec_sha256 = 'stale_cg' WHERE id = 1", (), "INDEX_NOT_READY"),
     ]
     for i, (stmt, params, exp_code) in enumerate(sql_mutations):
@@ -449,67 +414,36 @@ def test_index_and_citation_graph_blob_corruption_guards(tmp_path: Path) -> None
         assert exc_cg.value.code == "CONSISTENCY_ERROR"
 
     # Unsorted fx sorts cleanly; duplicate fx raises CONSISTENCY_ERROR; masked edge/PMI subsets hit empty guards
+    unit_synth = np.eye(idx.size, idx.dim, dtype=np.float32)
     unsorted_cg = replace(cg, fi=np.array([0, 2, 2, 2, 2, 2], dtype=np.int32), fx=np.array([2, 1], dtype=np.int32))
-    ops_sorted = retrieval_operators.build_diffusion_operators(
-        unsorted_cg, idx.path_idx, codes=idx.codes, dim=idx.dim, d_eff=idx.d_eff
-    )
+    ops_sorted = retrieval_operators.build_diffusion_operators(unsorted_cg, idx.path_idx, unit_vecs=unit_synth)
     assert ops_sorted.edge_f_cols is not None and ops_sorted.edge_f_cols.tolist() == [1, 2]
 
     dup_cg = replace(cg, fi=np.array([0, 2, 2, 2, 2, 2], dtype=np.int32), fx=np.array([1, 1], dtype=np.int32))
     with pytest.raises(YawRuntimeError) as exc_dup:
-        retrieval_operators.build_diffusion_operators(
-            dup_cg, idx.path_idx, codes=idx.codes, dim=idx.dim, d_eff=idx.d_eff
-        )
+        retrieval_operators.build_diffusion_operators(dup_cg, idx.path_idx, unit_vecs=unit_synth)
     assert exc_dup.value.code == "CONSISTENCY_ERROR"
 
     # Mask all non-geo docs so fx & cpmi edges are filtered out while geo_0 remains eligible
     geo0_only = np.array([p == "geo_0.md" for p in idx.distinct_paths], dtype=bool)[idx.path_idx]
-    ops_masked = retrieval_operators.build_diffusion_operators(
-        cg, idx.path_idx, codes=idx.codes, dim=idx.dim, d_eff=idx.d_eff, eligible=geo0_only
-    )
+    ops_masked = retrieval_operators.build_diffusion_operators(cg, idx.path_idx, eligible=geo0_only)
     assert ops_masked.d_own is None and ops_masked.p2c is None
 
 
-def test_rabitq_boundary_and_non_byte_aligned_dims() -> None:
-    assert retrieval_rabitq.compute_shannon_d_eff(np.zeros((1, 16), dtype=np.float32)) == 16.0
-    assert retrieval_rabitq.compute_shannon_d_eff(np.zeros((4, 8), dtype=np.float32)) == 4.0
+def test_geometry_boundary_and_non_byte_aligned_dims() -> None:
+    assert retrieval_geometry.compute_shannon_d_eff(np.zeros((1, 16), dtype=np.float32)) == 16.0
+    assert retrieval_geometry.compute_shannon_d_eff(np.zeros((4, 8), dtype=np.float32)) == 4.0
 
-    rot10 = retrieval_rabitq.build_rotator(10)
-    empty_c, empty_ip = retrieval_rabitq.pack_rabitq_soa(np.zeros((0, 10), dtype=np.float32), rot10)
-    assert empty_c.shape == (8, 0) and empty_ip.shape == (0,)
-    assert retrieval_rabitq.rabitq_dot_lut(empty_c, np.ones(10, dtype=np.float32), 10).size == 0
-    assert retrieval_rabitq.unpack_1bit_bool(empty_c, np.zeros(0, dtype=np.intp), 10).shape == (0, 10)
-    assert not hasattr(retrieval_rabitq, "unpack_1bit_signed")
-    assert retrieval_rabitq.pack_doc_1bit_codes(
-        empty_c, 10, np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32), 0
-    ).shape == (2, 0)
-    assert (
-        retrieval_rabitq.compute_edge_ham_cos(
-            empty_c, np.zeros((2, 1), dtype=np.uint8), np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32), 10
-        ).size
-        == 0
-    )
-
+    rot10 = build_rotator(10)
     rng = np.random.default_rng(11)
     vecs10 = rng.standard_normal((3, 10)).astype(np.float32)
     vecs10 /= np.linalg.norm(vecs10, axis=1, keepdims=True)
-    codes10, _ = retrieval_rabitq.pack_rabitq_soa(vecs10, rot10)
-    doc_codes10 = retrieval_rabitq.pack_doc_1bit_codes(
-        codes10, 10, np.array([0, 1, 2], dtype=np.int32), np.array([0, 0, 1], dtype=np.int32), 2
-    )
-    edge_cos10 = retrieval_rabitq.compute_edge_ham_cos(
-        codes10, doc_codes10, np.array([0, 2], dtype=np.int32), np.array([1, 0], dtype=np.int32), 10
-    )
-    assert edge_cos10.shape == (2,) and np.all(np.isfinite(edge_cos10))
+    rot_v10 = rotate_vectors(rot10, vecs10)
+    assert rot_v10.shape == (3, 10) and np.allclose(rot_v10 @ rot_v10.T, vecs10 @ vecs10.T, atol=1e-5)
 
-    assert retrieval_rabitq.grouped_softmax(np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.float64), 0).size == 0
-    cos_g = np.array([0.0, 0.35, 0.9], dtype=np.float64)
-    assert np.allclose(
-        eval_pos_beta_nats_lut(cos_g, 8.0, None, None, 0.0),
-        retrieval_rabitq.parametric_null_nats_vec(cos_g, 8.0),
-    )
-    assert retrieval_rabitq.sigmoid(35.0) == 1.0
-    assert retrieval_rabitq.sigmoid(-35.0) == 0.0
+    assert grouped_l1_normalize(np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.int32), 0).size == 0
+    norm_g = grouped_l1_normalize(np.array([2.0, 6.0, 3.0]), np.array([0, 0, 1], dtype=np.int32), 2)
+    assert np.allclose(norm_g, np.array([0.25, 0.75, 1.0], dtype=np.float32))
 
     with contextlib.closing(sqlite3.connect(":memory:")) as mem:
         mem.execute(
@@ -522,9 +456,9 @@ def test_rabitq_boundary_and_non_byte_aligned_dims() -> None:
             (vecs10[0].astype("<f2").tobytes(),),
         )
         with pytest.raises(ValueError):
-            compute_rabitq_streaming(mem, batch_size=0)
+            compute_geometry_streaming(mem, batch_size=0)
         with pytest.raises(YawRuntimeError) as exc_drift:
-            compute_rabitq_streaming(mem, pass1=(2, 10, "sha_v", "sha_s", np.zeros(10, dtype=np.float32)))
+            compute_geometry_streaming(mem, pass1=(2, 10, "sha_v", "sha_s", np.zeros(10, dtype=np.float32)))
         assert exc_drift.value.code == "CONSISTENCY_ERROR"
 
 
@@ -588,47 +522,3 @@ def test_format_passages_text_parity_and_readonly_uri_escaping(tmp_path: Path) -
     c.close()
     with contextlib.closing(open_readonly_db(db_file)) as ro:
         assert ro.execute("SELECT COUNT(*) FROM t").fetchone() == (0,)
-
-
-def test_rabitq_dot_lut_bit_exact_boundaries_and_positions() -> None:
-    rng = np.random.default_rng(7)
-    dims = (1, 7, 8, 13, 63, 64, 65, 128, 768)
-    counts = (0, 1, 8191, 8192, 16384, 32768, 35000)
-    max_n = counts[-1]
-
-    for dim in dims:
-        rot = build_rotator(dim)
-        vecs = rng.standard_normal((max_n, dim)).astype(np.float32)
-        vecs /= np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), np.float32(1e-12))
-        codes_full, ip_norm_full = pack_rabitq_soa(vecs, rot)
-        q = rng.standard_normal(dim).astype(np.float32)
-        q /= max(1e-12, float(np.linalg.norm(q)))
-        q_rot = rotate_vectors(rot, q)
-
-        active_bytes, lut = build_rabitq_lut(q_rot, dim)
-        assert active_bytes == (dim + 7) // 8 and lut.shape == (active_bytes, 256) and lut.dtype == np.float32
-
-        ref_full = np.zeros(max_n, dtype=np.float32)
-        for b in range(active_bytes):
-            ref_full += lut[b, codes_full[b]]
-
-        for n in counts:
-            codes_n = codes_full[:, :n]
-            dots = rabitq_dot_lut(codes_n, q_rot, dim)
-            assert dots.shape == (n,) and dots.dtype == np.float32
-            assert np.array_equal(dots, ref_full[:n])
-
-        expected_cos = (ref_full / np.maximum(ip_norm_full, 1e-6)).astype(np.float32)
-        assert rabitq_cosine_lut_positions(codes_full, ip_norm_full, q_rot, dim, np.zeros(0, dtype=np.intp)).size == 0
-
-        singleton_pos = np.array([16384], dtype=np.intp)
-        assert np.array_equal(
-            rabitq_cosine_lut_positions(codes_full, ip_norm_full, q_rot, dim, singleton_pos),
-            expected_cos[singleton_pos],
-        )
-
-        subset_pos = np.array([max_n - 1, 0, 8192, 8191, 16384, 32768, 77], dtype=np.intp)
-        assert np.array_equal(
-            rabitq_cosine_lut_positions(codes_full, ip_norm_full, q_rot, dim, subset_pos),
-            expected_cos[subset_pos],
-        )

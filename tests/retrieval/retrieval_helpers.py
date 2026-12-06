@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
-import math
 import sqlite3
 import struct
 import zlib
@@ -53,13 +52,26 @@ def _compute_exact_post(
     conn: sqlite3.Connection,
 ) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
     eligible = retrieval_fts_query.eligible_mask(idx)
-    n_eff = int(np.sum(eligible))
-    t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n_eff) + 1.0)))
-    assert idx.diffusion_ops is not None
-    _, _, post, _, _, _, _, _, _, _, _, _ = retrieval_search._score_query_evidence(
-        idx, q_vec, query_text, conn, eligible, [], n_eff, t_path, idx.diffusion_ops
+    q_raw = np.asarray(q_vec, dtype=np.float32).ravel()
+    n_eff = int(np.count_nonzero(eligible))
+    out = retrieval_search._score_and_transport_search(
+        conn,
+        idx,
+        q_raw,
+        query_text,
+        eligible,
+        [],
+        n_eff,
+        include_wiki=True,
+        c_root=None,
+        w_root=None,
+        r_root=None,
+        strict=True,
+        vec_cache={},
+        local_file_cache={},
+        local_ptr_cache={},
     )
-    return post, eligible
+    return out[3], eligible
 
 
 def _populate_synthetic_f16_db(db_path: Path, n_rows: int, dim: int, *, seed: int = 7) -> NDArray[np.float32]:

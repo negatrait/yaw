@@ -231,11 +231,9 @@ def make_isolated_readonly_tools(
                 conn=conn,
                 top_k=k,
                 pool_k=yr.recall_pool_k(k),
-                embed_fn=embed_fn,
                 corpus_root=corpus_root,
                 wiki_root=wiki_root,
                 raw_root=raw_root,
-                embedding_task_mode=task_mode,
             )
             passages, next_titles = hydrate_result_passages(
                 conn, index, res, corpus_root, k, wiki_root, raw_root=raw_root, max_chars=budget

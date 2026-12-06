@@ -1,702 +1,1272 @@
-"""Evidence fusion, Hop-0 frontier sharpening, and Tier-0 search orchestration."""
+"""HRSS-BF single-snapshot retrieval search with 4-bit IVF, multi-ray pursuit, and H_hyper."""
 
 from __future__ import annotations
 
 import math
+import re
 import sqlite3
 from collections.abc import Collection, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
 
-from yaw.core import ChunkPointer, EmbedFn, YawRuntimeError, is_wiki_rel_path, require_strict_int
+from yaw.core import ChunkPointer, YawRuntimeError, require_strict_int
 from yaw.retrieval.db import norm_entity_text, snapshot_tx
 from yaw.retrieval.diffusion import (
-    apply_tangent_steer_ops,
-    backfill_probed_cosines,
-    compute_query_cosines_with_probed,
-    diffuse_citation,
+    apply_hilbert_steer_ops,
+    compute_ray_cosines,
+    compute_stage1_cosines,
     fetch_point_vectors,
     prepare_query_vector,
+    transport_superspace_matrix,
 )
-from yaw.retrieval.fts_query import eligible_mask
-from yaw.retrieval.lexical import extract_multilingual_anchors, extract_title_references
-from yaw.retrieval.operators import build_diffusion_operators
-from yaw.retrieval.pointers import fetch_chunk_pointers
-from yaw.retrieval.rabitq import (
+from yaw.retrieval.forest import fit_explanatory_forest
+from yaw.retrieval.fts_query import eligible_mask, fts_quote, lru_match_postings, u61_vocab_key
+from yaw.retrieval.geometry import (
     compute_shannon_d_eff,
-    eval_pos_beta_nats_lut,
-    parametric_null_nats_vec,
-    sigmoid,
+    hilbert_proj_nats,
     transform_vectors,
 )
-from yaw.retrieval.ranking import build_search_result, distinct_pool, order_rescore_candidates
-from yaw.retrieval.rescore import (
+from yaw.retrieval.hydration import FileCache, hydrate_passage, resolve_roots
+from yaw.retrieval.lexical import (
     accumulate_lexical_nats,
-    apply_keff_rescore_mass,
+    collect_anchor_postings,
     extract_lexical_features,
-    prepare_keff_plan,
-    prune_inert_keff_candidates,
-    shannon_keff,
+    extract_multilingual_anchors,
+    extract_title_references,
+    sorted_pos_intersection,
 )
-from yaw.retrieval.types import TANGENT_COS_CLIP, DiffusionOperators, RetrievalIndex, SearchResult, SentenceRescorePlan
+from yaw.retrieval.operators import build_diffusion_operators
+from yaw.retrieval.pointers import fetch_chunk_pointers
+from yaw.retrieval.ranking import (
+    assemble_search_result,
+    select_distinct_or_top_frontier,
+    select_frontier_positions,
+)
+from yaw.retrieval.types import (
+    INV_E,
+    IVF_MIN_CHUNKS,
+    TANGENT_COS_CLIP,
+    WORD_TOK_RE,
+    CitationGraph,
+    DiffusionOperators,
+    HyperEdge,
+    RetrievalIndex,
+    SearchResult,
+    resolve_nonwiki_mask,
+)
 
 type _F32 = NDArray[np.float32]
 type _F64 = NDArray[np.float64]
+type _I32 = NDArray[np.int32]
 type _Bool = NDArray[np.bool_]
 
+_HAS_UPPER_OR_DIGIT_RE = re.compile(r"[A-Z0-9_]")
 
-def _empty_result_check(idx: RetrievalIndex, q_emb: _F32, conn: sqlite3.Connection) -> SearchResult:
-    q_chk = np.asarray(q_emb, dtype=np.float32).ravel()
-    valid_q = q_chk.shape[0] == idx.dim and bool(np.all(np.isfinite(q_chk)))
-    q_norm = float(np.linalg.norm(q_chk.astype(np.float64))) if valid_q else 0.0
-    if not math.isfinite(q_norm) or q_norm <= 1e-12:
-        raise YawRuntimeError("INVALID_INPUT", "Query embedding must match dim, be finite, and non-zero.")
-    with snapshot_tx(conn, require_fts=True):
-        pass
-    return SearchResult((), -math.inf, 0.0, 0.0, idx.d_eff, 0)
+
+def _select_seed_and_1hop_positions(
+    idx: RetrievalIndex,
+    e_sup_0: _F64,
+    elig: _Bool,
+    n_eff: int,
+    all_elig: bool,
+) -> list[int]:
+    elig_pos = np.arange(idx.size, dtype=np.intp) if all_elig else np.flatnonzero(elig)
+    if elig_pos.size == 0:
+        return []
+    m_0 = min(int(elig_pos.size), max(4, math.ceil(4.0 * math.log(n_eff + 1.0))))
+    f0_seeds = select_frontier_positions(idx, e_sup_0.astype(np.float32), elig_pos, m_0, all_elig=all_elig)
+    cg = idx.citation_graph
+    if cg is None or not f0_seeds:
+        return f0_seeds
+    k_nb = max(4, math.ceil(math.log(n_eff + 1.0)))
+    nb_set = set(f0_seeds)
+    fi, fx, dc_ptr, dc_idx = cg.fi, cg.fx, cg.dc_indptr, cg.dc_indices
+    for u_pos in f0_seeds[:k_nb]:
+        added = 0
+        for doc_d in fx[int(fi[u_pos]) : int(fi[u_pos + 1])].tolist():
+            d_int = int(doc_d)
+            for nb_pos in dc_idx[int(dc_ptr[d_int]) : int(dc_ptr[d_int + 1])].tolist():
+                nb_int = int(nb_pos)
+                if (all_elig or bool(elig[nb_int])) and nb_int not in nb_set:
+                    nb_set.add(nb_int)
+                    added += 1
+                    if added >= k_nb:
+                        break
+            if added >= k_nb:
+                break
+    return sorted(nb_set)
+
+
+def _score_seed_token(
+    tok: str, q_toks: set[str], prop_nouns: frozenset[str], has_up_dig: Any
+) -> tuple[str, int] | None:
+    if len(tok) < 3:
+        return None
+    if tok.isascii() and tok.isalpha() and tok.islower():
+        if tok in q_toks:
+            return None
+        return (tok, 3) if tok in prop_nouns else ((tok, 1) if len(tok) >= 4 else None)
+    low = tok.lower()
+    vkey = low if low.isascii() else u61_vocab_key(low)
+    if vkey in q_toks:
+        return None
+    if low in prop_nouns:
+        return vkey, 3
+    if has_up_dig(tok) is not None:
+        return vkey, 2
+    return (vkey, 1) if len(tok) >= 4 else None
+
+
+def _extract_hyper_candidates(
+    idx: RetrievalIndex,
+    seed_pos: Sequence[int],
+    ptr_cache: dict[int, ChunkPointer],
+    file_cache: FileCache,
+    q_eff: str,
+    k_edge: int,
+    corpus_root: Path,
+    wiki_root: Path | None,
+    raw_root: Path | None,
+) -> list[str]:
+    q_toks = {u61_vocab_key(t.lower()) for t in WORD_TOK_RE.findall(q_eff)}
+    prop_nouns = idx.citation_graph.prop_nouns if idx.citation_graph is not None else frozenset()
+    cand_info: dict[str, tuple[int, set[int], int]] = {}
+    seen_order = 0
+    has_up_dig = _HAS_UPPER_OR_DIGIT_RE.search
+    for p in seed_pos:
+        if (ptr := ptr_cache.get(p)) is None:
+            continue
+        hp = hydrate_passage(
+            ptr,
+            corpus_root,
+            strict=False,
+            prepend_title=True,
+            file_cache=file_cache,
+            path_cache=idx.resolved_path_cache,
+            wiki_root=wiki_root,
+            raw_root=raw_root,
+        )
+        if hp.stale_on_disk or not hp.text:
+            continue
+        doc_id = int(idx.path_idx[p])
+        for tok in WORD_TOK_RE.findall(hp.text):
+            if (scored := _score_seed_token(tok, q_toks, prop_nouns, has_up_dig)) is None:
+                continue
+            vkey, prio = scored
+            if (prev := cand_info.get(vkey)) is None:
+                cand_info[vkey] = (prio, {doc_id}, seen_order)
+                seen_order += 1
+            elif prio > prev[0]:
+                prev[1].add(doc_id)
+                cand_info[vkey] = (prio, prev[1], prev[2])
+            else:
+                prev[1].add(doc_id)
+    if not cand_info:
+        return []
+    return [
+        vk
+        for vk, _ in sorted(cand_info.items(), key=lambda kv: (-kv[1][0], -len(kv[1][1]), kv[1][2]))[
+            : max(32, 4 * k_edge)
+        ]
+    ]
+
+
+def _resolve_hyper_vocab_df(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    top_cands: list[str],
+    d_b: int,
+    k_edge: int,
+) -> list[tuple[str, int]]:
+    if idx.vocab_terms:
+        matched = [(df_v, vk) for vk in top_cands if 2 <= (df_v := idx.vocab_doc_cache.get(vk, 0)) <= d_b]
+        matched.sort()
+        return [(vk, df_v) for df_v, vk in matched[:k_edge]]
+    ph = ",".join("?" for _ in top_cands)
+    rows = conn.execute(
+        f"SELECT term, doc FROM main.chunk_vocab WHERE term IN ({ph}) AND doc >= 2 AND doc <= ? "
+        "ORDER BY doc ASC, term ASC LIMIT ?",
+        (*top_cands, d_b, k_edge),
+    ).fetchall()
+    return [(str(t), max(2, int(df_v))) for t, df_v in rows]
+
+
+def _accumulate_hyper_edges(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    vocab_rows: Sequence[tuple[str, int]],
+    f0_arr: _I32,
+    seed_pos: Sequence[int],
+    q_cos_up: _F32,
+    elig: _Bool,
+    all_elig: bool,
+    n_eff: int,
+) -> tuple[_F32, tuple[HyperEdge, ...]]:
+    f0_plus = np.asarray(sorted(set(f0_arr.tolist()) | set(seed_pos)), dtype=np.int32)
+    a_hyper_sq = np.zeros(idx.size, dtype=np.float64)
+    edges_out: list[HyperEdge] = []
+    pidx = idx.path_idx
+    for t_str, df_i in vocab_rows:
+        pts, truncated = lru_match_postings(
+            conn, idx, elig, fts_quote(t_str), idx.hyper_postings_cache, all_eligible=all_elig
+        )
+        if truncated or pts.size < 2 or (w_k := math.log((float(n_eff) + 1.0) / (float(df_i) + 0.5))) <= 0.0:
+            continue
+        ins = np.searchsorted(f0_plus, pts)
+        hm = (ins < f0_plus.size) & (f0_plus[np.minimum(ins, f0_plus.size - 1)] == pts)
+        if not bool(hm.any()) or (s_k := max(0.0, float(q_cos_up[pts[hm]].max()))) <= 0.0:
+            continue
+        edges_out.append((t_str, pts, w_k, s_k))
+        seed_docs = {int(d) for d in pidx[pts[hm]].tolist()}
+        amp_sq = w_k * (s_k * s_k)
+        if len(seed_docs) == 1:
+            sole_doc = next(iter(seed_docs))
+            if (cross := pts[pidx[pts] != sole_doc]).size > 0:
+                a_hyper_sq[cross] += amp_sq
+        else:
+            a_hyper_sq[pts] += amp_sq
+    if not edges_out:
+        return np.zeros(idx.size, dtype=np.float32), ()
+    return np.sqrt(a_hyper_sq).astype(np.float32), tuple(edges_out)
+
+
+def _extract_dynamic_hyperedges(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    file_cache: FileCache,
+    ptr_cache: dict[int, ChunkPointer],
+    q_eff: str,
+    q_cos_up: _F32,
+    e_sup_0: _F64,
+    f0_pos: Sequence[int],
+    elig_nw: _Bool,
+    elig_idx_arr: NDArray[np.intp],
+    all_elig_nw: bool,
+    n_eff: int,
+    *,
+    corpus_root: Path | None,
+    wiki_root: Path | None,
+    raw_root: Path | None,
+    strict: bool,
+) -> tuple[_F32, tuple[HyperEdge, ...]]:
+    if corpus_root is None or elig_idx_arr.size == 0:
+        return np.zeros(idx.size, dtype=np.float32), ()
+    ln_n = math.log(max(2, n_eff) + 1.0)
+    k_seed = min(int(elig_idx_arr.size), max(4, math.ceil(ln_n)))
+    seed_pos = select_distinct_or_top_frontier(
+        idx, e_sup_0.astype(np.float32), elig_idx_arr, k_seed, all_elig=all_elig_nw
+    )
+    if not seed_pos:
+        return np.zeros(idx.size, dtype=np.float32), ()
+    if missing_ptr := [p for p in seed_pos if p not in ptr_cache]:
+        ptr_cache.update(fetch_chunk_pointers(conn, idx, missing_ptr, strict=strict))
+    k_edge = max(4, math.ceil(2.0 * ln_n))
+    if not (
+        top_cands := _extract_hyper_candidates(
+            idx, seed_pos, ptr_cache, file_cache, q_eff, k_edge, corpus_root, wiki_root, raw_root
+        )
+    ):
+        return np.zeros(idx.size, dtype=np.float32), ()
+    d_b = max(4, math.ceil(math.sqrt(max(4, n_eff))))
+    vocab_rows = _resolve_hyper_vocab_df(conn, idx, top_cands, d_b, k_edge)
+    if not vocab_rows:
+        return np.zeros(idx.size, dtype=np.float32), ()
+    return _accumulate_hyper_edges(
+        conn, idx, vocab_rows, np.asarray(f0_pos, dtype=np.int32), seed_pos, q_cos_up, elig_nw, all_elig_nw, n_eff
+    )
+
+
+def _index_f0_anchors(
+    f0_pos: Sequence[int], lex_feats: Sequence[tuple[_I32, float]]
+) -> list[tuple[list[int], _I32, float]]:
+    f0_i32 = np.asarray(f0_pos, dtype=np.int32)
+    f0_ord = np.argsort(f0_i32)
+    f0_sorted = f0_i32[f0_ord]
+    return [(sorted_pos_intersection(pts, f0_sorted, f0_ord).tolist(), pts, float(w_a)) for pts, w_a in lex_feats]
+
+
+def _mark_covered_f0_anchors(
+    anc_f0: Sequence[tuple[list[int], _I32, float]],
+    covered_anc: set[int],
+    u_star: int,
+) -> None:
+    for a_i, (_, pts_arr, _) in enumerate(anc_f0):
+        if a_i not in covered_anc and pts_arr.size > 0:
+            ins = int(np.searchsorted(pts_arr, u_star))
+            if ins < pts_arr.size and int(pts_arr[ins]) == u_star:
+                covered_anc.add(a_i)
+
+
+def _build_ray_pursuit_seeds(
+    idx: RetrievalIndex,
+    f0_pos: Sequence[int],
+    f0_arr: NDArray[np.intp],
+    u_f0: _F32,
+    q_hat: _F32,
+    lex_feats: Sequence[tuple[_I32, float]],
+    h_hops: int,
+    ln_n: float,
+) -> tuple[list[int], list[float], list[_F32], set[int], _F64]:
+    ray_seeds: list[int] = []
+    ray_energies: list[float] = []
+    ray_vecs_u: list[_F32] = []
+    covered_anc: set[int] = set()
+    q_rem = q_hat.astype(np.float64).copy()
+    if not f0_pos:
+        return ray_seeds, ray_energies, ray_vecs_u, covered_anc, q_rem
+
+    anc_f0 = _index_f0_anchors(f0_pos, lex_feats)
+    seen_docs: set[int] = set()
+    f0_docs = idx.path_idx[f0_arr]
+    u_f0_64 = u_f0.astype(np.float64)
+    for r_step in range(h_hops):
+        rn = math.sqrt(float(q_rem @ q_rem))
+        c_rem = (u_f0_64 @ (q_rem / max(rn, 1e-8))) * rn if rn > 1e-6 else np.zeros(len(f0_pos))
+        e_rem = 0.5 * float(idx.d_eff) * np.square(np.maximum(0.0, c_rem))
+        for a_i, (hf0, _, w_a) in enumerate(anc_f0):
+            if a_i not in covered_anc and hf0:
+                e_rem[hf0] += w_a
+        for idx_f in range(len(f0_pos)):
+            if int(f0_docs[idx_f]) in seen_docs:
+                e_rem[idx_f] = -1e12
+        bf = int(e_rem.argmax())
+        if r_step > 0 and float(e_rem[bf]) < ln_n:
+            break
+        u_star = int(f0_pos[bf])
+        ray_seeds.append(u_star)
+        ray_energies.append(float(e_rem[bf]))
+        seen_docs.add(int(f0_docs[bf]))
+        us = u_f0_64[bf]
+        q_rem -= float(q_rem @ us) * us
+        ray_vecs_u.append(u_f0[bf])
+        _mark_covered_f0_anchors(anc_f0, covered_anc, u_star)
+    return ray_seeds, ray_energies, ray_vecs_u, covered_anc, q_rem
+
+
+def _build_single_ray(
+    q_hat: _F32,
+    us_f: _F32,
+    u_star: int,
+    e_sup_up: _F32,
+    f0_arr: NDArray[np.intp],
+    u_f0: _F32,
+    n_size: int,
+) -> tuple[_F32, float, _F32]:
+    qc_raw = q_hat - np.float32(float(np.dot(q_hat, us_f))) * us_f
+    qcn = float(np.linalg.norm(qc_raw))
+    qc_unit = (qc_raw / np.float32(qcn)) if qcn > 1e-6 else q_hat
+    pkt = np.zeros(n_size, dtype=np.float32)
+    if f0_arr.size > 0:
+        sim_r = np.maximum(0.0, u_f0 @ us_f)
+        if bool((mask_r := sim_r > np.float32(INV_E)).any()):
+            f_sel = f0_arr[mask_r]
+            sr = sim_r[mask_r]
+            pkt[f_sel] = (sr * sr * sr) * e_sup_up[f_sel]
+    pkt[u_star] = max(float(pkt[u_star]), 1.0, float(e_sup_up[u_star]))
+    if (pkt_nrm := float(np.linalg.norm(pkt))) > 1e-12:
+        pkt /= np.float32(pkt_nrm)
+    return qc_unit, min(1.0, qcn * qcn), pkt
+
+
+def _build_rays_and_gates(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    q_hat: _F32,
+    e_sup_up: _F32,
+    lex_n_f32: _F32,
+    psi_glob: _F32,
+    f0_arr: NDArray[np.intp],
+    u_f0: _F32,
+    ray_seeds: Sequence[int],
+    ray_vecs_u: Sequence[_F32],
+    tref_packets: Sequence[tuple[NDArray[np.intp], float]],
+    elig: _Bool,
+    n_eff: int,
+    vec_cache: dict[int, _F32],
+    strict: bool,
+    qr_rem_f32: _F32 | None = None,
+) -> tuple[_F32, _F32, _F32 | None]:
+    n_rays = len(ray_seeds)
+    n_tref = len(tref_packets)
+    n_size = idx.size
+    psi_0 = np.zeros((n_size, 1 + n_rays + n_tref), dtype=np.float32)
+    gate_mat = np.empty((n_size, 1 + n_rays + n_tref), dtype=np.float32)
+    psi_0[:, 0] = psi_glob
+    gate_mat[:, 0] = np.float32(1.0) + e_sup_up
+    for t_i, (pts, _) in enumerate(tref_packets):
+        vals = np.maximum(e_sup_up[pts], np.float32(1e-3))
+        psi_0[pts, 1 + n_rays + t_i] = vals / np.float32(max(float(np.linalg.norm(vals)), 1e-12))
+        gate_mat[:, 1 + n_rays + t_i] = gate_mat[:, 0]
+    if n_rays == 0 and qr_rem_f32 is None:
+        return psi_0, gate_mat, None
+
+    qc_units: list[_F32] = []
+    alpha_r2s: list[float] = []
+    for r_i, u_star in enumerate(ray_seeds):
+        qc_u, alpha_r2, pkt = _build_single_ray(q_hat, ray_vecs_u[r_i], u_star, e_sup_up, f0_arr, u_f0, n_size)
+        qc_units.append(qc_u)
+        alpha_r2s.append(alpha_r2)
+        psi_0[:, r_i + 1] = pkt
+
+    if qr_rem_f32 is not None:
+        qc_units.append(qr_rem_f32)
+    q_batch = np.ascontiguousarray(np.vstack(qc_units), dtype=np.float32)
+    cos_mat = compute_ray_cosines(conn, idx, q_batch, vec_cache, elig=elig, n_eff=n_eff, strict=strict)
+    np.maximum(cos_mat, np.float32(0.0), out=cos_mat)
+    if f0_arr.size > 0:
+        cos_mat[:, f0_arr] = np.maximum(np.float32(0.0), (u_f0 @ q_batch.T).T)
+    if n_rays > 0:
+        base_gate = np.float32(1.0) + lex_n_f32
+        scales = np.asarray(alpha_r2s, dtype=np.float64)
+        gate_mat[:, 1 : 1 + n_rays] = base_gate[:, None] + (
+            hilbert_proj_nats(cos_mat[:n_rays].T, idx.d_eff) * scales[None, :]
+        ).astype(np.float32)
+    c_unc = cos_mat[-1] if qr_rem_f32 is not None else None
+    return psi_0, gate_mat, c_unc
+
+
+def _compute_comb_rank_field(
+    e_sup_up: _F32,
+    e_max: float,
+    sup_field_norm: _F32,
+    wiki_bridged: _Bool,
+    e_wiki_rel: _F64,
+    wiki_hit: _Bool,
+    *,
+    include_wiki: bool,
+) -> _F32:
+    sfn_rel = sup_field_norm / max(float(sup_field_norm.max()), 1e-9)
+    base_e = e_sup_up / e_max
+    base_comb = ((np.float32(2.0) * base_e + sfn_rel) / np.float32(3.0)).astype(np.float32)
+    if include_wiki:
+        if bool(wiki_bridged.any()) and bool(wiki_hit.any()):
+            wiki_floor = float(base_comb[wiki_hit].min()) * (1.0 - 1e-6)
+            return np.where(wiki_bridged, np.minimum(base_comb, np.float32(wiki_floor)), base_comb)
+        return base_comb
+    if bool(wiki_bridged.any()):
+        eff_e = np.where(wiki_bridged, np.maximum(base_e, e_wiki_rel), base_e)
+        return ((np.float32(2.0) * eff_e + sfn_rel) / np.float32(3.0)).astype(np.float32)
+    return base_comb
+
+
+def _wiki_bridge_targets(
+    idx: RetrievalIndex,
+    steered: DiffusionOperators,
+    e_sup_up: _F32,
+    nonwiki_mask: _Bool,
+    wiki_hit: _Bool,
+    elig_nw: _Bool,
+) -> tuple[_Bool, _F64]:
+    n = idx.size
+    empty_mask = np.zeros(n, dtype=bool)
+    empty_rel = np.zeros(n, dtype=np.float64)
+    if steered.edge_f_rows is None or steered.edge_f_cols is None or not bool(wiki_hit.any()):
+        return empty_mask, empty_rel
+    row_mask = wiki_hit[steered.edge_f_rows]
+    if not bool(row_mask.any()):
+        return empty_mask, empty_rel
+    nd = max(len(idx.distinct_paths), 1)
+    doc_wiki_e = np.zeros(nd, dtype=np.float64)
+    np.maximum.at(doc_wiki_e, steered.edge_f_cols[row_mask], e_sup_up[steered.edge_f_rows[row_mask]])
+    chunk_wiki_e = doc_wiki_e[idx.path_idx]
+    bridge_mask = elig_nw & nonwiki_mask & (chunk_wiki_e > 0.0)
+    return bridge_mask, (chunk_wiki_e / max(float(e_sup_up.max()), 1.0))
+
+
+def _combine_ray_fields(
+    idx: RetrievalIndex,
+    psi_acc: _F32,
+    ray_seeds: Sequence[int],
+    ray_energies: Sequence[float],
+    tref_packets: Sequence[tuple[NDArray[np.intp], float]],
+    e_max: float,
+    ln_n: float,
+    q_cos_up: _F32,
+    lex_n: _F64,
+    elig_nw: _Bool,
+    all_elig_nw: bool,
+    wiki_bridged: _Bool,
+) -> _F32:
+    p0_peak = max(float(psi_acc[:, 0].max()), 1e-9)
+    scaled_cols = [psi_acc[:, 0]]
+    cg = idx.citation_graph
+    n_rays = len(ray_seeds)
+    for r_i, u_star in enumerate(ray_seeds):
+        col_c = psi_acc[:, r_i + 1].copy()
+        pk_full = float(col_c.max())
+        doc_star = int(idx.path_idx[u_star])
+        if cg is not None:
+            sibs = cg.dc_indices[int(cg.dc_indptr[doc_star]) : int(cg.dc_indptr[doc_star + 1])]
+            col_c[sibs] = np.float32(0.0)
+        else:
+            col_c[u_star] = np.float32(0.0)
+        ray_wt = min(1.0, max(0.0, ray_energies[r_i] / e_max))
+        if pk_full > 1e-9 and ray_wt > 1e-6:
+            scaled_cols.append(np.float32(INV_E * ray_wt * (p0_peak / pk_full)) * col_c)
+    for t_i, (_, e_t) in enumerate(tref_packets):
+        col_t = psi_acc[:, 1 + n_rays + t_i]
+        if (pk_t := float(col_t.max())) > 1e-9 and e_t > 1e-6:
+            w_t = e_t / (e_t + ln_n)
+            scaled_cols.append(np.float32(w_t * (p0_peak / pk_t)) * col_t)
+    sup_field_norm = np.sqrt(np.sum(np.square(np.column_stack(scaled_cols)), axis=1)).astype(np.float32)
+    gate_sem_lex = np.where((q_cos_up > 0.0) | (lex_n > 0.0) | wiki_bridged, np.float32(1.0), np.float32(INV_E))
+    sup_field_norm *= gate_sem_lex
+    if not all_elig_nw:
+        sup_field_norm[~elig_nw] = 0.0
+    return sup_field_norm
+
+
+def _append_uncovered_ray_pool(
+    idx: RetrievalIndex,
+    c_unc: _F32 | None,
+    q_rem_nrm: float,
+    covered_anc: set[int],
+    lex_feats: Sequence[tuple[_I32, float]],
+    elig_nw: _Bool,
+    elig_idx_arr: NDArray[np.intp],
+    all_elig_nw: bool,
+    h_hops: int,
+    ln_n: float,
+    pool_list: list[int],
+    pool_seen: set[int],
+) -> None:
+    if c_unc is None or q_rem_nrm <= INV_E or elig_idx_arr.size == 0:
+        return
+    if not all_elig_nw:
+        c_unc = c_unc.copy()
+        c_unc[~elig_nw] = 0.0
+    alpha_rem2 = min(1.0, q_rem_nrm * q_rem_nrm)
+    e_unc = alpha_rem2 * hilbert_proj_nats(c_unc, idx.d_eff)
+    for a_i, (pts, w_a) in enumerate(lex_feats):
+        if a_i not in covered_anc:
+            e_unc[pts] += float(w_a)
+    if float(e_unc.max()) <= ln_n:
+        return
+    for bu in select_frontier_positions(idx, e_unc.astype(np.float32), elig_idx_arr, h_hops, all_elig=all_elig_nw):
+        if bu not in pool_seen and float(e_unc[bu]) > ln_n:
+            pool_list.append(bu)
+            pool_seen.add(bu)
+
+
+def _collect_tref_top_positions(
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+    e_scores: _F64 | _F32,
+    elig_mask: _Bool,
+    all_elig: bool,
+    *,
+    per_entity: int = 1,
+) -> list[int]:
+    out: list[int] = []
+    seen: set[int] = set()
+    for _, pos_tuple, _, _ in q_trefs:
+        pts_ok = [p for p in pos_tuple if all_elig or bool(elig_mask[p])]
+        if not pts_ok:
+            continue
+        if per_entity == 1:
+            best_p = max(pts_ok, key=lambda p: float(e_scores[p]))
+            if best_p not in seen:
+                out.append(best_p)
+                seen.add(best_p)
+        else:
+            pts_ok.sort(key=lambda p: float(e_scores[p]), reverse=True)
+            for p in pts_ok[:per_entity]:
+                if p not in seen:
+                    out.append(p)
+                    seen.add(p)
+    return out
+
+
+def _build_tref_packets(
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+    e_sup_up: _F32,
+    elig_nw: _Bool,
+    all_elig_nw: bool,
+) -> list[tuple[NDArray[np.intp], float]]:
+    if len(q_trefs) < 2:
+        return []
+    packets: list[tuple[NDArray[np.intp], float]] = []
+    for _, pos_tuple, _, _ in q_trefs:
+        if pts_list := [p for p in pos_tuple if all_elig_nw or bool(elig_nw[p])]:
+            pts = np.asarray(pts_list, dtype=np.intp)
+            packets.append((pts, float(e_sup_up[pts].max())))
+    return packets
+
+
+def _build_superspace_pool(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    comb_rank_field: _F32,
+    psi_acc: _F32,
+    a_hyper: _F32,
+    e_sup_up: _F32,
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+    c_unc: _F32 | None,
+    q_rem_nrm: float,
+    covered_anc: set[int],
+    ray_seeds: Sequence[int],
+    lex_feats: Sequence[tuple[_I32, float]],
+    elig_nw: _Bool,
+    elig_idx_arr: NDArray[np.intp],
+    all_elig_nw: bool,
+    m_sup: int,
+    h_hops: int,
+    ln_n: float,
+    vec_cache: dict[int, _F32],
+    strict: bool,
+) -> list[int]:
+    pool_list = select_distinct_or_top_frontier(idx, comb_rank_field, elig_idx_arr, m_sup, all_elig=all_elig_nw)
+    pool_seen = set(pool_list)
+    for u_star in ray_seeds:
+        if u_star not in pool_seen:
+            pool_list.append(u_star)
+            pool_seen.add(u_star)
+    if len(q_trefs) >= 2:
+        for tp in _collect_tref_top_positions(q_trefs, e_sup_up, elig_nw, all_elig_nw, per_entity=1):
+            if tp not in pool_seen:
+                pool_list.append(tp)
+                pool_seen.add(tp)
+    _append_uncovered_ray_pool(
+        idx,
+        c_unc,
+        q_rem_nrm,
+        covered_anc,
+        lex_feats,
+        elig_nw,
+        elig_idx_arr,
+        all_elig_nw,
+        h_hops,
+        ln_n,
+        pool_list,
+        pool_seen,
+    )
+    k_ray_pool = max(h_hops, math.ceil(ln_n))
+    for col_i in range(1, psi_acc.shape[1]):
+        for bu in select_distinct_or_top_frontier(
+            idx, psi_acc[:, col_i], elig_idx_arr, k_ray_pool, all_elig=all_elig_nw
+        ):
+            if bu not in pool_seen and float(psi_acc[bu, col_i]) > 0.0:
+                pool_list.append(bu)
+                pool_seen.add(bu)
+    if float(a_hyper.max()) > 1e-9:
+        for bu in select_distinct_or_top_frontier(
+            idx, a_hyper, elig_idx_arr, max(4, math.ceil(ln_n)), all_elig=all_elig_nw
+        ):
+            if bu not in pool_seen and float(a_hyper[bu]) > 0.0:
+                pool_list.append(bu)
+                pool_seen.add(bu)
+    cap_pool = min(int(elig_idx_arr.size), m_sup + max(8, math.ceil(2.0 * ln_n)))
+    superspace_pool = pool_list[:cap_pool]
+    fetch_point_vectors(conn, idx, superspace_pool, vec_cache, strict=strict)
+    return [p for p in superspace_pool if p in vec_cache]
 
 
 def _validate_search_inputs(
     idx: RetrievalIndex,
-    q_emb: _F32,
     conn: sqlite3.Connection | None,
     top_k: int | None,
     pool_k: int | None,
     path_glob: str | None,
-    masked: Collection[str] | None,
-    excl_cids: Sequence[int] | None,
-) -> tuple[_Bool, list[int], int] | SearchResult:
+    masked_rel_paths: Collection[str] | None,
+    exclude_chunk_ids: Collection[int] | None,
+) -> tuple[int | None, NDArray[np.bool_], list[int], int] | None:
     if top_k is not None:
         require_strict_int(top_k, "top_k", min_value=1)
-    if pool_k is not None:
-        require_strict_int(pool_k, "pool_k", min_value=1)
+    eff_pool_k = None if pool_k is None else require_strict_int(pool_k, "pool_k", min_value=1)
     if conn is None:
         raise YawRuntimeError("CONSISTENCY_ERROR", "search_index requires an active SQLite connection.")
     if idx.size == 0:
-        return SearchResult((), -math.inf, 0.0, 0.0, idx.d_eff, 0)
-    if idx.citation_graph is None or idx.diffusion_ops is None or idx.rotator is None:
-        raise YawRuntimeError("CONSISTENCY_ERROR", "RetrievalIndex is missing CitationGraph or DiffusionOperators.")
-    elig = eligible_mask(idx, path_glob=path_glob, masked_rel_paths=masked)
-    excl_pos = [p for cid in (excl_cids or ()) if (p := idx.pos_of(int(cid))) is not None]
-    if excl_pos:
-        elig[excl_pos] = False
-    n_eff = idx.size if (path_glob is None and not bool(masked) and not excl_pos) else int(np.sum(elig))
-    return _empty_result_check(idx, q_emb, conn) if n_eff == 0 else (elig, excl_pos, n_eff)
-
-
-def _select_frontier_positions(
-    idx: RetrievalIndex, a0: _F32, elig_pos: NDArray[np.intp], m_f: int, *, all_elig: bool = False
-) -> list[int]:
-    a0_e = a0 if all_elig else a0[elig_pos]
-    if m_f < int(elig_pos.size):
-        cut = float(a0_e[np.argpartition(-a0_e, m_f - 1)[:m_f]].min())
-        above = np.flatnonzero(a0_e > cut) if all_elig else elig_pos[a0_e > cut]
-        tied = np.flatnonzero(a0_e == cut) if all_elig else elig_pos[a0_e == cut]
-        cand_e = np.concatenate((above, tied[np.argsort(idx.chunk_ids[tied])[: m_f - int(above.size)]]))
-    else:
-        cand_e = elig_pos
-    return list(map(int, cand_e[np.lexsort((idx.chunk_ids[cand_e], -a0[cand_e]))]))
-
-
-def _sharpen_hop0_frontier(
-    conn: sqlite3.Connection,
-    idx: RetrievalIndex,
-    a0: _F32,
-    q_hat: _F32,
-    lex_n: _F64,
-    elig: _Bool,
-    n_eff: int,
-    t_path: float,
-    cache: dict[int, _F32],
-    sem_n: _F64 | None = None,
-    strict: bool = True,
-) -> _F32:
-    all_elig = n_eff == idx.size
-    elig_pos = np.arange(idx.size, dtype=np.intp) if all_elig else np.flatnonzero(elig)
-    if (m_f := min(64, max(5, math.ceil(math.sqrt(n_eff))), int(elig_pos.size))) <= 1:
-        return a0
-    f_pos = _select_frontier_positions(idx, a0, elig_pos, m_f, all_elig=all_elig)
-    fetch_point_vectors(conn, idx, f_pos, cache, strict=strict)
-    if not strict and len(f_pos := [p for p in f_pos if p in cache]) <= 1:
-        return a0
-    v_mat = np.vstack([cache[p] for p in f_pos]).astype(np.float32, copy=False)
-    q_c = np.clip(v_mat.astype(np.float64) @ q_hat.astype(np.float64), -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
-    sem_f16 = parametric_null_nats_vec(np.maximum(0.0, q_c), idx.d_eff)
-    v_til = transform_vectors(v_mat, np.mean(v_mat, axis=0))
-    cor_c = np.maximum(
-        0.0, np.clip(v_til.astype(np.float64) @ v_til[0].astype(np.float64), -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
-    )
-    cor_nats = parametric_null_nats_vec(cor_c, compute_shannon_d_eff(v_til))
-    cor_nats[0], pos_arr = 0.0, np.asarray(f_pos, dtype=np.intp)
-    if sem_n is not None:
-        sem_n[pos_arr] = sem_f16
-    if (mass_f := float(a0[pos_arr].sum())) <= 1e-12:
-        return a0
-    ev_f = (sem_f16 + lex_n[pos_arr] + cor_nats) / t_path
-    ex_f = np.exp(ev_f - float(ev_f.max()))
-    a0_sharp = a0.copy()
-    a0_sharp[pos_arr] = (ex_f / max(float(ex_f.sum()), 1e-12)).astype(np.float32) * mass_f
-    return a0_sharp
-
-
-def _apply_title_ref_noisy_or(
-    ops: DiffusionOperators,
-    post: _F32,
-    q_trefs: list[tuple[str, tuple[int, ...], float, int]],
-    sem_n: _F64,
-    l_vec: _F32,
-    el_f: _F32 | None,
-    elig: _Bool,
-    n_eff: int,
-    t_path: float,
-) -> _F32:
-    if len(q_trefs) < 2:
-        return post
-    all_elig = el_f is None
-    nrel, log_n1 = 1.0 - np.clip(post.astype(np.float64), 0.0, 1.0), math.log(n_eff + 1.0)
-    for _, pt, _, _ in q_trefs:
-        ept = list(pt) if all_elig else [p for p in pt if elig[p]]
-        if not ept:
-            continue
-        wg = sigmoid(max(float(sem_n[p]) for p in ept) - log_n1)
-        sc_g = np.array([sem_n[p] / t_path for p in ept], dtype=np.float64)
-        ex_g = np.exp(sc_g - float(sc_g.max()))
-        ag = np.zeros(post.size, dtype=np.float32)
-        ag[ept] = (ex_g / max(float(ex_g.sum()), 1e-12)).astype(np.float32)
-        nrel *= 1.0 - wg * np.clip(diffuse_citation(ops, ag, l_vec, el_f, n_eff).astype(np.float64), 0.0, 1.0)
-    return (1.0 - nrel).astype(np.float32)
-
-
-def _top1_probed_cosine(
-    idx: RetrievalIndex, all_q_cos: _F32, probed_ids: NDArray[np.intp] | None, *, include_wiki: bool
-) -> float | None:
-    if probed_ids is None:
         return None
-    if include_wiki:
-        return float(all_q_cos[probed_ids].max()) if probed_ids.size > 0 else 0.0
-    prim = [p for p in probed_ids.tolist() if not is_wiki_rel_path(idx.rel_path_at(p))]
-    return float(all_q_cos[prim].max()) if prim else 0.0
+    elig = eligible_mask(idx, path_glob=path_glob, masked_rel_paths=masked_rel_paths)
+    excl_pos: list[int] = []
+    if exclude_chunk_ids is not None:
+        for cid in exclude_chunk_ids:
+            require_strict_int(cid, "exclude_chunk_id")
+            if (p := idx.pos_of(cid)) is not None:
+                elig[p] = False
+                excl_pos.append(p)
+    n_eff = int(np.count_nonzero(elig))
+    return None if n_eff == 0 else (eff_pool_k, elig, excl_pos, n_eff)
 
 
-_INTERNAL_ANCHOR_PREFIXES = ("pmi:", "decomp:", "cjk_pmi:", "stem:")
-
-
-def _collect_anchor_postings(
-    q_anch: Sequence[tuple[str, NDArray[np.int32]]],
+def _upgrade_f0_sem_cosines(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    q_hat: _F32,
+    all_q_cos: _F32,
+    e_sem_0: _F64,
+    e_sup_0: _F64,
+    lex_n: _F64,
     q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
-) -> tuple[tuple[str, NDArray[np.int32]], ...]:
-    anchors = [(term, pts) for term, pts in q_anch if pts.size > 0 and not term.startswith(_INTERNAL_ANCHOR_PREFIXES)]
-    anchors.extend((title, np.unique(np.asarray(pt, dtype=np.int32))) for title, pt, _, _ in q_trefs if pt)
-    anchors.sort(key=lambda kv: (int(kv[1].size), kv[0]))
-    return tuple(anchors)
-
-
-def _score_query_evidence(
-    idx: RetrievalIndex,
-    q_emb: _F32,
-    q_text: str,
-    conn: sqlite3.Connection,
     elig: _Bool,
-    excl_pos: list[int],
+    elig_nw: _Bool,
     n_eff: int,
-    t_path: float,
-    ops: DiffusionOperators,
-    strict: bool = True,
-    include_wiki: bool = True,
-) -> tuple[
-    _F32,
-    _F32,
-    _F32,
-    _F32,
-    float,
-    float,
-    dict[int, _F32],
-    tuple[tuple[NDArray[np.int32], float], ...],
-    float | None,
-    tuple[tuple[str, NDArray[np.int32]], ...],
-    tuple[str, ...],
-    DiffusionOperators,
-]:
-    all_elig, d_b, d_q, cache = n_eff == idx.size, max(4, math.ceil(math.sqrt(n_eff))), max(8, n_eff // 2), {}
-    with snapshot_tx(conn, require_fts=True):
-        excl_mat = None
-        if excl_pos:
-            fetch_point_vectors(conn, idx, excl_pos, cache, strict=strict)
-            if kept_excl := [p for p in excl_pos if p in cache]:
-                excl_mat = np.vstack([cache[p] for p in kept_excl])
-        q_hat = prepare_query_vector(idx, q_emb, exclude_vecs=excl_mat)
-        all_q_cos, probed_ids = compute_query_cosines_with_probed(idx, q_hat, elig=elig, n_eff=n_eff)
-        q_eff = norm_entity_text(q_text)
-        absent_terms: list[str] = []
-        q_anch = extract_multilingual_anchors(
-            conn,
-            idx,
-            elig,
-            q_eff,
-            max_df_filter=d_q,
-            all_eligible=all_elig,
-            n_eff=n_eff,
-            absent_out=absent_terms,
-        )
-        q_trefs = extract_title_references(q_eff, idx, conn, elig, n_eff, d_q, d_bridge=d_b, all_eligible=all_elig)
-        anchor_postings = _collect_anchor_postings(q_anch, q_trefs)
-        lex_feats = extract_lexical_features(n_eff, q_anch, q_trefs)
-        if probed_ids is not None and lex_feats:
-            probed_ids = backfill_probed_cosines(idx, q_hat, all_q_cos, probed_ids, lex_feats)
-        top1_cos = _top1_probed_cosine(idx, all_q_cos, probed_ids, include_wiki=include_wiki)
-        pos_cos = np.clip(all_q_cos.astype(np.float64), 0.0, TANGENT_COS_CLIP)
-        if not all_elig:
-            pos_cos[~elig] = 0.0
-        sem_n = eval_pos_beta_nats_lut(pos_cos, idx.d_eff, idx.sem_beta_lut, idx.sem_beta_lut_diff, idx.sem_beta_scale)
-        lex_n = accumulate_lexical_nats(idx.size, lex_feats)
-        ev = (sem_n + lex_n) / t_path
-        ev_max = float(ev.max()) if all_elig else float(ev[elig].max())
-        ex = np.exp(ev - ev_max) if all_elig else np.where(elig, np.exp(ev - ev_max), 0.0)
-        ex_sum = max(float(ex.sum()), 1e-12)
-        a0 = _sharpen_hop0_frontier(
-            conn, idx, (ex / ex_sum).astype(np.float32), q_hat, lex_n, elig, n_eff, t_path, cache, sem_n, strict
-        )
-    q_cos_in = all_q_cos if all_elig else np.where(elig, all_q_cos, np.float32(0.0))
-    steered = apply_tangent_steer_ops(ops, q_cos_in, idx.d_eff, idx.size, t_path)
-    el_f, sem_scaled = None if all_elig else elig.astype(np.float32), sem_n / t_path
-    sem_scaled -= float(sem_scaled.max()) if all_elig else float(sem_scaled[elig].max())
-    np.exp(sem_scaled, out=sem_scaled)
+    all_elig: bool,
+    all_elig_nw: bool,
+    vec_cache: dict[int, _F32],
+    strict: bool,
+) -> tuple[list[int], NDArray[np.intp], _F32, _F32, _F32]:
+    e_sem_up = e_sem_0.copy()
+    q_cos_up = all_q_cos.copy()
+    f0_pos = _select_seed_and_1hop_positions(idx, e_sup_0, elig_nw, n_eff, all_elig_nw)
+    if len(q_trefs) >= 2:
+        f0_seen = set(f0_pos)
+        for tp in _collect_tref_top_positions(q_trefs, e_sup_0, elig_nw, all_elig_nw, per_entity=1):
+            if tp not in f0_seen:
+                f0_pos.append(tp)
+                f0_seen.add(tp)
+    if f0_pos:
+        fetch_point_vectors(conn, idx, f0_pos, vec_cache, strict=strict)
+        f0_pos = [p for p in f0_pos if p in vec_cache]
+    if f0_pos:
+        f0_arr = np.asarray(f0_pos, dtype=np.intp)
+        u_f0 = np.vstack([vec_cache[p] for p in f0_pos]).astype(np.float32, copy=False)
+        c_f0 = np.clip(u_f0 @ q_hat, -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
+        q_cos_up[f0_arr] = c_f0
+        e_sem_up[f0_arr] = hilbert_proj_nats(c_f0, idx.d_eff)
+    else:
+        f0_arr = np.zeros(0, dtype=np.intp)
+        u_f0 = np.zeros((0, idx.dim), dtype=np.float32)
     if not all_elig:
-        sem_scaled[~elig] = 0.0
-    l_vec = sem_scaled.astype(np.float32)
-    diffused = diffuse_citation(steered, a0, l_vec, el_f, n_eff)
-    post = _apply_title_ref_noisy_or(steered, diffused, q_trefs, sem_n, l_vec, el_f, elig, n_eff, t_path)
-    return (
-        q_hat,
-        a0,
-        post,
-        all_q_cos,
-        ev_max,
-        ex_sum,
-        cache,
-        lex_feats,
-        top1_cos,
-        anchor_postings,
-        tuple(absent_terms),
-        steered,
-    )
+        q_cos_up[~elig] = 0.0
+        e_sem_up[~elig] = 0.0
+    e_sup_up = (e_sem_up + lex_n).astype(np.float32)
+    return f0_pos, f0_arr, u_f0, q_cos_up, e_sup_up
 
 
-def _compute_step1_residual(q_hat: _F32, basis_unit: _F32) -> tuple[_F32 | None, float]:
-    q64 = np.asarray(q_hat, dtype=np.float64).ravel()
-    b64 = np.asarray(basis_unit, dtype=np.float64).ravel()
-    if (bn := float(np.linalg.norm(b64))) <= 1e-12:
-        return None, 0.0
-    b64 = b64 / bn
-    q_res = q64 - float(np.dot(b64, q64)) * b64
-    alpha1_sq = float(np.dot(q_res, q_res))
-    if (rn := math.sqrt(max(0.0, alpha1_sq))) <= 1e-8:
-        return None, 0.0
-    return (q_res / rn).astype(np.float32), min(1.0, alpha1_sq)
+def _collect_1b_neighbor_positions(
+    cg: CitationGraph,
+    f0_pos: Sequence[int],
+    probed_set: set[int],
+    elig: _Bool,
+    all_elig: bool,
+    cap_per_doc: int,
+) -> tuple[list[int], set[int]]:
+    need_pos: list[int] = []
+    need_seen: set[int] = set()
+    visited_docs: set[int] = set()
+    fi, fx, dc_ptr, dc_idx = cg.fi, cg.fx, cg.dc_indptr, cg.dc_indices
+    for u_pos in f0_pos:
+        for d_doc in fx[int(fi[u_pos]) : int(fi[u_pos + 1])].tolist():
+            d_int = int(d_doc)
+            if d_int in visited_docs:
+                continue
+            visited_docs.add(d_int)
+            added = 0
+            for nb in dc_idx[int(dc_ptr[d_int]) : int(dc_ptr[d_int + 1])].tolist():
+                nb_int = int(nb)
+                if (all_elig or bool(elig[nb_int])) and nb_int not in probed_set and nb_int not in need_seen:
+                    need_pos.append(nb_int)
+                    need_seen.add(nb_int)
+                    added += 1
+                    if added >= cap_per_doc:
+                        break
+    return need_pos, need_seen
 
 
-def _top_k_step1_mask(
-    idx: RetrievalIndex, post: _F32, values: _F64, avail_pos: NDArray[np.intp], k_take: int
-) -> list[int]:
-    vals = values[avail_pos]
-    if k_take >= int(avail_pos.size):
-        return list(map(int, avail_pos))
-    cut = float(vals[np.argpartition(-vals, k_take - 1)[:k_take]].min())
-    above = avail_pos[vals > cut]
-    tied = avail_pos[vals == cut]
-    tie_ord = np.lexsort((idx.chunk_ids[tied], -post[tied]))
-    return list(map(int, np.concatenate((above, tied[tie_ord[: k_take - int(above.size)]]))))
-
-
-def _select_step1_candidate_indices(
-    idx: RetrievalIndex, post: _F32, r_cos: _F32, uncov_lex: _F64, avail: _Bool, n_avail: int
-) -> NDArray[np.intp]:
-    avail_pos = np.flatnonzero(avail)
-    k_take = min(64, n_avail)
-    cand_set: set[int] = set(_top_k_step1_mask(idx, post, r_cos.astype(np.float64), avail_pos, k_take))
-    if float(uncov_lex[avail_pos].max()) > 0.0:
-        cand_set.update(p for p in _top_k_step1_mask(idx, post, uncov_lex, avail_pos, k_take) if uncov_lex[p] > 0.0)
-    return np.asarray(sorted(cand_set), dtype=np.intp)
-
-
-def _inject_distinct_step1_cands(
-    idx: RetrievalIndex,
-    order: list[int],
-    m_pool: int,
-    cand_arr: NDArray[np.intp],
-    sc: _F64,
-    info_nats: _F64,
-    score_floor: float,
-    info_floor: float,
-) -> tuple[list[int], int, tuple[int, ...]]:
-    pool_prefix = order[:m_pool]
-    seen_pos = set(pool_prefix)
-    seen_docs = {int(idx.path_idx[p]) for p in pool_prefix}
-    max_inject = max(1, m_pool)
-    injected: list[int] = []
-    for idx_i in np.lexsort((idx.chunk_ids[cand_arr], -sc)).tolist():
-        if float(sc[idx_i]) < score_floor:
-            break
-        if float(info_nats[idx_i]) <= info_floor:
-            continue
-        p = int(cand_arr[idx_i])
-        d_id = int(idx.path_idx[p])
-        if p in seen_pos or d_id in seen_docs:
-            continue
-        seen_pos.add(p)
-        seen_docs.add(d_id)
-        injected.append(p)
-        if len(injected) >= max_inject:
-            break
-    if not injected:
-        return order, m_pool, ()
-    inj_set = set(injected)
-    aug_pool = pool_prefix + injected
-    return aug_pool + [p for p in order[m_pool:] if p not in inj_set], len(aug_pool), tuple(injected)
-
-
-def _uncovered_lex_vector(
-    idx_size: int, p0: int, lex_features: Sequence[tuple[NDArray[np.int32], float]], eligible: _Bool, n_eff: int
-) -> _F64:
-    uncov = np.zeros(idx_size, dtype=np.float64)
-    for pts, w in lex_features:
-        if pts.size > 0 and not bool(np.any(pts == p0)):
-            uncov[pts] += float(w)
-    if n_eff < idx_size:
-        uncov[~eligible] = 0.0
-    return uncov
-
-
-def _augment_pool_with_step1_residual(
+def _backfill_steer_cosines(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
-    a0: _F32,
-    post: _F32,
     q_hat: _F32,
-    eligible: _Bool,
+    q_cos_up: _F32,
+    probed_ids: NDArray[np.intp] | None,
+    f0_pos: Sequence[int],
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+    elig: _Bool,
     n_eff: int,
-    order: list[int],
-    m_pool: int,
-    t_path: float,
-    cache: dict[int, _F32],
-    lex_features: Sequence[tuple[NDArray[np.int32], float]],
-    *,
+    all_elig: bool,
+    vec_cache: dict[int, _F32],
     strict: bool,
-) -> tuple[list[int], int, tuple[int, ...]]:
-    """Run D1 `tv_diff_shift`-modulated State-1 residual transition over unseen distinct docs."""
-    if m_pool <= 0 or not order or n_eff <= m_pool:
-        return order, m_pool, ()
-    a0_s, p_s = max(float(a0.sum()), 1e-12), max(float(post.sum()), 1e-12)
-    tv_scale = min(1.0, float(np.abs(post.astype(np.float64) / p_s - a0.astype(np.float64) / a0_s).sum()))
-    if tv_scale <= 1e-12:
-        return order, m_pool, ()
-    p0 = int(order[0])
-    if p0 not in cache:
-        fetch_point_vectors(conn, idx, [p0], cache, strict=strict)
-    if (v0 := cache.get(p0)) is None:
-        return order, m_pool, ()
-    q_perp, alpha1_sq = _compute_step1_residual(q_hat, v0)
-    alpha1_mod_sq = tv_scale * alpha1_sq
-    if q_perp is None or alpha1_mod_sq <= 1e-12:
-        return order, m_pool, ()
-    avail = eligible.copy()
-    avail[order[:m_pool]] = False
-    if (n_avail := int(np.count_nonzero(avail))) == 0:
-        return order, m_pool, ()
-    r_cos, r_probed = compute_query_cosines_with_probed(idx, q_perp, elig=eligible, n_eff=n_eff)
-    uncov_lex = _uncovered_lex_vector(idx.size, p0, lex_features, eligible, n_eff)
-    cand_arr = _select_step1_candidate_indices(idx, post, r_cos, uncov_lex, avail, n_avail)
-    if r_probed is not None and cand_arr.size > 0:
-        backfill_probed_cosines(idx, q_perp, r_cos, r_probed, ((cand_arr.astype(np.int32), 1.0),))
-    r_clip = np.clip(r_cos[cand_arr].astype(np.float64), 0.0, TANGENT_COS_CLIP)
-    info_nats = uncov_lex[cand_arr] + alpha1_mod_sq * parametric_null_nats_vec(r_clip, max(2.0, idx.d_eff - 1.0))
-    sc = np.log(np.maximum(post[cand_arr].astype(np.float64), 1e-30)) + info_nats / max(float(t_path), 1e-12)
-    score_floor = math.log(max(float(post[order[m_pool - 1]]), 1e-30))
-    return _inject_distinct_step1_cands(
-        idx, order, m_pool, cand_arr, sc, info_nats, score_floor, math.log(float(n_eff))
+) -> _F32:
+    cg = idx.citation_graph
+    if idx.ivf_index is None or n_eff < IVF_MIN_CHUNKS or cg is None:
+        return q_cos_up
+    if probed_ids is not None and probed_ids.size >= n_eff:
+        return q_cos_up
+    probed_set = set(probed_ids.tolist()) if probed_ids is not None else set()
+    cap_per_doc = max(2, math.ceil(0.5 * math.log(max(2, n_eff) + 1.0)))
+    need_pos, need_seen = _collect_1b_neighbor_positions(cg, f0_pos, probed_set, elig, all_elig, cap_per_doc)
+    for p in _collect_tref_top_positions(q_trefs, q_cos_up, elig, all_elig, per_entity=2):
+        if p not in probed_set and p not in need_seen:
+            need_pos.append(p)
+            need_seen.add(p)
+    if not need_pos:
+        return q_cos_up
+    if missing := [p for p in need_pos if p not in vec_cache]:
+        fetch_point_vectors(conn, idx, missing, vec_cache, strict=strict)
+    avail = [p for p in need_pos if p in vec_cache]
+    if not avail:
+        return q_cos_up
+    q_cos_steer = q_cos_up.copy()
+    u_bf = np.vstack([vec_cache[p] for p in avail]).astype(np.float32, copy=False)
+    q_cos_steer[np.asarray(avail, dtype=np.intp)] = np.clip(
+        (u_bf @ q_hat).astype(np.float32), -TANGENT_COS_CLIP, TANGENT_COS_CLIP
+    )
+    return q_cos_steer
+
+
+def _resolve_tx_ops(
+    conn: sqlite3.Connection, idx: RetrievalIndex, elig_eff: _Bool, all_elig_eff: bool
+) -> DiffusionOperators:
+    if idx.citation_graph is None or idx.diffusion_ops is None:
+        raise YawRuntimeError("CONSISTENCY_ERROR", "Missing graph/diffusion index on non-empty RetrievalIndex.")
+    if all_elig_eff:
+        return idx.diffusion_ops
+    return build_diffusion_operators(
+        idx.citation_graph,
+        idx.path_idx,
+        chunk_ids=idx.chunk_ids,
+        conn=conn,
+        mean_vec=idx.mean_vec,
+        eligible=elig_eff,
+        base_ops=idx.diffusion_ops,
     )
 
 
-def _empty_keff(cand: list[int]) -> tuple[list[int], list[int], _F64, dict[int, ChunkPointer]]:
-    return cand, [], np.zeros(0, dtype=np.float64), {}
+def _compute_post_upgrade_top1_cos(
+    q_cos_up: _F32, probed_ids: NDArray[np.intp] | None, f0_arr: NDArray[np.intp], elig_nw: _Bool
+) -> float | None:
+    best: float | None = None
+    if probed_ids is not None and probed_ids.size > 0:
+        cand = probed_ids[elig_nw[probed_ids]]
+        if cand.size > 0:
+            best = float(q_cos_up[cand].max())
+    if f0_arr.size > 0:
+        f0_nw = f0_arr[elig_nw[f0_arr]]
+        if f0_nw.size > 0:
+            f0_max = float(q_cos_up[f0_nw].max())
+            best = f0_max if best is None else max(best, f0_max)
+    return best
 
 
-def _kept_keff_with_pointers(
-    conn: sqlite3.Connection,
-    idx: RetrievalIndex,
-    cand: list[int],
-    sub: list[int],
-    kept_sub: list[int],
-    i_sub: _F64,
-    strict: bool,
-) -> tuple[list[int], list[int], _F64, dict[int, ChunkPointer]]:
-    kept_idx, ptr_by_pos = {p: k for k, p in enumerate(sub)}, fetch_chunk_pointers(conn, idx, cand, strict=strict)
-    if not strict:
-        kept_sub = [p for p in kept_sub if p in ptr_by_pos]
-    if len(kept_sub) <= 1:
-        return _empty_keff(cand)
-    return cand, kept_sub, np.asarray([i_sub[kept_idx[p]] for p in kept_sub], dtype=np.float64), ptr_by_pos
-
-
-def _select_keff_candidates(
+def _backfill_rare_lex_cosines(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
     q_hat: _F32,
-    a0: _F32,
-    post: _F32,
-    order: list[int],
-    m_pool: int,
-    top_k: int,
-    rerank_k: int,
-    t_path: float,
-    cache: dict[int, _F32],
-    has_corpus: bool,
+    all_q_cos: _F32,
+    probed_ids: NDArray[np.intp] | None,
+    q_anch: Sequence[tuple[str, NDArray[np.int32]]],
+    lex_feats: Sequence[tuple[_I32, float]],
+    elig: _Bool,
+    n_eff: int,
+    all_elig: bool,
+    vec_cache: dict[int, _F32],
     strict: bool,
-    d1_injected: Collection[int] = (),
-) -> tuple[list[int], list[int], _F64, dict[int, ChunkPointer]]:
-    cand = order[: min(max(top_k, m_pool), len(order))] if has_corpus and len(order) > 1 else []
-    k_eff = shannon_keff(post, cand) if cand else 0
-    sub = cand[:k_eff] if k_eff > 1 else []
-    if not sub:
-        return _empty_keff(cand)
-    fetch_point_vectors(conn, idx, sub, cache, strict=strict)
-    if not strict:
-        sub = [p for p in sub if p in cache]
-        if len(sub) <= 1:
-            return _empty_keff(cand)
-    v_sub = np.vstack([cache[p] for p in sub]).astype(np.float32, copy=False)
-    cos_sub = np.maximum(0.0, np.clip(v_sub.astype(np.float64) @ q_hat.astype(np.float64), -1.0, 1.0))
-    i_sub = parametric_null_nats_vec(cos_sub, idx.d_eff)
-    kept_sub = prune_inert_keff_candidates(
-        idx,
-        post=post,
-        a0=a0,
-        cand=cand,
-        sub=sub,
-        i_chunk=i_sub,
-        t_path=t_path,
-        k_win=max(top_k + 3, m_pool, rerank_k),
-        d1_injected=d1_injected,
+) -> None:
+    if (
+        idx.ivf_index is None
+        or n_eff < IVF_MIN_CHUNKS
+        or probed_ids is None
+        or probed_ids.size >= n_eff
+        or not lex_feats
+    ):
+        return
+    df_cap = max(8, math.ceil(math.sqrt(n_eff)))
+    n_anch = sum(1 for _, pts in q_anch if pts.size > 0)
+    rare_feats = [(pts, w) for f_i, (pts, w) in enumerate(lex_feats) if f_i >= n_anch or pts.size <= df_cap]
+    if not rare_feats:
+        return
+    lex_sel = accumulate_lexical_nats(idx.size, rare_feats)
+    if not all_elig:
+        lex_sel[~elig] = 0.0
+    if probed_ids.size > 0:
+        lex_sel[probed_ids] = 0.0
+    cand = np.flatnonzero(lex_sel > 0.0)
+    if cand.size == 0:
+        return
+    cap_lex = max(32, 2 * math.ceil(math.sqrt(n_eff)))
+    if cand.size > cap_lex:
+        scores_c = lex_sel[cand]
+        top_idx = np.argpartition(-scores_c, cap_lex - 1)[:cap_lex]
+        cand = cand[top_idx[np.argsort(-scores_c[top_idx], kind="stable")]]
+    cand_list = cand.tolist()
+    if missing := [p for p in cand_list if p not in vec_cache]:
+        fetch_point_vectors(conn, idx, missing, vec_cache, strict=strict)
+    if not (avail := [p for p in cand_list if p in vec_cache]):
+        return
+    u_lex = np.vstack([vec_cache[p] for p in avail]).astype(np.float32, copy=False)
+    all_q_cos[np.asarray(avail, dtype=np.intp)] = np.clip(
+        (u_lex @ q_hat).astype(np.float32), -TANGENT_COS_CLIP, TANGENT_COS_CLIP
     )
-    if not kept_sub:
-        return _empty_keff(cand)
-    return _kept_keff_with_pointers(conn, idx, cand, sub, kept_sub, i_sub, strict)
 
 
-def _fetch_and_prune_pool_vectors(
+def _run_stage1_evidence(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
-    order: list[int],
-    m_pool: int,
-    cand: list[int],
-    kept_sub: list[int],
+    q_raw: _F32,
+    query_text: str,
+    elig: _Bool,
+    excl_pos: Sequence[int],
+    n_eff: int,
+    elig_nw: _Bool,
+    all_elig: bool,
+    all_elig_nw: bool,
+    vec_cache: dict[int, _F32],
+    strict: bool,
+) -> tuple[Any, ...]:
+    ops = _resolve_tx_ops(conn, idx, elig, all_elig)
+    excl_mat = None
+    if excl_pos:
+        fetch_point_vectors(conn, idx, excl_pos, vec_cache, strict=strict)
+        if kept_excl := [p for p in excl_pos if p in vec_cache]:
+            excl_mat = np.vstack([vec_cache[p] for p in kept_excl])
+    q_hat = prepare_query_vector(idx, q_raw, exclude_vecs=excl_mat)
+    all_q_cos, probed_ids = compute_stage1_cosines(conn, idx, q_hat, vec_cache, elig=elig, n_eff=n_eff, strict=strict)
+    d_b, d_q, q_eff = max(4, math.ceil(math.sqrt(n_eff))), max(8, n_eff // 2), norm_entity_text(query_text)
+    absent_terms: list[str] = []
+    q_anch = extract_multilingual_anchors(
+        conn, idx, elig, q_eff, max_df_filter=d_q, all_eligible=all_elig, n_eff=n_eff, absent_out=absent_terms
+    )
+    q_trefs = extract_title_references(q_eff, idx, conn, elig, n_eff, d_q, d_bridge=d_b, all_eligible=all_elig)
+    anchor_postings = collect_anchor_postings(q_anch, q_trefs)
+    lex_feats = extract_lexical_features(n_eff, q_anch, q_trefs)
+    lex_n = accumulate_lexical_nats(idx.size, lex_feats)
+    _backfill_rare_lex_cosines(
+        conn, idx, q_hat, all_q_cos, probed_ids, q_anch, lex_feats, elig, n_eff, all_elig, vec_cache, strict
+    )
+    e_sem_0 = hilbert_proj_nats(all_q_cos, idx.d_eff)
+    if not all_elig:
+        e_sem_0[~elig] = 0.0
+        lex_n[~elig] = 0.0
+    e_sup_0 = e_sem_0 + lex_n
+    f0_pos, f0_arr, u_f0, q_cos_up, e_sup_up = _upgrade_f0_sem_cosines(
+        conn,
+        idx,
+        q_hat,
+        all_q_cos,
+        e_sem_0,
+        e_sup_0,
+        lex_n,
+        q_trefs,
+        elig,
+        elig_nw,
+        n_eff,
+        all_elig,
+        all_elig_nw,
+        vec_cache,
+        strict,
+    )
+    q_cos_steer = _backfill_steer_cosines(
+        conn, idx, q_hat, q_cos_up, probed_ids, f0_pos, q_trefs, elig, n_eff, all_elig, vec_cache, strict
+    )
+    top1_cos = _compute_post_upgrade_top1_cos(q_cos_up, probed_ids, f0_arr, elig_nw)
+    return (
+        ops,
+        q_hat,
+        q_eff,
+        absent_terms,
+        anchor_postings,
+        q_trefs,
+        lex_feats,
+        lex_n,
+        e_sup_0,
+        f0_pos,
+        f0_arr,
+        u_f0,
+        q_cos_up,
+        q_cos_steer,
+        e_sup_up,
+        top1_cos,
+    )
+
+
+def _build_h1b_psi_glob(
+    e_sup_up: _F32,
+    f0_arr: NDArray[np.intp],
+    u_f0: _F32,
+    elig: _Bool,
+    elig_nw: _Bool,
+    elig_idx_arr: NDArray[np.intp],
+    all_elig: bool,
+    all_elig_nw: bool,
+) -> tuple[_F32, float]:
+    e_max = max(float(e_sup_up.max() if all_elig_nw else (e_sup_up[elig_nw].max() if elig_idx_arr.size else 0.0)), 1.0)
+    e_glob_src = e_sup_up.astype(np.float64)
+    if f0_arr.size > 1:
+        v_til = transform_vectors(u_f0, np.mean(u_f0, axis=0))
+        d_pool = compute_shannon_d_eff(v_til)
+        top_f0 = int(e_sup_up[f0_arr].argmax())
+        cor_c = np.maximum(
+            0.0,
+            np.clip(v_til.astype(np.float64) @ v_til[top_f0].astype(np.float64), -TANGENT_COS_CLIP, TANGENT_COS_CLIP),
+        )
+        e_cor_f0 = hilbert_proj_nats(cor_c, d_pool)
+        e_cor_f0[top_f0] = 0.0
+        e_glob_src = e_glob_src.copy()
+        e_glob_src[f0_arr] += e_cor_f0
+    e_gmax = max(
+        float(e_glob_src.max() if all_elig_nw else (e_glob_src[elig_nw].max() if elig_idx_arr.size else 0.0)),
+        1.0,
+    )
+    psi_glob = np.square(np.maximum(0.0, e_glob_src / e_gmax)).astype(np.float32)
+    if not all_elig:
+        psi_glob[~elig] = 0.0
+    if (glob_nrm := float(np.linalg.norm(psi_glob))) > 1e-12:
+        psi_glob /= np.float32(glob_nrm)
+    return psi_glob, e_max
+
+
+def _build_gate_base(gate_mat: _F32, e_sup_up: _F32, e_max: float, n_rays: int, has_tref: bool) -> _F32:
+    gate_base = np.empty_like(gate_mat)
+    g0_b = ((np.float32(1.0) + e_sup_up) / np.float32(1.0 + e_max)).astype(np.float32)
+    gate_base[:, 0] = g0_b
+    if has_tref:
+        gate_base[:, 1 + n_rays :] = g0_b[:, None]
+    if n_rays > 0:
+        gm_r = gate_mat[:, 1 : 1 + n_rays]
+        gm_max = np.maximum(gm_r.max(axis=0), np.float32(1.0))
+        gate_base[:, 1 : 1 + n_rays] = gm_r / gm_max[None, :]
+    return gate_base
+
+
+def _run_stage2_diffusion(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    ops: DiffusionOperators,
+    q_hat: _F32,
+    q_cos_up: _F32,
+    q_cos_steer: _F32,
+    e_sup_up: _F32,
+    lex_n: _F64,
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+    lex_feats: Sequence[tuple[_I32, float]],
+    f0_pos: Sequence[int],
+    f0_arr: NDArray[np.intp],
+    u_f0: _F32,
+    elig: _Bool,
+    elig_nw: _Bool,
+    elig_idx_arr: NDArray[np.intp],
+    nonwiki_mask: _Bool,
+    all_elig: bool,
+    all_elig_nw: bool,
+    n_eff: int,
+    h_hops: int,
+    ln_n: float,
     vec_cache: dict[int, _F32],
     *,
+    include_wiki: bool,
     strict: bool,
-) -> tuple[list[int], int, list[int], list[int]]:
-    pool_fetch = list(dict.fromkeys([*order[:m_pool], *cand]))
-    if not pool_fetch:
-        return order, m_pool, cand, kept_sub
-    fetch_point_vectors(conn, idx, pool_fetch, vec_cache, strict=strict)
-    if strict:
-        return order, m_pool, cand, kept_sub
-    kept_pool = [p for p in order[:m_pool] if p in vec_cache]
+) -> tuple[DiffusionOperators, _F32, _F32, _F32, Sequence[int], _F32 | None, float, set[int]]:
+    # Wiki bridge cards must remain active in Stage II diffusion even when include_wiki=False
+    # so citations from wiki bridges still lift target primary documents before Stage III filtering.
+    steered = apply_hilbert_steer_ops(ops, q_cos_steer, idx.d_eff, idx.size)
+    psi_glob, e_max = _build_h1b_psi_glob(e_sup_up, f0_arr, u_f0, elig, elig_nw, elig_idx_arr, all_elig, all_elig_nw)
+
+    ray_seeds, ray_energies, ray_vecs_u, covered_anc, q_rem = _build_ray_pursuit_seeds(
+        idx, f0_pos, f0_arr, u_f0, q_hat, lex_feats, h_hops, ln_n
+    )
+    tref_packets = _build_tref_packets(q_trefs, e_sup_up, elig_nw, all_elig_nw)
+    q_rem_nrm = math.sqrt(float(q_rem @ q_rem))
+    qr_rem_f32 = (q_rem / q_rem_nrm).astype(np.float32) if q_rem_nrm > INV_E and elig_idx_arr.size > 0 else None
+    psi_0, gate_mat, c_unc = _build_rays_and_gates(
+        conn,
+        idx,
+        q_hat,
+        e_sup_up,
+        lex_n.astype(np.float32),
+        psi_glob,
+        f0_arr,
+        u_f0,
+        ray_seeds,
+        ray_vecs_u,
+        tref_packets,
+        elig,
+        n_eff,
+        vec_cache,
+        strict,
+        qr_rem_f32=qr_rem_f32,
+    )
+    gate_base = _build_gate_base(gate_mat, e_sup_up, e_max, len(ray_seeds), bool(tref_packets))
+    el_f = None if all_elig else elig.astype(np.float32)
+    psi_acc = transport_superspace_matrix(steered, psi_0, gate_base, el_f, n_eff, n_rays=len(ray_seeds))
+    wiki_hit = (~nonwiki_mask) & elig & (e_sup_up > 0.0)
+    wiki_bridged, e_wiki_rel = _wiki_bridge_targets(idx, steered, e_sup_up, nonwiki_mask, wiki_hit, elig_nw)
+    sup_field_norm = _combine_ray_fields(
+        idx,
+        psi_acc,
+        ray_seeds,
+        ray_energies,
+        tref_packets,
+        e_max,
+        ln_n,
+        q_cos_up,
+        lex_n,
+        elig_nw,
+        all_elig_nw,
+        wiki_bridged,
+    )
+    comb_rank_field = _compute_comb_rank_field(
+        e_sup_up,
+        e_max,
+        sup_field_norm,
+        wiki_bridged,
+        e_wiki_rel,
+        wiki_hit,
+        include_wiki=include_wiki,
+    )
     return (
-        kept_pool + order[m_pool:],
-        len(kept_pool),
-        [p for p in cand if p in vec_cache],
-        [p for p in kept_sub if p in vec_cache],
+        steered,
+        psi_acc,
+        sup_field_norm,
+        comb_rank_field,
+        ray_seeds,
+        c_unc,
+        q_rem_nrm,
+        covered_anc,
     )
 
 
-def prepare_search_rescore(
+def _score_and_transport_search(
+    conn: sqlite3.Connection,
     idx: RetrievalIndex,
-    query_embedding: NDArray[np.float32],
+    q_raw: _F32,
+    query_text: str,
+    elig: _Bool,
+    excl_pos: Sequence[int],
+    n_eff: int,
     *,
-    query_text: str = "",
-    conn: sqlite3.Connection | None = None,
-    top_k: int | None = None,
-    pool_k: int | None = None,
-    path_glob: str | None = None,
-    masked_rel_paths: Collection[str] | None = None,
-    exclude_chunk_ids: Sequence[int] | None = None,
-    corpus_root: Path | str | None = None,
-    wiki_root: Path | str | None = None,
-    raw_root: Path | str | None = None,
-    embedding_task_mode: str = "distinct-titled",
-    strict: bool = True,
-    include_wiki: bool = True,
-) -> SearchResult | SentenceRescorePlan:
-    """Run L4f + L4c diffusion and return a SentenceRescorePlan when k_eff > 1, else final SearchResult."""
-    validated = _validate_search_inputs(
-        idx, query_embedding, conn, top_k, pool_k, path_glob, masked_rel_paths, exclude_chunk_ids
-    )
-    if isinstance(validated, SearchResult):
-        return validated
-    assert conn is not None and idx.citation_graph is not None and idx.diffusion_ops is not None
-    eligible, excl_pos, n_eff = validated
-    ops = (
-        idx.diffusion_ops
-        if n_eff == idx.size
-        else build_diffusion_operators(
-            idx.citation_graph,
-            idx.path_idx,
-            codes=idx.codes,
-            dim=idx.dim,
-            d_eff=idx.d_eff,
-            eligible=eligible,
-            base_ops=idx.diffusion_ops,
-        )
-    )
-    t_path = math.sqrt(max(1.0, idx.d_eff) / max(1.0, math.log(float(n_eff) + 1.0)))
-    m_law = math.ceil(2.0 * math.log(float(n_eff) + 1.0))
-    eff_top_k = m_law if top_k is None else top_k
-    rerank_k = pool_k if pool_k is not None else eff_top_k
+    include_wiki: bool,
+    c_root: Path | None,
+    w_root: Path | None,
+    r_root: Path | None,
+    strict: bool,
+    vec_cache: dict[int, _F32],
+    local_file_cache: FileCache,
+    local_ptr_cache: dict[int, ChunkPointer],
+) -> tuple[Any, ...]:
+    all_elig = n_eff == idx.size
+    nonwiki_mask = resolve_nonwiki_mask(idx)
+    elig_nw = elig if include_wiki else (elig & nonwiki_mask)
+    all_elig_nw = bool(np.all(elig_nw))
+    elig_idx_arr = np.arange(idx.size, dtype=np.intp) if all_elig_nw else np.flatnonzero(elig_nw)
+    n_eff_nw = max(1, int(elig_idx_arr.size))
+
     with snapshot_tx(conn, require_fts=True):
         (
-            q_hat,
-            a0,
-            post,
-            all_q_cos,
-            ev_max,
-            ex_sum,
-            vec_cache,
-            lex_features,
-            top1_cos,
-            anchor_postings,
-            absent_terms,
-            steered,
-        ) = _score_query_evidence(
-            idx,
-            query_embedding,
-            query_text,
-            conn,
-            eligible,
-            excl_pos,
-            n_eff,
-            t_path,
             ops,
-            strict=strict,
-            include_wiki=include_wiki,
+            q_hat,
+            q_eff,
+            absent_terms,
+            anchor_postings,
+            q_trefs,
+            lex_feats,
+            lex_n,
+            e_sup_0,
+            f0_pos,
+            f0_arr,
+            u_f0,
+            q_cos_up,
+            q_cos_steer,
+            e_sup_up,
+            top1_cos,
+        ) = _run_stage1_evidence(
+            conn, idx, q_raw, query_text, elig, excl_pos, n_eff, elig_nw, all_elig, all_elig_nw, vec_cache, strict
         )
-        log_bf = float(ev_max + math.log(ex_sum) - math.log(float(n_eff)))
-        order, m_pool = distinct_pool(idx, post, all_q_cos, eligible, rerank_k, n_eff)
-        order, m_pool, d1_injected = _augment_pool_with_step1_residual(
-            conn, idx, a0, post, q_hat, eligible, n_eff, order, m_pool, t_path, vec_cache, lex_features, strict=strict
-        )
-        cand, kept_sub, i_chunk, ptr_by_pos = _select_keff_candidates(
+        ln_n = math.log(n_eff + 1.0)
+        h_hops = max(2, int(math.ceil(math.log(max(math.e, ln_n)))))
+        (
+            steered,
+            psi_acc,
+            sup_field_norm,
+            comb_rank_field,
+            ray_seeds,
+            c_unc,
+            q_rem_nrm,
+            covered_anc,
+        ) = _run_stage2_diffusion(
             conn,
             idx,
+            ops,
             q_hat,
-            a0,
-            post,
-            order,
-            m_pool,
-            eff_top_k,
-            rerank_k,
-            t_path,
-            vec_cache,
-            corpus_root is not None,
-            strict,
-            d1_injected=d1_injected,
-        )
-        order, m_pool, cand, kept_sub = _fetch_and_prune_pool_vectors(
-            conn, idx, order, m_pool, cand, kept_sub, vec_cache, strict=strict
-        )
-    if kept_sub and corpus_root is not None:
-        plan = prepare_keff_plan(
-            idx,
-            q_hat,
-            a0,
-            post,
-            all_q_cos,
-            eligible,
-            order,
-            cand,
-            kept_sub,
-            i_chunk,
-            ptr_by_pos,
-            corpus_root,
-            wiki_root,
-            raw_root,
-            embedding_task_mode,
-            m_pool,
-            top_k,
-            rerank_k,
+            q_cos_up,
+            q_cos_steer,
+            e_sup_up,
+            lex_n,
+            q_trefs,
+            lex_feats,
+            f0_pos,
+            f0_arr,
+            u_f0,
+            elig,
+            elig_nw,
+            elig_idx_arr,
+            nonwiki_mask,
+            all_elig,
+            all_elig_nw,
             n_eff,
-            t_path,
-            log_bf,
-            lex_features,
-            top1_cosine=top1_cos,
+            h_hops,
+            ln_n,
+            vec_cache,
             include_wiki=include_wiki,
-            d1_injected=d1_injected,
-            anchor_postings=anchor_postings,
-            absent_terms=absent_terms,
-            steered_ops=steered,
-            vec_cache=vec_cache,
+            strict=strict,
         )
-        if plan is not None:
-            if plan.formatted_sentences:
-                return plan
-            return finalize_search_rescore(idx, plan, np.zeros((0, idx.dim), dtype=np.float32))
-    return build_search_result(
-        idx,
-        post,
-        all_q_cos,
-        eligible,
-        order,
-        m_pool,
-        top_k=top_k,
-        rerank_k=rerank_k,
-        n_eff=n_eff,
-        log_bf=log_bf,
-        q_hat=q_hat,
-        lex_features=lex_features,
-        top1_cosine=top1_cos,
-        include_wiki=include_wiki,
-        anchor_postings=anchor_postings,
-        absent_terms=absent_terms,
-        steered_ops=steered,
-        vec_cache=vec_cache,
-    )
+        a_hyper, hyper_edges = _extract_dynamic_hyperedges(
+            conn,
+            idx,
+            local_file_cache,
+            local_ptr_cache,
+            q_eff,
+            q_cos_up,
+            e_sup_0,
+            f0_pos,
+            elig_nw,
+            elig_idx_arr,
+            all_elig_nw,
+            n_eff,
+            corpus_root=c_root,
+            wiki_root=w_root,
+            raw_root=r_root,
+            strict=strict,
+        )
+        if not all_elig_nw:
+            a_hyper[~elig_nw] = 0.0
 
-
-def finalize_search_rescore(
-    idx: RetrievalIndex, plan: SentenceRescorePlan, sentence_embeddings: NDArray[np.float32] | Sequence[Sequence[float]]
-) -> SearchResult:
-    """Apply Bonferroni sentence MaxSim mass-conserving Hop-0 update and fit the explanatory forest."""
-    keff_vecs: dict[int, _F32] = {}
-    post_s = apply_keff_rescore_mass(idx, plan, sentence_embeddings, keff_vecs_out=keff_vecs)
-    cand_ord, _ = order_rescore_candidates(idx, post_s, plan.all_q_cos, plan.cand, plan.m_pool, plan.d1_injected)
-    new_order = cand_ord + list(plan.order[len(plan.cand) :])
-    return build_search_result(
-        idx,
-        post_s,
-        plan.all_q_cos,
-        plan.eligible,
-        new_order,
-        min(plan.m_pool, len(cand_ord)),
-        top_k=plan.top_k,
-        rerank_k=plan.rerank_k,
-        n_eff=plan.n_eff,
-        log_bf=plan.log_bf,
-        q_hat=plan.q_hat,
-        lex_features=plan.lex_features,
-        top1_cosine=plan.top1_cosine,
-        include_wiki=plan.include_wiki,
-        anchor_postings=plan.anchor_postings,
-        absent_terms=plan.absent_terms,
-        steered_ops=plan.steered_ops,
-        vec_cache=plan.vec_cache,
-        keff_vecs_by_pos=keff_vecs,
+        ln_nw = math.log(n_eff_nw + 1.0)
+        m_sup = min(int(elig_idx_arr.size), max(4, int(math.ceil(4.0 * ln_nw))))
+        superspace_pool = _build_superspace_pool(
+            conn,
+            idx,
+            comb_rank_field,
+            psi_acc,
+            a_hyper,
+            e_sup_up,
+            q_trefs,
+            c_unc,
+            q_rem_nrm,
+            covered_anc,
+            ray_seeds,
+            lex_feats,
+            elig_nw,
+            elig_idx_arr,
+            all_elig_nw,
+            m_sup,
+            h_hops,
+            ln_nw,
+            vec_cache,
+            strict,
+        )
+    return (
+        q_hat,
+        steered,
+        lex_feats,
+        sup_field_norm,
+        comb_rank_field,
+        hyper_edges,
+        e_sup_up,
+        q_cos_up,
+        top1_cos,
+        anchor_postings,
+        absent_terms,
+        superspace_pool,
+        n_eff_nw,
     )
 
 
 def search_index(
     idx: RetrievalIndex,
-    query_embedding: NDArray[np.float32],
+    query_embedding: _F32 | Sequence[float],
     *,
     query_text: str = "",
     conn: sqlite3.Connection | None = None,
@@ -704,35 +1274,87 @@ def search_index(
     pool_k: int | None = None,
     path_glob: str | None = None,
     masked_rel_paths: Collection[str] | None = None,
-    exclude_chunk_ids: Sequence[int] | None = None,
-    embed_fn: EmbedFn | None = None,
+    exclude_chunk_ids: Collection[int] | None = None,
     corpus_root: Path | str | None = None,
     wiki_root: Path | str | None = None,
     raw_root: Path | str | None = None,
-    embedding_task_mode: str = "distinct-titled",
     strict: bool = True,
     include_wiki: bool = True,
+    file_cache: FileCache | None = None,
+    ptr_cache: dict[int, ChunkPointer] | None = None,
 ) -> SearchResult:
-    """Run Tier-0 retrieval with Hop-0 sharpening, D1 residual injection, Keff MaxSim, and explanatory forest fit."""
-    prepared = prepare_search_rescore(
+    """Execute full single-snapshot HRSS-BF + H_hyper retrieval over `idx`."""
+    validated = _validate_search_inputs(idx, conn, top_k, pool_k, path_glob, masked_rel_paths, exclude_chunk_ids)
+    q_raw = np.asarray(query_embedding, dtype=np.float32).ravel()
+    if validated is None:
+        if idx.size > 0:
+            prepare_query_vector(idx, q_raw)
+        return SearchResult((), -math.inf, 0.0, 0.0, idx.d_eff, 0)
+    eff_pool_k, elig, excl_pos, n_eff = validated
+    assert conn is not None
+
+    c_root, w_root, r_root = (
+        resolve_roots(corpus_root, wiki_root, raw_root) if corpus_root is not None else (None, None, None)
+    )
+    vec_cache: dict[int, _F32] = {}
+    (
+        q_hat,
+        steered,
+        lex_feats,
+        sup_field_norm,
+        comb_rank_field,
+        hyper_edges,
+        e_sup_up,
+        q_cos_up,
+        top1_cos,
+        anchor_postings,
+        absent_terms,
+        superspace_pool,
+        n_eff_nw,
+    ) = _score_and_transport_search(
+        conn,
         idx,
-        query_embedding,
-        query_text=query_text,
-        conn=conn,
-        top_k=top_k,
-        pool_k=pool_k,
-        path_glob=path_glob,
-        masked_rel_paths=masked_rel_paths,
-        exclude_chunk_ids=exclude_chunk_ids,
-        corpus_root=corpus_root if embed_fn is not None else None,
-        wiki_root=wiki_root,
-        raw_root=raw_root,
-        embedding_task_mode=embedding_task_mode,
+        q_raw,
+        query_text,
+        elig,
+        excl_pos,
+        n_eff,
+        include_wiki=include_wiki,
+        c_root=c_root,
+        w_root=w_root,
+        r_root=r_root,
         strict=strict,
+        vec_cache=vec_cache,
+        local_file_cache={} if file_cache is None else file_cache,
+        local_ptr_cache={} if ptr_cache is None else ptr_cache,
+    )
+    forest = fit_explanatory_forest(
+        idx,
+        superspace_pool,
+        q_hat,
+        vec_cache,
+        lex_feats,
+        steered,
+        n_eff=n_eff_nw,
+        sup_field_norm=sup_field_norm,
+        comb_rank_field=comb_rank_field,
+        hyper_edges=hyper_edges,
+        top_k=top_k,
         include_wiki=include_wiki,
     )
-    if isinstance(prepared, SearchResult):
-        return prepared
-    assert embed_fn is not None
-    sent_vecs = embed_fn(list(prepared.formatted_sentences))
-    return finalize_search_rescore(idx, prepared, sent_vecs)
+    return assemble_search_result(
+        idx,
+        elig,
+        n_eff,
+        e_sup_up,
+        sup_field_norm,
+        comb_rank_field,
+        q_cos_up,
+        top1_cos,
+        anchor_postings,
+        absent_terms,
+        forest,
+        top_k=top_k,
+        pool_k=eff_pool_k,
+        include_wiki=include_wiki,
+    )

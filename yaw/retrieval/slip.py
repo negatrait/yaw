@@ -316,6 +316,23 @@ def _format_certainty_line(log_bf: Any, coverage: Any) -> str | None:
     return f"certainty: log_bf={float(log_bf):.3f} coverage={float(coverage):.3f}"
 
 
+def _render_recall_text(
+    has_items: bool,
+    cert_line: str | None,
+    gaps_line: str | None,
+    blocks: list[str],
+    next_line: str | None,
+    links_line: str | None,
+    card_queued: bool,
+) -> str:
+    if not has_items:
+        return NO_MATCHES_TEXT
+    lines = [ln for ln in (cert_line, gaps_line, "\n\n".join(blocks), next_line, links_line) if ln is not None]
+    if card_queued:
+        lines.append("scout: queued")
+    return "\n".join(lines)
+
+
 def format_passages_text(
     passages: Sequence[HydratedPassage],
     *,
@@ -328,15 +345,12 @@ def format_passages_text(
     """Render hydrated passages and optional SearchResult metadata directly as terse ASCII."""
     if not passages:
         return NO_MATCHES_TEXT
-
-    lines: list[str] = []
-    if search_result is not None:
-        if (cert_line := _format_certainty_line(search_result.log_bf, search_result.coverage)) is not None:
-            lines.append(cert_line)
-        gaps = _build_query_gaps(search_result.uncovered_terms, search_result.absent_terms)
-        if (gaps_line := _format_query_gaps_line(gaps)) is not None:
-            lines.append(gaps_line)
-
+    cert_line = _format_certainty_line(search_result.log_bf, search_result.coverage) if search_result else None
+    gaps_line = (
+        _format_query_gaps_line(_build_query_gaps(search_result.uncovered_terms, search_result.absent_terms))
+        if search_result is not None
+        else None
+    )
     blocks = [
         _format_passage_block(
             hp.pointer.chunk_id,
@@ -351,50 +365,27 @@ def format_passages_text(
         )
         for hp in passages
     ]
-    lines.append("\n\n".join(blocks))
     shown_ranks = _shown_ranks_from_ids(hp.pointer.chunk_id for hp in passages)
-
-    if (
-        search_result is not None
-        and (
-            next_line := _format_next_line(
-                search_result.next_candidates, index=index, next_titles=next_titles, shown_ranks=shown_ranks
-            )
-        )
-        is not None
-    ):
-        lines.append(next_line)
-
-    if (
-        search_result is not None
-        and search_result.links
-        and (
-            links_line := _format_links_line(
-                search_result.links, index=index, next_titles=next_titles, shown_ranks=shown_ranks
-            )
-        )
-        is not None
-    ):
-        lines.append(links_line)
-
-    if card_queued:
-        lines.append("scout: queued")
-
-    return "\n".join(lines)
+    next_line = (
+        _format_next_line(search_result.next_candidates, index=index, next_titles=next_titles, shown_ranks=shown_ranks)
+        if search_result is not None
+        else None
+    )
+    links_line = (
+        _format_links_line(search_result.links, index=index, next_titles=next_titles, shown_ranks=shown_ranks)
+        if (search_result is not None and search_result.links)
+        else None
+    )
+    return _render_recall_text(True, cert_line, gaps_line, blocks, next_line, links_line, card_queued)
 
 
 def format_recall_text(payload: Mapping[str, Any], *, include_title: bool = False) -> str:
-    """Render a sparse recall payload as terse ASCII matching _PASSAGE_HEAD_RE."""
+    """Render a sparse recall payload as terse ASCII matching `PASSAGE_HEAD_RE`."""
     results = payload.get("results") or ()
     if not results:
         return NO_MATCHES_TEXT
-
-    lines: list[str] = []
-    if (cert_line := _format_certainty_line(payload.get("log_bf"), payload.get("coverage"))) is not None:
-        lines.append(cert_line)
-    if (gaps_line := _format_query_gaps_line(payload.get("query_gaps"))) is not None:
-        lines.append(gaps_line)
-
+    cert_line = _format_certainty_line(payload.get("log_bf"), payload.get("coverage"))
+    gaps_line = _format_query_gaps_line(payload.get("query_gaps"))
     blocks = [
         _format_passage_block(
             int(item["chunk_id"]),
@@ -410,20 +401,13 @@ def format_recall_text(payload: Mapping[str, Any], *, include_title: bool = Fals
         for item in results
         for src in (item["source"],)
     ]
-    lines.append("\n\n".join(blocks))
     shown_ranks = _shown_ranks_from_ids(int(item["chunk_id"]) for item in results)
-
-    if (next_line := _format_next_line(payload.get("next"), shown_ranks=shown_ranks)) is not None:
-        lines.append(next_line)
-
+    next_line = _format_next_line(payload.get("next"), shown_ranks=shown_ranks)
     raw_links = payload.get("links")
-    if raw_links and (links_line := _format_links_line(raw_links, shown_ranks=shown_ranks)) is not None:
-        lines.append(links_line)
-
-    if payload.get("card_queued"):
-        lines.append("scout: queued")
-
-    return "\n".join(lines)
+    links_line = _format_links_line(raw_links, shown_ranks=shown_ranks) if raw_links else None
+    return _render_recall_text(
+        True, cert_line, gaps_line, blocks, next_line, links_line, bool(payload.get("card_queued"))
+    )
 
 
 def dump_recall_json(payload: Any, *, indent: int | None = None) -> str:

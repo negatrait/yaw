@@ -18,7 +18,7 @@ corpus_root = [
 wiki_root = ".yaw/wiki"
 # Optional raw notes/documents directory watched alongside corpus_root and wiki_root.
 raw_root = ".yaw/raw"
-# Primary SQLite database storing plain ROWID chunks (<f2> embeddings), FTS5/fts5vocab, rabitq_index, and citation_graph.
+# Primary SQLite database storing plain ROWID chunks (<f2> embeddings), FTS5/fts5vocab, embedding_meta, and citation_graph (paired with 4-bit .ivf sidecars).
 db_path = ".yaw/yaw.db"
 # Exclusive file lock guarding daemon and write access to yaw.db.
 lock_path = ".yaw/yaw.db.lock"

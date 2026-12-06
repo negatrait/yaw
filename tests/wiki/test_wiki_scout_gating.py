@@ -405,8 +405,6 @@ def test_should_queue_scout_normalizes_diacritics_in_facet_deficit() -> None:
         dim=base.dim,
         mean_vec=base.mean_vec,
         d_eff=16.0,
-        codes=base.codes,
-        ip_norm=base.ip_norm,
         rotator=base.rotator,
         doc_titles=base.doc_titles,
         title_by_first_word=base.title_by_first_word,

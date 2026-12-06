@@ -1,4 +1,4 @@
-"""1-bit SoA RaBitQ + tangent-steered cyclic citation diffusion retrieval and zero-copy disk hydration."""
+"""HRSS-BF 4-bit IVF + Hilbert superspace retrieval and zero-copy disk hydration."""
 
 import importlib
 from typing import TYPE_CHECKING, Any
@@ -13,16 +13,25 @@ if TYPE_CHECKING:
         snapshot_tx,
     )
     from yaw.retrieval.diffusion import (
-        compute_all_query_cosines,
-        compute_query_cosines_with_probed,
+        compute_exact_cosines,
+        compute_stage1_cosines,
         fetch_point_vectors,
         prepare_query_vector,
     )
     from yaw.retrieval.fts_query import fetch_vocab_docs, u61_vocab_key
+    from yaw.retrieval.geometry import (
+        compute_geometry_streaming,
+        grouped_l1_normalize,
+        hilbert_proj_nats,
+        normalize_embedding_batch,
+        transform_vectors,
+    )
     from yaw.retrieval.hydration import (
+        FileCache,
         hydrate_chunk_ids,
         hydrate_passage,
         hydrate_ranked_passages,
+        is_markdown_path,
         is_source_drift_error,
         verify_source_fingerprint,
     )
@@ -32,6 +41,7 @@ if TYPE_CHECKING:
         build_coarse_ivf_index_from_vectors,
         clear_ivf_cache_for_conn,
         ivf_query_cosines,
+        ivf_query_cosines_batch,
         load_or_build_coarse_ivf,
         sync_ivf_cache_from_conn,
     )
@@ -50,20 +60,7 @@ if TYPE_CHECKING:
         fetch_chunk_titles,
         resolve_hydrated_line_span,
     )
-    from yaw.retrieval.rabitq import (
-        compute_rabitq_streaming,
-        eval_pos_beta_nats_lut,
-        normalize_embedding_batch,
-        rabitq_cosine_lut_positions,
-        rabitq_dot_lut,
-        transform_vectors,
-    )
-    from yaw.retrieval.rescore import split_chunk_sentences
-    from yaw.retrieval.search import (
-        finalize_search_rescore,
-        prepare_search_rescore,
-        search_index,
-    )
+    from yaw.retrieval.search import search_index
     from yaw.retrieval.slip import (
         NO_MATCHES_TEXT,
         build_recall_payload,
@@ -86,12 +83,13 @@ if TYPE_CHECKING:
         CoarseIvfIndex,
         CodeEdgeFn,
         DiffusionOperators,
+        HyperEdge,
         IndexArtifacts,
         RetrievalIndex,
         SearchResult,
-        SentenceRescorePlan,
         empty_retrieval_index,
         recall_pool_k,
+        resolve_nonwiki_mask,
     )
 
 _PUBLIC_API: dict[str, str] = {
@@ -102,65 +100,65 @@ _PUBLIC_API: dict[str, str] = {
     "CodeEdgeFn": ".types",
     "CounterfactualPass1": ".neighbors",
     "DiffusionOperators": ".types",
+    "FileCache": ".hydration",
+    "HyperEdge": ".types",
     "IVF_MIN_CHUNKS": ".types",
     "IndexArtifacts": ".types",
     "NO_MATCHES_TEXT": ".slip",
     "PmiCitationBlindspot": ".neighbors",
     "RetrievalIndex": ".types",
     "SearchResult": ".types",
-    "SentenceRescorePlan": ".types",
     "build_coarse_ivf_index_from_conn": ".ivf",
     "build_coarse_ivf_index_from_vectors": ".ivf",
     "build_recall_payload": ".slip",
     "build_retrieval_index": ".index",
     "build_title_index": ".titles",
     "clear_ivf_cache_for_conn": ".ivf",
-    "compute_all_query_cosines": ".diffusion",
     "compute_db_fingerprints_and_mean": ".db",
+    "compute_exact_cosines": ".diffusion",
+    "compute_geometry_streaming": ".geometry",
     "compute_index_artifacts": ".blob",
-    "compute_query_cosines_with_probed": ".diffusion",
-    "compute_rabitq_streaming": ".rabitq",
+    "compute_stage1_cosines": ".diffusion",
     "dedup_ranked_positions": ".pointers",
     "dump_recall_json": ".slip",
     "empty_retrieval_index": ".types",
     "eval_counterfactual_rerank": ".neighbors",
-    "eval_pos_beta_nats_lut": ".rabitq",
     "expand_citation_neighbors": ".neighbors",
     "extract_title_keys": ".titles",
     "fetch_chunk_pointers": ".pointers",
     "fetch_chunk_titles": ".pointers",
     "fetch_point_vectors": ".diffusion",
     "fetch_vocab_docs": ".fts_query",
-    "finalize_search_rescore": ".search",
     "find_pmi_citation_blindspots": ".neighbors",
     "format_passages_text": ".slip",
     "format_recall_text": ".slip",
+    "grouped_l1_normalize": ".geometry",
+    "hilbert_proj_nats": ".geometry",
     "hydrate_chunk_ids": ".hydration",
     "hydrate_passage": ".hydration",
     "hydrate_ranked_passages": ".hydration",
     "inspect_sqlite_health": ".db",
+    "is_markdown_path": ".hydration",
     "is_source_drift_error": ".hydration",
     "ivf_query_cosines": ".ivf",
+    "ivf_query_cosines_batch": ".ivf",
     "lexical_search": ".lexical",
     "load_or_build_coarse_ivf": ".ivf",
     "match_title_keys": ".titles",
-    "normalize_embedding_batch": ".rabitq",
+    "normalize_embedding_batch": ".geometry",
     "normalize_fts_unicode61": ".db",
     "open_readonly_db": ".db",
     "parse_yaml_frontmatter": ".titles",
     "prepare_counterfactual_pass1": ".neighbors",
     "prepare_query_vector": ".diffusion",
-    "prepare_search_rescore": ".search",
-    "rabitq_cosine_lut_positions": ".rabitq",
-    "rabitq_dot_lut": ".rabitq",
     "recall_pool_k": ".types",
     "resolve_hydrated_line_span": ".pointers",
+    "resolve_nonwiki_mask": ".types",
     "sanitize_slip_label": ".slip",
     "search_index": ".search",
     "snapshot_tx": ".db",
-    "split_chunk_sentences": ".rescore",
     "sync_ivf_cache_from_conn": ".ivf",
-    "transform_vectors": ".rabitq",
+    "transform_vectors": ".geometry",
     "u61_vocab_key": ".fts_query",
     "verify_source_fingerprint": ".hydration",
 }
@@ -173,45 +171,48 @@ __all__ = [
     "CodeEdgeFn",
     "CounterfactualPass1",
     "DiffusionOperators",
+    "FileCache",
+    "HyperEdge",
     "IVF_MIN_CHUNKS",
     "IndexArtifacts",
     "NO_MATCHES_TEXT",
     "PmiCitationBlindspot",
     "RetrievalIndex",
     "SearchResult",
-    "SentenceRescorePlan",
     "build_coarse_ivf_index_from_conn",
     "build_coarse_ivf_index_from_vectors",
     "build_recall_payload",
     "build_retrieval_index",
     "build_title_index",
     "clear_ivf_cache_for_conn",
-    "compute_all_query_cosines",
     "compute_db_fingerprints_and_mean",
+    "compute_exact_cosines",
+    "compute_geometry_streaming",
     "compute_index_artifacts",
-    "compute_query_cosines_with_probed",
-    "compute_rabitq_streaming",
+    "compute_stage1_cosines",
     "dedup_ranked_positions",
     "dump_recall_json",
     "empty_retrieval_index",
     "eval_counterfactual_rerank",
-    "eval_pos_beta_nats_lut",
     "expand_citation_neighbors",
     "extract_title_keys",
     "fetch_chunk_pointers",
     "fetch_chunk_titles",
     "fetch_point_vectors",
     "fetch_vocab_docs",
-    "finalize_search_rescore",
     "find_pmi_citation_blindspots",
     "format_passages_text",
     "format_recall_text",
+    "grouped_l1_normalize",
+    "hilbert_proj_nats",
     "hydrate_chunk_ids",
     "hydrate_passage",
     "hydrate_ranked_passages",
     "inspect_sqlite_health",
+    "is_markdown_path",
     "is_source_drift_error",
     "ivf_query_cosines",
+    "ivf_query_cosines_batch",
     "lexical_search",
     "load_or_build_coarse_ivf",
     "match_title_keys",
@@ -221,15 +222,12 @@ __all__ = [
     "parse_yaml_frontmatter",
     "prepare_counterfactual_pass1",
     "prepare_query_vector",
-    "prepare_search_rescore",
-    "rabitq_cosine_lut_positions",
-    "rabitq_dot_lut",
     "recall_pool_k",
     "resolve_hydrated_line_span",
+    "resolve_nonwiki_mask",
     "sanitize_slip_label",
     "search_index",
     "snapshot_tx",
-    "split_chunk_sentences",
     "sync_ivf_cache_from_conn",
     "transform_vectors",
     "u61_vocab_key",
@@ -238,12 +236,13 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
-    if (mod_name := _PUBLIC_API.get(name)) is not None:
-        val = getattr(importlib.import_module(mod_name, __name__), name)
-        globals()[name] = val
-        return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if (mod_name := _PUBLIC_API.get(name)) is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod = importlib.import_module(mod_name, __name__)
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
 
 
 def __dir__() -> list[str]:
-    return sorted([*globals(), *__all__])
+    return sorted(__all__)

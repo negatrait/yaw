@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,12 +15,13 @@ import numpy as np
 import scipy.sparse as sp
 from numpy.typing import NDArray
 
-from yaw.core import ChunkPointer
+from yaw.core import is_wiki_rel_path
 
 type CodeEdgeFn = Callable[
     [int, str, Sequence[str], Sequence[tuple[int, int, int]], Mapping[str, int]],
     Mapping[int, set[int]],
 ]
+type HyperEdge = tuple[str, NDArray[np.int32], float, float]
 
 CACHE_LOCK = threading.Lock()
 CACHE_MAX_ENTRIES = 4_096
@@ -33,10 +36,10 @@ def trim_fifo_cache(cache: dict[Any, Any], max_entries: int = CACHE_MAX_ENTRIES)
 CJK_RANGE = r"\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af"
 CJK_RUN_RE = re.compile(f"[{CJK_RANGE}]+")
 WORD_TOK_RE = re.compile(rf"[^\W_{CJK_RANGE}]+(?:[+#._-][^\W_{CJK_RANGE}]+|[+]{{2}}|#)?")
-WS_RUN_RE = re.compile(r"\s+")
 POSS_RE = re.compile(r"(?<=[0-9a-zA-Z\u00c0-\u024f])['’]s\b")
 SENT_SPLIT_RE = re.compile(r"(?:(?<=[.!?;:\n])\s+|(?<=[。！？；])\s*)")
 
+INV_E = math.exp(-1.0)
 TANGENT_COS_CLIP = 0.9999
 TANGENT_RHO_CLIP = 0.999
 RECALL_POOL_MIN = 50
@@ -52,7 +55,7 @@ def recall_pool_k(top_k: int | None = None) -> int:
 
 @dataclass(frozen=True, slots=True)
 class Rotator:
-    """Lightweight deterministic orthogonal rotator for 1-bit SoA RaBitQ."""
+    """Lightweight deterministic orthogonal subspace rotator for HRSS geometry."""
 
     dim: int
     h64: NDArray[np.float32]
@@ -63,7 +66,7 @@ class Rotator:
 
 @dataclass(frozen=True, slots=True)
 class CitationGraph:
-    """Compact int32 CSR title-reference and 1-bit PMI bipartite citation graph."""
+    """Compact int32 CSR title-reference and PMI bipartite citation graph."""
 
     fi: NDArray[np.int32]
     fx: NDArray[np.int32]
@@ -82,7 +85,7 @@ class CitationGraph:
 
 @dataclass(frozen=True, slots=True)
 class DiffusionOperators:
-    """Static CSR citation/PMI diffusion operators and 16,384-bin Beta-tail LUT buffers."""
+    """Static CSR citation/PMI diffusion operators and exact centered `<f2>` citation edge cosines."""
 
     d_own: sp.csr_array | None
     m_fwd_t: sp.csr_array | None
@@ -101,10 +104,6 @@ class DiffusionOperators:
     edge_t_order: NDArray[np.int32] | None = None
     edge_t_indptr: NDArray[np.int32] | None = None
     edge_t_indices: NDArray[np.int32] | None = None
-    edge_beta_lut: NDArray[np.float64] | None = None
-    edge_beta_lut_diff: NDArray[np.float64] | None = None
-    edge_beta_scale: float = 0.0
-    edge_beta_d_tan: float = 0.0
     edge_nd: int = 0
 
 
@@ -138,7 +137,7 @@ class CoarseIvfIndex:
 
 @dataclass(slots=True)
 class RetrievalIndex:
-    """Read-only M_EPIC4_KEFF retrieval index with columnar pointers, 1-bit SoA RaBitQ codes, and caches."""
+    """Read-only HRSS-BF retrieval index with columnar pointers, 4-bit IVF sidecar, and LRU caches."""
 
     chunk_ids: NDArray[np.int64]
     path_idx: NDArray[np.uint32]
@@ -152,20 +151,20 @@ class RetrievalIndex:
     dim: int
     mean_vec: NDArray[np.float32]
     d_eff: float
-    codes: NDArray[np.uint8]
-    ip_norm: NDArray[np.float32]
     rotator: Rotator | None
     doc_titles: dict[str, str]
     title_by_first_word: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]]
     citation_graph: CitationGraph | None
     diffusion_ops: DiffusionOperators | None
-    sem_beta_lut: NDArray[np.float64] | None = None
-    sem_beta_lut_diff: NDArray[np.float64] | None = None
-    sem_beta_scale: float = 0.0
     ivf_index: CoarseIvfIndex | None = None
+    vocab_terms: tuple[str, ...] = ()
+    vocab_docs: tuple[int, ...] = ()
+    doc_out_deg: NDArray[np.int32] | None = None
+    nonwiki_mask: NDArray[np.bool_] | None = None
     vocab_doc_cache: dict[str, int] = field(default_factory=dict)
     resolved_path_cache: dict[tuple[Path, str], Path] = field(default_factory=dict)
-    sent_vec_cache: dict[tuple[int, str], NDArray[np.float16]] = field(default_factory=dict)
+    anchor_postings_cache: OrderedDict[str, NDArray[np.int32]] = field(default_factory=OrderedDict)
+    hyper_postings_cache: OrderedDict[str, NDArray[np.int32]] = field(default_factory=OrderedDict)
 
     @property
     def size(self) -> int:
@@ -214,50 +213,13 @@ class SearchResult:
 
 
 @dataclass(frozen=True, slots=True)
-class SentenceRescorePlan:
-    """Prepared post-diffusion state and title-propagated sentences for Keff MaxSim rescoring."""
-
-    q_hat: NDArray[np.float32]
-    a0: NDArray[np.float32]
-    post: NDArray[np.float32]
-    all_q_cos: NDArray[np.float32]
-    eligible: NDArray[np.bool_]
-    order: tuple[int, ...]
-    cand: tuple[int, ...]
-    sub: tuple[int, ...]
-    i_chunk: NDArray[np.float64]
-    sent_offsets: tuple[int, ...]
-    formatted_sentences: tuple[str, ...]
-    m_pool: int
-    top_k: int | None
-    rerank_k: int
-    n_eff: int
-    t_path: float
-    log_bf: float
-    ptr_by_pos: Mapping[int, ChunkPointer] = field(default_factory=dict)
-    hydrated_files: dict[str, tuple[Path, str, list[str]] | None] = field(default_factory=dict)
-    cached_sent_vecs: Mapping[int, NDArray[np.float16]] = field(default_factory=dict)
-    lex_features: tuple[tuple[NDArray[np.int32], float], ...] = ()
-    top1_cosine: float | None = None
-    include_wiki: bool = True
-    d1_injected: tuple[int, ...] = ()
-    anchor_postings: tuple[tuple[str, NDArray[np.int32]], ...] = ()
-    absent_terms: tuple[str, ...] = ()
-    steered_ops: DiffusionOperators | None = None
-    vec_cache: Mapping[int, NDArray[np.float32]] = field(default_factory=dict)
-
-
-@dataclass(frozen=True, slots=True)
 class IndexArtifacts:
-    """Materialized 1-bit SoA RaBitQ and compressed CitationGraph blobs for SQLite persistence."""
+    """Materialized slim embedding metadata and compressed CitationGraph blobs for SQLite persistence."""
 
     n_chunks: int
     dim: int
     vec_sha256: str
     source_sha256: str
-    n_words: int
-    codes_blob: bytes
-    ip_norm_blob: bytes
     mean_blob: bytes
     d_eff_shannon: float
     doc_titles_blob: bytes
@@ -296,11 +258,27 @@ def empty_retrieval_index() -> RetrievalIndex:
         dim=0,
         mean_vec=np.zeros(0, dtype=np.float32),
         d_eff=0.0,
-        codes=np.zeros((0, 0), dtype=np.uint8),
-        ip_norm=np.zeros(0, dtype=np.float32),
         rotator=None,
         doc_titles={},
         title_by_first_word={},
         citation_graph=None,
         diffusion_ops=None,
     )
+
+
+def resolve_nonwiki_mask(idx: RetrievalIndex) -> NDArray[np.bool_]:
+    """Return cached or computed chunk-level boolean mask excluding `wiki:` passages."""
+    if idx.nonwiki_mask is not None:
+        return idx.nonwiki_mask
+    return np.array([not is_wiki_rel_path(p) for p in idx.distinct_paths], dtype=bool)[idx.path_idx]
+
+
+def resolve_doc_out_deg(idx: RetrievalIndex) -> NDArray[np.int32]:
+    """Return cached or computed document-level outgoing citation degree vector."""
+    if idx.doc_out_deg is not None:
+        return idx.doc_out_deg
+    if idx.citation_graph is not None:
+        cg = idx.citation_graph
+        chunk_out = (cg.fi[1:] - cg.fi[:-1]).astype(np.int32, copy=False)
+        return np.bincount(idx.path_idx, weights=chunk_out, minlength=len(idx.distinct_paths)).astype(np.int32)
+    return np.zeros(len(idx.distinct_paths), dtype=np.int32)

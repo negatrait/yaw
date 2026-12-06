@@ -237,7 +237,47 @@ class ArchitectureTests(unittest.TestCase):
             self.assertFalse(hasattr(core, retired), f"Retired symbol {retired} leaked through yaw.core")
 
         for mod, retired_syms in (
-            (retrieval, ("format_evidence_route", "compute_db_fingerprints")),
+            (
+                retrieval,
+                (
+                    "format_evidence_route",
+                    "compute_db_fingerprints",
+                    "SentenceRescorePlan",
+                    "prepare_search_rescore",
+                    "finalize_search_rescore",
+                    "compute_rabitq_streaming",
+                    "rabitq_dot_lut",
+                    "rabitq_cosine_lut_positions",
+                    "eval_pos_beta_nats_lut",
+                    "split_chunk_sentences",
+                    "apply_tangent_steer_ops",
+                    "diffuse_citation",
+                    "sigmoid",
+                    "compute_all_query_cosines",
+                    "compute_query_cosines_with_probed",
+                    "backfill_probed_cosines",
+                    "build_rotator",
+                    "pack_rabitq_soa",
+                    "rotate_vectors",
+                    "pack_sign_codes",
+                    "eval_pos_beta_nats",
+                    "pack_beta_lut",
+                    "resolve_roots",
+                    "prepare_keff_plan",
+                    "apply_keff_rescore_mass",
+                    "shannon_keff",
+                    "build_rabitq_lut",
+                    "pack_doc_1bit_codes",
+                    "compute_edge_ham_cos",
+                    "grouped_softmax",
+                    "parametric_null_nats_vec",
+                    "build_beta_nats_lut",
+                    "eval_signed_beta_nats_lut",
+                    "unpack_1bit_bool",
+                    "hydrate_keff_sentences",
+                    "prune_inert_keff_candidates",
+                ),
+            ),
             (pipeline, ("make_dspy_embed_fn",)),
             (
                 runtime,
@@ -268,6 +308,12 @@ class ArchitectureTests(unittest.TestCase):
 
         self.assertFalse((YAW_DIR / "daemon").exists(), "Retired yaw/daemon/ directory must remain absent")
         self.assertFalse((YAW_DIR / "core" / "constants.py").exists(), "Retired yaw/core/constants.py must be deleted")
+        self.assertFalse(
+            (YAW_DIR / "retrieval" / "rabitq.py").exists(), "Retired yaw/retrieval/rabitq.py must be deleted"
+        )
+        self.assertFalse(
+            (YAW_DIR / "retrieval" / "rescore.py").exists(), "Retired yaw/retrieval/rescore.py must be deleted"
+        )
 
     def test_domain_containment_and_zero_cross_domain_imports(self):
         """Rule 2 & 3: Monotonic L0-L7 DAG containment with zero upward or horizontal cross-domain edges."""

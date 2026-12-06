@@ -19,7 +19,6 @@ from numpy.typing import NDArray
 import yaw.pipeline.targets as pipeline_targets
 import yaw.retrieval.index as retrieval_index
 import yaw.retrieval.ivf as retrieval_ivf
-import yaw.retrieval.search as retrieval_search
 from tests.retrieval.retrieval_helpers import _index_corpus, _populate_synthetic_f16_db
 from tests.wire_replay import make_test_config
 from yaw.core import YawRuntimeError
@@ -31,24 +30,21 @@ from yaw.retrieval import (
     build_coarse_ivf_index_from_vectors,
     build_retrieval_index,
     clear_ivf_cache_for_conn,
-    compute_all_query_cosines,
     compute_db_fingerprints_and_mean,
-    compute_query_cosines_with_probed,
+    compute_exact_cosines,
+    compute_stage1_cosines,
     eval_counterfactual_rerank,
     expand_citation_neighbors,
     ivf_query_cosines,
     load_or_build_coarse_ivf,
     open_readonly_db,
     prepare_counterfactual_pass1,
-    rabitq_cosine_lut_positions,
     search_index,
     snapshot_tx,
     sync_ivf_cache_from_conn,
     transform_vectors,
 )
-from yaw.retrieval.diffusion import backfill_probed_cosines, prepare_query_vector
-from yaw.retrieval.fts_query import eligible_mask
-from yaw.retrieval.rabitq import rotate_vectors
+from yaw.retrieval.diffusion import prepare_query_vector
 
 
 def _make_clustered_unit_vecs(
@@ -626,31 +622,14 @@ def _verify_e2e_lexical_backfill(
     q_mix = (q_a * np.float32(0.55) + q_d * np.float32(0.45) + e63 * np.float32(2.0)).astype(np.float32)
     q_mix /= np.linalg.norm(q_mix)
     q_hat = prepare_query_vector(idx_small, q_mix)
-    _, probed = compute_query_cosines_with_probed(idx_small, q_hat)
+    _, probed = compute_stage1_cosines(ro, idx_small, q_hat, {})
     assert probed is not None and pos_rare not in probed
 
     res_rare_exact = search_index(idx_exact, q_mix, query_text="zirconquasar", conn=ro, top_k=5)
     res_rare_ivf = search_index(idx_small, q_mix, query_text="zirconquasar", conn=ro, top_k=5)
     assert res_rare_ivf.ranked[0][0] == cid_rare == res_rare_exact.ranked[0][0]
-
-    assert idx_small.diffusion_ops is not None and idx_small.rotator is not None
-    elig_all = eligible_mask(idx_small)
-    _, _, _, all_q_cos_ivf, _, _, _, lex_feats, top1_cos_ivf, _, _, _ = retrieval_search._score_query_evidence(
-        idx_small, q_mix, "zirconquasar", ro, elig_all, [], idx_small.size, 1.0, idx_small.diffusion_ops
-    )
-    exact_rare_cos = rabitq_cosine_lut_positions(
-        idx_small.codes,
-        idx_small.ip_norm,
-        rotate_vectors(idx_small.rotator, q_hat),
-        idx_small.dim,
-        np.array([pos_rare], dtype=np.intp),
-    )[0]
-    assert all_q_cos_ivf[pos_rare] == exact_rare_cos
-    assert top1_cos_ivf is not None and top1_cos_ivf >= float(exact_rare_cos)
-    cos_probe, probed_only = compute_query_cosines_with_probed(idx_small, q_hat)
-    assert probed_only is not None and pos_rare not in probed_only
-    probed_after = backfill_probed_cosines(idx_small, q_hat, cos_probe, probed_only, lex_feats)
-    assert pos_rare in probed_after and cos_probe[pos_rare] == exact_rare_cos
+    exact_rare_cos = compute_exact_cosines(ro, idx_small, q_hat, {}, np.array([pos_rare], dtype=np.intp))[pos_rare]
+    assert res_rare_ivf.top1_cosine >= float(exact_rare_cos) - 1e-6
 
 
 def _verify_e2e_predicate_filtering(
@@ -701,7 +680,12 @@ def test_ivf_e2e_search_index_agreement_backfill_and_predicates(tmp_path: Path) 
         assert len(res_exact.ranked) == 5 and len(res_ivf.ranked) == 5
         assert res_ivf.ranked[0][0] == res_exact.ranked[0][0]
         assert {c for c, _ in res_ivf.ranked} == {c for c, _ in res_exact.ranked}
-        assert np.array_equal(compute_all_query_cosines(idx_exact, q_a), compute_all_query_cosines(idx_exact, q_a))
+        q_exact_hat = prepare_query_vector(idx_exact, q_a)
+        all_pos = np.arange(idx_exact.size, dtype=np.intp)
+        assert np.array_equal(
+            compute_exact_cosines(ro, idx_exact, q_exact_hat, {}, all_pos),
+            compute_exact_cosines(ro, idx_exact, q_exact_hat, {}, all_pos),
+        )
 
         _verify_e2e_lexical_backfill(ro, idx_exact, idx_small, q_a, q_d)
         _verify_e2e_predicate_filtering(ro, idx_exact, idx_small, q_a)
@@ -709,14 +693,14 @@ def test_ivf_e2e_search_index_agreement_backfill_and_predicates(tmp_path: Path) 
         # Filtered fallback when elig_valid < min(50, n_eff) and when elig_valid >= min(50, n_eff)
         elig_sub = np.zeros(idx_exact.size, dtype=bool)
         elig_sub[:60] = True
-        out_fb, probed_fb = compute_query_cosines_with_probed(idx_small, q_a, elig=elig_sub, n_eff=60)
-        assert probed_fb is None and np.all(out_fb[~elig_sub] == 0.0)
+        out_fb, probed_fb = compute_stage1_cosines(ro, idx_small, q_a, {}, elig=elig_sub, n_eff=60)
+        assert probed_fb is not None and probed_fb.size == 60 and np.all(out_fb[~elig_sub] == 0.0)
         assert np.any(out_fb[elig_sub] != 0.0)
 
         elig_big = np.ones(idx_exact.size, dtype=bool)
         elig_big[:5] = False
         idx_wide = replace(idx_exact, ivf_index=replace(ivf, default_k=80, default_nprobe=16))
-        out_ivf, probed_ivf = compute_query_cosines_with_probed(idx_wide, q_a, elig=elig_big, n_eff=75)
+        out_ivf, probed_ivf = compute_stage1_cosines(ro, idx_wide, q_a, {}, elig=elig_big, n_eff=75)
         assert probed_ivf is not None and probed_ivf.size >= 50
         assert np.all(out_ivf[~elig_big] == 0.0) and bool(np.all(elig_big[probed_ivf]))
 
@@ -1032,11 +1016,11 @@ def test_ivf_single_snapshot_wal_isolation_and_neighbor_self_cosine(
         assert [c for c, _ in neigh_exact] == [c for c, _ in neigh_ivf]
         assert np.allclose([s for _, s in neigh_exact], [s for _, s in neigh_ivf], atol=1e-5)
 
-        # elig without n_eff still masks ineligible positions and falls back to exact LUT for n_eff < IVF_MIN_CHUNKS
+        # elig without n_eff still masks ineligible positions and falls back to exact <f2> for n_eff < IVF_MIN_CHUNKS
         elig_sub = np.zeros(idx_ivf.size, dtype=bool)
         elig_sub[[0, 1, 2]] = True
-        cos_mask, probed_mask = compute_query_cosines_with_probed(idx_ivf, idx_ivf.mean_vec + 1.0, elig=elig_sub)
-        assert probed_mask is None and np.all(cos_mask[~elig_sub] == 0.0)
+        cos_mask, probed_mask = compute_stage1_cosines(ro_e, idx_ivf, idx_ivf.mean_vec + 1.0, {}, elig=elig_sub)
+        assert probed_mask is not None and probed_mask.tolist() == [0, 1, 2] and np.all(cos_mask[~elig_sub] == 0.0)
 
 
 def test_ivf_r3_noop_small_db_cleanup_and_live_count_mismatch(tmp_path: Path) -> None:

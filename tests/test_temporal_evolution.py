@@ -58,12 +58,19 @@ def test_temporal_evolution_bridge_drift_and_self_heal(tmp_path: Path) -> None:
         cfg.corpus_root.mkdir(parents=True)
         t_path = cfg.corpus_root / "target.md"
         t_path.write_text("# Continuous Batching\nIteration scheduling uses 64-slot limit.\n", encoding="utf-8")
-        for i in range(6):
-            txt = f"Uneven prompt lengths note {i}." if i < 2 else f"Uneven glacier fjord note {i}."
+        notes = (
+            "Uneven prompt note 0.",
+            "Uneven prompt note 1.",
+            "Uneven lengths note 2.",
+            "Uneven lengths glacier fjord note 3.",
+            "Uneven glacier fjord prompt note 4.",
+            "Uneven glacier fjord lengths note 5.",
+        )
+        for i, txt in enumerate(notes):
             (cfg.corpus_root / f"d_{i}.md").write_text(f"# Static Waste {i}\n{txt}\n", encoding="utf-8")
         for i in range(2):
             (cfg.corpus_root / f"p_{i}.md").write_text(
-                f"# Pad {i}\nStatic padding glacier fjord {i}.\n", encoding="utf-8"
+                f"# Pad {i}\nStatic padding lengths glacier fjord {i}.\n", encoding="utf-8"
             )
         write_raw_note(cfg.raw_root, "session-log", "Session Log", "Glacier fjord baseline.")
         emb = functools.partial(topic_embed, dim=32, topics=_TOPICS, weight=3.0, noise_scale=0.002)

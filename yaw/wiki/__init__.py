@@ -39,6 +39,7 @@ if TYPE_CHECKING:
         verify_wiki_passages_freshness,
     )
     from yaw.wiki.scout import (
+        PASSAGE_HEAD_RE,
         SCOUT_MAX_BODY_BYTES,
         SCOUT_MAX_ITERS,
         ScoutCardSignature,
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
         iter_tool_observations,
         load_compiled_scout,
         parse_csv_items,
+        read_obj_field,
         read_react_dspy_artifact,
         synthesize_scout_card,
     )
@@ -59,6 +61,7 @@ if TYPE_CHECKING:
 _PUBLIC_API: dict[str, str] = {
     "LintIssue": ".lint",
     "LintReport": ".lint",
+    "PASSAGE_HEAD_RE": ".scout",
     "SCOUT_MAX_BODY_BYTES": ".scout",
     "SCOUT_MAX_ITERS": ".scout",
     "ScoutCardSignature": ".scout",
@@ -87,6 +90,7 @@ _PUBLIC_API: dict[str, str] = {
     "parse_csv_items": ".scout",
     "parse_wiki_card": ".cards",
     "passes_scout_novelty_gate": ".gating",
+    "read_obj_field": ".scout",
     "read_react_dspy_artifact": ".scout",
     "read_wiki_card": ".cards",
     "render_wiki_card": ".cards",
@@ -105,6 +109,7 @@ _PUBLIC_API: dict[str, str] = {
 __all__ = [
     "LintIssue",
     "LintReport",
+    "PASSAGE_HEAD_RE",
     "SCOUT_MAX_BODY_BYTES",
     "SCOUT_MAX_ITERS",
     "ScoutCardSignature",
@@ -133,6 +138,7 @@ __all__ = [
     "parse_csv_items",
     "parse_wiki_card",
     "passes_scout_novelty_gate",
+    "read_obj_field",
     "read_react_dspy_artifact",
     "read_wiki_card",
     "render_wiki_card",

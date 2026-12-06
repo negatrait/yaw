@@ -1,8 +1,9 @@
-"""Sync and async zero-LLM recall core and Keff sentence-rescore hydration."""
+"""Sync and async 1-HTTP zero-LLM recall core and single-snapshot passage hydration."""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
 
-    from yaw.retrieval import RetrievalIndex, SearchResult, SentenceRescorePlan
+    from yaw.retrieval import FileCache, RetrievalIndex, SearchResult
 
 
 def _resolve_hydrate_k(res: SearchResult, top_k: int | None) -> int:
@@ -55,6 +56,30 @@ def _select_with_stale_backfill(
     return tuple(kept)
 
 
+def _resolve_next_titles(
+    conn: sqlite3.Connection,
+    index: RetrievalIndex,
+    res: SearchResult,
+    ptr_by_pos: Mapping[int, ChunkPointer] | None,
+) -> dict[int, str]:
+    next_cids = [c for c, _ in res.next_candidates]
+    if not next_cids:
+        return {}
+    if ptr_by_pos is None:
+        return yr.fetch_chunk_titles(conn, index, next_cids)
+    titles: dict[int, str] = {}
+    missing_cids: list[int] = []
+    for cid in next_cids:
+        pos = index.pos_of(cid)
+        if pos is not None and (ptr := ptr_by_pos.get(pos)) is not None:
+            titles[int(cid)] = ptr.title
+        else:
+            missing_cids.append(cid)
+    if missing_cids:
+        titles.update(yr.fetch_chunk_titles(conn, index, missing_cids))
+    return titles
+
+
 def hydrate_result_passages(
     conn: sqlite3.Connection,
     index: RetrievalIndex,
@@ -65,10 +90,20 @@ def hydrate_result_passages(
     *,
     raw_root: Path | None = None,
     max_chars: int | None = None,
+    file_cache: FileCache | None = None,
+    ptr_by_pos: Mapping[int, ChunkPointer] | None = None,
 ) -> tuple[tuple[HydratedPassage, ...], dict[int, str]]:
     """Hydrate ranked passages and verify wiki freshness alongside next-hop titles."""
     hyd_k = _resolve_hydrate_k(res, top_k)
     cap_k = len(res.ranked) if top_k is None else min(len(res.ranked), top_k)
+    shared_ptrs: dict[int, ChunkPointer] = dict(ptr_by_pos) if ptr_by_pos is not None else {}
+    if res.ranked:
+        deduped = yr.dedup_ranked_positions(index, res.ranked, limit=hyd_k, include_island=True)
+        need_pos = [pos for pos, _, _ in deduped if pos not in shared_ptrs]
+        next_pos = [p for c, _ in res.next_candidates if (p := index.pos_of(c)) is not None and p not in shared_ptrs]
+        if batch_pos := list(dict.fromkeys([*need_pos, *next_pos])):
+            with yr.snapshot_tx(conn, require_fts=False):
+                shared_ptrs.update(yr.fetch_chunk_pointers(conn, index, batch_pos, strict=False))
     raw = yr.hydrate_ranked_passages(
         index,
         res.ranked,
@@ -79,6 +114,8 @@ def hydrate_result_passages(
         include_island=True,
         wiki_root=wiki_root,
         raw_root=raw_root,
+        file_cache=file_cache,
+        ptr_by_pos=shared_ptrs,
     )
     verified = yw.verify_wiki_passages_freshness(raw, corpus_root, wiki_root, raw_root=raw_root)
     if hyd_k < cap_k and any(hp.stale_on_disk for hp in verified):
@@ -92,118 +129,12 @@ def hydrate_result_passages(
             include_island=True,
             wiki_root=wiki_root,
             raw_root=raw_root,
+            file_cache=file_cache,
+            ptr_by_pos=shared_ptrs,
         )
         verified_full = yw.verify_wiki_passages_freshness(raw_full, corpus_root, wiki_root, raw_root=raw_root)
         verified = _select_with_stale_backfill(hyd_k, cap_k, verified_full)
-    return verified, yr.fetch_chunk_titles(conn, index, [c for c, _ in res.next_candidates])
-
-
-def _hydrate_keff_slice(
-    rt: YawRuntime,
-    db_path: Path,
-    index: RetrievalIndex,
-    prepared: SentenceRescorePlan,
-    res: SearchResult,
-    deduped: tuple[tuple[int, int, float], ...],
-    corpus_root: Path,
-    wiki_root: Path | None,
-    *,
-    raw_root: Path | None,
-    max_chars: int | None,
-    fetch_next_titles: bool,
-) -> tuple[tuple[HydratedPassage, ...], dict[int, str]]:
-    ptr_by_pos = dict(prepared.ptr_by_pos)
-    missing_pos = [pos for pos, _, _ in deduped if pos not in ptr_by_pos]
-    next_cids = [c for c, _ in res.next_candidates] if fetch_next_titles else []
-    next_titles: dict[int, str] = {}
-    if missing_pos or next_cids:
-        conn = get_ro_conn(rt, db_path)
-        with yr.snapshot_tx(conn, require_fts=False):
-            if missing_pos:
-                ptr_by_pos.update(yr.fetch_chunk_pointers(conn, index, missing_pos, strict=False))
-            if next_cids:
-                next_titles = yr.fetch_chunk_titles(conn, index, next_cids)
-    file_cache = prepared.hydrated_files
-    raw: list[HydratedPassage] = []
-    for pos, _cid, score in deduped:
-        if (ptr := ptr_by_pos.get(pos)) is None:
-            fallback_ptr = ChunkPointer(
-                chunk_id=int(index.chunk_ids[pos]),
-                rel_path=index.rel_path_at(pos),
-                source_hash="",
-                start_line=int(index.start_line[pos]),
-                end_line=int(index.end_line[pos]),
-                char_start=int(index.char_start[pos]),
-                char_end=int(index.char_end[pos]),
-                ast_island_start=int(index.ast_island_start[pos]),
-                ast_island_end=int(index.ast_island_end[pos]),
-            )
-            raw.append(HydratedPassage(fallback_ptr, "", float(score), stale_on_disk=True))
-            continue
-        raw.append(
-            yr.hydrate_passage(
-                ptr,
-                corpus_root,
-                score=score,
-                max_chars=max_chars,
-                include_island=True,
-                file_cache=file_cache,
-                path_cache=index.resolved_path_cache,
-                wiki_root=wiki_root,
-                raw_root=raw_root,
-            )
-        )
-    return yw.verify_wiki_passages_freshness(raw, corpus_root, wiki_root, raw_root=raw_root), next_titles
-
-
-def _hydrate_keff_passages(
-    rt: YawRuntime,
-    db_path: Path,
-    index: RetrievalIndex,
-    prepared: SentenceRescorePlan,
-    res: SearchResult,
-    corpus_root: Path,
-    top_k: int | None,
-    wiki_root: Path | None,
-    *,
-    raw_root: Path | None = None,
-    max_chars: int | None = None,
-) -> tuple[tuple[HydratedPassage, ...], dict[int, str]]:
-    hyd_k = _resolve_hydrate_k(res, top_k)
-    cap_k = len(res.ranked) if top_k is None else min(len(res.ranked), top_k)
-    deduped = yr.dedup_ranked_positions(index, res.ranked, limit=hyd_k, include_island=True)
-    if not deduped:
-        return (), {}
-    verified, next_titles = _hydrate_keff_slice(
-        rt,
-        db_path,
-        index,
-        prepared,
-        res,
-        deduped,
-        corpus_root,
-        wiki_root,
-        raw_root=raw_root,
-        max_chars=max_chars,
-        fetch_next_titles=True,
-    )
-    if hyd_k < cap_k and any(hp.stale_on_disk for hp in verified):
-        deduped_full = yr.dedup_ranked_positions(index, res.ranked, limit=cap_k, include_island=True)
-        verified_full, _ = _hydrate_keff_slice(
-            rt,
-            db_path,
-            index,
-            prepared,
-            res,
-            deduped_full,
-            corpus_root,
-            wiki_root,
-            raw_root=raw_root,
-            max_chars=max_chars,
-            fetch_next_titles=False,
-        )
-        verified = _select_with_stale_backfill(hyd_k, cap_k, verified_full)
-    return verified, next_titles
+    return verified, _resolve_next_titles(conn, index, res, shared_ptrs)
 
 
 def _validate_recall_args(
@@ -221,7 +152,7 @@ def _validate_recall_args(
     return q
 
 
-def _prepare_recall_sync(
+def _run_recall_sync(
     rt: YawRuntime,
     index: RetrievalIndex,
     q_vec: NDArray[np.float32],
@@ -231,68 +162,42 @@ def _prepare_recall_sync(
     corpus_root: Path,
     wiki_root: Path | None,
     raw_root: Path | None,
-    task_mode: str,
     top_k: int | None,
     max_chars: int | None,
-    fast: bool,
     include_wiki: bool = True,
-) -> tuple[SearchResult | SentenceRescorePlan, tuple[HydratedPassage, ...] | None, dict[int, str]]:
+) -> tuple[SearchResult, tuple[HydratedPassage, ...], dict[int, str]]:
     conn = get_ro_conn(rt, db_path)
+    file_cache: FileCache = {}
+    ptr_cache: dict[int, ChunkPointer] = {}
     with yr.snapshot_tx(conn, require_fts=True):
-        prepared = yr.prepare_search_rescore(
+        res = yr.search_index(
             index,
             q_vec,
             query_text=q,
             conn=conn,
             top_k=top_k,
             pool_k=yr.recall_pool_k(top_k),
-            corpus_root=None if fast else corpus_root,
+            corpus_root=corpus_root,
             wiki_root=wiki_root,
             raw_root=raw_root,
-            embedding_task_mode=task_mode,
             strict=False,
             include_wiki=include_wiki,
+            file_cache=file_cache,
+            ptr_cache=ptr_cache,
         )
-        if isinstance(prepared, yr.SentenceRescorePlan):
-            return prepared, None, {}
-        return prepared, *hydrate_result_passages(
+        passages, next_titles = hydrate_result_passages(
             conn,
             index,
-            prepared,
+            res,
             corpus_root,
             top_k,
             wiki_root,
             raw_root=raw_root,
             max_chars=max_chars,
+            file_cache=file_cache,
+            ptr_by_pos=ptr_cache,
         )
-
-
-def _finalize_recall_sync(
-    rt: YawRuntime,
-    index: RetrievalIndex,
-    prepared: SentenceRescorePlan,
-    sent_vecs: NDArray[np.float32],
-    *,
-    db_path: Path,
-    corpus_root: Path,
-    wiki_root: Path | None,
-    raw_root: Path | None,
-    top_k: int | None,
-    max_chars: int | None,
-) -> tuple[SearchResult, tuple[HydratedPassage, ...], dict[int, str]]:
-    res = yr.finalize_search_rescore(index, prepared, sent_vecs)
-    return res, *_hydrate_keff_passages(
-        rt,
-        db_path,
-        index,
-        prepared,
-        res,
-        corpus_root,
-        top_k,
-        wiki_root,
-        raw_root=raw_root,
-        max_chars=max_chars,
-    )
+    return res, passages, next_titles
 
 
 async def _arecall_core(
@@ -315,8 +220,8 @@ async def _arecall_core(
             return index, None, (), {}, gen
         raw_emb = await aembed_texts(rt, [format_query_for_embedding(q, task_mode)])
         q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
-        prepared, passages, next_titles = await asyncio.to_thread(
-            _prepare_recall_sync,
+        res, passages, next_titles = await asyncio.to_thread(
+            _run_recall_sync,
             rt,
             index,
             q_vec,
@@ -325,30 +230,11 @@ async def _arecall_core(
             corpus_root=corpus_root,
             wiki_root=wiki_root,
             raw_root=raw_root,
-            task_mode=task_mode,
             top_k=top_k,
             max_chars=max_chars,
-            fast=fast,
             include_wiki=include_wiki,
         )
-        if isinstance(prepared, yr.SentenceRescorePlan):
-            sent_vecs = await aembed_texts(rt, list(prepared.formatted_sentences))
-            res, hydrated, final_titles = await asyncio.to_thread(
-                _finalize_recall_sync,
-                rt,
-                index,
-                prepared,
-                sent_vecs,
-                db_path=db_path,
-                corpus_root=corpus_root,
-                wiki_root=wiki_root,
-                raw_root=raw_root,
-                top_k=top_k,
-                max_chars=max_chars,
-            )
-            return index, res, hydrated, final_titles, gen
-        assert passages is not None
-        return index, prepared, passages, next_titles, gen
+        return index, res, passages, next_titles, gen
 
 
 def recall_core_sync(
@@ -372,7 +258,7 @@ def recall_core_sync(
             return index, None, (), {}, gen
         raw_emb = embed_texts_sync(rt, [format_query_for_embedding(q, task_mode)])
         q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
-        prepared, passages, next_titles = _prepare_recall_sync(
+        res, passages, next_titles = _run_recall_sync(
             rt,
             index,
             q_vec,
@@ -381,29 +267,11 @@ def recall_core_sync(
             corpus_root=corpus_root,
             wiki_root=wiki_root,
             raw_root=raw_root,
-            task_mode=task_mode,
             top_k=top_k,
             max_chars=max_chars,
-            fast=fast,
             include_wiki=include_wiki,
         )
-        if isinstance(prepared, yr.SentenceRescorePlan):
-            sent_vecs = embed_texts_sync(rt, list(prepared.formatted_sentences))
-            res, hydrated, final_titles = _finalize_recall_sync(
-                rt,
-                index,
-                prepared,
-                sent_vecs,
-                db_path=db_path,
-                corpus_root=corpus_root,
-                wiki_root=wiki_root,
-                raw_root=raw_root,
-                top_k=top_k,
-                max_chars=max_chars,
-            )
-            return index, res, hydrated, final_titles, gen
-        assert passages is not None
-        return index, prepared, passages, next_titles, gen
+        return index, res, passages, next_titles, gen
 
 
 def _finish_recall_payload(

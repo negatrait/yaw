@@ -1,4 +1,4 @@
-"""Declarative live CocoIndex v1 pipeline indexing IEEE float16 chunks, unicode61 FTS5, and SoA artifacts."""
+"""Declarative live CocoIndex v1 pipeline indexing float16 chunks, FTS5, embedding_meta, and 4-bit .ivf sidecars."""
 
 import importlib
 import os

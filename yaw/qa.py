@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,7 +23,8 @@ from yaw.core import (
 if TYPE_CHECKING:
     import dspy
 
-PASSAGE_HEAD_RE = re.compile(r"^\[chunk_id=(\d+)\]\s+\([^)\n]+\)\s+score=([-+]?\d+(?:\.\d+)?):$", re.MULTILINE)
+PASSAGE_HEAD_RE = yw.PASSAGE_HEAD_RE
+_field = yw.read_obj_field
 
 
 ABSTAIN_REPLY = "Insufficient references in corpus"
@@ -50,10 +50,6 @@ def __getattr__(name: str) -> Any:
 
     globals()["QASignature"] = QASignature
     return QASignature
-
-
-def _field(obj: Any, key: str, default: Any = None) -> Any:
-    return obj.get(key, default) if isinstance(obj, Mapping) else getattr(obj, key, default)
 
 
 def make_qa_tools(
