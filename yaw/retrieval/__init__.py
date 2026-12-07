@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from yaw.retrieval.db import (
         compute_db_fingerprints_and_mean,
         inspect_sqlite_health,
+        norm_entity_text,
         normalize_fts_unicode61,
         open_readonly_db,
         snapshot_tx,
@@ -18,7 +19,7 @@ if TYPE_CHECKING:
         fetch_point_vectors,
         prepare_query_vector,
     )
-    from yaw.retrieval.fts_query import fetch_vocab_docs, u61_vocab_key
+    from yaw.retrieval.fts_query import fetch_vocab_docs, fts_quote, u61_vocab_key
     from yaw.retrieval.geometry import (
         compute_geometry_streaming,
         grouped_l1_normalize,
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
         is_markdown_path,
         is_source_drift_error,
         verify_source_fingerprint,
+        warm_file_cache,
     )
     from yaw.retrieval.index import build_retrieval_index
     from yaw.retrieval.ivf import (
@@ -60,7 +62,7 @@ if TYPE_CHECKING:
         fetch_chunk_titles,
         resolve_hydrated_line_span,
     )
-    from yaw.retrieval.search import search_index
+    from yaw.retrieval.search import Stage1LexPrep, prepare_stage1_lex, search_index
     from yaw.retrieval.slip import (
         NO_MATCHES_TEXT,
         build_recall_payload,
@@ -108,6 +110,7 @@ _PUBLIC_API: dict[str, str] = {
     "PmiCitationBlindspot": ".neighbors",
     "RetrievalIndex": ".types",
     "SearchResult": ".types",
+    "Stage1LexPrep": ".search",
     "build_coarse_ivf_index_from_conn": ".ivf",
     "build_coarse_ivf_index_from_vectors": ".ivf",
     "build_recall_payload": ".slip",
@@ -132,6 +135,7 @@ _PUBLIC_API: dict[str, str] = {
     "find_pmi_citation_blindspots": ".neighbors",
     "format_passages_text": ".slip",
     "format_recall_text": ".slip",
+    "fts_quote": ".fts_query",
     "grouped_l1_normalize": ".geometry",
     "hilbert_proj_nats": ".geometry",
     "hydrate_chunk_ids": ".hydration",
@@ -145,12 +149,14 @@ _PUBLIC_API: dict[str, str] = {
     "lexical_search": ".lexical",
     "load_or_build_coarse_ivf": ".ivf",
     "match_title_keys": ".titles",
+    "norm_entity_text": ".db",
     "normalize_embedding_batch": ".geometry",
     "normalize_fts_unicode61": ".db",
     "open_readonly_db": ".db",
     "parse_yaml_frontmatter": ".titles",
     "prepare_counterfactual_pass1": ".neighbors",
     "prepare_query_vector": ".diffusion",
+    "prepare_stage1_lex": ".search",
     "recall_pool_k": ".types",
     "resolve_hydrated_line_span": ".pointers",
     "resolve_nonwiki_mask": ".types",
@@ -161,6 +167,7 @@ _PUBLIC_API: dict[str, str] = {
     "transform_vectors": ".geometry",
     "u61_vocab_key": ".fts_query",
     "verify_source_fingerprint": ".hydration",
+    "warm_file_cache": ".hydration",
 }
 
 __all__ = [
@@ -179,6 +186,7 @@ __all__ = [
     "PmiCitationBlindspot",
     "RetrievalIndex",
     "SearchResult",
+    "Stage1LexPrep",
     "build_coarse_ivf_index_from_conn",
     "build_coarse_ivf_index_from_vectors",
     "build_recall_payload",
@@ -203,6 +211,7 @@ __all__ = [
     "find_pmi_citation_blindspots",
     "format_passages_text",
     "format_recall_text",
+    "fts_quote",
     "grouped_l1_normalize",
     "hilbert_proj_nats",
     "hydrate_chunk_ids",
@@ -216,12 +225,14 @@ __all__ = [
     "lexical_search",
     "load_or_build_coarse_ivf",
     "match_title_keys",
+    "norm_entity_text",
     "normalize_embedding_batch",
     "normalize_fts_unicode61",
     "open_readonly_db",
     "parse_yaml_frontmatter",
     "prepare_counterfactual_pass1",
     "prepare_query_vector",
+    "prepare_stage1_lex",
     "recall_pool_k",
     "resolve_hydrated_line_span",
     "resolve_nonwiki_mask",
@@ -232,6 +243,7 @@ __all__ = [
     "transform_vectors",
     "u61_vocab_key",
     "verify_source_fingerprint",
+    "warm_file_cache",
 ]
 
 

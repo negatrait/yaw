@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
@@ -306,9 +306,9 @@ def _accum_pmi_eid(
     for j, p_val in members:
         doc_j = int(doc_arr[j])
         for i, c_val in srcs:
-            if i != j:
+            if i != j and int(doc_arr[i]) != doc_j:
                 w_pmi[i, j] += float(pmi_sc_s[i]) * p_val * c_val
-                if int(doc_arr[i]) != doc_j and df_val < int(best_df[i, j]):
+                if df_val < int(best_df[i, j]):
                     best_df[i, j] = df_val
                     pmi_best_eid[i, j] = eid
 
@@ -337,20 +337,22 @@ def _extract_pmi_transitions(
     best_df = np.full(w_pmi.shape, np.iinfo(np.int32).max, dtype=np.int32)
     for eid, members in eid_members.items():
         if len(members) >= 2:
-            _accum_pmi_eid(
-                eid,
-                members,
-                c2p_ptr,
-                c2p_idx,
-                c2p_dat,
-                s_i32,
-                s_pos_ok,
-                pmi_sc_s,
-                doc_arr,
-                w_pmi,
-                best_df,
-                pmi_best_eid,
-            )
+            d0 = int(doc_arr[members[0][0]])
+            if any(int(doc_arr[j]) != d0 for j, _ in members[1:]):
+                _accum_pmi_eid(
+                    eid,
+                    members,
+                    c2p_ptr,
+                    c2p_idx,
+                    c2p_dat,
+                    s_i32,
+                    s_pos_ok,
+                    pmi_sc_s,
+                    doc_arr,
+                    w_pmi,
+                    best_df,
+                    pmi_best_eid,
+                )
 
 
 def extract_steered_pool_transitions(
@@ -761,6 +763,125 @@ def _build_f5_hyper_channel(
     return g_hyp, q_hyp, w_h, qq_h
 
 
+def _select_doc_basis_tree_idx(
+    ctx: _ForestContext,
+    tp: _F64,
+    root_loc: int,
+    m_tree: int,
+) -> list[int]:
+    elig_sorted = sorted(ctx.elig_local, key=lambda i: (-float(tp[i]), i))
+    root_doc = int(ctx.doc_arr[root_loc])
+    seen_docs: set[int] = set()
+    first_pass: list[int] = []
+    backfill_pass: list[int] = []
+    for i in elig_sorted:
+        d = int(ctx.doc_arr[i])
+        if d == root_doc:
+            if i == root_loc:
+                seen_docs.add(d)
+                first_pass.append(i)
+            else:
+                backfill_pass.append(i)
+        elif d not in seen_docs:
+            seen_docs.add(d)
+            first_pass.append(i)
+        else:
+            backfill_pass.append(i)
+    if len(first_pass) >= m_tree:
+        tree_idx = first_pass[:m_tree]
+        if root_loc not in tree_idx:
+            tree_idx = [root_loc, *tree_idx[:-1]]
+        return tree_idx
+    return [*first_pass, *backfill_pass][:m_tree]
+
+
+def _build_doc_maps(
+    doc_arr: _I32,
+    tree_idx: Sequence[int],
+    nd_p: int,
+    m: int,
+) -> tuple[dict[int, int], dict[int, list[int]]]:
+    if nd_p == m:
+        return {}, {}
+    doc_to_rep: dict[int, int] = {}
+    for i in tree_idx:
+        doc_to_rep.setdefault(int(doc_arr[i]), i)
+    doc_to_pool_locs: dict[int, list[int]] = {}
+    for i in range(m):
+        doc_to_pool_locs.setdefault(int(doc_arr[i]), []).append(i)
+    return doc_to_rep, doc_to_pool_locs
+
+
+def _agg_anchor_mask(mh: _Bool, multi_docs: Sequence[tuple[int, Sequence[int]]]) -> _Bool:
+    mh_agg = mh
+    for rep_i, locs in multi_docs:
+        if not bool(mh_agg[rep_i]) and bool(mh_agg[locs].any()):
+            if mh_agg is mh:
+                mh_agg = mh.copy()
+            mh_agg[rep_i] = True
+    return mh_agg
+
+
+def _aggregate_doc_lexical_context(
+    ctx: _ForestContext,
+    nd_p: int,
+    doc_to_rep: Mapping[int, int],
+    doc_to_pool_locs: Mapping[int, Sequence[int]],
+) -> _ForestContext:
+    if nd_p == ctx.m or not ctx.active_anc:
+        return ctx
+    multi_docs = [(rep_i, locs) for d, rep_i in doc_to_rep.items() if len(locs := doc_to_pool_locs[d]) > 1]
+    if not multi_docs:
+        return ctx
+    changed_any = False
+    agg_active_anc: list[tuple[list[int], _Bool, int, float]] = []
+    for h, mh, da, wa in ctx.active_anc:
+        mh_agg = _agg_anchor_mask(mh, multi_docs)
+        if mh_agg is not mh:
+            changed_any = True
+            agg_active_anc.append((np.flatnonzero(mh_agg).tolist(), mh_agg, da, wa))
+        else:
+            agg_active_anc.append((h, mh, da, wa))
+    if not changed_any:
+        return ctx
+    anc_hit_m = np.vstack([mh for _, mh, _, _ in agg_active_anc])
+    agg_no_new_lex = ~((~anc_hit_m[:, :, None]) & anc_hit_m[:, None, :]).any(axis=0)
+    return replace(ctx, active_anc=agg_active_anc, no_new_lex=agg_no_new_lex)
+
+
+def _pool_doc_matrix_max_sub(
+    mat: _F64,
+    inv_d: NDArray[np.intp],
+    nd_p: int,
+    tree_d: NDArray[np.intp],
+    tree_arr: NDArray[np.intp],
+) -> _F64:
+    if nd_p == mat.shape[0]:
+        return mat[tree_arr[:, None], tree_arr]
+    row_max = np.zeros((nd_p, mat.shape[1]), dtype=np.float64)
+    np.maximum.at(row_max, inv_d, mat)
+    doc_mat = np.zeros((nd_p, nd_p), dtype=np.float64)
+    np.maximum.at(doc_mat.T, inv_d, row_max.T)
+    np.fill_diagonal(doc_mat, 0.0)
+    return doc_mat[tree_d[:, None], tree_d]
+
+
+def _project_hyper_edges(
+    ctx: _ForestContext,
+    hp_e: Sequence[tuple[str, list[int], float, float]],
+    nd_p: int,
+    doc_to_rep: Mapping[int, int],
+) -> list[tuple[str, list[int], float, float]]:
+    if not hp_e or nd_p == ctx.m:
+        return list(hp_e)
+    out: list[tuple[str, list[int], float, float]] = []
+    for t_h, hh, w_h, s_h in hp_e:
+        mapped = sorted({doc_to_rep[d] for x in hh if (d := int(ctx.doc_arr[x])) in doc_to_rep})
+        if len(mapped) >= 2:
+            out.append((t_h, mapped, w_h, s_h))
+    return out
+
+
 def _build_f5_superspace(
     idx: RetrievalIndex,
     ctx: _ForestContext,
@@ -771,7 +892,23 @@ def _build_f5_superspace(
     a_hp: _F64,
     sup_field_norm: _F32 | None,
     include_wiki: bool,
-) -> tuple[list[int], NDArray[np.intp], int, _F64, _F64, _F64, _F64, _F64, _F64, float, float]:
+    inv_d: NDArray[np.intp],
+    nd_p: int,
+) -> tuple[
+    _ForestContext,
+    dict[int, list[int]],
+    list[int],
+    NDArray[np.intp],
+    int,
+    _F64,
+    _F64,
+    _F64,
+    _F64,
+    _F64,
+    _F64,
+    float,
+    float,
+]:
     root_loc = int(
         (ctx.e_comb_norm if include_wiki else np.where(ctx.elig_mask_local, ctx.e_comb_norm, -1e30)).argmax()
     )
@@ -779,30 +916,33 @@ def _build_f5_superspace(
     b_cnt = ctx.b_cnt
     min_mt = 2 * b_cnt
     m_tree = min(len(ctx.elig_local), max(min_mt, math.ceil(2.5 * ctx.ln_n)))
-    tree_idx = sorted(ctx.elig_local, key=lambda i: (-float(tp[i]), i))[:m_tree]
-    if root_loc not in tree_idx:
-        tree_idx = [root_loc, *tree_idx[:-1]]
+    tree_idx = _select_doc_basis_tree_idx(ctx, tp, root_loc, m_tree)
     mt = len(tree_idx)
     tree_arr = np.asarray(tree_idx, dtype=np.intp)
     tree_map = {o: loc for loc, o in enumerate(tree_idx)}
     rt = tree_map[root_loc]
 
+    doc_to_rep, doc_to_pool_locs = _build_doc_maps(ctx.doc_arr, tree_idx, nd_p, ctx.m)
+    ctx_eff = _aggregate_doc_lexical_context(ctx, nd_p, doc_to_rep, doc_to_pool_locs)
+    tree_d = inv_d[tree_arr]
+
     head_d = (idx.dim // b_cnt) * b_cnt
     d_b = head_d // b_cnt
-    ak_sub = ak[tree_arr[:, None], tree_arr]
-    ak_wb_sub = ak_cite[tree_arr[:, None], tree_arr]
-    if hp_e:
-        hp_sub = a_hp[tree_arr[:, None], tree_arr]
+    ak_sub = _pool_doc_matrix_max_sub(ak, inv_d, nd_p, tree_d, tree_arr)
+    ak_wb_sub = _pool_doc_matrix_max_sub(ak_cite, inv_d, nd_p, tree_d, tree_arr)
+    hp_e_eff = _project_hyper_edges(ctx_eff, hp_e, nd_p, doc_to_rep)
+    if hp_e_eff:
+        hp_sub = _pool_doc_matrix_max_sub(a_hp, inv_d, nd_p, tree_d, tree_arr)
         ak_sub = np.clip(ak_sub + hp_sub, 0.0, 1.0)
         ak_wb_sub = np.clip(ak_wb_sub + hp_sub, 0.0, 1.0)
-    ddk = np.where(ctx.same_doc[tree_arr[:, None], tree_arr], 0.0, (ak_sub > 1e-4).astype(np.float64))
+    ddk = np.where(ctx_eff.same_doc[tree_arr[:, None], tree_arr], 0.0, (ak_sub > 1e-4).astype(np.float64))
 
     gz_s, qz_p, gs_b, qs_b, qq_z, w_z, qq_s, w_s, gz_p = _build_f5_z_channels(
-        idx, ctx, q32, tree_arr, ddk, head_d, d_b, min_mt
+        idx, ctx_eff, q32, tree_arr, ddk, head_d, d_b, min_mt
     )
-    g_ls, q_ls, w_l, qq_l = _build_f5_lex_channel(ctx, tree_map, mt, b_cnt)
-    g_gr, q_gr, w_g, qq_g = _build_f5_graph_channel(ctx, tree_arr, ak_wb_sub, sup_field_norm, rt, mt, b_cnt)
-    g_hyp, q_hyp, w_h, qq_h = _build_f5_hyper_channel(ctx, hp_e, tree_map, mt, b_cnt)
+    g_ls, q_ls, w_l, qq_l = _build_f5_lex_channel(ctx_eff, tree_map, mt, b_cnt)
+    g_gr, q_gr, w_g, qq_g = _build_f5_graph_channel(ctx_eff, tree_arr, ak_wb_sub, sup_field_norm, rt, mt, b_cnt)
+    g_hyp, q_hyp, w_h, qq_h = _build_f5_hyper_channel(ctx_eff, hp_e_eff, tree_map, mt, b_cnt)
 
     wt = max(1e-12, w_z + w_s + w_l + w_g + w_h)
     pz, ps, pl, pg, ph = w_z / wt, w_s / wt, w_l / wt, w_g / wt, w_h / wt
@@ -810,7 +950,21 @@ def _build_f5_superspace(
     g_b = pz * gz_s + ps * gs_b + (pl * g_ls + pg * g_gr + ph * g_hyp)[None, :, :]
     q_b = pz * qz_p + ps * qs_b + (pl * q_ls + pg * q_gr + ph * q_hyp)[None, :]
     qq_sup = max(1e-8, pz * qq_z + ps * qq_s + pl * qq_l + pg * qq_g + ph * qq_h)
-    return tree_idx, tree_arr, rt, g_b, q_b, g_b.sum(0), q_b.sum(0), gz_p, ak_sub, herf, qq_sup
+    return (
+        ctx_eff,
+        doc_to_pool_locs,
+        tree_idx,
+        tree_arr,
+        rt,
+        g_b,
+        q_b,
+        g_b.sum(0),
+        q_b.sum(0),
+        gz_p,
+        ak_sub,
+        herf,
+        qq_sup,
+    )
 
 
 def _pick_tree_candidate(alive: _Bool, rf: _F64, ro: _F64, best_c: _F64) -> int | None:
@@ -987,6 +1141,43 @@ def _topo_weight_order(
     return ordered
 
 
+def _ag32_dup_mask(ctx: _ForestContext, tree_arr: NDArray[np.intp], gz_p: _F64, ak_sub: _F64) -> tuple[_Bool, _Bool]:
+    mt = len(tree_arr)
+    eye_mt = np.eye(mt, dtype=bool)
+    ul_t = (ak_sub <= 1e-4) & (~eye_mt)
+    same_doc_t = ctx.same_doc[tree_arr[:, None], tree_arr] & (~eye_mt)
+    tree_docs = ctx.doc_arr[tree_arr]
+    has_multi_docs_t = bool(tree_docs.size > 0 and (tree_docs != tree_docs[0]).any())
+    no_new_t = ctx.no_new_lex[tree_arr[:, None], tree_arr] if ctx.no_new_lex is not None else True
+    dup_cos = (gz_p.sum(0) >= 1.0 - ctx.tau_null) & ul_t & no_new_t
+    not_dup = (~dup_cos) & (~same_doc_t if has_multi_docs_t else True) & (~eye_mt)
+    return ul_t, not_dup
+
+
+def _dedup_consensus_by_doc(
+    cn: list[int],
+    rt: int,
+    doc_arr: _I32,
+    tree_arr: NDArray[np.intp],
+    vf_t: _F64,
+    mw_t: _F64,
+) -> list[int]:
+    tree_docs = doc_arr[tree_arr]
+    has_multi_docs = bool(tree_docs.size > 0 and (tree_docs != tree_docs[0]).any())
+    if not has_multi_docs or len(cn) <= 1 or len({int(tree_docs[n]) for n in cn}) == len(cn):
+        return cn
+    root_doc = int(tree_docs[rt])
+    best_by_doc: dict[int, int] = {root_doc: rt}
+    for n in cn:
+        if n == rt or (d := int(tree_docs[n])) == root_doc:
+            continue
+        prev = best_by_doc.get(d)
+        if prev is None or (float(vf_t[n]), float(mw_t[n]), -n) > (float(vf_t[prev]), float(mw_t[prev]), -prev):
+            best_by_doc[d] = n
+    kept = set(best_by_doc.values())
+    return [n for n in cn if n in kept]
+
+
 def _run_rooted_ag32_forest(
     idx: RetrievalIndex,
     ctx: _ForestContext,
@@ -1005,12 +1196,7 @@ def _run_rooted_ag32_forest(
     seed: int,
 ) -> tuple[_F64, _F64, list[int], dict[int, int], dict[int, float]]:
     mt, b_cnt = len(tree_arr), ctx.b_cnt
-    ul_t = (ak_sub <= 1e-4) & (~np.eye(mt, dtype=bool))
-    not_dup = ~(
-        ((gz_p.sum(0) >= 1.0 - ctx.tau_null) | (ctx.same_doc[tree_arr[:, None], tree_arr] & (~np.eye(mt, dtype=bool))))
-        & ul_t
-        & (ctx.no_new_lex[tree_arr[:, None], tree_arr] if ctx.no_new_lex is not None else True)
-    ) & (~np.eye(mt, dtype=bool))
+    ul_t, not_dup = _ag32_dup_mask(ctx, tree_arr, gz_p, ak_sub)
     k_sym = ak_sub.copy()
     np.fill_diagonal(k_sym, 0.0)
 
@@ -1053,6 +1239,7 @@ def _run_rooted_ag32_forest(
     vf_t = np.where(ec > 0.0, vc / np.maximum(ec, 1.0), 0.0)
     mw_t = np.where(ec > 0.0, ws_v / np.maximum(ec, 1.0), 0.0)
     cn = [rt, *[i for i in range(mt) if i != rt and vf_t[i] >= 0.5]]
+    cn = _dedup_consensus_by_doc(cn, rt, ctx.doc_arr, tree_arr, vf_t, mw_t)
     sn, sp = _assemble_consensus_parents(cn, not_dup, ev, k_sym, vf_t, mw_t, rt)
     wf = solve_gram_nnls_fast(g_tc[np.ix_(sn, sn)], q_tot[sn])
     wbn = {n: float(wf[k]) for k, n in enumerate(sn)}
@@ -1083,6 +1270,100 @@ def _hrss_edge_payload(
     ):
         return ("pmi", src_cid, dst_cid, label)
     return None
+
+
+def _hrss_doc_edge_payload(
+    idx: RetrievalIndex,
+    slice_pos: Sequence[int],
+    doc_arr: _I32,
+    doc_to_pool_locs: Mapping[int, Sequence[int]],
+    u_loc: int,
+    v_loc: int,
+    w_cite: _F64,
+    w_pmi: _F64,
+    pmi_best_eid: _I32,
+) -> _LinkTuple | None:
+    doc_u, doc_v = int(doc_arr[u_loc]), int(doc_arr[v_loc])
+    if doc_u == doc_v:
+        return None
+    u_locs, v_locs = doc_to_pool_locs[doc_u], doc_to_pool_locs[doc_v]
+    if len(u_locs) == 1 and len(v_locs) == 1:
+        return _hrss_edge_payload(idx, slice_pos, u_loc, v_loc, w_cite, w_pmi, pmi_best_eid)
+    src_cid = int(idx.chunk_ids[slice_pos[u_loc]])
+    dst_cid = int(idx.chunk_ids[slice_pos[v_loc]])
+    c_max = float(w_cite[np.ix_(u_locs, v_locs)].max())
+    p_max = float(w_pmi[np.ix_(u_locs, v_locs)].max())
+    if c_max >= p_max and c_max > 0.0:
+        return ("cite", src_cid, dst_cid, "")
+    if p_max <= 0.0 or (cg := idx.citation_graph) is None:
+        return None
+    sub_eid = pmi_best_eid[np.ix_(u_locs, v_locs)]
+    if not (cand_eids := sub_eid[sub_eid >= 0].tolist()):
+        return None
+    pmi_indptr = cg.pmi_indptr
+    for eid in sorted(set(cand_eids), key=lambda e: (int(pmi_indptr[e + 1] - pmi_indptr[e]), int(e))):
+        if eid < len(cg.pmi_terms) and (label := sanitize_slip_label(cg.pmi_terms[eid])):
+            return ("pmi", src_cid, dst_cid, label)
+    return None
+
+
+def _collect_forest_links(
+    idx: RetrievalIndex,
+    slice_pos: Sequence[int],
+    doc_arr: _I32,
+    nd_p: int,
+    doc_to_pool_locs: Mapping[int, Sequence[int]],
+    tree_idx: Sequence[int],
+    sel_t: Sequence[int],
+    sel_set: set[int],
+    sp: Mapping[int, int],
+    w_cite: _F64,
+    w_pmi: _F64,
+    pmi_eid: _I32,
+) -> tuple[_LinkTuple, ...]:
+    links: list[_LinkTuple] = []
+    m = len(slice_pos)
+    for vt in sel_t:
+        if (ut := sp.get(vt, -1)) < 0 or ut not in sel_set:
+            continue
+        u_loc, v_loc = tree_idx[ut], tree_idx[vt]
+        payload = (
+            _hrss_edge_payload(idx, slice_pos, u_loc, v_loc, w_cite, w_pmi, pmi_eid)
+            if nd_p == m
+            else _hrss_doc_edge_payload(idx, slice_pos, doc_arr, doc_to_pool_locs, u_loc, v_loc, w_cite, w_pmi, pmi_eid)
+        )
+        if payload is not None:
+            links.append(payload)
+    return tuple(links)
+
+
+def _build_forest_tail_pos(
+    ctx: _ForestContext,
+    exp_local: Sequence[int],
+    exp_set: set[int],
+    tree_arr: NDArray[np.intp],
+    vf_t: _F64,
+    mw_t: _F64,
+) -> tuple[int, ...]:
+    vf_m = np.zeros(ctx.m, dtype=np.float64)
+    mw_m = np.zeros(ctx.m, dtype=np.float64)
+    vf_m[tree_arr] = vf_t
+    mw_m[tree_arr] = mw_t
+    rem_e = sorted(
+        [i for i in ctx.elig_local if i not in exp_set],
+        key=lambda i: (-float(vf_m[i]), -float(mw_m[i]), -float(ctx.e_comb_norm[i]), i),
+    )
+    sd = {int(ctx.doc_arr[i]) for i in exp_local}
+    tdl: list[int] = []
+    tdu: list[int] = []
+    for i in rem_e:
+        di = int(ctx.doc_arr[i])
+        if di not in sd:
+            sd.add(di)
+            tdl.append(i)
+        else:
+            tdu.append(i)
+    return (*tdl, *tdu, *[i for i in range(ctx.m) if i not in exp_set and not ctx.elig_mask_local[i]])
 
 
 def fit_explanatory_forest(
@@ -1132,50 +1413,45 @@ def fit_explanatory_forest(
     w_cite, w_pmi, pmi_eid = extract_steered_pool_transitions(steered_ops, slice_pos, ctx.doc_arr)
     ak, ak_cite = _extract_kron_dual(idx, slice_pos, w_cite, w_pmi, ctx.doc_arr, doc_out_deg)
     hp_e, a_hp = _extract_hyper_pool_edges(hyper_edges, ctx)
-    tree_idx, tree_arr, rt, g_b, q_b, g_tot, q_tot, gz_p, ak_sub, herf, qq_sup = _build_f5_superspace(
-        idx, ctx, q32, ak, ak_cite, hp_e, a_hp, sup_field_norm, include_wiki
-    )
+    uniq_docs, inv_d = np.unique(ctx.doc_arr, return_inverse=True)
+    nd_p = int(uniq_docs.size)
+    (
+        ctx_eff,
+        doc_to_pool_locs,
+        tree_idx,
+        tree_arr,
+        rt,
+        g_b,
+        q_b,
+        g_tot,
+        q_tot,
+        gz_p,
+        ak_sub,
+        herf,
+        qq_sup,
+    ) = _build_f5_superspace(idx, ctx, q32, ak, ak_cite, hp_e, a_hp, sup_field_norm, include_wiki, inv_d, nd_p)
     vf_t, mw_t, act, sp, wbn = _run_rooted_ag32_forest(
-        idx, ctx, slice_pos, q32, tree_arr, rt, g_b, q_b, g_tot, q_tot, gz_p, ak_sub, herf, qq_sup, seed
+        idx, ctx_eff, slice_pos, q32, tree_arr, rt, g_b, q_b, g_tot, q_tot, gz_p, ak_sub, herf, qq_sup, seed
     )
     comb_full = comb_rank_field if comb_rank_field is not None else np.zeros(idx.size, dtype=np.float32)
-    ord_t = _topo_weight_order(act, sp, wbn, comb_full, ctx.slice_arr[tree_arr], idx.chunk_ids, root_t=rt)
-    k_cap = len(ctx.elig_local) if top_k is None else max(1, min(int(top_k), len(ctx.elig_local)))
+    ord_t = _topo_weight_order(act, sp, wbn, comb_full, ctx_eff.slice_arr[tree_arr], idx.chunk_ids, root_t=rt)
+    k_cap = len(ctx_eff.elig_local) if top_k is None else max(1, min(int(top_k), len(ctx_eff.elig_local)))
     sel_t = ord_t[:k_cap]
     sel_set = set(sel_t)
     exp_local = [tree_idx[t] for t in sel_t]
-    exp_set = set(exp_local)
-
-    vf_m = np.zeros(m, dtype=np.float64)
-    mw_m = np.zeros(m, dtype=np.float64)
-    vf_m[tree_arr] = vf_t
-    mw_m[tree_arr] = mw_t
-    rem_e = sorted(
-        [i for i in ctx.elig_local if i not in exp_set],
-        key=lambda i: (-float(vf_m[i]), -float(mw_m[i]), -float(ctx.e_comb_norm[i]), i),
+    rem_cons_local = [tree_idx[t] for t in ord_t[k_cap:]]
+    exp_set = set(exp_local) | set(rem_cons_local)
+    tail_l = (
+        *rem_cons_local,
+        *_build_forest_tail_pos(ctx_eff, [*exp_local, *rem_cons_local], exp_set, tree_arr, vf_t, mw_t),
     )
-    sd = {int(ctx.doc_arr[i]) for i in exp_local}
-    tdl: list[int] = []
-    tdu: list[int] = []
-    for i in rem_e:
-        di = int(ctx.doc_arr[i])
-        if di not in sd:
-            sd.add(di)
-            tdl.append(i)
-        else:
-            tdu.append(i)
-    tail_l = [*tdl, *tdu, *[i for i in range(m) if i not in exp_set and not ctx.elig_mask_local[i]]]
-    links = [
-        t
-        for vt in sel_t
-        if (ut := sp.get(vt, -1)) >= 0
-        and ut in sel_set
-        and (t := _hrss_edge_payload(idx, slice_pos, tree_idx[ut], tree_idx[vt], w_cite, w_pmi, pmi_eid)) is not None
-    ]
+    links = _collect_forest_links(
+        idx, slice_pos, ctx_eff.doc_arr, nd_p, doc_to_pool_locs, tree_idx, sel_t, sel_set, sp, w_cite, w_pmi, pmi_eid
+    )
     return ExplanatoryForest(
         selected_pos=tuple(int(slice_pos[i]) for i in exp_local),
         explanatory_k=len(exp_local),
-        saturated=len(ord_t) <= k_cap and len(ord_t) < len(ctx.elig_local),
-        forest_links=tuple(links),
+        saturated=len(ord_t) <= k_cap and len(ord_t) < len(ctx_eff.elig_local),
+        forest_links=links,
         tail_pos=tuple(int(slice_pos[i]) for i in tail_l),
     )

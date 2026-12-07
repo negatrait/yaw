@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from cocoindex.connectorkits.fingerprint import fingerprint_str
@@ -171,6 +171,25 @@ def _read_text_lf(target: Path, *, max_line: int | None = None) -> str | None:
         if isinstance(exc, PermissionError) and not target.is_file():
             return None
         raise YawRuntimeError("CONSISTENCY_ERROR", f"Invalid UTF-8 or unreadable source file {target}: {exc}") from exc
+
+
+def warm_file_cache(
+    rel_paths: Iterable[str],
+    corpus_root: Path,
+    file_cache: FileCache,
+    *,
+    path_cache: dict[tuple[Path, str], Path] | None = None,
+    wiki_root: Path | None = None,
+    raw_root: Path | None = None,
+) -> FileCache:
+    """Resolve and read uncached `rel_paths` into `file_cache` without touching SQLite."""
+    for rel in dict.fromkeys(rel_paths):
+        if rel in file_cache:
+            continue
+        target = _resolve_cached_path(corpus_root, rel, path_cache, wiki_root=wiki_root, raw_root=raw_root)
+        text_opt = _read_text_lf(target)
+        file_cache[rel] = None if text_opt is None else (target, text_opt, split_lf_lines(text_opt))
+    return file_cache
 
 
 def _render_hydrated_slice(

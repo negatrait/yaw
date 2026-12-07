@@ -79,8 +79,8 @@ def _register_mcp_tools(mcp: FastMCP, holder: dict[str, YawRuntime | None]) -> N
                 ge=1,
                 le=MAX_RECALL_TOP_K,
                 description=(
-                    f"Optional max nodes cap on the explanatory graph (1..{MAX_RECALL_TOP_K}; "
-                    "omit for arbitrary-n smallest graph)."
+                    f"Optional explicit passage budget (1..{MAX_RECALL_TOP_K}, "
+                    "backfilling ranked tail after consensus); omit for adaptive arbitrary-n explanatory graph."
                 ),
             ),
         ] = None,

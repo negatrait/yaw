@@ -59,3 +59,4 @@ yaw/
 - MCP server, Librarian wiki & external hook boundary: [mcp-and-wiki.md](docs/mcp-and-wiki.md)
 - Benchmarks, QA harness & scale telemetry: [benchmarks.md](docs/benchmarks.md)
 - Zero-Theater roadmap: [roadmap.md](docs/roadmap.md)
+- Architectural review & research backlog: [review-backlog.md](docs/review-backlog.md)

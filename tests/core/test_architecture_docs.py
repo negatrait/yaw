@@ -287,6 +287,7 @@ class ArchitectureDocsTests(unittest.TestCase):
             "mcp-and-wiki.md",
             "benchmarks.md",
             "roadmap.md",
+            "review-backlog.md",
         )
 
     def _read_tier2_rows(self, spec_name: str) -> dict[str, str]:
@@ -301,7 +302,7 @@ class ArchitectureDocsTests(unittest.TestCase):
         return rows
 
     def test_every_doc_is_reachable_from_rules_and_canonical_inventory(self):
-        """Rule 11a: docs/ matches the 5-file canonical inventory and every doc is reachable from domain rules."""
+        """Rule 11a: docs/ matches the 6-file canonical inventory and every doc is reachable from domain rules."""
         actual_docs = {p.name for p in DOCS_DIR.glob("*.md")}
         self.assertEqual(
             actual_docs,

@@ -209,6 +209,8 @@ class SearchResult:
     links: tuple[tuple[Literal["cite", "pmi"], int, int, str], ...] = ()
     uncovered_terms: tuple[str, ...] = ()
     absent_terms: tuple[str, ...] = ()
+    # Effective returned top-slice count: adaptive consensus count when top_k=None,
+    # or min(len(deduped), top_k) when explicit top_k=K backfills ranked distinct-island tail.
     explanatory_k: int = 0
 
 

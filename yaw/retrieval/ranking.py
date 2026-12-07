@@ -13,7 +13,13 @@ from yaw.core import is_wiki_rel_path
 from yaw.retrieval.forest import ExplanatoryForest
 from yaw.retrieval.pointers import dedup_ranked_positions
 from yaw.retrieval.slip import sanitize_slip_label
-from yaw.retrieval.types import CitationGraph, RetrievalIndex, SearchResult, resolve_nonwiki_mask
+from yaw.retrieval.types import (
+    RECALL_POOL_MIN,
+    CitationGraph,
+    RetrievalIndex,
+    SearchResult,
+    resolve_nonwiki_mask,
+)
 
 type _LinkTuple = tuple[Literal["cite", "pmi"], int, int, str]
 
@@ -295,10 +301,18 @@ def _partition_top_and_next(
     forest: ExplanatoryForest,
     eff_k: int,
     has_ranked: bool,
+    *,
+    top_k: int | None,
 ) -> tuple[tuple[tuple[int, int, float], ...], tuple[tuple[int, int, float], ...]]:
     if forest.saturated and has_ranked:
         selected_cids = {int(idx.chunk_ids[p]) for p in forest.selected_pos}
-        if top_entries := tuple(e for e in deduped if e[1] in selected_cids)[:eff_k]:
+        if consensus := tuple(e for e in deduped if e[1] in selected_cids)[:eff_k]:
+            if top_k is not None and len(consensus) < eff_k:
+                top_cids = {e[1] for e in consensus}
+                backfill = tuple(e for e in deduped if e[1] not in top_cids)[: eff_k - len(consensus)]
+                top_entries = consensus + backfill
+            else:
+                top_entries = consensus
             top_cids = {e[1] for e in top_entries}
             return top_entries, tuple(e for e in deduped if e[1] not in top_cids)[:3]
     return deduped[:eff_k], deduped[eff_k : eff_k + 3]
@@ -322,9 +336,13 @@ def _select_ordered_positions(
     rerank_k = (
         int(pool_k)
         if pool_k is not None
-        else (int(top_k) if top_k is not None else max(20, math.ceil(6.0 * math.log(float(n_eff) + 1.0))))
+        else (
+            max(int(top_k), RECALL_POOL_MIN)
+            if top_k is not None
+            else max(20, math.ceil(6.0 * math.log(float(n_eff) + 1.0)))
+        )
     )
-    target_len = max(rerank_k, len(forest.selected_pos) + (3 if top_k is None else 0))
+    target_len = max(rerank_k, len(forest.selected_pos) + (3 if pool_k is None else 0))
     if len(ordered_pos) < target_len:
         seen_pos = set(ordered_pos)
         elig_arr = np.flatnonzero(elig_eff)
@@ -380,12 +398,17 @@ def assemble_search_result(
         include_wiki=include_wiki,
     )
     effective_ranked = _build_ranked_pairs(idx, ordered_pos, sup_field_norm)
-    eff_k = max(1, forest.explanatory_k) if effective_ranked else 0
-    if top_k is not None and eff_k > 0:
-        eff_k = min(eff_k, top_k)
+    if not effective_ranked:
+        eff_k = 0
+    elif top_k is not None:
+        eff_k = min(len(effective_ranked), top_k)
+    else:
+        eff_k = max(1, forest.explanatory_k)
 
     deduped = dedup_ranked_positions(idx, effective_ranked, limit=(eff_k + 3 if eff_k > 0 else 0), include_island=True)
-    top_entries, next_entries = _partition_top_and_next(idx, deduped, forest, eff_k, bool(effective_ranked))
+    top_entries, next_entries = _partition_top_and_next(
+        idx, deduped, forest, eff_k, bool(effective_ranked), top_k=top_k
+    )
     top_k_pos = [p for p, _, _ in top_entries]
     next_pos = [p for p, _, _ in next_entries]
     all_eff = bool(np.all(elig_eff))
@@ -398,15 +421,18 @@ def assemble_search_result(
     )
     n_denom = n_eff if all_eff else max(1, int(np.count_nonzero(elig_eff)))
     log_bf = e_sup_max - math.log(float(max(1, n_denom)))
+    returned_ranked = (
+        tuple((cid, sc) for _, cid, sc in top_entries) if pool_k is None and top_k is not None else effective_ranked
+    )
     return SearchResult(
-        ranked=effective_ranked,
+        ranked=returned_ranked,
         log_bf=log_bf,
-        max_chunk_score=effective_ranked[0][1] if effective_ranked else 0.0,
+        max_chunk_score=returned_ranked[0][1] if returned_ranked else 0.0,
         top1_cosine=resolve_top1_cosine(
             idx, q_cos_up, elig, all_elig=(n_eff == idx.size), include_wiki=include_wiki, top1_cosine=top1_cos
         ),
         d_eff=idx.d_eff,
-        n_candidates=len(effective_ranked),
+        n_candidates=len(returned_ranked),
         coverage=coverage,
         next_candidates=tuple((cid, sc) for _, cid, sc in next_entries),
         links=merge_forest_links(idx, forest, top_k_pos, next_pos, scores=sup_field_norm),

@@ -32,11 +32,12 @@ from scripts.benchmark import (
     get_gold_docs,
     load_dataset_files,
 )
-from yaw.core import ChunkPointer, YawConfig, render_document_text
+from yaw.core import ChunkPointer, YawConfig, YawRuntimeError, render_document_text
 from yaw.datasets import document_identity, prepare_dataset_bundle, resolve_dataset_name, score_retrieval_recalls
 from yaw.pipeline import chunk_file_content, close_pipeline, start_pipeline, update_pipeline_once
 from yaw.retrieval import (
     build_retrieval_index,
+    dedup_ranked_positions,
     empty_retrieval_index,
     hydrate_passage,
     hydrate_ranked_passages,
@@ -625,8 +626,14 @@ class PaperParityGateTests(unittest.TestCase):
                 q_vec = semantic_embed(["task: question answering | query: Which county is Erik Hort born in?"])[0]
                 q_text = "Which county is Erik Hort's birthplace part of?"
                 res_pool = search_index(idx, q_vec, query_text=q_text, conn=conn, top_k=5, pool_k=50)
-                ranked_legacy = search_index(idx, q_vec, query_text=q_text, conn=conn, top_k=50).ranked
-                self.assertEqual(res_pool.ranked, ranked_legacy)
+                ranked_none_pool = search_index(idx, q_vec, query_text=q_text, conn=conn, top_k=None, pool_k=50).ranked
+                self.assertEqual(res_pool.ranked, ranked_none_pool)
+                ranked_deduped = search_index(idx, q_vec, query_text=q_text, conn=conn, top_k=50).ranked
+                expected_deduped = tuple(
+                    (cid, sc)
+                    for _, cid, sc in dedup_ranked_positions(idx, res_pool.ranked, limit=50, include_island=True)
+                )
+                self.assertEqual(ranked_deduped, expected_deduped)
                 ranked = res_pool.ranked
                 hits = hydrate_ranked_passages(idx, ranked, corpus_dir, conn=conn, top_k=5)
                 self.assertEqual([hp.pointer.rel_posix_path for hp in hits], ["montebello.md", "albany.md"])
@@ -790,6 +797,349 @@ class PaperParityGateTests(unittest.TestCase):
             delta,
             {"Recall@1": 1.0, "Recall@2": 0.5, "Recall@5": 0.0, "ExactMatch": 1.0, "F1": 0.75, "num_wiki_docs": 1},
         )
+
+    def test_score_bm25_query_and_fuse_rrf_rankings_real_sqlite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            corpus_dir = tmp_path / "corpus"
+            wiki_dir = tmp_path / "wiki"
+            corpus_dir.mkdir()
+            wiki_dir.mkdir()
+
+            (corpus_dir / "gold_cobalt.md").write_text(
+                "# Cobalt Sterilization\n\nMüller's Cobalt-60 gamma irradiation sterilization protocol.\n",
+                encoding="utf-8",
+            )
+            (corpus_dir / "distractor_a.md").write_text(
+                "# Aerogel Insulation\n\nSilica aerogel thermal insulation blanket.\n",
+                encoding="utf-8",
+            )
+            (corpus_dir / "distractor_b.md").write_text(
+                "# Titanium Bracket\n\nTitanium alloy structural mounting bracket.\n",
+                encoding="utf-8",
+            )
+            (wiki_dir / "wiki_cobalt.md").write_text(
+                "# Wiki Cobalt Note\n\nMüller's Cobalt-60 gamma sterilization summary card.\n",
+                encoding="utf-8",
+            )
+
+            def det_embed(texts: list[str]) -> NDArray[np.float32]:
+                out = []
+                for t in texts:
+                    low = t.lower()
+                    v = np.array(
+                        [
+                            1.0 if "aerogel" in low else 0.2,
+                            1.0 if "titanium" in low else 0.2,
+                            1.0 if "cobalt" in low else 0.2,
+                            0.1,
+                        ],
+                        dtype=np.float32,
+                    )
+                    v /= np.linalg.norm(v)
+                    out.append(v)
+                return np.vstack(out)
+
+            cfg = YawConfig(
+                workspace_root=tmp_path,
+                corpus_root=corpus_dir,
+                wiki_root=wiki_dir,
+                db_path=tmp_path / ".yaw" / "yaw.db",
+                lock_path=tmp_path / ".yaw" / "yaw.db.lock",
+                state_dir=tmp_path / ".yaw" / "coco_lmdb",
+                log_path=tmp_path / ".yaw" / "yaw.log",
+                status_path=tmp_path / ".yaw" / "status.json",
+                min_chunk_size=10,
+            )
+            session = start_pipeline(cfg, embed_fn=det_embed, live=False)
+            try:
+                update_pipeline_once(session)
+            finally:
+                close_pipeline(session)
+
+            assert cfg.db_path is not None
+            with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
+                idx = build_retrieval_index(
+                    conn,
+                    expected_embedding_model=cfg.embedding_model,
+                    expected_task_mode=cfg.embedding_task_mode,
+                )
+                bm25_hits = benchmark_mod._score_bm25_query(conn, idx, "Müller's Cobalt-60 sterilization?", 80)
+                self.assertEqual(len(bm25_hits), 1)
+                gold_cid, bm25_score = bm25_hits[0]
+                gold_pos = idx.pos_of(gold_cid)
+                self.assertIsNotNone(gold_pos)
+                assert gold_pos is not None
+                self.assertEqual(idx.rel_path_at(gold_pos), "gold_cobalt.md")
+                self.assertLess(bm25_score, 0.0)
+                self.assertEqual(benchmark_mod._score_bm25_query(conn, idx, "?!...", 80), [])
+
+                dist_cids = [
+                    int(idx.chunk_ids[p])
+                    for p in range(idx.size)
+                    if idx.rel_path_at(p) in {"distractor_a.md", "distractor_b.md"}
+                ]
+                self.assertEqual(len(dist_cids), 2)
+                dpr_ranked = [(dist_cids[0], 0.99), (dist_cids[1], 0.95), (gold_cid, 0.80)]
+                fused = benchmark_mod._fuse_rrf_rankings(dpr_ranked, bm25_hits, k_rrf=60, pool_k=80)
+                self.assertEqual(fused[0][0], gold_cid)
+                self.assertAlmostEqual(fused[0][1], (1.0 / 63.0) + (1.0 / 61.0), places=12)
+
+            tied = benchmark_mod._fuse_rrf_rankings([(200, 0.9), (999, 0.1)], [(100, -5.0)], k_rrf=60, pool_k=2)
+            self.assertEqual([cid for cid, _ in tied], [100, 200])
+            self.assertAlmostEqual(tied[0][1], tied[1][1], places=12)
+
+            sliced = benchmark_mod._fuse_rrf_rankings(
+                [(1, 0.9), (2, 0.8), (3, 0.7)],
+                [(3, -5.0), (4, -4.0), (5, -3.0)],
+                k_rrf=60,
+                pool_k=2,
+            )
+            self.assertEqual([cid for cid, _ in sliced], [1, 3])
+            self.assertAlmostEqual(sliced[1][1], 1.0 / 61.0, places=12)
+
+            legacy_records = [
+                {
+                    "recall": {f"@{k}": 1.0 for k in (1, 2, 5, 10, 20)},
+                    "dpr_recall": {f"@{k}": 0.5 for k in (1, 2, 5, 10, 20)},
+                }
+            ]
+            ret_l, dpr_l, rrf_l = benchmark_mod._collect_records_recall(legacy_records, True)
+            legacy_metrics = benchmark_mod._assemble_benchmark_metrics(
+                "musique", legacy_records, ret_l, dpr_l, None, has_gold_docs=True, active_queries=1, rrf_lists=rrf_l
+            )
+            self.assertEqual(legacy_metrics["hybrid_rrf"], {"retrieval": {}, "qa": None})
+            self.assertEqual(legacy_metrics["delta_vs_rrf"], {})
+
+    def test_prepare_pass_dpr_and_graph_validation_and_snapshot_tx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            corpus_dir = tmp_path / "corpus"
+            corpus_dir.mkdir()
+            (corpus_dir / "gold_cobalt.md").write_text(
+                "# Cobalt Sterilization\n\nCobalt-60 gamma irradiation protocol.\n",
+                encoding="utf-8",
+            )
+            (corpus_dir / "distractor.md").write_text(
+                "# Aerogel Insulation\n\nSilica aerogel thermal insulation.\n",
+                encoding="utf-8",
+            )
+
+            def det_embed(texts: list[str]) -> NDArray[np.float32]:
+                out = []
+                for t in texts:
+                    low = t.lower()
+                    v = np.array(
+                        [1.0 if "aerogel" in low else 0.1, 1.0 if "cobalt" in low else 0.1, 0.2, 0.1],
+                        dtype=np.float32,
+                    )
+                    v /= np.linalg.norm(v)
+                    out.append(v)
+                return np.vstack(out)
+
+            cfg = YawConfig(workspace_root=tmp_path, corpus_root=corpus_dir, min_chunk_size=10)
+            session = start_pipeline(cfg, embed_fn=det_embed, live=False)
+            try:
+                update_pipeline_once(session)
+            finally:
+                close_pipeline(session)
+
+            assert cfg.db_path is not None
+            with contextlib.closing(open_readonly_db(cfg.db_path)) as conn:
+                idx = build_retrieval_index(
+                    conn,
+                    expected_embedding_model=cfg.embedding_model,
+                    expected_task_mode=cfg.embedding_task_mode,
+                )
+
+            with self.assertRaises(ValueError):
+                benchmark_mod._prepare_pass_dpr_and_graph(cfg.db_path, idx, corpus_dir, None, None, ["Cobalt-60?"])
+            q_vecs = det_embed(["query: Cobalt-60?"])
+            with self.assertRaises(ValueError):
+                benchmark_mod._prepare_pass_dpr_and_graph(cfg.db_path, idx, corpus_dir, None, q_vecs, [])
+
+            graph_empty, dpr_empty, rrf_empty = benchmark_mod._prepare_pass_dpr_and_graph(
+                cfg.db_path, idx, corpus_dir, None, None, []
+            )
+            self.assertEqual(graph_empty["num_indexed_docs"], 2)
+            self.assertEqual(dpr_empty, [])
+            self.assertEqual(rrf_empty, [])
+
+            graph_ok, dpr_ok, rrf_ok = benchmark_mod._prepare_pass_dpr_and_graph(
+                cfg.db_path, idx, corpus_dir, None, q_vecs, ["Cobalt-60 protocol"]
+            )
+            self.assertEqual(graph_ok["num_indexed_docs"], 2)
+            self.assertEqual(len(dpr_ok), 1)
+            self.assertEqual(len(rrf_ok), 1)
+            self.assertIn("Cobalt-60", rrf_ok[0][0])
+
+            no_fts_db = tmp_path / "no_fts.db"
+            with contextlib.closing(sqlite3.connect(no_fts_db)) as raw_conn:
+                raw_conn.execute("CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY)")
+                raw_conn.commit()
+            with self.assertRaises(YawRuntimeError) as ctx:
+                benchmark_mod._prepare_pass_dpr_and_graph(no_fts_db, idx, corpus_dir, None, None, [])
+            self.assertEqual(ctx.exception.code, "CONSISTENCY_ERROR")
+
+    def test_run_yaw_benchmark_records_hybrid_rrf_metrics_and_delta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            docs_rows = [
+                {
+                    "idx": "gold",
+                    "title": "Cobalt Sterilizer",
+                    "text": "Cobalt-60 gamma irradiation sterilizes medical instruments.",
+                },
+                {
+                    "idx": "dist",
+                    "title": "Aerogel Blanket",
+                    "text": "Silica aerogel provides lightweight thermal insulation.",
+                },
+            ]
+            cp = tmp_path / "corpus.json"
+            qp = tmp_path / "qa.json"
+            cp.write_text(json.dumps(docs_rows), encoding="utf-8")
+            qp.write_text("[]", encoding="utf-8")
+            bundle = prepare_dataset_bundle("musique", cp, qp, tmp_path / "outputs" / "datasets")
+
+            def adversarial_dpr_embed(texts: list[str]) -> NDArray[np.float32]:
+                out = []
+                for t in texts:
+                    low = t.lower()
+                    if "query:" in low:
+                        v = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+                    elif "aerogel" in low:
+                        v = np.array([0.99, 0.14, 0.0, 0.0], dtype=np.float32)
+                    else:
+                        v = np.array([0.70, 0.71, 0.0, 0.0], dtype=np.float32)
+                    v /= np.linalg.norm(v)
+                    out.append(v)
+                return np.vstack(out)
+
+            cfg = YawConfig(workspace_root=tmp_path, min_chunk_size=10)
+            report: dict[str, Any] = {}
+            benchmark_mod.run_yaw_benchmark(
+                dataset="musique",
+                document_ids=["gold", "dist"],
+                queries=["How does Cobalt-60 sterilize medical instruments?"],
+                gold_docs=[["Cobalt Sterilizer\nCobalt-60 gamma irradiation sterilizes medical instruments."]],
+                gold_answers=[["gamma irradiation"]],
+                config=cfg,
+                include_qa=False,
+                index_dir=tmp_path / "index",
+                report=report,
+                embed_fn=adversarial_dpr_embed,
+                bundle=bundle,
+                enable_scout=False,
+            )
+
+            self.assertTrue(report["integrity"]["passed"], report["integrity"])
+            metrics = report["evaluation_metrics"]
+            self.assertEqual(metrics["standard_dpr"]["retrieval"]["Recall@1"], 0.0)
+            self.assertEqual(metrics["standard_dpr"]["retrieval"]["Recall@2"], 1.0)
+            self.assertEqual(metrics["hybrid_rrf"]["retrieval"]["Recall@1"], 1.0)
+            self.assertIsNone(metrics["hybrid_rrf"]["qa"])
+            self.assertEqual(
+                metrics["delta_vs_rrf"],
+                {
+                    k: round(metrics["hipporag"]["retrieval"][k] - metrics["hybrid_rrf"]["retrieval"][k], 4)
+                    for k in metrics["hipporag"]["retrieval"]
+                },
+            )
+            rec = report["records"][0]
+            self.assertEqual(rec["dpr_recall"]["@1"], 0.0)
+            self.assertEqual(rec["rrf_recall"]["@1"], 1.0)
+
+    def test_render_retrieval_benchmarks_svg_writes_valid_paired_svg(self) -> None:
+        import xml.etree.ElementTree as ET
+
+        import scripts.render_retrieval_benchmarks_svg as render_svg_mod
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            idx_dir = tmp_path / "idx_2wiki"
+            idx_dir.mkdir()
+            db_path = idx_dir / "yaw.db"
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY)")
+                conn.executemany("INSERT INTO chunks (chunk_id) VALUES (?)", [(1,), (2,), (3,), (4,)])
+                conn.execute("CREATE TABLE embedding_meta (dim INTEGER, embedding_model TEXT)")
+                conn.execute("INSERT INTO embedding_meta (dim, embedding_model) VALUES (768, 'test-embed-v1')")
+                conn.commit()
+            gen_id = "abc123"
+            (idx_dir / "yaw.ivf.current").write_text(gen_id, encoding="utf-8")
+            (idx_dir / f"yaw.ivf.{gen_id}.meta").write_bytes(b"M" * 40)
+            (idx_dir / f"yaw.ivf.{gen_id}.rabitq").write_bytes(b"R" * 160)
+
+            rep1 = {
+                "dataset": "2wikimultihopqa",
+                "embedding_model": "test-embed-v1",
+                "index_dir": str(idx_dir),
+                "graph": {"num_passage_nodes": 4},
+                "evaluation_metrics": {"paper_baselines": {"hipporag2_llama3.3_70b_nvembed_v2": {"Recall@5": 0.8000}}},
+                "records": [
+                    {
+                        "recall": {"@1": 0.5, "@2": 1.0, "@5": 1.0, "@10": 1.0, "@20": 1.0},
+                        "rrf_recall": {"@1": 0.5, "@2": 0.5, "@5": 0.5, "@10": 1.0, "@20": 1.0},
+                        "retrieved_chunk_ids": [1, 2, 3, 4],
+                        "retrieval_seconds": 0.020,
+                    },
+                    {
+                        "recall": {"@1": 0.0, "@2": 0.5, "@5": 1.0, "@10": 1.0, "@20": 1.0},
+                        "rrf_recall": {"@1": 0.0, "@2": 0.5, "@5": 0.5, "@10": 0.5, "@20": 0.5},
+                        "retrieved_chunk_ids": [1, 2, 3, 4],
+                        "retrieval_seconds": 0.040,
+                    },
+                ],
+            }
+            rep2 = {
+                "dataset": "nq",
+                "embedding_model": "test-embed-v1",
+                "embedding_dim": 768,
+                "graph": {"num_passage_nodes": 6},
+                "sqlite_bytes": 6000,
+                "ivf_bytes": 600,
+                "evaluation_metrics": {"paper_baselines": {"hipporag2_llama3.3_70b_nvembed_v2": {"Recall@5": 0.7000}}},
+                "records": [
+                    {
+                        "recall": {"@1": 1.0, "@2": 1.0, "@5": 1.0, "@10": 1.0, "@20": 1.0},
+                        "rrf_recall": {"@1": 0.0, "@2": 0.0, "@5": 1.0, "@10": 1.0, "@20": 1.0},
+                        "retrieved_chunk_ids": [1, 2],
+                        "retrieval_seconds": 0.030,
+                    },
+                    {
+                        "recall": {"@1": 0.0, "@2": 0.0, "@5": 0.0, "@10": 1.0, "@20": 1.0},
+                        "rrf_recall": {"@1": 0.0, "@2": 0.0, "@5": 0.0, "@10": 0.0, "@20": 0.0},
+                        "retrieved_chunk_ids": [1, 2],
+                        "retrieval_seconds": 0.050,
+                    },
+                ],
+            }
+            p1 = tmp_path / "r1.json"
+            p2 = tmp_path / "r2.json"
+            p1.write_text(json.dumps(rep1), encoding="utf-8")
+            p2.write_text(json.dumps(rep2), encoding="utf-8")
+            out_svg = tmp_path / "out" / "retrieval_benchmarks.svg"
+
+            rc = render_svg_mod.main(["--reports", str(p1), str(p2), "--output", str(out_svg)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_svg.is_file())
+
+            tree = ET.parse(out_svg)
+            root = tree.getroot()
+            self.assertTrue(root.tag.endswith("svg"))
+            svg_text = out_svg.read_text(encoding="utf-8")
+            self.assertIn("4-Query Disjoint Held-Out Benchmark", svg_text)
+            self.assertIn("test-embed-v1 768-dim", svg_text)
+            self.assertIn("Paired DPR+BM25 RRF (k=60) vs. YAW Recall", svg_text)
+            self.assertIn("Macro Recall vs DPR + BM25 RRF (k=60)", svg_text)
+            self.assertIn(">2Wiki</text>", svg_text)
+            self.assertIn(">NQ</text>", svg_text)
+            self.assertIn(">Macro</text>", svg_text)
+            self.assertIn("HippoRAG 2 (70B+NV-Embed) Macro R@5 = 0.7500", svg_text)
+            self.assertIn("(+0.2500)", svg_text)
+            self.assertIn("AllGold = 1.0000 | k_mean = 3.0", svg_text)
+            self.assertIn("10 chunks:", svg_text)
 
 
 if __name__ == "__main__":

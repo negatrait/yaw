@@ -1212,11 +1212,126 @@ def test_stage1_rare_lexical_unprobed_ivf_entity_backfill_wins_rank1(tmp_path: P
         q_cos_up = st1[12]
         assert float(q_cos_stage1[p_gold]) == 0.0
         assert float(q_cos_up[p_gold]) > 0.0
-        assert float(q_cos_stage1[p_common]) == 0.0 and float(q_cos_up[p_common]) == 0.0
+        cap_lex = max(32, 2 * math.ceil(math.sqrt(idx.size)))
+        probed_set = set(probed_orig.tolist())
+        unprobed_common = [
+            i for i in range(idx.size) if idx.rel_path_at(i).startswith("theta_") and i not in probed_set
+        ]
+        assert len(unprobed_common) > cap_lex
+        backfilled_common = [i for i in unprobed_common if float(q_cos_up[i]) != 0.0]
+        assert len(backfilled_common) <= cap_lex
+        assert len(backfilled_common) < len(unprobed_common)
+        assert float(q_cos_stage1[p_common]) == 0.0
 
         res = search_index(idx, q_raw, query_text=q_text, conn=ro, top_k=5, include_wiki=False)
         top1_pos = idx.pos_of(res.ranked[0][0])
         assert top1_pos == p_gold
+
+
+def test_stage1_moderate_df_conjunction_unprobed_ivf_backfill_wins_rank1(tmp_path: Path) -> None:
+    dim = 64
+    basis = np.eye(dim, dtype=np.float32)
+    rng = np.random.default_rng(2026)
+    e_facet = basis[63]
+    doc_vecs: dict[str, NDArray[np.float32]] = {}
+
+    def _unit(v: NDArray[np.float32]) -> NDArray[np.float32]:
+        return (v / max(float(np.linalg.norm(v)), 1e-12)).astype(np.float32, copy=False)
+
+    gold_vec = _unit(0.66 * basis[54] + 0.75 * e_facet)
+
+    def _embed(texts: list[str]) -> NDArray[np.float32]:
+        rows: list[NDArray[np.float32]] = []
+        for t in texts:
+            if "exact conjunction" in t:
+                rows.append(gold_vec)
+            else:
+                matched = next((v for key, v in doc_vecs.items() if key in t), None)
+                rows.append(e_facet if matched is None else matched)
+        return np.vstack(rows).astype(np.float32, copy=False)
+
+    cfg = make_test_config(tmp_path / "mod_df_lex", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+
+    mod_tokens = ("modtoka", "modtokb", "modtokc")
+    (cfg.corpus_root / "z_mod_gold.md").write_text(
+        "# Gold Record\nexact conjunction modtoka modtokb modtokc resolution payload.\n",
+        encoding="utf-8",
+    )
+
+    for cl in range(55):
+        nd = 5 if cl < 24 else (14 if cl == 54 else 4)
+        for i in range(nd):
+            noise = rng.standard_normal(dim).astype(np.float32) * 0.01
+            if cl < 24:
+                vec = _unit(0.81 * basis[cl] + 0.59 * e_facet + noise)
+                body = f"probed cluster {cl} entry {i} summary."
+            else:
+                vec = _unit(basis[cl] + noise)
+                ta = " modtoka" if 24 <= cl < 40 else ""
+                tb = " modtokb" if 32 <= cl < 48 else ""
+                tc = " modtokc" if 40 <= cl < 54 else ""
+                body = f"archive{ta} block {cl}{tb} entry {i}{tc}."
+            (cfg.corpus_root / f"c_{cl:02d}_{i:02d}.md").write_text(f"# Cluster {cl} {i}\n{body}\n", encoding="utf-8")
+            doc_vecs[body] = vec
+
+    _index_corpus(cfg, embed_fn=_embed)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
+        assert idx.ivf_index is not None and idx.ivf_index.default_nprobe < idx.ivf_index.num_clusters
+        p_gold = next(i for i in range(idx.size) if idx.rel_path_at(i) == "z_mod_gold.md")
+        q_raw = e_facet.copy()
+        q_text = " ".join(mod_tokens)
+        elig = retrieval_fts_query.eligible_mask(idx)
+        q_cos_stage1, probed_orig = retrieval_diffusion.compute_stage1_cosines(
+            ro, idx, prepare_query_vector(idx, q_raw), {}, elig=elig, n_eff=idx.size, strict=True
+        )
+        assert probed_orig is not None and p_gold not in set(probed_orig.tolist())
+        assert float(q_cos_stage1[p_gold]) == 0.0
+
+        st1 = retrieval_search._run_stage1_evidence(
+            ro, idx, q_raw, q_text, elig, [], idx.size, elig, True, True, {}, True
+        )
+        anchor_postings, q_trefs, lex_n, f0_pos, q_cos_up = st1[4], st1[5], st1[7], st1[9], st1[12]
+        df_cap = max(8, math.ceil(math.sqrt(idx.size)))
+        assert len(q_trefs) == 0
+        assert len(anchor_postings) == len(mod_tokens)
+        assert all(int(pts.size) > df_cap for _, pts in anchor_postings)
+        assert float(lex_n[p_gold]) > float(np.max(np.delete(lex_n, p_gold)))
+        assert float(q_cos_up[p_gold]) > 0.0
+        assert p_gold in f0_pos
+
+        res = search_index(idx, q_raw, query_text=q_text, conn=ro, top_k=5, include_wiki=False)
+        assert idx.pos_of(res.ranked[0][0]) == p_gold
+
+        cap_lex = max(32, 2 * math.ceil(math.sqrt(idx.size)))
+        unprobed_elig = np.flatnonzero(elig & ~np.isin(np.arange(idx.size), probed_orig))
+        assert unprobed_elig.size > cap_lex
+        lex_tied = np.zeros(idx.size, dtype=np.float64)
+        lex_tied[unprobed_elig] = 1.0
+        lex_tied[int(unprobed_elig[-1])] = 2.0
+        q_hat = prepare_query_vector(idx, q_raw)
+        unit_cache = {p: np.eye(idx.dim, dtype=np.float32)[0] for p in range(idx.size)}
+
+        cos_asc = np.full(idx.size, -9.0, dtype=np.float32)
+        retrieval_search._backfill_lex_cosines(
+            ro, idx, q_hat, cos_asc, probed_orig, lex_tied, elig, idx.size, True, dict(unit_cache), True
+        )
+        expected_asc = sorted(unprobed_elig.tolist(), key=lambda p: (-lex_tied[p], int(idx.chunk_ids[p])))[:cap_lex]
+        assert set(np.flatnonzero(cos_asc > -8.0).tolist()) == set(expected_asc)
+
+        idx_rev_cid = replace(idx, chunk_ids=idx.chunk_ids[::-1].copy())
+        cos_rev = np.full(idx.size, -9.0, dtype=np.float32)
+        retrieval_search._backfill_lex_cosines(
+            ro, idx_rev_cid, q_hat, cos_rev, probed_orig, lex_tied, elig, idx.size, True, dict(unit_cache), True
+        )
+        expected_rev = sorted(unprobed_elig.tolist(), key=lambda p: (-lex_tied[p], int(idx_rev_cid.chunk_ids[p])))[
+            :cap_lex
+        ]
+        assert set(np.flatnonzero(cos_rev > -8.0).tolist()) == set(expected_rev)
+        assert set(expected_asc) != set(expected_rev)
 
 
 def test_forest_root_kron_conductance_lifts_direct_hop2_bridge_above_distractor(tmp_path: Path) -> None:
@@ -1438,3 +1553,298 @@ def test_f5_clean_comb_rank_field_and_retired_f0_cohort_corroboration() -> None:
     )
     assert float(comb_with_wiki[3]) < float(comb_with_wiki[2])
     assert math.isclose(float(comb_with_wiki[0]), (2.0 * 1.0 + 0.2) / 3.0, rel_tol=1e-6)
+
+
+def test_stage5b_prepare_stage1_lex_parity_tx_release_and_overlap2_errors(tmp_path: Path) -> None:
+    from yaw.core import ChunkPointer
+    from yaw.retrieval import FileCache, Stage1LexPrep, prepare_stage1_lex
+    from yaw.retrieval.hydration import warm_file_cache
+    from yaw.wiki import WikiCardSource, write_wiki_card
+
+    root = tmp_path / "stage5b_search"
+    cfg = make_test_config(
+        root,
+        wiki_root=root / ".yaw" / "wiki",
+        chunk_size=300,
+        chunk_overlap=0,
+        min_chunk_size=10,
+    )
+    assert cfg.corpus_root is not None and cfg.db_path is not None and cfg.wiki_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    cfg.wiki_root.mkdir(parents=True)
+    (cfg.corpus_root / "alpha.md").write_text(
+        "# Alpha Valve\nOrbital booster zircaloy valve calibration pressure limit is 42 bar.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "beta.md").write_text(
+        "# Beta Nozzle\nSee Alpha Valve. Cryogenic helium purge line feeds the orbital booster.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "gamma.md").write_text(
+        "# Gamma Telemetry\nBasalt thermal shield sensor log and zircaloy strut notes.\n",
+        encoding="utf-8",
+    )
+    (cfg.corpus_root / "delta.md").write_text(
+        "# Delta Archive\nUnrelated mineral specimen catalog entry four.\n",
+        encoding="utf-8",
+    )
+    write_wiki_card(
+        cfg.wiki_root,
+        "booster-wiki-bridge",
+        "Booster Wiki Bridge",
+        "Wiki bridge summary for Alpha Valve orbital booster zircaloy calibration.",
+        sources=[WikiCardSource(rel_path="alpha.md", start_line=1, end_line=2, source_hash="0" * 64)],
+    )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        with pytest.raises(ValueError):
+            prepare_stage1_lex(ro, empty_retrieval_index(), "orbital booster")
+
+        idx = build_retrieval_index(ro)
+        q_text = "Alpha Valve orbital booster zircaloy quasarzx"
+        q1d = _EMBED_64(["orbital booster zircaloy valve"])[0]
+
+        for include_wiki in (True, False):
+            file_cache: FileCache = {}
+            ptr_cache: dict[int, ChunkPointer] = {}
+            prep = prepare_stage1_lex(
+                ro,
+                idx,
+                q_text,
+                include_wiki=include_wiki,
+                corpus_root=cfg.corpus_root,
+                wiki_root=cfg.wiki_root,
+                strict=False,
+                file_cache=file_cache,
+                ptr_cache=ptr_cache,
+            )
+            assert isinstance(prep, Stage1LexPrep)
+            assert prep.index_token == (id(idx), id(idx.chunk_ids), id(idx.mean_vec))
+            assert ro.in_transaction is False
+            assert len(ptr_cache) > 0
+            assert len(file_cache) > 0
+
+            for top_k in (None, 5):
+                res_ref = search_index(
+                    idx,
+                    q1d,
+                    query_text=q_text,
+                    conn=ro,
+                    top_k=top_k,
+                    corpus_root=cfg.corpus_root,
+                    wiki_root=cfg.wiki_root,
+                    include_wiki=include_wiki,
+                )
+                res_prep = search_index(
+                    idx,
+                    q1d,
+                    query_text=q_text,
+                    conn=ro,
+                    top_k=top_k,
+                    corpus_root=cfg.corpus_root,
+                    wiki_root=cfg.wiki_root,
+                    include_wiki=include_wiki,
+                    file_cache=file_cache,
+                    ptr_cache=ptr_cache,
+                    lex_prep=prep,
+                )
+                assert res_prep == res_ref
+
+        # Rebuilt RetrievalIndex with matching id(idx) but distinct chunk_ids/mean_vec rejects stale Stage1LexPrep
+        idx_rebuilt = build_retrieval_index(ro)
+        ref_rebuilt = search_index(
+            idx_rebuilt,
+            q1d,
+            query_text=q_text,
+            conn=ro,
+            top_k=5,
+            corpus_root=cfg.corpus_root,
+            wiki_root=cfg.wiki_root,
+            include_wiki=False,
+        )
+        prep_nw = prepare_stage1_lex(ro, idx, q_text, include_wiki=False)
+        corrupt_kwargs = {"q_trefs": (), "lex_n": np.zeros_like(prep_nw.lex_n)}
+        for bad_token in (
+            (id(idx_rebuilt), id(idx.chunk_ids), id(idx_rebuilt.mean_vec)),
+            (id(idx_rebuilt), id(idx_rebuilt.chunk_ids), id(idx.mean_vec)),
+        ):
+            stale_tok_prep = replace(prep_nw, index_token=bad_token, **corrupt_kwargs)
+            res_recomputed = search_index(
+                idx_rebuilt,
+                q1d,
+                query_text=q_text,
+                conn=ro,
+                top_k=5,
+                corpus_root=cfg.corpus_root,
+                wiki_root=cfg.wiki_root,
+                include_wiki=False,
+                lex_prep=stale_tok_prep,
+            )
+            assert res_recomputed == ref_rebuilt
+        matching_corrupt_prep = replace(
+            prep_nw,
+            index_token=(id(idx_rebuilt), id(idx_rebuilt.chunk_ids), id(idx_rebuilt.mean_vec)),
+            **corrupt_kwargs,
+        )
+        res_corrupt = search_index(
+            idx_rebuilt,
+            q1d,
+            query_text=q_text,
+            conn=ro,
+            top_k=5,
+            corpus_root=cfg.corpus_root,
+            wiki_root=cfg.wiki_root,
+            include_wiki=False,
+            lex_prep=matching_corrupt_prep,
+        )
+        assert res_corrupt != ref_rebuilt
+
+        # Overlap #2 cold seed hydration populates file_cache without pre-warming
+        cold_fc: FileCache = {}
+        cold_pc: dict[int, ChunkPointer] = {}
+        res_cold = search_index(
+            idx,
+            q1d,
+            query_text=q_text,
+            conn=ro,
+            top_k=3,
+            corpus_root=cfg.corpus_root,
+            wiki_root=cfg.wiki_root,
+            include_wiki=False,
+            file_cache=cold_fc,
+            ptr_cache=cold_pc,
+        )
+        assert len(res_cold.ranked) >= 1
+        assert len(cold_pc) > 0
+        assert len(cold_fc) > 0
+
+        # warm_file_cache deduplicates, skips already-cached keys, and maps missing files to None
+        sentinel_fc: FileCache = {"alpha.md": None}
+        warmed = warm_file_cache(
+            ["alpha.md", "beta.md", "beta.md", "missing_note.md"],
+            cfg.corpus_root,
+            sentinel_fc,
+            path_cache=idx.resolved_path_cache,
+            wiki_root=cfg.wiki_root,
+        )
+        assert warmed is sentinel_fc
+        assert sentinel_fc["alpha.md"] is None
+        assert sentinel_fc["beta.md"] is not None
+        assert sentinel_fc["missing_note.md"] is None
+
+        # Corrupt non-UTF-8 bytes in a seed file fail fast with CONSISTENCY_ERROR in Overlap #2 and warm_file_cache
+        first_seed_rel = next(iter(cold_fc))
+        assert not first_seed_rel.startswith("wiki:")
+        (cfg.corpus_root / first_seed_rel).write_bytes(b"\xff\xfe\xfd\x80")
+        with pytest.raises(YawRuntimeError) as exc_warm:
+            warm_file_cache([first_seed_rel], cfg.corpus_root, {}, wiki_root=cfg.wiki_root)
+        assert exc_warm.value.code == "CONSISTENCY_ERROR"
+
+        with pytest.raises(YawRuntimeError) as exc_overlap2:
+            search_index(
+                idx,
+                q1d,
+                query_text=q_text,
+                conn=ro,
+                top_k=3,
+                corpus_root=cfg.corpus_root,
+                wiki_root=cfg.wiki_root,
+                include_wiki=False,
+                strict=False,
+                file_cache={},
+                ptr_cache={},
+            )
+        assert exc_overlap2.value.code == "CONSISTENCY_ERROR"
+
+
+def test_stage5b_speculative_lex_seeds_capped_at_k_seed(tmp_path: Path) -> None:
+    from yaw.core import ChunkPointer
+    from yaw.retrieval import FileCache, prepare_stage1_lex
+
+    n_docs = 20
+    idx_syn = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.arange(1, n_docs + 1, dtype=np.int64),
+        path_idx=np.arange(n_docs, dtype=np.uint32),
+        distinct_paths=tuple(f"doc_{i:02d}.md" for i in range(n_docs)),
+        dim=8,
+        mean_vec=np.zeros(8, dtype=np.float32),
+        d_eff=4.0,
+    )
+    k_seed = max(4, math.ceil(math.log(n_docs + 1.0)))
+    assert k_seed == 4
+
+    # (a) Full lex_n + 12 broad q_trefs docs stays capped at k_seed
+    lex_full = np.ones(n_docs, dtype=np.float64)
+    broad_trefs = tuple((f"Doc {i}", (i,), 2.0, 1) for i in range(12))
+    seeds_full = retrieval_search._select_speculative_lex_seeds(
+        idx_syn, lex_full, broad_trefs, n_docs, include_wiki=True
+    )
+    assert len(seeds_full) == k_seed
+    assert len({int(idx_syn.path_idx[p]) for p in seeds_full}) == k_seed
+
+    # (b) Partial lex_n (2 docs) preserves lex_n priority and fills remaining k_seed slots with distinct q_trefs docs
+    lex_partial = np.zeros(n_docs, dtype=np.float64)
+    lex_partial[18] = 3.0
+    lex_partial[19] = 2.0
+    seeds_part = retrieval_search._select_speculative_lex_seeds(
+        idx_syn, lex_partial, broad_trefs, n_docs, include_wiki=True
+    )
+    assert seeds_part == [18, 19, 0, 1]
+
+    # (c) Empty lex_n + multi-chunk q_trefs prioritizes distinct docs before same-doc chunks within k_seed
+    idx_multi = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.arange(1, 21, dtype=np.int64),
+        path_idx=np.array([0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], dtype=np.uint32),
+        distinct_paths=tuple(f"d_{i}.md" for i in range(17)),
+        dim=8,
+        mean_vec=np.zeros(8, dtype=np.float32),
+        d_eff=4.0,
+    )
+    multi_trefs = (
+        ("Doc 0", (0, 1, 2, 3), 2.0, 4),
+        ("Doc 1", (4,), 2.0, 1),
+        ("Doc 2", (5,), 2.0, 1),
+        ("Doc 3", (6,), 2.0, 1),
+        ("Doc 4", (7,), 2.0, 1),
+    )
+    seeds_multi = retrieval_search._select_speculative_lex_seeds(
+        idx_multi, np.zeros(20, dtype=np.float64), multi_trefs, 20, include_wiki=True
+    )
+    assert seeds_multi == [0, 4, 5, 6]
+
+    # (d) Real indexed corpus where 12 distinct document titles match q_trefs warms <= k_seed files
+    root = tmp_path / "spec_cap"
+    cfg = make_test_config(root, chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for i in range(12):
+        (cfg.corpus_root / f"bridge_{i:02d}.md").write_text(
+            f"# Bridge {i:02d}\nBridge {i:02d} calibration telemetry note {i:02d}.\n", encoding="utf-8"
+        )
+    for i in range(12, 20):
+        (cfg.corpus_root / f"archive_{i:02d}.md").write_text(
+            f"# Archive {i:02d}\nUnrelated mineral log {i:02d}.\n", encoding="utf-8"
+        )
+    _index_corpus(cfg)
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx_real = build_retrieval_index(ro)
+        q_broad = " ".join(f"Bridge {i:02d}" for i in range(12))
+        fc: FileCache = {}
+        pc: dict[int, ChunkPointer] = {}
+        prep_broad = prepare_stage1_lex(
+            ro,
+            idx_real,
+            q_broad,
+            include_wiki=True,
+            corpus_root=cfg.corpus_root,
+            strict=False,
+            file_cache=fc,
+            ptr_cache=pc,
+        )
+        assert len(prep_broad.q_trefs) == 12
+        real_k_seed = max(4, math.ceil(math.log(idx_real.size + 1.0)))
+        assert len(pc) <= real_k_seed
+        assert len(fc) <= real_k_seed

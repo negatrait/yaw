@@ -1229,14 +1229,9 @@ def test_recall_include_wiki_false_pulls_primary_top_k_after_wiki_diffusion(tmp_
 
             no_wiki = await yrt.arecall_payload(rt, "alpha beta", top_k=5, allow_scout=False, include_wiki=False)
             no_paths = [r["source"]["rel_posix_path"] for r in no_wiki["results"]]
-            no_next_paths = [
-                idx.rel_path_at(pos)
-                for n in no_wiki.get("next", ())
-                if (pos := idx.pos_of(int(n["chunk_id"]))) is not None
-            ]
             assert 1 <= len(no_paths) <= 5
             assert all(not p.startswith("wiki:") for p in no_paths)
-            assert "target.md" in no_next_paths
+            assert "target.md" in no_paths
             res_ids = {int(r["chunk_id"]) for r in no_wiki["results"]}
             next_ids = {int(n["chunk_id"]) for n in no_wiki.get("next", ())}
             assert res_ids.isdisjoint(next_ids)

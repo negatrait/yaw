@@ -32,6 +32,7 @@ from yaw.retrieval import (
     dump_recall_json,
     format_recall_text,
     hydrate_chunk_ids,
+    open_readonly_db,
 )
 from yaw.runtime import (
     MAX_RECALL_TOP_K,
@@ -1043,3 +1044,306 @@ def test_recall_payload_sync_off_loop_full_scout_queue_returns_card_queued_false
         assert rt.scout_queue.qsize() == 1
 
     runner.run(_run())
+
+
+def test_stage5_runtime_explicit_top_k_hydrates_k_passages_vs_adaptive_none(tmp_path: Path) -> None:
+    import functools
+
+    topics = (("orbital", "booster", "valve"), *[(f"bg{k}",) for k in range(10)])
+    cfg = replace(
+        _cfg(tmp_path / "stage5_runtime", queue_maxsize=2), chunk_size=300, chunk_overlap=0, min_chunk_size=10
+    )
+    assert cfg.corpus_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for i in range(2):
+        (cfg.corpus_root / f"anchor_{i}.md").write_text(
+            f"# Anchor {i}\nOrbital booster valve pressure calibration {i}.\n", encoding="utf-8"
+        )
+    for k in range(10):
+        (cfg.corpus_root / f"tail_{k:02d}.md").write_text(
+            f"# Tail {k:02d}\nbg{k} orbital telemetry log entry {k}.\n", encoding="utf-8"
+        )
+    emb = functools.partial(topic_embed, dim=32, topics=topics, weight=4.0, noise_scale=0.002)
+
+    async def _run() -> None:
+        async with runtime_lifespan(
+            cfg, live=False, wait_for_ready=True, embed_fn=emb, lm=None, enable_scout=False
+        ) as rt:
+            p_none = yaw_runtime.recall_payload_sync(rt, "orbital booster valve", top_k=None, allow_scout=False)
+            none_cids = [int(r["chunk_id"]) for r in p_none["results"]]
+            assert 1 <= len(none_cids) < 7
+
+            p_k7 = yaw_runtime.recall_payload_sync(rt, "orbital booster valve", top_k=7, allow_scout=False)
+            k7_cids = [int(r["chunk_id"]) for r in p_k7["results"]]
+            k7_paths = [r["source"]["rel_posix_path"] for r in p_k7["results"]]
+            k7_next_cids = [int(n["chunk_id"]) for n in p_k7.get("next", ())]
+            assert len(k7_cids) == 7
+            assert len(set(k7_paths)) == 7
+            assert k7_cids[: len(none_cids)] == none_cids
+            assert len(k7_next_cids) == 3
+            assert set(k7_cids).isdisjoint(k7_next_cids)
+
+            p_k1 = yaw_runtime.recall_payload_sync(rt, "orbital booster valve", top_k=1, allow_scout=False)
+            k1_cids = [int(r["chunk_id"]) for r in p_k1["results"]]
+            k1_next_cids = [int(n["chunk_id"]) for n in p_k1.get("next", ())]
+            assert k1_cids == [none_cids[0]]
+            assert len(k1_next_cids) == 3
+            assert set(k1_cids).isdisjoint(k1_next_cids)
+
+            p_cap = yaw_runtime.recall_payload_sync(
+                rt, "orbital booster valve", top_k=MAX_RECALL_TOP_K, allow_scout=False
+            )
+            assert 7 <= len(p_cap["results"]) <= min(12, MAX_RECALL_TOP_K)
+
+    asyncio.run(_run())
+
+
+def test_stage5_runtime_top_k17_skips_duplicate_island_tail_chunks(tmp_path: Path) -> None:
+    import functools
+
+    topics = (("orbital", "booster", "valve"), *[(f"bg{k}",) for k in range(20)])
+    cfg = replace(
+        _cfg(tmp_path / "stage5_runtime_k17", queue_maxsize=2), chunk_size=120, chunk_overlap=0, min_chunk_size=10
+    )
+    assert cfg.corpus_root is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for i in range(2):
+        (cfg.corpus_root / f"anchor_{i}.md").write_text(
+            f"# Anchor {i}\nOrbital booster valve pressure calibration {i}.\n", encoding="utf-8"
+        )
+    for k in range(8):
+        (cfg.corpus_root / f"multi_{k:02d}.md").write_text(
+            f"# Multi Tail {k:02d}\n"
+            f"bg{k} orbital booster telemetry paragraph alpha record number {k:02d} calibration.\n\n"
+            f"bg{k} orbital booster telemetry paragraph beta record number {k:02d} verification.\n\n"
+            f"bg{k} orbital booster telemetry paragraph gamma record number {k:02d} archive.\n",
+            encoding="utf-8",
+        )
+    for k in range(8, 20):
+        (cfg.corpus_root / f"single_{k:02d}.md").write_text(
+            f"# Single Tail {k:02d}\nbg{k} telemetry log entry {k:02d}.\n", encoding="utf-8"
+        )
+    emb = functools.partial(topic_embed, dim=32, topics=topics, weight=4.0, noise_scale=0.002)
+
+    async def _run() -> None:
+        async with runtime_lifespan(
+            cfg, live=False, wait_for_ready=True, embed_fn=emb, lm=None, enable_scout=False
+        ) as rt:
+            assert cfg.db_path is not None
+            with open_readonly_db(cfg.db_path) as ro:
+                multi_island_counts = ro.execute(
+                    "SELECT COUNT(*) FROM ("
+                    "  SELECT rel_path, ast_island_start, ast_island_end FROM chunks "
+                    "  GROUP BY rel_path, ast_island_start, ast_island_end HAVING COUNT(*) >= 2"
+                    ")"
+                ).fetchone()[0]
+            assert multi_island_counts >= 8
+
+            p_k17 = yaw_runtime.recall_payload_sync(rt, "orbital booster valve", top_k=17, allow_scout=False)
+            top_cids = [int(r["chunk_id"]) for r in p_k17["results"]]
+            top_islands = {
+                (r["source"]["rel_posix_path"], int(r["source"]["start_line"]), int(r["source"]["end_line"]))
+                for r in p_k17["results"]
+            }
+            next_cids = [int(n["chunk_id"]) for n in p_k17.get("next", ())]
+            assert len(top_cids) == 17
+            assert len(top_islands) == 17
+            assert len(next_cids) == 3
+            assert set(top_cids).isdisjoint(next_cids)
+            with open_readonly_db(cfg.db_path) as ro:
+                all_cids = [*top_cids, *next_cids]
+                placeholders = ",".join("?" for _ in all_cids)
+                cid_islands = {
+                    int(cid): (str(rp), int(is_), int(ie_))
+                    for cid, rp, is_, ie_ in ro.execute(
+                        "SELECT chunk_id, rel_path, ast_island_start, ast_island_end "
+                        f"FROM chunks WHERE chunk_id IN ({placeholders})",
+                        all_cids,
+                    ).fetchall()
+                }
+            assert len({cid_islands[c] for c in top_cids}) == 17
+            assert {cid_islands[c] for c in top_cids}.isdisjoint(cid_islands[c] for c in next_cids)
+
+    asyncio.run(_run())
+
+
+def test_stage5b_arecall_midflight_overlap_parity_staleness_and_error_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaw.retrieval as yr
+
+    topics = (("orbital", "booster", "valve"), ("helium", "cryo"), ("basalt", "mineral"))
+    srv, state = start_wire_replay_server(
+        embed_dim=16,
+        embed_vec_fn=lambda text: topic_embed([text], dim=16, topics=topics)[0],
+    )
+    try:
+        cfg = replace(
+            _cfg(tmp_path / "stage5b_runtime", queue_maxsize=2),
+            base_url=state["base_url"],
+            chunk_size=300,
+            chunk_overlap=0,
+            min_chunk_size=10,
+        )
+        assert cfg.corpus_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        (cfg.corpus_root / "alpha.md").write_text(
+            "# Alpha Valve\nOrbital booster valve pressure limit is 42 bar.\n", encoding="utf-8"
+        )
+        (cfg.corpus_root / "beta.md").write_text(
+            "# Beta Cryo\nSee Alpha Valve. Helium cryo purge feeds the orbital booster.\n", encoding="utf-8"
+        )
+        (cfg.corpus_root / "gamma.md").write_text(
+            "# Gamma Log\nBasalt mineral sample log without target terms.\n", encoding="utf-8"
+        )
+
+        async def _run() -> None:
+            async with runtime_lifespan(cfg, live=False, wait_for_ready=True, lm=None, enable_scout=False) as rt:
+                assert isinstance(rt.embed_fn, OpenAIBatchEmbedder)
+                orig_acall = rt.embed_fn.acall
+                orig_prep = yr.prepare_stage1_lex
+                orig_search = yr.search_index
+
+                # (a) Concurrent prep inside 45 ms embed window + tx release + parity with recall_payload_sync
+                prep_done = threading.Event()
+                prep_tx_states: list[bool] = []
+                prep_used_in_search: list[Any] = []
+
+                def _spy_prep(conn: Any, *args: Any, **kwargs: Any) -> Any:
+                    try:
+                        res = orig_prep(conn, *args, **kwargs)
+                        prep_tx_states.append(bool(conn.in_transaction))
+                        return res
+                    finally:
+                        prep_done.set()
+
+                def _spy_search(*args: Any, **kwargs: Any) -> Any:
+                    prep_used_in_search.append(kwargs.get("lex_prep"))
+                    return orig_search(*args, **kwargs)
+
+                async def _delayed_acall(texts: list[str]) -> NDArray[np.float32]:
+                    await asyncio.sleep(0.045)
+                    assert await asyncio.to_thread(prep_done.wait, 2.0)
+                    return await orig_acall(texts)
+
+                query_a = "Alpha Valve orbital booster basalt quasarzx"
+                sync_ref = await asyncio.to_thread(
+                    yaw_runtime.recall_payload_sync, rt, query_a, top_k=2, allow_scout=False
+                )
+                with monkeypatch.context() as mp:
+                    mp.setattr(yr, "prepare_stage1_lex", _spy_prep)
+                    mp.setattr(yr, "search_index", _spy_search)
+                    mp.setattr(rt.embed_fn, "acall", _delayed_acall)
+                    async_res = await arecall_payload(rt, query_a, top_k=2, allow_scout=False)
+
+                assert prep_tx_states == [False]
+                assert len(prep_used_in_search) == 1 and prep_used_in_search[0] is not None
+                for key in (
+                    "results",
+                    "next",
+                    "links",
+                    "log_bf",
+                    "coverage",
+                    "uncovered_terms",
+                    "absent_terms",
+                    "query_gaps",
+                ):
+                    assert async_res.get(key) == sync_ref.get(key)
+
+                # (b) Midflight index_generation bump discards stale Stage1LexPrep safely
+                prep_done_b = threading.Event()
+                search_preps_b: list[Any] = []
+
+                def _spy_prep_b(conn: Any, *args: Any, **kwargs: Any) -> Any:
+                    try:
+                        return orig_prep(conn, *args, **kwargs)
+                    finally:
+                        prep_done_b.set()
+
+                def _spy_search_b(*args: Any, **kwargs: Any) -> Any:
+                    search_preps_b.append(kwargs.get("lex_prep"))
+                    return orig_search(*args, **kwargs)
+
+                async def _reindexing_acall(texts: list[str]) -> NDArray[np.float32]:
+                    await asyncio.sleep(0.045)
+                    assert await asyncio.to_thread(prep_done_b.wait, 2.0)
+                    with rt.index_lock:
+                        rt.index_generation += 1
+                    return await orig_acall(texts)
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(yr, "prepare_stage1_lex", _spy_prep_b)
+                    mp.setattr(yr, "search_index", _spy_search_b)
+                    mp.setattr(rt.embed_fn, "acall", _reindexing_acall)
+                    stale_safe = await arecall_payload(rt, query_a, top_k=2, allow_scout=False)
+
+                assert search_preps_b == [None]
+                assert stale_safe["results"] == sync_ref["results"]
+
+                # (c) Error in aembed_texts propagates only AFTER prep thread finishes
+                prep_entered_c = threading.Event()
+                prep_release_c = threading.Event()
+                prep_exited_c = threading.Event()
+
+                def _slow_prep_c(conn: Any, *args: Any, **kwargs: Any) -> Any:
+                    prep_entered_c.set()
+                    assert prep_release_c.wait(timeout=2.0)
+                    try:
+                        return orig_prep(conn, *args, **kwargs)
+                    finally:
+                        prep_exited_c.set()
+
+                async def _failing_acall(_texts: list[str]) -> NDArray[np.float32]:
+                    assert await asyncio.to_thread(prep_entered_c.wait, 2.0)
+                    # Release prep slightly later so failing_acall exits first if gather doesn't wait
+                    asyncio.get_running_loop().call_later(0.05, prep_release_c.set)
+                    raise YawRuntimeError("MODEL_ERROR", "midflight embed boom")
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(yr, "prepare_stage1_lex", _slow_prep_c)
+                    mp.setattr(rt.embed_fn, "acall", _failing_acall)
+                    with pytest.raises(YawRuntimeError) as exc_c:
+                        await arecall_payload(rt, query_a, top_k=2, allow_scout=False)
+                assert exc_c.value.code == "MODEL_ERROR"
+                assert prep_exited_c.is_set() is True
+
+                # (d) Outer CancelledError drains midflight _prepare_stage1_lex_thread before admit_runtime_read exits
+                prep_entered_d = threading.Event()
+                prep_release_d = threading.Event()
+                prep_exited_d = threading.Event()
+
+                def _gated_prep_d(conn: Any, *args: Any, **kwargs: Any) -> Any:
+                    prep_entered_d.set()
+                    assert prep_release_d.wait(timeout=5.0)
+                    try:
+                        return orig_prep(conn, *args, **kwargs)
+                    finally:
+                        prep_exited_d.set()
+
+                async def _slow_acall_d(texts: list[str]) -> NDArray[np.float32]:
+                    await asyncio.sleep(5.0)
+                    return await orig_acall(texts)
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(yr, "prepare_stage1_lex", _gated_prep_d)
+                    mp.setattr(rt.embed_fn, "acall", _slow_acall_d)
+                    recall_task = asyncio.create_task(arecall_payload(rt, query_a, top_k=2, allow_scout=False))
+                    assert await asyncio.to_thread(prep_entered_d.wait, 2.0)
+                    assert rt.active_queries == 1
+                    assert recall_task.cancel() is True
+                    await asyncio.sleep(0.03)
+                    assert recall_task.done() is False
+                    assert rt.active_queries == 1
+                    assert prep_exited_d.is_set() is False
+                    prep_release_d.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await recall_task
+                assert prep_exited_d.is_set() is True
+                assert rt.active_queries == 0
+                after_cancel = await arecall_payload(rt, query_a, top_k=2, allow_scout=False)
+                assert after_cancel["results"] == sync_ref["results"]
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()

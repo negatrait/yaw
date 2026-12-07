@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -34,12 +35,13 @@ if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
 
-    from yaw.retrieval import FileCache, RetrievalIndex, SearchResult
+    from yaw.retrieval import FileCache, RetrievalIndex, SearchResult, Stage1LexPrep
 
 
 def _resolve_hydrate_k(res: SearchResult, top_k: int | None) -> int:
-    hyd_k = res.explanatory_k if res.explanatory_k > 0 else (top_k if top_k is not None else 1)
-    return min(hyd_k, top_k) if top_k is not None else hyd_k
+    if top_k is not None:
+        return top_k
+    return res.explanatory_k if res.explanatory_k > 0 else 1
 
 
 def _select_with_stale_backfill(
@@ -152,6 +154,35 @@ def _validate_recall_args(
     return q
 
 
+def _prepare_stage1_lex_thread(
+    rt: YawRuntime,
+    index: RetrievalIndex,
+    *,
+    q: str,
+    db_path: Path,
+    corpus_root: Path,
+    wiki_root: Path | None,
+    raw_root: Path | None,
+    include_wiki: bool,
+) -> tuple[Stage1LexPrep, FileCache, dict[int, ChunkPointer]]:
+    conn = get_ro_conn(rt, db_path)
+    file_cache: FileCache = {}
+    ptr_cache: dict[int, ChunkPointer] = {}
+    lex_prep = yr.prepare_stage1_lex(
+        conn,
+        index,
+        q,
+        include_wiki=include_wiki,
+        corpus_root=corpus_root,
+        wiki_root=wiki_root,
+        raw_root=raw_root,
+        strict=False,
+        file_cache=file_cache,
+        ptr_cache=ptr_cache,
+    )
+    return lex_prep, file_cache, ptr_cache
+
+
 def _run_recall_sync(
     rt: YawRuntime,
     index: RetrievalIndex,
@@ -165,10 +196,13 @@ def _run_recall_sync(
     top_k: int | None,
     max_chars: int | None,
     include_wiki: bool = True,
+    lex_prep: Stage1LexPrep | None = None,
+    file_cache: FileCache | None = None,
+    ptr_cache: dict[int, ChunkPointer] | None = None,
 ) -> tuple[SearchResult, tuple[HydratedPassage, ...], dict[int, str]]:
     conn = get_ro_conn(rt, db_path)
-    file_cache: FileCache = {}
-    ptr_cache: dict[int, ChunkPointer] = {}
+    local_file_cache: FileCache = {} if file_cache is None else file_cache
+    local_ptr_cache: dict[int, ChunkPointer] = {} if ptr_cache is None else ptr_cache
     with yr.snapshot_tx(conn, require_fts=True):
         res = yr.search_index(
             index,
@@ -182,8 +216,9 @@ def _run_recall_sync(
             raw_root=raw_root,
             strict=False,
             include_wiki=include_wiki,
-            file_cache=file_cache,
-            ptr_cache=ptr_cache,
+            file_cache=local_file_cache,
+            ptr_cache=local_ptr_cache,
+            lex_prep=lex_prep,
         )
         passages, next_titles = hydrate_result_passages(
             conn,
@@ -194,10 +229,18 @@ def _run_recall_sync(
             wiki_root,
             raw_root=raw_root,
             max_chars=max_chars,
-            file_cache=file_cache,
-            ptr_by_pos=ptr_cache,
+            file_cache=local_file_cache,
+            ptr_by_pos=local_ptr_cache,
         )
     return res, passages, next_titles
+
+
+async def _drain_shielded_task(task: asyncio.Task[Any]) -> None:
+    while not task.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+    if not task.cancelled():
+        _ = task.exception()
 
 
 async def _arecall_core(
@@ -218,23 +261,73 @@ async def _arecall_core(
             index, gen = rt.retrieval_index, rt.index_generation
         if index.size == 0:
             return index, None, (), {}, gen
-        raw_emb = await aembed_texts(rt, [format_query_for_embedding(q, task_mode)])
-        q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
-        res, passages, next_titles = await asyncio.to_thread(
-            _run_recall_sync,
-            rt,
-            index,
-            q_vec,
-            q=q,
-            db_path=db_path,
-            corpus_root=corpus_root,
-            wiki_root=wiki_root,
-            raw_root=raw_root,
-            top_k=top_k,
-            max_chars=max_chars,
-            include_wiki=include_wiki,
+        emb_task = asyncio.create_task(aembed_texts(rt, [format_query_for_embedding(q, task_mode)]))
+        prep_task = asyncio.create_task(
+            asyncio.to_thread(
+                _prepare_stage1_lex_thread,
+                rt,
+                index,
+                q=q,
+                db_path=db_path,
+                corpus_root=corpus_root,
+                wiki_root=wiki_root,
+                raw_root=raw_root,
+                include_wiki=include_wiki,
+            )
         )
-        return index, res, passages, next_titles, gen
+        try:
+            emb_res, prep_res = await asyncio.gather(
+                emb_task,
+                asyncio.shield(prep_task),
+                return_exceptions=True,
+            )
+        finally:
+            if not emb_task.done():
+                emb_task.cancel()
+            await _drain_shielded_task(prep_task)
+            await _drain_shielded_task(emb_task)
+        if isinstance(emb_res, BaseException):
+            raise emb_res
+        if isinstance(prep_res, BaseException):
+            raise prep_res
+        lex_prep, file_cache, ptr_cache = prep_res
+        q_vec = emb_res[0] if emb_res.ndim == 2 else emb_res.reshape(-1)
+        with rt.index_lock:
+            fresh_index, fresh_gen = rt.retrieval_index, rt.index_generation
+        if fresh_index.size == 0:
+            return fresh_index, None, (), {}, fresh_gen
+        if fresh_gen == gen and fresh_index is index:
+            use_index, use_gen = index, gen
+            use_prep: Stage1LexPrep | None = lex_prep
+            use_file_cache: FileCache | None = file_cache
+            use_ptr_cache: dict[int, ChunkPointer] | None = ptr_cache
+        else:
+            use_index, use_gen = fresh_index, fresh_gen
+            use_prep, use_file_cache, use_ptr_cache = None, None, None
+        run_task = asyncio.create_task(
+            asyncio.to_thread(
+                _run_recall_sync,
+                rt,
+                use_index,
+                q_vec,
+                q=q,
+                db_path=db_path,
+                corpus_root=corpus_root,
+                wiki_root=wiki_root,
+                raw_root=raw_root,
+                top_k=top_k,
+                max_chars=max_chars,
+                include_wiki=include_wiki,
+                lex_prep=use_prep,
+                file_cache=use_file_cache,
+                ptr_cache=use_ptr_cache,
+            )
+        )
+        try:
+            res, passages, next_titles = await asyncio.shield(run_task)
+        finally:
+            await _drain_shielded_task(run_task)
+        return use_index, res, passages, next_titles, use_gen
 
 
 def recall_core_sync(

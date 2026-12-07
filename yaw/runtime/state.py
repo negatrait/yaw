@@ -40,7 +40,8 @@ MAX_RECALL_TOP_K = 20
 _SEARCH_DESC = {
     "query": "Non-empty search query.",
     "top_k": (
-        f"Optional max nodes cap on the explanatory graph (1..{MAX_RECALL_TOP_K}); omit for arbitrary-n smallest graph."
+        f"Optional explicit passage budget (1..{MAX_RECALL_TOP_K}, backfilling ranked tail after consensus); "
+        "omit for adaptive arbitrary-n explanatory graph."
     ),
 }
 _QUERY_DESC = {"query": "Non-empty search query.", "top_k": f"Max passages to return (1..{MAX_RECALL_TOP_K})."}

@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import re
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -41,9 +42,9 @@ if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
 
-    from yaw.core import EmbedFn, YawConfig
+    from yaw.core import ChunkPointer, EmbedFn, YawConfig
     from yaw.datasets import DatasetBundle
-    from yaw.retrieval import RetrievalIndex
+    from yaw.retrieval import FileCache, RetrievalIndex
     from yaw.runtime import YawRuntime
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -72,6 +73,7 @@ __all__ = [
 QA_TOP_K = 5
 RETRIEVAL_TOP_K = 20
 _RECALL_KS = (1, 2, 5, 10, 20)
+_U61_TOK_RE = re.compile(r"[^\W_]+")
 
 
 def _config_sha256(cfg: YawConfig, **extra: Any) -> str:
@@ -204,9 +206,13 @@ def print_benchmark_summary(
     print(f"\n{bar}\n{hdr}\n{bar}")
     print("Native YAW Retrieval:   ", metrics["hipporag"]["retrieval"])
     print("Standard DPR Retrieval: ", metrics["standard_dpr"]["retrieval"])
+    if (hybrid_rrf := metrics.get("hybrid_rrf")) is not None:
+        print("Hybrid RRF Retrieval:   ", hybrid_rrf["retrieval"])
     if metrics["hipporag"]["qa"] is not None:
         print("Native YAW QA:          ", metrics["hipporag"]["qa"])
     print("Delta (YAW - DPR):      ", metrics["delta_vs_dpr"])
+    if "delta_vs_rrf" in metrics:
+        print("Delta (YAW - RRF):      ", metrics["delta_vs_rrf"])
     print("Recognition Memory:     ", metrics["recognition_memory"])
     if "monkeypatched_hipporag_baseline" in metrics:
         print("Target 1 (Monkeypatched Baseline):", metrics["monkeypatched_hipporag_baseline"])
@@ -317,6 +323,62 @@ def _score_dpr_batched(
     return out
 
 
+def _score_bm25_query(
+    conn: sqlite3.Connection,
+    index: RetrievalIndex,
+    query_text: str,
+    pool_k: int,
+) -> list[tuple[int, float]]:
+    """Score non-wiki chunks against `chunk_fts` via unicode61 OR query and FTS5 `bm25(chunk_fts)`."""
+    if pool_k <= 0 or index.size <= 0:
+        return []
+    from yaw.retrieval import fts_quote, norm_entity_text, normalize_fts_unicode61, u61_vocab_key
+
+    toks = list(
+        dict.fromkeys(
+            u61_vocab_key(t) for t in _U61_TOK_RE.findall(normalize_fts_unicode61(norm_entity_text(query_text)))
+        )
+    )
+    if not toks:
+        return []
+    expr = " OR ".join(fts_quote(tok) for tok in toks)
+    rows = conn.execute(
+        "SELECT rowid, bm25(chunk_fts) FROM chunk_fts WHERE chunk_fts MATCH ? "
+        "ORDER BY bm25(chunk_fts) ASC, rowid ASC LIMIT ?",
+        (expr, max(pool_k * 4, 256)),
+    ).fetchall()
+    out: list[tuple[int, float]] = []
+    for raw_cid, raw_sc in rows:
+        cid = int(raw_cid)
+        pos = index.pos_of(cid)
+        if pos is None or yc.is_wiki_rel_path(index.rel_path_at(pos)):
+            continue
+        out.append((cid, float(raw_sc)))
+        if len(out) >= pool_k:
+            break
+    return out
+
+
+def _fuse_rrf_rankings(
+    dpr_ranked: Sequence[tuple[int, float]],
+    bm25_ranked: Sequence[tuple[int, float]],
+    *,
+    k_rrf: int = 60,
+    pool_k: int = 80,
+) -> list[tuple[int, float]]:
+    """Fuse DPR and BM25 rankings with Reciprocal Rank Fusion (`1 / (k_rrf + rank)`) and `(-score, cid)` ties."""
+    if isinstance(k_rrf, bool) or k_rrf < 0:
+        raise ValueError(f"k_rrf must be a non-negative integer, got {k_rrf!r}")
+    if pool_k <= 0:
+        return []
+    scores: dict[int, float] = {}
+    for ranked in (dpr_ranked[:pool_k], bm25_ranked[:pool_k]):
+        for rank, (cid, _sc) in enumerate(ranked, start=1):
+            cid_int = int(cid)
+            scores[cid_int] = scores.get(cid_int, 0.0) + 1.0 / (k_rrf + rank)
+    return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:pool_k]
+
+
 def _mean_recalls(lists: Mapping[str, list[float]]) -> dict[str, float]:
     return {f"Recall{k}": round(sum(vals) / len(vals), 4) if vals else 0.0 for k, vals in lists.items()}
 
@@ -330,14 +392,18 @@ def _assemble_benchmark_metrics(
     *,
     has_gold_docs: bool,
     active_queries: int,
+    rrf_lists: Mapping[str, list[float]] | None = None,
 ) -> dict[str, Any]:
     fallback_count = len(records) - active_queries
     hipporag_ret = _mean_recalls(ret_lists) if has_gold_docs else {}
     dpr_ret = _mean_recalls(dpr_lists) if has_gold_docs else {}
+    rrf_ret = _mean_recalls(rrf_lists) if (has_gold_docs and rrf_lists is not None and any(rrf_lists.values())) else {}
     metrics: dict[str, Any] = {
         "hipporag": {"retrieval": hipporag_ret, "qa": qa_metrics},
         "standard_dpr": {"retrieval": dpr_ret, "qa": None},
+        "hybrid_rrf": {"retrieval": rrf_ret, "qa": None},
         "delta_vs_dpr": {k: round(hipporag_ret[k] - dpr_ret[k], 4) for k in hipporag_ret} if has_gold_docs else {},
+        "delta_vs_rrf": {k: round(hipporag_ret[k] - rrf_ret[k], 4) for k in hipporag_ret} if rrf_ret else {},
         "recognition_memory": {
             "queries_with_graph_seeds": active_queries,
             "dpr_fallback_count": fallback_count,
@@ -414,17 +480,24 @@ def _load_resumed_records(
     return loaded
 
 
+def _score_passage_recall(g_norm: list[list[str]], passages: Sequence[str]) -> dict[str, float]:
+    _, per = yds.score_retrieval_recalls(g_norm, [[p.strip() for p in passages]], k_list=_RECALL_KS)
+    return {f"@{k}": round(float(per[0][f"Recall@{k}"]), 4) for k in _RECALL_KS}
+
+
 def _score_single_query_recall(
-    gold: Sequence[str] | None, ret_passages: Sequence[str], dpr_passages: Sequence[str]
-) -> tuple[dict[str, float] | None, dict[str, float] | None]:
+    gold: Sequence[str] | None,
+    ret_passages: Sequence[str],
+    dpr_passages: Sequence[str],
+    rrf_passages: Sequence[str] = (),
+) -> tuple[dict[str, float] | None, dict[str, float] | None, dict[str, float] | None]:
     if gold is None:
-        return None, None
+        return None, None, None
     g_norm = [[d.strip() for d in gold]]
-    _, r_per = yds.score_retrieval_recalls(g_norm, [[p.strip() for p in ret_passages]], k_list=_RECALL_KS)
-    _, d_per = yds.score_retrieval_recalls(g_norm, [[p.strip() for p in dpr_passages]], k_list=_RECALL_KS)
     return (
-        {f"@{k}": round(float(r_per[0][f"Recall@{k}"]), 4) for k in _RECALL_KS},
-        {f"@{k}": round(float(d_per[0][f"Recall@{k}"]), 4) for k in _RECALL_KS},
+        _score_passage_recall(g_norm, ret_passages),
+        _score_passage_recall(g_norm, dpr_passages),
+        _score_passage_recall(g_norm, rrf_passages),
     )
 
 
@@ -450,37 +523,84 @@ async def _embed_pending_queries(active_embed: EmbedFn, pending_texts: list[str]
     return normalize_embedding_batch(await asyncio.to_thread(active_embed, pending_texts), label="Embedder")
 
 
+def _hydrate_nonwiki_passages(
+    index: RetrievalIndex,
+    ranked: Sequence[tuple[int, float]],
+    corpus_dir: Path,
+    *,
+    conn: sqlite3.Connection,
+    wiki_root: Path | None,
+    file_cache: FileCache,
+    ptr_by_pos: Mapping[int, ChunkPointer],
+) -> list[str]:
+    from yaw.retrieval import hydrate_ranked_passages
+
+    return [
+        hp.text
+        for hp in hydrate_ranked_passages(
+            index,
+            ranked,
+            corpus_dir,
+            conn=conn,
+            top_k=RETRIEVAL_TOP_K,
+            include_island=True,
+            wiki_root=wiki_root,
+            file_cache=file_cache,
+            ptr_by_pos=ptr_by_pos,
+        )
+        if not hp.stale_on_disk and not yc.is_wiki_rel_path(hp.pointer.rel_posix_path)
+    ]
+
+
 def _prepare_pass_dpr_and_graph(
     db_path: Path,
     index: RetrievalIndex,
     corpus_dir: Path,
     wiki_root: Path | None,
     pending_vecs: NDArray[np.float32] | None,
-) -> tuple[dict[str, int], list[list[str]]]:
-    from yaw.retrieval import hydrate_ranked_passages, open_readonly_db, recall_pool_k
+    pending_queries: Sequence[str],
+) -> tuple[dict[str, int], list[list[str]], list[list[str]]]:
+    from yaw.retrieval import fetch_chunk_pointers, open_readonly_db, recall_pool_k, snapshot_tx
 
-    with contextlib.closing(open_readonly_db(db_path)) as conn:
+    n_q = 0 if pending_vecs is None else int(pending_vecs.shape[0])
+    if len(pending_queries) != n_q:
+        raise ValueError(f"pending_queries length ({len(pending_queries)}) != pending_vecs rows ({n_q})")
+    with contextlib.closing(open_readonly_db(db_path)) as conn, snapshot_tx(conn, require_fts=True):
         graph_info = _query_graph_counts(conn, index)
-        if pending_vecs is None or int(pending_vecs.shape[0]) == 0:
-            return graph_info, []
-        dpr_ranked_all = _score_dpr_batched(conn, index, pending_vecs, recall_pool_k(RETRIEVAL_TOP_K))
-        dpr_passages_all = [
-            [
-                hp.text
-                for hp in hydrate_ranked_passages(
-                    index,
-                    dpr_ranked,
-                    corpus_dir,
-                    conn=conn,
-                    top_k=RETRIEVAL_TOP_K,
-                    include_island=True,
-                    wiki_root=wiki_root,
-                )
-                if not hp.stale_on_disk and not hp.pointer.rel_posix_path.startswith("wiki:")
-            ]
-            for dpr_ranked in dpr_ranked_all
+        if pending_vecs is None or n_q == 0:
+            return graph_info, [], []
+        pool_k = recall_pool_k(RETRIEVAL_TOP_K)
+        dpr_ranked_all = _score_dpr_batched(conn, index, pending_vecs, pool_k)
+        rrf_ranked_all = [
+            _fuse_rrf_rankings(
+                dpr_ranked,
+                _score_bm25_query(conn, index, pending_queries[qi], pool_k),
+                k_rrf=60,
+                pool_k=pool_k,
+            )
+            for qi, dpr_ranked in enumerate(dpr_ranked_all)
         ]
-        return graph_info, dpr_passages_all
+        needed_pos = [
+            pos
+            for ranked in (*dpr_ranked_all, *rrf_ranked_all)
+            for cid, _ in ranked
+            if (pos := index.pos_of(cid)) is not None
+        ]
+        ptr_by_pos = fetch_chunk_pointers(conn, index, needed_pos, strict=False)
+        file_cache: FileCache = {}
+        dpr_passages_all = [
+            _hydrate_nonwiki_passages(
+                index, r, corpus_dir, conn=conn, wiki_root=wiki_root, file_cache=file_cache, ptr_by_pos=ptr_by_pos
+            )
+            for r in dpr_ranked_all
+        ]
+        rrf_passages_all = [
+            _hydrate_nonwiki_passages(
+                index, r, corpus_dir, conn=conn, wiki_root=wiki_root, file_cache=file_cache, ptr_by_pos=ptr_by_pos
+            )
+            for r in rrf_ranked_all
+        ]
+        return graph_info, dpr_passages_all, rrf_passages_all
 
 
 async def _arun_single_query(
@@ -493,6 +613,7 @@ async def _arun_single_query(
     include_qa: bool,
     compiled_path: Path | None,
     allow_scout: bool,
+    rrf_passages: Sequence[str] = (),
 ) -> dict[str, Any]:
     from yaw.runtime import arecall_payload
 
@@ -505,7 +626,9 @@ async def _arun_single_query(
         for item in results
         if not item.get("stale") and not str(item.get("source", {}).get("rel_posix_path", "")).startswith("wiki:")
     ]
-    recall_map, dpr_recall_map = _score_single_query_recall(gold_doc, ret_passages, dpr_passages)
+    recall_map, dpr_recall_map, rrf_recall_map = _score_single_query_recall(
+        gold_doc, ret_passages, dpr_passages, rrf_passages
+    )
     record: dict[str, Any] = {
         "query_index": q_idx,
         "question": query,
@@ -516,6 +639,7 @@ async def _arun_single_query(
         "dpr_evidence": list(dpr_passages[:QA_TOP_K]),
         "recall": recall_map,
         "dpr_recall": dpr_recall_map,
+        "rrf_recall": rrf_recall_map,
         "retrieved_chunk_ids": [int(item["chunk_id"]) for item in results],
         "exact_match": None,
         "f1": None,
@@ -568,12 +692,17 @@ async def _run_benchmark_pass(
     pending_indices = [q_idx for q_idx in range(len(queries)) if q_idx not in completed_by_idx]
     eval_start = perf_counter()
     index = get_retrieval_index(rt)
-    pending_q = [
-        yc.format_query_for_embedding(queries[i], task_mode=idx_cfg.embedding_task_mode) for i in pending_indices
-    ]
+    raw_pending_q = [queries[i] for i in pending_indices]
+    pending_q = [yc.format_query_for_embedding(q, task_mode=idx_cfg.embedding_task_mode) for q in raw_pending_q]
     pending_vecs = await _embed_pending_queries(active_embed, pending_q) if pending_q else None
-    graph_info, dpr_passages_all = await asyncio.to_thread(
-        _prepare_pass_dpr_and_graph, idx_cfg.db_path, index, idx_cfg.corpus_root, idx_cfg.wiki_root, pending_vecs
+    graph_info, dpr_passages_all, rrf_passages_all = await asyncio.to_thread(
+        _prepare_pass_dpr_and_graph,
+        idx_cfg.db_path,
+        index,
+        idx_cfg.corpus_root,
+        idx_cfg.wiki_root,
+        pending_vecs,
+        raw_pending_q,
     )
     if pending_indices:
         total_queries = len(queries)
@@ -596,6 +725,7 @@ async def _run_benchmark_pass(
                     include_qa,
                     compiled_path,
                     allow_scout,
+                    rrf_passages=rrf_passages_all[vec_pos],
                 )
                 completed_by_idx[q_idx] = record
                 if resume_fh is not None:
@@ -653,18 +783,23 @@ def _build_qa_metrics(records: Sequence[Mapping[str, Any]], include_qa: bool) ->
 
 def _collect_records_recall(
     records: Sequence[Mapping[str, Any]], has_gold_docs: bool
-) -> tuple[dict[str, list[float]], dict[str, list[float]]]:
+) -> tuple[dict[str, list[float]], dict[str, list[float]], dict[str, list[float]]]:
     ret: dict[str, list[float]] = {f"@{k}": [] for k in _RECALL_KS}
     dpr: dict[str, list[float]] = {f"@{k}": [] for k in _RECALL_KS}
+    rrf: dict[str, list[float]] = {f"@{k}": [] for k in _RECALL_KS}
     if not has_gold_docs:
-        return ret, dpr
+        return ret, dpr, rrf
+    has_rrf = bool(records) and all(isinstance(r.get("rrf_recall"), Mapping) for r in records)
     for r in records:
         rec_map, dpr_map = r["recall"], r["dpr_recall"]
+        rrf_map = r["rrf_recall"] if has_rrf else None
         for k in _RECALL_KS:
             key = f"@{k}"
             ret[key].append(float(rec_map[key]))
             dpr[key].append(float(dpr_map[key]))
-    return ret, dpr
+            if rrf_map is not None:
+                rrf[key].append(float(rrf_map[key]))
+    return ret, dpr, rrf
 
 
 def run_yaw_benchmark(
@@ -712,6 +847,7 @@ def run_yaw_benchmark(
         config,
         db_path=db_path,
         corpus_root=corpus_dir,
+        corpus_subpaths=(),
         included_patterns=slice_patterns,
         wiki_root=eff_wiki_root,
         state_dir=index_dir / "coco_lmdb",
@@ -750,7 +886,7 @@ def run_yaw_benchmark(
                     allow_scout=(eff_enable_scout and pass_idx < passes),
                     resume_path=_resolve_resume_path(resume_dir, dataset, pass_idx, passes),
                 )
-                ret_lists, dpr_lists = _collect_records_recall(pass_records, gold_docs is not None)
+                ret_lists, dpr_lists, rrf_lists = _collect_records_recall(pass_records, gold_docs is not None)
                 pass_metrics = _assemble_benchmark_metrics(
                     dataset,
                     pass_records,
@@ -759,6 +895,7 @@ def run_yaw_benchmark(
                     _build_qa_metrics(pass_records, include_qa),
                     has_gold_docs=gold_docs is not None,
                     active_queries=sum(1 for r in pass_records if r["retrieved_chunk_ids"]),
+                    rrf_lists=rrf_lists,
                 )
                 pass_history.append(
                     {
@@ -766,6 +903,7 @@ def run_yaw_benchmark(
                         "retrieval": pass_metrics["hipporag"]["retrieval"],
                         "qa": pass_metrics["hipporag"]["qa"],
                         "standard_dpr": pass_metrics["standard_dpr"]["retrieval"],
+                        "hybrid_rrf": pass_metrics["hybrid_rrf"]["retrieval"],
                         "graph": dict(graph_info),
                         "evaluation_seconds": pass_eval_secs,
                     }

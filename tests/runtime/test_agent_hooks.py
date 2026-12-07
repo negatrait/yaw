@@ -824,7 +824,6 @@ def test_keepalive_http_connection_reuse_and_fast_recall_flag(tmp_path: Path, mo
                 "name": "recall",
                 "arguments": {
                     "query": "Check Apollo 11 orbital booster",
-                    "top_k": 4,
                     "fast": True,
                     "max_chars": 1600,
                 },
@@ -847,9 +846,44 @@ def test_keepalive_http_connection_reuse_and_fast_recall_flag(tmp_path: Path, mo
     assert call_args == [
         {
             "name": "recall",
-            "arguments": {"query": "Check Apollo 11", "top_k": 4, "fast": True, "max_chars": 1600},
+            "arguments": {"query": "Check Apollo 11", "fast": True, "max_chars": 1600},
         }
     ]
+
+
+def test_fetch_recall_structured_content_omits_wire_top_k_and_caps_locally(tmp_path: Path, monkeypatch: Any) -> None:
+    mod = _load_hook_module()
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path / "plugin_data"))
+    six_results = [
+        {
+            "chunk_id": idx + 1,
+            "score": 1.0 - 0.1 * idx,
+            "text": f"Passage {idx + 1}",
+            "source": {"rel_posix_path": f"doc_{idx}.md", "start_line": 1, "end_line": 2},
+        }
+        for idx in range(6)
+    ]
+    srv, calls = _make_scripted_mcp_server(lambda _req: {"log_bf": math.log(5.0), "results": list(six_results)})
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("YAW_MCP_URL", f"http://127.0.0.1:{srv.server_port}/mcp")
+        for local_cap in (mod._PREINVOCATION_TOP_K, mod._MIDTURN_TOP_K):
+            fetched, evaluated = mod._fetch_recall_structured_content(
+                "Inspect adaptive consensus results",
+                top_k=local_cap,
+                default_mcp_config_path=None,
+                config_path=None,
+            )
+            assert evaluated is True and fetched is not None
+            _, capped = fetched
+            assert len(capped) == local_cap
+            assert [item["chunk_id"] for item in capped] == list(range(1, local_cap + 1))
+        assert all("top_k" not in call["params"]["arguments"] for call in calls)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
 
 
 def test_hook_db_single_connection_and_read_fast_path(tmp_path: Path, monkeypatch: Any) -> None:
@@ -1722,7 +1756,7 @@ def test_pre_invocation_mode1_and_seen_queries_dedup(tmp_path: Path, monkeypatch
             )
         assert len(calls) == 0
 
-        # Mode 1 evaluates turn 0 with top_k=4, max_chars=1600; below log(2) still records seen_queries
+        # Mode 1 evaluates turn 0 with adaptive consensus (top_k omitted) and max_chars=1600; below log(2) records query
         assert (
             mod._handle_pre_invocation(
                 {
@@ -1738,7 +1772,6 @@ def test_pre_invocation_mode1_and_seen_queries_dedup(tmp_path: Path, monkeypatch
         assert len(calls) == 1
         assert calls[0]["params"]["arguments"] == {
             "query": "Inspect initial valve pressure",
-            "top_k": 4,
             "fast": True,
             "max_chars": 1600,
         }
@@ -1895,7 +1928,7 @@ def test_pre_invocation_mode2_backtick_pivot_and_log_bf_gating(tmp_path: Path, m
         assert mod._handle_pre_invocation({**payload, "invocationNum": 2}) == {}
         assert len(calls) == 1
         args = calls[0]["params"]["arguments"]
-        assert args["top_k"] == 3 and args["max_chars"] == 1200 and args["fast"] is True
+        assert "top_k" not in args and args["max_chars"] == 1200 and args["fast"] is True
         assert "yaw/retrieval/graph.py" in args["query"] and "build_code_edge_extractor" in args["query"]
 
         next_log_bf = math.log(6.0)

@@ -38,6 +38,7 @@ _CANONICAL_DOCS_INVENTORY = frozenset(
         "benchmarks.md",
         "mcp-and-wiki.md",
         "retrieval-math.md",
+        "review-backlog.md",
         "roadmap.md",
     }
 )
@@ -619,6 +620,9 @@ def _build_rule12_specs(
         "evaluation.py": _Rule12Spec(stdlib | {"numpy", "yaw"}, {"yaw"}, {"cocoindex", "fastmcp"}),
         "download_datasets.py": _Rule12Spec(stdlib | {"yaw"}, {"yaw"}, {"cocoindex", "fastmcp"}),
         "benchmark.py": _Rule12Spec(stdlib | {"dspy", "numpy", "scripts", "yaw"}, {"yaw"}, {"cocoindex", "fastmcp"}),
+        "render_retrieval_benchmarks_svg.py": _Rule12Spec(
+            stdlib, set(), {"yaw", "cocoindex", "fastmcp", "dspy", "numpy"}
+        ),
     }
     return yaw_rules, script_rules
 

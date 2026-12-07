@@ -729,7 +729,6 @@ def _fetch_recall_structured_content(
             "name": "recall",
             "arguments": {
                 "query": query,
-                "top_k": top_k,
                 "fast": True,
                 "max_chars": max_chars,
             },
@@ -747,6 +746,7 @@ def _fetch_recall_structured_content(
     raw_results = sc.get("results")
     if log_bf is None or log_bf < min_log_bf or not isinstance(raw_results, list):
         return None, True
+    raw_results = raw_results[:top_k]
     return (sc, raw_results), True
 
 

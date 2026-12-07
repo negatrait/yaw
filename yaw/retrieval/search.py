@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
 import math
 import re
 import sqlite3
 from collections.abc import Collection, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +32,7 @@ from yaw.retrieval.geometry import (
     hilbert_proj_nats,
     transform_vectors,
 )
-from yaw.retrieval.hydration import FileCache, hydrate_passage, resolve_roots
+from yaw.retrieval.hydration import FileCache, hydrate_passage, resolve_roots, warm_file_cache
 from yaw.retrieval.lexical import (
     accumulate_lexical_nats,
     collect_anchor_postings,
@@ -46,6 +49,7 @@ from yaw.retrieval.ranking import (
     select_frontier_positions,
 )
 from yaw.retrieval.types import (
+    CACHE_LOCK,
     INV_E,
     IVF_MIN_CHUNKS,
     TANGENT_COS_CLIP,
@@ -64,6 +68,36 @@ type _I32 = NDArray[np.int32]
 type _Bool = NDArray[np.bool_]
 
 _HAS_UPPER_OR_DIGIT_RE = re.compile(r"[A-Z0-9_]")
+_IO_EXECUTOR: list[ThreadPoolExecutor] = []
+
+
+@dataclass(frozen=True, slots=True)
+class Stage1LexPrep:
+    """Precomputed Stage-1 lexical and diffusion-operator artifacts for async query overlap."""
+
+    index_token: tuple[int, int, int]
+    n_eff: int
+    all_elig: bool
+    q_eff: str
+    ops: DiffusionOperators
+    absent_terms: tuple[str, ...]
+    anchor_postings: tuple[tuple[str, _I32], ...]
+    q_trefs: tuple[tuple[str, tuple[int, ...], float, int], ...]
+    lex_feats: tuple[tuple[_I32, float], ...]
+    lex_n: _F64
+
+
+def _index_token(idx: RetrievalIndex) -> tuple[int, int, int]:
+    return (id(idx), id(idx.chunk_ids), id(idx.mean_vec))
+
+
+def _get_io_executor() -> ThreadPoolExecutor:
+    with CACHE_LOCK:
+        if not _IO_EXECUTOR:
+            pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="yaw-io")
+            _IO_EXECUTOR.append(pool)
+            atexit.register(pool.shutdown, wait=False)
+        return _IO_EXECUTOR[0]
 
 
 def _select_seed_and_1hop_positions(
@@ -233,6 +267,62 @@ def _accumulate_hyper_edges(
     return np.sqrt(a_hyper_sq).astype(np.float32), tuple(edges_out)
 
 
+def _select_hyper_seed_pos(
+    idx: RetrievalIndex,
+    e_sup_0: _F64,
+    elig_idx_arr: NDArray[np.intp],
+    all_elig_nw: bool,
+    n_eff: int,
+) -> list[int]:
+    if elig_idx_arr.size == 0:
+        return []
+    k_seed = min(int(elig_idx_arr.size), max(4, math.ceil(math.log(max(2, n_eff) + 1.0))))
+    return select_distinct_or_top_frontier(idx, e_sup_0.astype(np.float32), elig_idx_arr, k_seed, all_elig=all_elig_nw)
+
+
+def _dispatch_seed_prefetch(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    e_sup_0: _F64,
+    elig_idx_arr: NDArray[np.intp],
+    all_elig_nw: bool,
+    n_eff: int,
+    *,
+    c_root: Path | None,
+    w_root: Path | None,
+    r_root: Path | None,
+    strict: bool,
+    local_file_cache: FileCache,
+    local_ptr_cache: dict[int, ChunkPointer],
+) -> tuple[list[int], Future[FileCache] | None]:
+    if c_root is None or elig_idx_arr.size == 0:
+        return [], None
+    seed_pos = _select_hyper_seed_pos(idx, e_sup_0, elig_idx_arr, all_elig_nw, n_eff)
+    if not seed_pos:
+        return [], None
+    if missing_ptr := [p for p in seed_pos if p not in local_ptr_cache]:
+        local_ptr_cache.update(fetch_chunk_pointers(conn, idx, missing_ptr, strict=strict))
+    uncached_rels = list(
+        dict.fromkeys(
+            ptr.rel_posix_path
+            for p in seed_pos
+            if (ptr := local_ptr_cache.get(p)) is not None and ptr.rel_posix_path not in local_file_cache
+        )
+    )
+    if not uncached_rels:
+        return seed_pos, None
+    fut = _get_io_executor().submit(
+        warm_file_cache,
+        uncached_rels,
+        c_root,
+        {},
+        path_cache=idx.resolved_path_cache,
+        wiki_root=w_root,
+        raw_root=r_root,
+    )
+    return seed_pos, fut
+
+
 def _extract_dynamic_hyperedges(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
@@ -251,22 +341,22 @@ def _extract_dynamic_hyperedges(
     wiki_root: Path | None,
     raw_root: Path | None,
     strict: bool,
+    seed_pos: Sequence[int] | None = None,
 ) -> tuple[_F32, tuple[HyperEdge, ...]]:
     if corpus_root is None or elig_idx_arr.size == 0:
         return np.zeros(idx.size, dtype=np.float32), ()
-    ln_n = math.log(max(2, n_eff) + 1.0)
-    k_seed = min(int(elig_idx_arr.size), max(4, math.ceil(ln_n)))
-    seed_pos = select_distinct_or_top_frontier(
-        idx, e_sup_0.astype(np.float32), elig_idx_arr, k_seed, all_elig=all_elig_nw
+    resolved_seeds = (
+        _select_hyper_seed_pos(idx, e_sup_0, elig_idx_arr, all_elig_nw, n_eff) if seed_pos is None else list(seed_pos)
     )
-    if not seed_pos:
+    if not resolved_seeds:
         return np.zeros(idx.size, dtype=np.float32), ()
-    if missing_ptr := [p for p in seed_pos if p not in ptr_cache]:
+    if missing_ptr := [p for p in resolved_seeds if p not in ptr_cache]:
         ptr_cache.update(fetch_chunk_pointers(conn, idx, missing_ptr, strict=strict))
+    ln_n = math.log(max(2, n_eff) + 1.0)
     k_edge = max(4, math.ceil(2.0 * ln_n))
     if not (
         top_cands := _extract_hyper_candidates(
-            idx, seed_pos, ptr_cache, file_cache, q_eff, k_edge, corpus_root, wiki_root, raw_root
+            idx, resolved_seeds, ptr_cache, file_cache, q_eff, k_edge, corpus_root, wiki_root, raw_root
         )
     ):
         return np.zeros(idx.size, dtype=np.float32), ()
@@ -275,7 +365,15 @@ def _extract_dynamic_hyperedges(
     if not vocab_rows:
         return np.zeros(idx.size, dtype=np.float32), ()
     return _accumulate_hyper_edges(
-        conn, idx, vocab_rows, np.asarray(f0_pos, dtype=np.int32), seed_pos, q_cos_up, elig_nw, all_elig_nw, n_eff
+        conn,
+        idx,
+        vocab_rows,
+        np.asarray(f0_pos, dtype=np.int32),
+        resolved_seeds,
+        q_cos_up,
+        elig_nw,
+        all_elig_nw,
+        n_eff,
     )
 
 
@@ -841,14 +939,13 @@ def _compute_post_upgrade_top1_cos(
     return best
 
 
-def _backfill_rare_lex_cosines(
+def _backfill_lex_cosines(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
     q_hat: _F32,
     all_q_cos: _F32,
     probed_ids: NDArray[np.intp] | None,
-    q_anch: Sequence[tuple[str, NDArray[np.int32]]],
-    lex_feats: Sequence[tuple[_I32, float]],
+    lex_n: _F64,
     elig: _Bool,
     n_eff: int,
     all_elig: bool,
@@ -860,15 +957,10 @@ def _backfill_rare_lex_cosines(
         or n_eff < IVF_MIN_CHUNKS
         or probed_ids is None
         or probed_ids.size >= n_eff
-        or not lex_feats
+        or not bool(np.any(lex_n > 0.0))
     ):
         return
-    df_cap = max(8, math.ceil(math.sqrt(n_eff)))
-    n_anch = sum(1 for _, pts in q_anch if pts.size > 0)
-    rare_feats = [(pts, w) for f_i, (pts, w) in enumerate(lex_feats) if f_i >= n_anch or pts.size <= df_cap]
-    if not rare_feats:
-        return
-    lex_sel = accumulate_lexical_nats(idx.size, rare_feats)
+    lex_sel = lex_n.copy()
     if not all_elig:
         lex_sel[~elig] = 0.0
     if probed_ids.size > 0:
@@ -879,8 +971,11 @@ def _backfill_rare_lex_cosines(
     cap_lex = max(32, 2 * math.ceil(math.sqrt(n_eff)))
     if cand.size > cap_lex:
         scores_c = lex_sel[cand]
-        top_idx = np.argpartition(-scores_c, cap_lex - 1)[:cap_lex]
-        cand = cand[top_idx[np.argsort(-scores_c[top_idx], kind="stable")]]
+        part = np.argpartition(-scores_c, cap_lex - 1)[:cap_lex]
+        cut = float(scores_c[part].min())
+        tied = cand[scores_c >= cut]
+        ord_idx = np.lexsort((idx.chunk_ids[tied], -lex_sel[tied]))
+        cand = tied[ord_idx[:cap_lex]]
     cand_list = cand.tolist()
     if missing := [p for p in cand_list if p not in vec_cache]:
         fetch_point_vectors(conn, idx, missing, vec_cache, strict=strict)
@@ -889,6 +984,145 @@ def _backfill_rare_lex_cosines(
     u_lex = np.vstack([vec_cache[p] for p in avail]).astype(np.float32, copy=False)
     all_q_cos[np.asarray(avail, dtype=np.intp)] = np.clip(
         (u_lex @ q_hat).astype(np.float32), -TANGENT_COS_CLIP, TANGENT_COS_CLIP
+    )
+
+
+def _extract_stage1_lexical(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    query_text: str,
+    elig: _Bool,
+    n_eff: int,
+    all_elig: bool,
+) -> tuple[
+    str,
+    tuple[str, ...],
+    tuple[tuple[str, _I32], ...],
+    tuple[tuple[str, tuple[int, ...], float, int], ...],
+    tuple[tuple[_I32, float], ...],
+    _F64,
+]:
+    d_b, d_q, q_eff = max(4, math.ceil(math.sqrt(n_eff))), max(8, n_eff // 2), norm_entity_text(query_text)
+    absent_terms: list[str] = []
+    q_anch = extract_multilingual_anchors(
+        conn, idx, elig, q_eff, max_df_filter=d_q, all_eligible=all_elig, n_eff=n_eff, absent_out=absent_terms
+    )
+    q_trefs = tuple(extract_title_references(q_eff, idx, conn, elig, n_eff, d_q, d_bridge=d_b, all_eligible=all_elig))
+    anchor_postings = collect_anchor_postings(q_anch, q_trefs)
+    lex_feats = extract_lexical_features(n_eff, q_anch, q_trefs)
+    lex_n = accumulate_lexical_nats(idx.size, lex_feats)
+    return q_eff, tuple(absent_terms), anchor_postings, q_trefs, lex_feats, lex_n
+
+
+def _append_tref_speculative_seeds(
+    spec_pos: list[int],
+    pidx: NDArray[np.uint32],
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+    elig_nw: _Bool,
+    all_elig_nw: bool,
+    k_seed: int,
+) -> list[int]:
+    seen_spec = set(spec_pos)
+    seen_docs = {int(pidx[p]) for p in spec_pos}
+    tref_overflow: list[int] = []
+    for _, pts, _, _ in q_trefs:
+        for tp in pts:
+            if (not all_elig_nw and not bool(elig_nw[tp])) or tp in seen_spec:
+                continue
+            seen_spec.add(tp)
+            doc_i = int(pidx[tp])
+            if doc_i not in seen_docs:
+                seen_docs.add(doc_i)
+                spec_pos.append(tp)
+                if len(spec_pos) >= k_seed:
+                    return spec_pos
+            else:
+                tref_overflow.append(tp)
+    if (remaining := k_seed - len(spec_pos)) > 0:
+        spec_pos.extend(tref_overflow[:remaining])
+    return spec_pos
+
+
+def _select_speculative_lex_seeds(
+    idx: RetrievalIndex,
+    lex_n: _F64,
+    q_trefs: Sequence[tuple[str, tuple[int, ...], float, int]],
+    n_eff: int,
+    *,
+    include_wiki: bool,
+) -> list[int]:
+    elig_nw = np.ones(idx.size, dtype=bool) if include_wiki else resolve_nonwiki_mask(idx)
+    all_elig_nw = bool(np.all(elig_nw))
+    elig_idx_arr = np.arange(idx.size, dtype=np.intp) if all_elig_nw else np.flatnonzero(elig_nw)
+    n_eff_nw = int(elig_idx_arr.size)
+    if n_eff_nw == 0:
+        return []
+    k_seed = min(n_eff_nw, max(4, math.ceil(math.log(max(2, n_eff) + 1.0))))
+    nz_elig = elig_idx_arr[lex_n[elig_idx_arr] > 0.0]
+    spec_pos = (
+        select_distinct_or_top_frontier(
+            idx, lex_n.astype(np.float32), nz_elig, min(k_seed, int(nz_elig.size)), all_elig=False
+        )
+        if nz_elig.size > 0
+        else []
+    )
+    if len(spec_pos) >= k_seed or not q_trefs:
+        return spec_pos[:k_seed]
+    return _append_tref_speculative_seeds(spec_pos, idx.path_idx, q_trefs, elig_nw, all_elig_nw, k_seed)
+
+
+def prepare_stage1_lex(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    query_text: str,
+    *,
+    include_wiki: bool = True,
+    corpus_root: Path | str | None = None,
+    wiki_root: Path | str | None = None,
+    raw_root: Path | str | None = None,
+    strict: bool = False,
+    file_cache: FileCache | None = None,
+    ptr_cache: dict[int, ChunkPointer] | None = None,
+) -> Stage1LexPrep:
+    """Precompute Stage-1 operators, lexical features, and speculative NTFS seed hydration."""
+    if idx.size <= 0:
+        raise ValueError("prepare_stage1_lex requires a non-empty RetrievalIndex.")
+    with snapshot_tx(conn, require_fts=True):
+        elig = np.ones(idx.size, dtype=bool)
+        n_eff = idx.size
+        ops = _resolve_tx_ops(conn, idx, elig, True)
+        q_eff, absent_terms, anchor_postings, q_trefs, lex_feats, lex_n = _extract_stage1_lexical(
+            conn, idx, query_text, elig, n_eff, True
+        )
+        spec_pos = _select_speculative_lex_seeds(idx, lex_n, q_trefs, n_eff, include_wiki=include_wiki)
+        if (
+            corpus_root is not None
+            and ptr_cache is not None
+            and spec_pos
+            and (missing_ptr := [p for p in spec_pos if p not in ptr_cache])
+        ):
+            ptr_cache.update(fetch_chunk_pointers(conn, idx, missing_ptr, strict=strict))
+    if corpus_root is not None and file_cache is not None and ptr_cache is not None and bool(ptr_cache):
+        c_root, w_root, r_root = resolve_roots(corpus_root, wiki_root, raw_root)
+        warm_file_cache(
+            (ptr.rel_posix_path for ptr in ptr_cache.values()),
+            c_root,
+            file_cache,
+            path_cache=idx.resolved_path_cache,
+            wiki_root=w_root,
+            raw_root=r_root,
+        )
+    return Stage1LexPrep(
+        index_token=_index_token(idx),
+        n_eff=n_eff,
+        all_elig=True,
+        q_eff=q_eff,
+        ops=ops,
+        absent_terms=absent_terms,
+        anchor_postings=anchor_postings,
+        q_trefs=q_trefs,
+        lex_feats=lex_feats,
+        lex_n=lex_n,
     )
 
 
@@ -905,8 +1139,29 @@ def _run_stage1_evidence(
     all_elig_nw: bool,
     vec_cache: dict[int, _F32],
     strict: bool,
+    *,
+    lex_prep: Stage1LexPrep | None = None,
 ) -> tuple[Any, ...]:
-    ops = _resolve_tx_ops(conn, idx, elig, all_elig)
+    if (
+        lex_prep is not None
+        and lex_prep.index_token == _index_token(idx)
+        and lex_prep.all_elig
+        and all_elig
+        and lex_prep.n_eff == n_eff
+        and lex_prep.q_eff == norm_entity_text(query_text)
+    ):
+        ops = lex_prep.ops
+        q_eff = lex_prep.q_eff
+        absent_terms = lex_prep.absent_terms
+        anchor_postings = lex_prep.anchor_postings
+        q_trefs = lex_prep.q_trefs
+        lex_feats = lex_prep.lex_feats
+        lex_n = lex_prep.lex_n
+    else:
+        ops = _resolve_tx_ops(conn, idx, elig, all_elig)
+        q_eff, absent_terms, anchor_postings, q_trefs, lex_feats, lex_n = _extract_stage1_lexical(
+            conn, idx, query_text, elig, n_eff, all_elig
+        )
     excl_mat = None
     if excl_pos:
         fetch_point_vectors(conn, idx, excl_pos, vec_cache, strict=strict)
@@ -914,21 +1169,11 @@ def _run_stage1_evidence(
             excl_mat = np.vstack([vec_cache[p] for p in kept_excl])
     q_hat = prepare_query_vector(idx, q_raw, exclude_vecs=excl_mat)
     all_q_cos, probed_ids = compute_stage1_cosines(conn, idx, q_hat, vec_cache, elig=elig, n_eff=n_eff, strict=strict)
-    d_b, d_q, q_eff = max(4, math.ceil(math.sqrt(n_eff))), max(8, n_eff // 2), norm_entity_text(query_text)
-    absent_terms: list[str] = []
-    q_anch = extract_multilingual_anchors(
-        conn, idx, elig, q_eff, max_df_filter=d_q, all_eligible=all_elig, n_eff=n_eff, absent_out=absent_terms
-    )
-    q_trefs = extract_title_references(q_eff, idx, conn, elig, n_eff, d_q, d_bridge=d_b, all_eligible=all_elig)
-    anchor_postings = collect_anchor_postings(q_anch, q_trefs)
-    lex_feats = extract_lexical_features(n_eff, q_anch, q_trefs)
-    lex_n = accumulate_lexical_nats(idx.size, lex_feats)
-    _backfill_rare_lex_cosines(
-        conn, idx, q_hat, all_q_cos, probed_ids, q_anch, lex_feats, elig, n_eff, all_elig, vec_cache, strict
-    )
+    _backfill_lex_cosines(conn, idx, q_hat, all_q_cos, probed_ids, lex_n, elig, n_eff, all_elig, vec_cache, strict)
     e_sem_0 = hilbert_proj_nats(all_q_cos, idx.d_eff)
     if not all_elig:
         e_sem_0[~elig] = 0.0
+        lex_n = lex_n.copy()
         lex_n[~elig] = 0.0
     e_sup_0 = e_sem_0 + lex_n
     f0_pos, f0_arr, u_f0, q_cos_up, e_sup_up = _upgrade_f0_sem_cosines(
@@ -1135,6 +1380,7 @@ def _score_and_transport_search(
     vec_cache: dict[int, _F32],
     local_file_cache: FileCache,
     local_ptr_cache: dict[int, ChunkPointer],
+    lex_prep: Stage1LexPrep | None = None,
 ) -> tuple[Any, ...]:
     all_elig = n_eff == idx.size
     nonwiki_mask = resolve_nonwiki_mask(idx)
@@ -1162,46 +1408,80 @@ def _score_and_transport_search(
             e_sup_up,
             top1_cos,
         ) = _run_stage1_evidence(
-            conn, idx, q_raw, query_text, elig, excl_pos, n_eff, elig_nw, all_elig, all_elig_nw, vec_cache, strict
+            conn,
+            idx,
+            q_raw,
+            query_text,
+            elig,
+            excl_pos,
+            n_eff,
+            elig_nw,
+            all_elig,
+            all_elig_nw,
+            vec_cache,
+            strict,
+            lex_prep=lex_prep,
+        )
+        seed_pos, prefetch_fut = _dispatch_seed_prefetch(
+            conn,
+            idx,
+            e_sup_0,
+            elig_idx_arr,
+            all_elig_nw,
+            n_eff,
+            c_root=c_root,
+            w_root=w_root,
+            r_root=r_root,
+            strict=strict,
+            local_file_cache=local_file_cache,
+            local_ptr_cache=local_ptr_cache,
         )
         ln_n = math.log(n_eff + 1.0)
         h_hops = max(2, int(math.ceil(math.log(max(math.e, ln_n)))))
-        (
-            steered,
-            psi_acc,
-            sup_field_norm,
-            comb_rank_field,
-            ray_seeds,
-            c_unc,
-            q_rem_nrm,
-            covered_anc,
-        ) = _run_stage2_diffusion(
-            conn,
-            idx,
-            ops,
-            q_hat,
-            q_cos_up,
-            q_cos_steer,
-            e_sup_up,
-            lex_n,
-            q_trefs,
-            lex_feats,
-            f0_pos,
-            f0_arr,
-            u_f0,
-            elig,
-            elig_nw,
-            elig_idx_arr,
-            nonwiki_mask,
-            all_elig,
-            all_elig_nw,
-            n_eff,
-            h_hops,
-            ln_n,
-            vec_cache,
-            include_wiki=include_wiki,
-            strict=strict,
-        )
+        try:
+            (
+                steered,
+                psi_acc,
+                sup_field_norm,
+                comb_rank_field,
+                ray_seeds,
+                c_unc,
+                q_rem_nrm,
+                covered_anc,
+            ) = _run_stage2_diffusion(
+                conn,
+                idx,
+                ops,
+                q_hat,
+                q_cos_up,
+                q_cos_steer,
+                e_sup_up,
+                lex_n,
+                q_trefs,
+                lex_feats,
+                f0_pos,
+                f0_arr,
+                u_f0,
+                elig,
+                elig_nw,
+                elig_idx_arr,
+                nonwiki_mask,
+                all_elig,
+                all_elig_nw,
+                n_eff,
+                h_hops,
+                ln_n,
+                vec_cache,
+                include_wiki=include_wiki,
+                strict=strict,
+            )
+        except BaseException:
+            if prefetch_fut is not None:
+                prefetch_fut.cancel()
+                wait((prefetch_fut,))
+            raise
+        if prefetch_fut is not None:
+            local_file_cache.update(prefetch_fut.result())
         a_hyper, hyper_edges = _extract_dynamic_hyperedges(
             conn,
             idx,
@@ -1219,6 +1499,7 @@ def _score_and_transport_search(
             wiki_root=w_root,
             raw_root=r_root,
             strict=strict,
+            seed_pos=seed_pos,
         )
         if not all_elig_nw:
             a_hyper[~elig_nw] = 0.0
@@ -1282,6 +1563,7 @@ def search_index(
     include_wiki: bool = True,
     file_cache: FileCache | None = None,
     ptr_cache: dict[int, ChunkPointer] | None = None,
+    lex_prep: Stage1LexPrep | None = None,
 ) -> SearchResult:
     """Execute full single-snapshot HRSS-BF + H_hyper retrieval over `idx`."""
     validated = _validate_search_inputs(idx, conn, top_k, pool_k, path_glob, masked_rel_paths, exclude_chunk_ids)
@@ -1327,6 +1609,7 @@ def search_index(
         vec_cache=vec_cache,
         local_file_cache={} if file_cache is None else file_cache,
         local_ptr_cache={} if ptr_cache is None else ptr_cache,
+        lex_prep=lex_prep,
     )
     forest = fit_explanatory_forest(
         idx,
