@@ -66,7 +66,7 @@ YAW preserves that multi-hop geometry instead of collapsing it into one scalar s
 2. **Stage II — $T_u \mathbb{S}^{D-1}$ Tangent Steering & `L4c` Noisy-OR:** Along static citation and PMI edges $u \to v$, `apply_tangent_steer_ops` evaluates `P3a` probed-support query cosines $c_{qd}$ and signed Beta-tail tangent weights on $T_u \mathbb{S}^{D-1}$, diffusing probabilities via `diffuse_citation` and fusing multi-title reference graphs with `L4c` Noisy-OR in a single SQLite snapshot.
 3. **Stage III — `D1` Residual, `H_hyper`, `G3` Sheaf Forest, & `E1e` Tail:** When diffusion shifts probability mass away from rank-0 (`tv_scale`), `D1` casts an orthogonal residual ray $q_\perp$ across 4-bit `.ivf` to catch disconnected bridge chunks and `H_hyper` injects dynamic multi-document hyperedges. The `G3` Cellular Sheaf explanatory forest (`sheaf_forest.py`) solves `G_sheaf w = G_raw t_vec` across a 14-plane `AG(3,2)` biplane over `Z_chunk`, Pythagorean-resolvent `Walk`, and `Lex` channels to pin consensus multi-hop bridge paths (`prefix_pos`), seeding `E1e` Boolean-lattice greedy set cover over rotated `<f2>` orthant signs and `uint64` lexical bitmasks—stopping at the `lat_full` coverage cutoff when `top_k=None`, or filling to `top_k=K`.
 
-Open the interactive [3D retrieval geometry visualization](docs/assets/planetarium_tangent_viz.html) in a browser to inspect real embeddings, tangent planes, and block ablations on both `2wikimultihopqa` and `yaw/` code queries.
+Open the interactive [retrieval planetarium](docs/assets/planetarium_tangent_viz.html) in a browser. It is a snapshot trace of two real queries, one on a `2wikimultihopqa` index and one on the `yaw/` code index, shown stage by stage.
 
 ## Documentation
 
