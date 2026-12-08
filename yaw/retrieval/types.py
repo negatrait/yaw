@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 import threading
 from collections import OrderedDict
@@ -21,7 +20,6 @@ type CodeEdgeFn = Callable[
     [int, str, Sequence[str], Sequence[tuple[int, int, int]], Mapping[str, int]],
     Mapping[int, set[int]],
 ]
-type HyperEdge = tuple[str, NDArray[np.int32], float, float]
 
 CACHE_LOCK = threading.Lock()
 CACHE_MAX_ENTRIES = 4_096
@@ -39,7 +37,6 @@ WORD_TOK_RE = re.compile(rf"[^\W_{CJK_RANGE}]+(?:[+#._-][^\W_{CJK_RANGE}]+|[+]{{
 POSS_RE = re.compile(r"(?<=[0-9a-zA-Z\u00c0-\u024f])['’]s\b")
 SENT_SPLIT_RE = re.compile(r"(?:(?<=[.!?;:\n])\s+|(?<=[。！？；])\s*)")
 
-INV_E = math.exp(-1.0)
 TANGENT_COS_CLIP = 0.9999
 TANGENT_RHO_CLIP = 0.999
 RECALL_POOL_MIN = 50
@@ -55,7 +52,7 @@ def recall_pool_k(top_k: int | None = None) -> int:
 
 @dataclass(frozen=True, slots=True)
 class Rotator:
-    """Lightweight deterministic orthogonal subspace rotator for HRSS geometry."""
+    """Lightweight deterministic orthogonal subspace rotator for isotropic 1-bit sign projections."""
 
     dim: int
     h64: NDArray[np.float32]
@@ -137,7 +134,7 @@ class CoarseIvfIndex:
 
 @dataclass(slots=True)
 class RetrievalIndex:
-    """Read-only HRSS-BF retrieval index with columnar pointers, 4-bit IVF sidecar, and LRU caches."""
+    """Read-only 4-bit IVF + Beta-tail + Boolean-lattice retrieval index with columnar pointers and LRU caches."""
 
     chunk_ids: NDArray[np.int64]
     path_idx: NDArray[np.uint32]
@@ -159,12 +156,14 @@ class RetrievalIndex:
     ivf_index: CoarseIvfIndex | None = None
     vocab_terms: tuple[str, ...] = ()
     vocab_docs: tuple[int, ...] = ()
-    doc_out_deg: NDArray[np.int32] | None = None
     nonwiki_mask: NDArray[np.bool_] | None = None
     vocab_doc_cache: dict[str, int] = field(default_factory=dict)
     resolved_path_cache: dict[tuple[Path, str], Path] = field(default_factory=dict)
     anchor_postings_cache: OrderedDict[str, NDArray[np.int32]] = field(default_factory=OrderedDict)
     hyper_postings_cache: OrderedDict[str, NDArray[np.int32]] = field(default_factory=OrderedDict)
+    span_postings_cache: OrderedDict[str, NDArray[np.int32]] = field(default_factory=OrderedDict)
+    sem_beta_lut: tuple[NDArray[np.float64], NDArray[np.float64], float] | None = None
+    edge_beta_lut: tuple[NDArray[np.float64], NDArray[np.float64], float] | None = None
 
     @property
     def size(self) -> int:
@@ -273,14 +272,3 @@ def resolve_nonwiki_mask(idx: RetrievalIndex) -> NDArray[np.bool_]:
     if idx.nonwiki_mask is not None:
         return idx.nonwiki_mask
     return np.array([not is_wiki_rel_path(p) for p in idx.distinct_paths], dtype=bool)[idx.path_idx]
-
-
-def resolve_doc_out_deg(idx: RetrievalIndex) -> NDArray[np.int32]:
-    """Return cached or computed document-level outgoing citation degree vector."""
-    if idx.doc_out_deg is not None:
-        return idx.doc_out_deg
-    if idx.citation_graph is not None:
-        cg = idx.citation_graph
-        chunk_out = (cg.fi[1:] - cg.fi[:-1]).astype(np.int32, copy=False)
-        return np.bincount(idx.path_idx, weights=chunk_out, minlength=len(idx.distinct_paths)).astype(np.int32)
-    return np.zeros(len(idx.distinct_paths), dtype=np.int32)

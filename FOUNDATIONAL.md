@@ -30,7 +30,7 @@ All production code obeys a strict monotonic layer DAG enforced by [test_archite
 ```text
 yaw/
 ├── core/        # L0: stdlib-only config, types, atomic I/O, 500-line FIFO logger
-├── retrieval/   # L1: Read-only WAL 4-bit IVF, FTS5, pure-Hilbert superspace geometry & transport (geometry.py), explanatory forest, disk hydration (1-HTTP query recall; 0 1-bit RaBitQ/Keff)
+├── retrieval/   # L1: Read-only WAL 4-bit IVF, FTS5, Beta-tail surprisal, F1a phrase/NEAR spans, tangent-steered cyclic diffusion + Noisy-OR, D1 residual, H_hyper, E1e Boolean-lattice pursuit, disk hydration (1-HTTP query recall; 0 1-bit RaBitQ/Keff)
 ├── datasets/    # L1: Content-addressed v2 dataset bundles, singleton disjoint slicing, & evaluation metrics
 ├── pipeline/    # L2: CocoIndex 1.2.0 AST chunking, LMDB memo, SQLite/FTS5/artifact reconciliation
 ├── wiki/        # L2: Provenance-verified SKOS-bridging Markdown cards, create_lm, compiled_scout.json loader, & yaw lint

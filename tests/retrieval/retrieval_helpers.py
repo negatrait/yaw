@@ -62,6 +62,7 @@ def _compute_exact_post(
         eligible,
         [],
         n_eff,
+        rerank_k=50,
         include_wiki=True,
         c_root=None,
         w_root=None,

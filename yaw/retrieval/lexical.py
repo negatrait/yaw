@@ -17,13 +17,18 @@ from yaw.retrieval.fts_query import (
     EMPTY_I32,
     eligible_mask,
     fetch_vocab_docs,
+    fts_quote,
     lookup_u61_postings,
+    lru_match_postings,
     u61_vocab_key,
     umlaut_primary_variants,
     umlaut_reverse_variant,
 )
 from yaw.retrieval.titles import match_title_keys
 from yaw.retrieval.types import CACHE_LOCK, CJK_RUN_RE, WORD_TOK_RE, RetrievalIndex
+
+_NEAR_WINDOW = 8
+_NEAR_MAX_PAIRS = 6
 
 
 @dataclass(slots=True)
@@ -524,15 +529,135 @@ def accumulate_lexical_nats(size: int, lex_features: Sequence[tuple[NDArray[np.i
     return lex_n
 
 
-def sorted_pos_intersection(
-    pts: NDArray[np.int32], target_sorted: NDArray[np.int32], target_ord: NDArray[np.intp]
-) -> NDArray[np.intp]:
-    """Return indices into the original unsorted target positions matching sorted posting array `pts`."""
-    if pts.size == 0 or target_sorted.size == 0:
-        return np.zeros(0, dtype=np.intp)
-    ins = np.searchsorted(pts, target_sorted)
-    hm = (ins < pts.size) & (pts[np.minimum(ins, pts.size - 1)] == target_sorted)
-    return target_ord[hm]
+def _shannon_idf(n_eff: int, df_val: int) -> float:
+    if df_val <= 0:
+        return 0.0
+    return max(0.0, math.log((float(n_eff) + 1.0) / (float(df_val) + 0.5)))
+
+
+def _extract_phrase_span_feats(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    elig: NDArray[np.bool_],
+    all_elig: bool,
+    n_eff: int,
+    raw_toks: Sequence[str],
+    df_map: dict[str, int],
+    kept_post_sigs: set[tuple[int, bytes]],
+) -> list[tuple[NDArray[np.int32], float]]:
+    span_feats: list[tuple[NDArray[np.int32], float]] = []
+    seen_phrases: set[tuple[str, str]] = set()
+    for i in range(len(raw_toks) - 1):
+        t1, t2 = raw_toks[i], raw_toks[i + 1]
+        if (t1, t2) in seen_phrases:
+            continue
+        df1, df2 = df_map.get(t1, 0), df_map.get(t2, 0)
+        if min(df1, df2) < 1:
+            continue
+        seen_phrases.add((t1, t2))
+        pts, truncated = lru_match_postings(
+            conn, idx, elig, fts_quote(f"{t1} {t2}"), idx.span_postings_cache, all_eligible=all_elig
+        )
+        if truncated or pts.size < 1:
+            continue
+        w_excess = max(
+            0.0, _shannon_idf(n_eff, int(pts.size)) - max(_shannon_idf(n_eff, df1), _shannon_idf(n_eff, df2))
+        )
+        if w_excess > 0.0:
+            kept_post_sigs.add((int(pts.size), pts.tobytes()))
+            span_feats.append((pts, w_excess))
+    return span_feats
+
+
+def _extract_near_span_feats(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    elig: NDArray[np.bool_],
+    all_elig: bool,
+    n_eff: int,
+    raw_toks: Sequence[str],
+    df_map: dict[str, int],
+    kept_post_sigs: set[tuple[int, bytes]],
+) -> list[tuple[NDArray[np.int32], float]]:
+    uniq_toks = [t for t in dict.fromkeys(raw_toks) if df_map.get(t, 0) >= 1]
+    if len(uniq_toks) < 2:
+        return []
+    idfs = {t: _shannon_idf(n_eff, df_map[t]) for t in uniq_toks}
+    pair_cands = [
+        (idfs[uniq_toks[i]] + idfs[uniq_toks[j]], i, j, uniq_toks[i], uniq_toks[j])
+        for i in range(len(uniq_toks))
+        for j in range(i + 1, len(uniq_toks))
+    ]
+    pair_cands.sort(key=lambda item: (-item[0], item[1], item[2]))
+    span_feats: list[tuple[NDArray[np.int32], float]] = []
+    for _, _, _, t1, t2 in pair_cands[:_NEAR_MAX_PAIRS]:
+        expr = f"NEAR({fts_quote(t1)} {fts_quote(t2)}, {_NEAR_WINDOW})"
+        pts, truncated = lru_match_postings(conn, idx, elig, expr, idx.span_postings_cache, all_eligible=all_elig)
+        if truncated or pts.size < 1:
+            continue
+        sig = (int(pts.size), pts.tobytes())
+        if sig in kept_post_sigs:
+            continue
+        w_excess = max(
+            0.0,
+            _shannon_idf(n_eff, int(pts.size)) - max(_shannon_idf(n_eff, df_map[t1]), _shannon_idf(n_eff, df_map[t2])),
+        )
+        if w_excess > 0.0:
+            kept_post_sigs.add(sig)
+            span_feats.append((pts, w_excess))
+    return span_feats
+
+
+def _resolve_span_df_map(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    elig: NDArray[np.bool_],
+    all_elig: bool,
+    uniq_raw: Sequence[str],
+) -> dict[str, int]:
+    if not idx.vocab_terms:
+        fetch_vocab_docs(conn, uniq_raw, idx.vocab_doc_cache)
+    with CACHE_LOCK:
+        df_map = {t: int(idx.vocab_doc_cache.get(t, 0)) for t in uniq_raw}
+    if all_elig:
+        return df_map
+    return {
+        t: (
+            int(
+                lru_match_postings(conn, idx, elig, fts_quote(t), idx.anchor_postings_cache, all_eligible=False)[0].size
+            )
+            if g_df >= 1
+            else 0
+        )
+        for t, g_df in df_map.items()
+    }
+
+
+# Stage-I F1a conditional excess IDF weights multi-word proximity only by the information gain
+# beyond the rarer constituent term (`max(0, idf(span) - max(idf(t1), idf(t2)))`). Span features
+# feed Stage-I `lex_n` only and stay out of `D1` residual / `E1e` Boolean-lattice incidence so
+# unigram/title coverage tracking is never double-counted by overlapping phrase/NEAR spans.
+def extract_query_span_features(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    elig: NDArray[np.bool_],
+    all_elig: bool,
+    n_eff: int,
+    q_eff: str,
+    d_bridge: int,
+) -> tuple[tuple[NDArray[np.int32], float], ...]:
+    """Extract FTS5 adjacent 2-word phrase and `NEAR/8` span postings weighted by conditional excess IDF."""
+    if n_eff <= 0 or not q_eff.strip():
+        return ()
+    raw_toks = [u61_vocab_key(tok.lower()) for tok in WORD_TOK_RE.findall(q_eff)]
+    if len(raw_toks) < 2:
+        return ()
+    uniq_raw = list(dict.fromkeys(raw_toks))
+    df_map = _resolve_span_df_map(conn, idx, elig, all_elig, uniq_raw)
+    kept_post_sigs: set[tuple[int, bytes]] = set()
+    span_feats = _extract_phrase_span_feats(conn, idx, elig, all_elig, n_eff, raw_toks, df_map, kept_post_sigs)
+    span_feats.extend(_extract_near_span_feats(conn, idx, elig, all_elig, n_eff, raw_toks, df_map, kept_post_sigs))
+    return tuple((pts, w_ex) for pts, w_ex in span_feats if 2 <= int(pts.size) <= d_bridge)
 
 
 def collect_anchor_postings(

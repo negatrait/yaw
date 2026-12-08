@@ -12,7 +12,7 @@ from numpy.typing import NDArray
 from yaw.core import YawRuntimeError, is_wiki_rel_path
 from yaw.retrieval.blob import unpack_citation_graph_blob
 from yaw.retrieval.db import compute_db_fingerprints_and_mean, snapshot_tx
-from yaw.retrieval.geometry import build_rotator
+from yaw.retrieval.geometry import build_beta_nats_lut, build_rotator
 from yaw.retrieval.ivf import load_or_build_coarse_ivf
 from yaw.retrieval.operators import build_diffusion_operators
 from yaw.retrieval.pointers import unpack_doc_titles_blob
@@ -138,8 +138,6 @@ def build_retrieval_index(
     vocab_terms = tuple(t for t, _ in vocab_rows)
     vocab_docs = tuple(d for _, d in vocab_rows)
     vocab_doc_cache = dict(vocab_rows)
-    chunk_out_deg = (cg.fi[1:] - cg.fi[:-1]).astype(np.int32, copy=False)
-    doc_out_deg = np.bincount(cols.path_idx, weights=chunk_out_deg, minlength=len(cols.distinct_paths)).astype(np.int32)
     nonwiki_mask = np.array([not is_wiki_rel_path(p) for p in cols.distinct_paths], dtype=bool)[cols.path_idx]
 
     return RetrievalIndex(
@@ -163,7 +161,8 @@ def build_retrieval_index(
         ivf_index=ivf_index,
         vocab_terms=vocab_terms,
         vocab_docs=vocab_docs,
-        doc_out_deg=doc_out_deg,
         nonwiki_mask=nonwiki_mask,
         vocab_doc_cache=vocab_doc_cache,
+        sem_beta_lut=build_beta_nats_lut(d_eff),
+        edge_beta_lut=build_beta_nats_lut(max(2.0, d_eff - 1.0)),
     )

@@ -1,4 +1,4 @@
-"""HRSS-BF 4-bit IVF + Hilbert superspace retrieval and zero-copy disk hydration."""
+"""4-bit IVF, Beta-tail diffusion, Boolean-lattice retrieval, and zero-copy disk hydration."""
 
 import importlib
 from typing import TYPE_CHECKING, Any
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from yaw.retrieval.fts_query import fetch_vocab_docs, fts_quote, u61_vocab_key
     from yaw.retrieval.geometry import (
         compute_geometry_streaming,
-        grouped_l1_normalize,
         hilbert_proj_nats,
         normalize_embedding_batch,
         transform_vectors,
@@ -85,7 +84,6 @@ if TYPE_CHECKING:
         CoarseIvfIndex,
         CodeEdgeFn,
         DiffusionOperators,
-        HyperEdge,
         IndexArtifacts,
         RetrievalIndex,
         SearchResult,
@@ -103,7 +101,6 @@ _PUBLIC_API: dict[str, str] = {
     "CounterfactualPass1": ".neighbors",
     "DiffusionOperators": ".types",
     "FileCache": ".hydration",
-    "HyperEdge": ".types",
     "IVF_MIN_CHUNKS": ".types",
     "IndexArtifacts": ".types",
     "NO_MATCHES_TEXT": ".slip",
@@ -137,7 +134,6 @@ _PUBLIC_API: dict[str, str] = {
     "format_passages_text": ".slip",
     "format_recall_text": ".slip",
     "fts_quote": ".fts_query",
-    "grouped_l1_normalize": ".geometry",
     "hilbert_proj_nats": ".geometry",
     "hydrate_chunk_ids": ".hydration",
     "hydrate_passage": ".hydration",
@@ -180,7 +176,6 @@ __all__ = [
     "CounterfactualPass1",
     "DiffusionOperators",
     "FileCache",
-    "HyperEdge",
     "IVF_MIN_CHUNKS",
     "IndexArtifacts",
     "NO_MATCHES_TEXT",
@@ -214,7 +209,6 @@ __all__ = [
     "format_passages_text",
     "format_recall_text",
     "fts_quote",
-    "grouped_l1_normalize",
     "hilbert_proj_nats",
     "hydrate_chunk_ids",
     "hydrate_passage",

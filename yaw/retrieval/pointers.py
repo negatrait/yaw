@@ -57,6 +57,19 @@ def resolve_hydrated_line_span(
     )
 
 
+def chunk_dedup_span(idx: RetrievalIndex, pos: int, *, include_island: bool = False) -> tuple[Any, ...]:
+    """Return canonical MaxP (or expanded AST island) deduplication span key for chunk position `pos`."""
+    p_idx = int(idx.path_idx[pos])
+    sl, el = int(idx.start_line[pos]), int(idx.end_line[pos])
+    if include_island:
+        es, ee = resolve_island_bounds(
+            sl, el, int(idx.ast_island_start[pos]), int(idx.ast_island_end[pos]), include_island=True
+        )
+        if es < ee:
+            return (p_idx, es, ee)
+    return (p_idx, sl, el, int(idx.char_start[pos]), int(idx.char_end[pos]))
+
+
 def dedup_ranked_positions(
     idx: RetrievalIndex,
     ranked_chunks: Sequence[tuple[int, float]],
@@ -73,16 +86,7 @@ def dedup_ranked_positions(
         cid_int = int(cid)
         if (pos := idx.pos_of(cid_int)) is None:
             continue
-        p_idx = int(idx.path_idx[pos])
-        sl, el = int(idx.start_line[pos]), int(idx.end_line[pos])
-        cs, ce = int(idx.char_start[pos]), int(idx.char_end[pos])
-        span: tuple[Any, ...] = (p_idx, sl, el, cs, ce)
-        if include_island:
-            es, ee = resolve_island_bounds(
-                sl, el, int(idx.ast_island_start[pos]), int(idx.ast_island_end[pos]), include_island=True
-            )
-            if es < ee:
-                span = (p_idx, es, ee)
+        span = chunk_dedup_span(idx, pos, include_island=include_island)
         if span in seen_spans:
             continue
         seen_spans.add(span)

@@ -276,6 +276,14 @@ class ArchitectureTests(unittest.TestCase):
                     "unpack_1bit_bool",
                     "hydrate_keff_sentences",
                     "prune_inert_keff_candidates",
+                    "ExplanatoryForest",
+                    "fit_explanatory_forest",
+                    "apply_hilbert_steer_ops",
+                    "transport_superspace_matrix",
+                    "grouped_l1_normalize",
+                    "HyperEdge",
+                    "sorted_pos_intersection",
+                    "INV_E",
                 ),
             ),
             (pipeline, ("make_dspy_embed_fn",)),
@@ -313,6 +321,9 @@ class ArchitectureTests(unittest.TestCase):
         )
         self.assertFalse(
             (YAW_DIR / "retrieval" / "rescore.py").exists(), "Retired yaw/retrieval/rescore.py must be deleted"
+        )
+        self.assertFalse(
+            (YAW_DIR / "retrieval" / "forest.py").exists(), "Retired yaw/retrieval/forest.py must be deleted"
         )
 
     def test_domain_containment_and_zero_cross_domain_imports(self):

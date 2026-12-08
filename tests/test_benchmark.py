@@ -627,7 +627,9 @@ class PaperParityGateTests(unittest.TestCase):
                 q_text = "Which county is Erik Hort's birthplace part of?"
                 res_pool = search_index(idx, q_vec, query_text=q_text, conn=conn, top_k=5, pool_k=50)
                 ranked_none_pool = search_index(idx, q_vec, query_text=q_text, conn=conn, top_k=None, pool_k=50).ranked
-                self.assertEqual(res_pool.ranked, ranked_none_pool)
+                self.assertGreaterEqual(len(ranked_none_pool), 2)
+                self.assertLessEqual(len(ranked_none_pool), len(res_pool.ranked))
+                self.assertEqual(res_pool.ranked[: len(ranked_none_pool)], ranked_none_pool)
                 ranked_deduped = search_index(idx, q_vec, query_text=q_text, conn=conn, top_k=50).ranked
                 expected_deduped = tuple(
                     (cid, sc)

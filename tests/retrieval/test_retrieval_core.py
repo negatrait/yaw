@@ -40,7 +40,6 @@ from yaw.retrieval import (
     fetch_chunk_pointers,
     fetch_chunk_titles,
     format_recall_text,
-    grouped_l1_normalize,
     hydrate_ranked_passages,
     lexical_search,
     normalize_fts_unicode61,
@@ -266,7 +265,7 @@ def test_p8_streaming_geometry_d_eff_and_columnar_index(tmp_path: Path) -> None:
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro_conn:
         idx = build_retrieval_index(ro_conn)
         assert idx.vocab_terms and len(idx.vocab_terms) == len(idx.vocab_docs)
-        assert idx.doc_out_deg is not None and idx.nonwiki_mask is not None
+        assert idx.nonwiki_mask is not None
         assert idx.pos_of(int(idx.chunk_ids[0]) - 1) is None
         assert idx.pos_of(int(idx.chunk_ids[-1]) + 1) is None
         assert idx.pos_of(int(idx.chunk_ids[2])) == 2
@@ -440,10 +439,6 @@ def test_geometry_boundary_and_non_byte_aligned_dims() -> None:
     vecs10 /= np.linalg.norm(vecs10, axis=1, keepdims=True)
     rot_v10 = rotate_vectors(rot10, vecs10)
     assert rot_v10.shape == (3, 10) and np.allclose(rot_v10 @ rot_v10.T, vecs10 @ vecs10.T, atol=1e-5)
-
-    assert grouped_l1_normalize(np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.int32), 0).size == 0
-    norm_g = grouped_l1_normalize(np.array([2.0, 6.0, 3.0]), np.array([0, 0, 1], dtype=np.int32), 2)
-    assert np.allclose(norm_g, np.array([0.25, 0.75, 1.0], dtype=np.float32))
 
     with contextlib.closing(sqlite3.connect(":memory:")) as mem:
         mem.execute(

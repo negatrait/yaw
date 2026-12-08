@@ -1262,7 +1262,6 @@ def test_recall_include_wiki_false_pulls_primary_top_k_after_wiki_diffusion(tmp_
                 assert "target.md" in sr_paths[:5]
                 assert all(not p.startswith("wiki:") for p in sr_paths)
 
-            from yaw.retrieval.forest import ExplanatoryForest
             from yaw.retrieval.ranking import assemble_search_result, resolve_top1_cosine
 
             tied_q_cos = np.array(
@@ -1280,13 +1279,13 @@ def test_recall_include_wiki_false_pulls_primary_top_k_after_wiki_diffusion(tmp_
                 elig_all,
                 idx.size,
                 flat_field,
-                flat_field,
-                flat_field,
+                list(range(idx.size)),
+                [wiki_pos, non_wiki_pos[0]],
                 tied_q_cos,
+                0.0,
                 None,
                 (),
                 (),
-                ExplanatoryForest((wiki_pos, non_wiki_pos[0]), 2, True, (), ()),
                 top_k=5,
                 pool_k=5,
                 include_wiki=False,

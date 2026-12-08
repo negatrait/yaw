@@ -28,7 +28,7 @@ from yaw.wiki import create_lm
 
 
 async def _assert_mcp_happy_tools_and_resources(client: Client[Any], secret_key: str) -> tuple[int, int]:
-    rec_res = await client.call_tool("recall", {"query": "orbital booster", "top_k": 2})
+    rec_res = await client.call_tool("recall", {"query": "orbital booster backup", "top_k": 2})
     rec = _assert_mcp_recall_tool_result(rec_res)
     assert isinstance(rec["log_bf"], float) and isinstance(rec["coverage"], float)
     results = rec["results"]

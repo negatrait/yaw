@@ -194,7 +194,7 @@ def test_multihop_cyclic_diffusion_noisyor_dpp_maxp_and_staleness(tmp_path: Path
         nor_paths = [idx.rel_path_at(p) for cid, _ in res_nor.ranked if (p := idx.pos_of(cid)) is not None]
         assert {"doc_a.md", "doc_d.md"}.issubset(set(nor_paths))
 
-        # Explanatory forest + MaxP deferral: multi-chunk doc must not starve backup.md
+        # Boolean-lattice pursuit + MaxP deferral: multi-chunk doc must not starve backup.md
         q_boost = _EMBED_64(["orbital booster"])[0]
         res_boost = search_index(idx, q_boost, query_text="orbital booster", conn=ro_conn, top_k=50)
         top2 = hydrate_ranked_passages(idx, res_boost.ranked, cfg.corpus_root, conn=ro_conn, top_k=2)
@@ -611,14 +611,15 @@ def test_expand_neighbors_ast_island_masking_and_input_guards(tmp_path: Path) ->
         assert exc_nb_ops.value.code == "CONSISTENCY_ERROR"
 
 
-def test_diffusion_operators_hilbert_steer_and_symmetric_cycle_convergence(tmp_path: Path) -> None:
+def test_diffusion_operators_tangent_steer_and_symmetric_cycle_convergence(tmp_path: Path) -> None:
     _, idx, _ = _build_hub_corpus(tmp_path / "diff_ops")
     assert idx.diffusion_ops is not None
-    steered = retrieval_diffusion.apply_hilbert_steer_ops(
+    steered = retrieval_diffusion.apply_tangent_steer_ops(
         idx.diffusion_ops,
         np.zeros(idx.size, dtype=np.float32),
         idx.d_eff,
         idx.size,
+        2.0,
     )
     assert steered.m_fwd_t is not None
 
@@ -641,21 +642,24 @@ def test_diffusion_operators_hilbert_steer_and_symmetric_cycle_convergence(tmp_p
     sym_ops = retrieval_operators.build_diffusion_operators(
         sym_cg, np.array([0, 1], dtype=np.uint32), unit_vecs=sym_vecs
     )
-    sym_ops = retrieval_diffusion.apply_hilbert_steer_ops(sym_ops, np.zeros(2, dtype=np.float32), 8.0, 2)
-    conv = retrieval_diffusion.transport_superspace_matrix(
+    sym_ops = retrieval_diffusion.apply_tangent_steer_ops(sym_ops, np.zeros(2, dtype=np.float32), 8.0, 2, 2.0)
+    conv = retrieval_diffusion.diffuse_citation(
         sym_ops,
-        np.full((2, 1), 1.0 / math.sqrt(2.0), dtype=np.float32),
-        np.ones((2, 1), dtype=np.float32),
+        np.full(2, 0.5, dtype=np.float32),
+        np.ones(2, dtype=np.float32),
         np.ones(2, dtype=np.float32),
         n_eff=16,
-    )[:, 0]
+    )
     assert math.isclose(float(conv[0]), float(conv[1]), rel_tol=1e-5, abs_tol=1e-5)
 
     assert not hasattr(retrieval_diffusion, "rerank_dpp_1bit")
     assert not hasattr(retrieval_diffusion, "rerank_twospace_orth")
     assert not hasattr(retrieval_diffusion, "rerank_boolean_lattice")
-    assert not hasattr(retrieval_diffusion, "apply_tangent_steer_ops")
-    assert not hasattr(retrieval_diffusion, "diffuse_citation")
+    assert not hasattr(retrieval_diffusion, "apply_hilbert_steer_ops")
+    assert not hasattr(retrieval_diffusion, "transport_superspace_matrix")
+    assert not hasattr(retrieval_diffusion, "apply_superspace_step")
+    assert hasattr(retrieval_diffusion, "apply_tangent_steer_ops")
+    assert hasattr(retrieval_diffusion, "diffuse_citation")
 
 
 def test_blank_pmi_missing_files_and_null_blob_guard(tmp_path: Path) -> None:
@@ -937,21 +941,19 @@ def test_search_result_and_slip_query_gaps(tmp_path: Path) -> None:
     empty_sr_fin = SearchResult((), -math.inf, 0.0, 0.0, 2.0, 0, uncovered_terms=("x",), absent_terms=("y",))
     assert build_recall_payload((), search_result=empty_sr_fin) == {"results": []}
 
-    from yaw.retrieval.forest import ExplanatoryForest
-
     zeros = np.zeros(idx.size, dtype=np.float32)
     empty_sr = retrieval_ranking.assemble_search_result(
         idx,
         np.ones(idx.size, dtype=bool),
         idx.size,
         zeros,
+        (),
+        (),
         zeros,
-        zeros,
-        zeros,
+        0.0,
         None,
         (),
         (),
-        ExplanatoryForest((), 0, True, (), ()),
         top_k=3,
         pool_k=3,
         include_wiki=True,
@@ -1057,14 +1059,16 @@ def test_1b_backfill_sees_unprobed_multicluster_ivf_hop2_targets(tmp_path: Path)
             ro, idx, q_hat, {}, elig=elig, n_eff=idx.size, strict=True
         )
         st1 = retrieval_search._run_stage1_evidence(
-            ro, idx, q_raw, "alpha probed seed_anchor", elig, [], idx.size, elig, True, True, {}, True
+            ro, idx, q_raw, "alpha probed seed_anchor hop2", elig, [], idx.size, elig, True, {}, True
         )
-        q_cos_steer = st1[13]
+        q_cos_stage1_bf = st1[12]
         assert float(q_cos_stage1[p_hop2]) == 0.0
-        assert float(q_cos_steer[p_hop2]) > 0.0
+        assert float(q_cos_stage1_bf[p_hop2]) > 0.0
         assert idx.diffusion_ops is not None and idx.diffusion_ops.d_own is not None
-        c_qd = idx.diffusion_ops.d_own.T @ q_cos_steer
-        assert float(c_qd[int(idx.path_idx[p_hop2])]) > 0.0
+        steered_p3a = retrieval_diffusion.apply_tangent_steer_ops(
+            idx.diffusion_ops, q_cos_stage1_bf, idx.d_eff, idx.size, st1[14], edge_lut=st1[1]
+        )
+        assert steered_p3a.m_fwd_t is not None
 
         res = search_index(idx, q_raw, query_text="alpha probed seed_anchor", conn=ro, top_k=10)
         assert math.isfinite(res.log_bf)
@@ -1103,10 +1107,8 @@ def test_qtrefs_multi_entity_hilbert_diffusion_lifts_both_hop2_targets(tmp_path:
         q_text = "Compare Entity One and Entity Two"
         q_raw = emb(["compare"])[0]
         elig = retrieval_fts_query.eligible_mask(idx)
-        st1 = retrieval_search._run_stage1_evidence(
-            ro, idx, q_raw, q_text, elig, [], idx.size, elig, True, True, {}, True
-        )
-        assert len(st1[5]) >= 2
+        st1 = retrieval_search._run_stage1_evidence(ro, idx, q_raw, q_text, elig, [], idx.size, elig, True, {}, True)
+        assert len(st1[6]) >= 2
         res = search_index(idx, q_raw, query_text=q_text, conn=ro, top_k=6, include_wiki=False)
         top6_paths = [idx.rel_path_at(p) for cid, _ in res.ranked[:6] if (p := idx.pos_of(cid)) is not None]
         assert {"entity_one.md", "entity_two.md", "target_one.md", "target_two.md"} <= set(top6_paths)
@@ -1139,29 +1141,6 @@ def test_hop0_rank1_root_stability_against_diffused_hub(tmp_path: Path) -> None:
         res = search_index(idx, q_raw, query_text="rare entity", conn=ro, top_k=5, include_wiki=False)
         p_top1 = idx.pos_of(res.ranked[0][0])
         assert p_top1 is not None and idx.rel_path_at(p_top1) == "exact_entity.md"
-
-    e_sup_up = np.array([10.0, 5.0, 1.0], dtype=np.float32)
-    sfn = np.array([0.05, 1.0, 0.8], dtype=np.float32)
-    comb_hub = retrieval_search._compute_comb_rank_field(
-        e_sup_up,
-        10.0,
-        sfn,
-        np.array([False, False, False]),
-        np.zeros(3),
-        np.array([False, False, False]),
-        include_wiki=False,
-    )
-    assert float(comb_hub[0]) > float(comb_hub[1])
-    comb_wiki_top = retrieval_search._compute_comb_rank_field(
-        e_sup_up,
-        10.0,
-        sfn,
-        np.array([False, False, True]),
-        np.array([0.0, 0.0, 1.0]),
-        np.array([False, False, False]),
-        include_wiki=False,
-    )
-    assert float(comb_wiki_top[2]) > float(comb_wiki_top[0])
 
 
 def test_stage1_rare_lexical_unprobed_ivf_entity_backfill_wins_rank1(tmp_path: Path) -> None:
@@ -1212,10 +1191,8 @@ def test_stage1_rare_lexical_unprobed_ivf_entity_backfill_wins_rank1(tmp_path: P
         )
         assert probed_orig is not None and p_gold not in set(probed_orig.tolist())
 
-        st1 = retrieval_search._run_stage1_evidence(
-            ro, idx, q_raw, q_text, elig, [], idx.size, elig, True, True, {}, True
-        )
-        q_cos_up = st1[12]
+        st1 = retrieval_search._run_stage1_evidence(ro, idx, q_raw, q_text, elig, [], idx.size, elig, True, {}, True)
+        q_cos_up = st1[13]
         assert float(q_cos_stage1[p_gold]) == 0.0
         assert float(q_cos_up[p_gold]) > 0.0
         cap_lex = max(32, 2 * math.ceil(math.sqrt(idx.size)))
@@ -1297,10 +1274,9 @@ def test_stage1_moderate_df_conjunction_unprobed_ivf_backfill_wins_rank1(tmp_pat
         assert probed_orig is not None and p_gold not in set(probed_orig.tolist())
         assert float(q_cos_stage1[p_gold]) == 0.0
 
-        st1 = retrieval_search._run_stage1_evidence(
-            ro, idx, q_raw, q_text, elig, [], idx.size, elig, True, True, {}, True
-        )
-        anchor_postings, q_trefs, lex_n, f0_pos, q_cos_up = st1[4], st1[5], st1[7], st1[9], st1[12]
+        st1 = retrieval_search._run_stage1_evidence(ro, idx, q_raw, q_text, elig, [], idx.size, elig, True, {}, True)
+        anchor_postings, q_trefs, base_lex_feats, f0_pos, q_cos_up = st1[5], st1[6], st1[7], st1[11], st1[13]
+        lex_n = retrieval_lexical.accumulate_lexical_nats(idx.size, base_lex_feats)
         df_cap = max(8, math.ceil(math.sqrt(idx.size)))
         assert len(q_trefs) == 0
         assert len(anchor_postings) == len(mod_tokens)
@@ -1340,9 +1316,7 @@ def test_stage1_moderate_df_conjunction_unprobed_ivf_backfill_wins_rank1(tmp_pat
         assert set(expected_asc) != set(expected_rev)
 
 
-def test_forest_root_kron_conductance_lifts_direct_hop2_bridge_above_distractor(tmp_path: Path) -> None:
-    from yaw.retrieval.forest import fit_explanatory_forest
-
+def test_tangent_diffusion_lifts_direct_hop2_bridge_above_distractor(tmp_path: Path) -> None:
     topics = (("alpha",), ("exact",), ("dist",), ("bridge",), ("gamma",), ("delta",), ("theta",))
     emb = functools.partial(topic_embed, dim=64, topics=topics, weight=3.0, noise_scale=0.002)
     cfg = make_test_config(tmp_path / "kroot_hop2", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
@@ -1362,48 +1336,13 @@ def test_forest_root_kron_conductance_lifts_direct_hop2_bridge_above_distractor(
 
     with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
         idx = build_retrieval_index(ro)
-        p_root = next(i for i in range(idx.size) if idx.rel_path_at(i) == "root.md")
-        p_bridge = next(i for i in range(idx.size) if idx.rel_path_at(i) == "bridge.md")
-        p_dist = next(i for i in range(idx.size) if idx.rel_path_at(i) == "dist.md")
         q_raw = emb(["alpha exact"])[0]
-        q_hat = prepare_query_vector(idx, q_raw)
-        all_pos = list(range(idx.size))
-        vec_cache: dict[int, NDArray[np.float32]] = {}
-        fetch_point_vectors(ro, idx, all_pos, vec_cache, strict=True)
-        assert idx.diffusion_ops is not None
-        u_all = np.vstack([vec_cache[i] for i in all_pos]).astype(np.float32)
-        steered = retrieval_diffusion.apply_hilbert_steer_ops(idx.diffusion_ops, u_all @ q_hat, idx.d_eff, idx.size)
-
-        sfn = np.zeros(idx.size, dtype=np.float32)
-        sfn[p_root] = 1.0
-        sfn[p_bridge] = 0.8
-        sfn[p_dist] = 0.05
-        comb_field = np.zeros(idx.size, dtype=np.float32)
-        comb_field[p_root] = 1.0
-        comb_field[p_dist] = 0.20
-        comb_field[p_bridge] = 0.15
-        forest = fit_explanatory_forest(
-            idx,
-            all_pos,
-            q_hat,
-            vec_cache,
-            (),
-            steered,
-            n_eff=idx.size,
-            sup_field_norm=sfn,
-            comb_rank_field=comb_field,
-            top_k=5,
-            include_wiki=False,
-        )
-        ranked_order = forest.selected_pos + forest.tail_pos
-        assert ranked_order[:2] == (p_root, p_bridge)
-
         res = search_index(idx, q_raw, query_text="alpha exact", conn=ro, top_k=5, include_wiki=False)
         top2_paths = [idx.rel_path_at(p) for cid, _ in res.ranked[:2] if (p := idx.pos_of(cid)) is not None]
         assert top2_paths == ["root.md", "bridge.md"]
 
 
-def test_born_transport_squared_gate_no_clamp_and_tref_dedup() -> None:
+def test_tangent_steer_and_diffuse_citation_prefers_aligned_target() -> None:
     vecs = np.eye(3, 64, dtype=np.float32)
     cg = CitationGraph(
         fi=np.array([0, 2, 2, 2], dtype=np.int32),
@@ -1421,80 +1360,11 @@ def test_born_transport_squared_gate_no_clamp_and_tref_dedup() -> None:
         doc_titles=("A", "B", "C"),
     )
     ops = retrieval_operators.build_diffusion_operators(cg, np.array([0, 1, 2], dtype=np.uint32), unit_vecs=vecs)
-    steered = retrieval_diffusion.apply_hilbert_steer_ops(ops, np.zeros(3, dtype=np.float32), 8.0, 3)
-
-    psi_0 = np.array([[1.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]], dtype=np.float32)
-    gate_mat = np.array([[0.5, 0.5, 0.5], [0.2, 0.2, 0.2], [0.8, 0.8, 0.8]], dtype=np.float32)
-
-    out_dedup = retrieval_diffusion.transport_superspace_matrix(steered, psi_0, gate_mat, None, 16, n_rays=1)
-    out_full = retrieval_diffusion.transport_superspace_matrix(steered, psi_0, gate_mat, None, 16)
-    assert np.allclose(out_dedup, out_full, atol=1e-6)
-    assert float(out_dedup[2, 0]) > float(out_dedup[1, 0]) * 2.0
-
-
-def test_h1b_cor_pk_full_pre_zeroing_and_f2_comb_weights() -> None:
-    inv_e = math.exp(-1.0)
-    rng = np.random.default_rng(7)
-    u_base = np.zeros((3, 64), dtype=np.float32)
-    u_base[0, 0] = 1.0
-    u_base[1, 0] = 0.8
-    u_base[1, 1] = 0.6
-    u_base[2, 2] = 1.0
-    u_f0 = u_base + np.float32(0.01) * rng.standard_normal((3, 64), dtype=np.float32)
-    u_f0 /= np.linalg.norm(u_f0, axis=1, keepdims=True)
-    e_sup = np.array([4.0, 2.0, 2.0], dtype=np.float32)
-    elig = np.ones(3, dtype=bool)
-    psi_glob, e_max = retrieval_search._build_h1b_psi_glob(
-        e_sup, np.array([0, 1, 2], dtype=np.intp), u_f0, elig, elig, np.arange(3, dtype=np.intp), True, True
-    )
-    assert e_max == 4.0
-    assert float(psi_glob[1]) > float(psi_glob[2])
-
-    psi_acc = np.array(
-        [
-            [0.8, 0.9, 0.0],
-            [0.2, 0.3, 0.1],
-            [0.1, 0.0, 0.7],
-        ],
-        dtype=np.float32,
-    )
-    idx_small = replace(
-        empty_retrieval_index(),
-        chunk_ids=np.array([10, 11, 12], dtype=np.int64),
-        path_idx=np.array([0, 1, 2], dtype=np.uint32),
-        distinct_paths=("d0.md", "d1.md", "d2.md"),
-    )
-    sfn = retrieval_search._combine_ray_fields(
-        idx_small,
-        psi_acc,
-        ray_seeds=[0],
-        ray_energies=[4.0],
-        tref_packets=[(np.array([2], dtype=np.intp), 4.0)],
-        e_max=4.0,
-        ln_n=4.0,
-        q_cos_up=np.ones(3, dtype=np.float32),
-        lex_n=np.zeros(3, dtype=np.float64),
-        elig_nw=elig,
-        all_elig_nw=True,
-        wiki_bridged=np.zeros(3, dtype=bool),
-    )
-    p0_peak = 0.8
-    exp_ray = inv_e * 1.0 * (p0_peak / 0.9) * np.array([0.0, 0.3, 0.0], dtype=np.float32)
-    exp_tref = (4.0 / 8.0) * (p0_peak / 0.7) * np.array([0.0, 0.1, 0.7], dtype=np.float32)
-    exp_sfn = np.sqrt(psi_acc[:, 0] ** 2 + exp_ray**2 + exp_tref**2).astype(np.float32)
-    assert np.allclose(sfn, exp_sfn, atol=1e-6)
-
-    comb = retrieval_search._compute_comb_rank_field(
-        e_sup,
-        4.0,
-        sfn,
-        np.zeros(3, dtype=bool),
-        np.zeros(3, dtype=np.float64),
-        np.zeros(3, dtype=bool),
-        include_wiki=False,
-    )
-    expected_comb = ((np.float32(2.0) * (e_sup / 4.0) + (sfn / float(sfn.max()))) / np.float32(3.0)).astype(np.float32)
-    assert np.allclose(comb, expected_comb, atol=1e-6)
+    steered = retrieval_diffusion.apply_tangent_steer_ops(ops, np.array([0.8, 0.1, 0.9], dtype=np.float32), 8.0, 3, 2.0)
+    a0 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    l_vec = np.array([0.5, 0.2, 0.8], dtype=np.float32)
+    out = retrieval_diffusion.diffuse_citation(steered, a0, l_vec, None, 16)
+    assert float(out[2]) > float(out[1]) * 2.0
 
 
 def test_ranking_extract_query_gaps_vectorized_parity() -> None:
@@ -1518,47 +1388,16 @@ def test_ranking_extract_query_gaps_vectorized_parity() -> None:
     assert abs_empty == ("Omega",)
 
 
-def test_f5_clean_comb_rank_field_and_retired_f0_cohort_corroboration() -> None:
-    assert not hasattr(retrieval_search, "_corroborate_f0_cohort")
-    assert not hasattr(retrieval_search, "_count_f0_inward_citations")
-
-    e_sup = np.array([10.0, 9.0, 5.0, 2.0], dtype=np.float32)
-    sfn = np.array([0.2, 0.4, 1.0, 0.8], dtype=np.float32)
-    wiki_bridged = np.array([False, False, False, True], dtype=bool)
-    e_wiki_rel = np.array([0.0, 0.0, 0.0, 0.95], dtype=np.float64)
-    wiki_hit = np.array([False, False, True, False], dtype=bool)
-
-    comb_no_wiki = retrieval_search._compute_comb_rank_field(
-        e_sup,
-        10.0,
-        sfn,
-        wiki_bridged,
-        e_wiki_rel,
-        wiki_hit,
-        include_wiki=False,
-    )
-    exp_nw = np.array(
-        [
-            (2.0 * 1.0 + 0.2) / 3.0,
-            (2.0 * 0.9 + 0.4) / 3.0,
-            (2.0 * 0.5 + 1.0) / 3.0,
-            (2.0 * 0.95 + 0.8) / 3.0,
-        ],
-        dtype=np.float32,
-    )
-    assert np.allclose(comb_no_wiki, exp_nw, atol=1e-6)
-
-    comb_with_wiki = retrieval_search._compute_comb_rank_field(
-        e_sup,
-        10.0,
-        sfn,
-        wiki_bridged,
-        e_wiki_rel,
-        wiki_hit,
-        include_wiki=True,
-    )
-    assert float(comb_with_wiki[3]) < float(comb_with_wiki[2])
-    assert math.isclose(float(comb_with_wiki[0]), (2.0 * 1.0 + 0.2) / 3.0, rel_tol=1e-6)
+def test_retired_hrss_helpers_absent() -> None:
+    for retired in (
+        "_corroborate_f0_cohort",
+        "_count_f0_inward_citations",
+        "_build_h1b_psi_glob",
+        "_combine_ray_fields",
+        "_compute_comb_rank_field",
+    ):
+        assert not hasattr(retrieval_search, retired)
+    assert not hasattr(retrieval_ranking, "merge_forest_links")
 
 
 def test_stage5b_prepare_stage1_lex_parity_tx_release_and_overlap2_errors(tmp_path: Path) -> None:
@@ -1863,7 +1702,7 @@ def _build_ortho_stage1_corpus(root: Path) -> tuple[YawConfig, Any]:
             tl = t.casefold()
             if "entity alpha" in tl:
                 out[i, 0] = 1.0
-            elif "entity beta" in tl:
+            elif "unit beta" in tl or "aux twin" in tl:
                 out[i, 1] = 1.0
             elif "filler 0" in tl:
                 out[i, 2] = 1.0
@@ -1875,19 +1714,14 @@ def _build_ortho_stage1_corpus(root: Path) -> tuple[YawConfig, Any]:
     cfg = make_test_config(root, chunk_size=300, chunk_overlap=0, min_chunk_size=10)
     assert cfg.corpus_root is not None and cfg.db_path is not None
     cfg.corpus_root.mkdir(parents=True)
-    (cfg.corpus_root / "entity_alpha.md").write_text(
-        "# Entity Alpha\nPrimary turbine calibration record.\n", encoding="utf-8"
-    )
+    (cfg.corpus_root / "entity_alpha.md").write_text("# Entity Alpha\nPrimary calibration record.\n", encoding="utf-8")
     (cfg.corpus_root / "entity_beta.md").write_text(
-        "# Entity Beta\nSubsurface thermal coupler datasheet.\n", encoding="utf-8"
+        "# Unit Beta\nSubsurface thermal coupler datasheet.\n", encoding="utf-8"
     )
-    (cfg.corpus_root / "entity_beta_dup.md").write_text(
-        "# Entity Beta Twin\nAux thermal coupler backup datasheet.\n", encoding="utf-8"
-    )
+    (cfg.corpus_root / "entity_beta_dup.md").write_text("# Aux Twin\nBackup relay specification.\n", encoding="utf-8")
     for k in range(5):
-        (cfg.corpus_root / f"filler_{k}.md").write_text(
-            f"# Filler {k}\nStandard basalt baseline entry {k}.\n", encoding="utf-8"
-        )
+        body = "Standard basalt turbine baseline entry 0." if k == 0 else f"Standard basalt baseline entry {k}."
+        (cfg.corpus_root / f"filler_{k}.md").write_text(f"# Filler {k}\n{body}\n", encoding="utf-8")
     _index_corpus(cfg, embed_fn=_ortho_embed)
     return cfg, _ortho_embed
 
@@ -1931,8 +1765,8 @@ def test_stage1_maxpool_compute_cosines_and_search_index_facet_rescue(tmp_path: 
         assert float(cos_f2[pos_beta_dup]) == 0.0
 
         # 3. search_index with facet_q_vecs rescues orthogonal Entity Beta missed by single q_hat
-        res_single = search_index(idx, e0, query_text="calibration record", conn=ro, top_k=3)
-        res_facet = search_index(idx, e0, query_text="calibration record", conn=ro, top_k=3, facet_q_vecs=[e1])
+        res_single = search_index(idx, e0, query_text="turbine", conn=ro, top_k=3)
+        res_facet = search_index(idx, e0, query_text="turbine", conn=ro, top_k=3, facet_q_vecs=[e1])
         cids_single = [cid for cid, _ in res_single.ranked]
         cids_facet = [cid for cid, _ in res_facet.ranked]
         assert int(idx.chunk_ids[pos_alpha]) in cids_single

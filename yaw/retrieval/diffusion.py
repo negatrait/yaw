@@ -1,4 +1,4 @@
-"""4-bit IVF / <f2> query vector scoring and Hilbert superspace diffusion."""
+"""4-bit IVF / <f2> query vector scoring and Beta-tangent-steered cyclic citation diffusion."""
 
 from __future__ import annotations
 
@@ -12,7 +12,13 @@ import scipy.sparse as sp
 from numpy.typing import NDArray
 
 from yaw.core import YawRuntimeError
-from yaw.retrieval.geometry import fetch_unit_vectors_batch, grouped_l1_normalize, transform_vectors
+from yaw.retrieval.geometry import (
+    build_beta_nats_lut,
+    eval_signed_beta_nats_lut,
+    fetch_unit_vectors_batch,
+    grouped_softmax,
+    transform_vectors,
+)
 from yaw.retrieval.ivf import ivf_query_cosines, ivf_query_cosines_batch
 from yaw.retrieval.types import (
     IVF_MIN_CHUNKS,
@@ -194,33 +200,27 @@ def compute_ray_cosines(
     return compute_exact_cosines(conn, idx, rays, cache, elig_pos, strict=strict)
 
 
-def _signed_tangent_weights(raw: NDArray[np.float64], half_deff: float) -> NDArray[np.float64]:
-    out = np.ones(raw.shape, dtype=np.float64)
-    if bool((nz := raw != 0.0).any()):
-        r_nz = raw[nz]
-        r_abs = np.minimum(np.abs(r_nz), TANGENT_RHO_CLIP)
-        mi = -half_deff * np.log1p(-(r_abs * r_abs))
-        mag = 1.0 + mi * mi
-        out[nz] = np.where(r_nz > 0.0, mag, 1.0 / mag)
-    return out
-
-
-def apply_hilbert_steer_ops(
+def apply_tangent_steer_ops(
     ops: DiffusionOperators,
     all_q_cos: NDArray[np.float32],
     d_eff: float,
     n_size: int,
+    t_path: float,
+    edge_lut: tuple[NDArray[np.float64], NDArray[np.float64], float] | None = None,
 ) -> DiffusionOperators:
-    """Build tangent-steered forward and reverse citation operators using signed rational Hilbert energies."""
-    if ops.d_own is None or ops.d_id_t is None or ops.edge_f_rows is None or ops.edge_f_rows.size == 0:
-        return ops
-    if ops.edge_f_cols is None or ops.edge_c_ud is None or ops.edge_inv_s_ud is None:
-        return ops
+    """Steer forward/reverse citation matrices with P3a probed-support Beta-tail tangent weights."""
     if (
-        ops.edge_t_order is None
-        or ops.edge_t_indices is None
-        or ops.edge_t_indptr is None
+        ops.d_own is None
+        or ops.d_id_t is None
+        or ops.edge_f_rows is None
+        or ops.edge_f_rows.size == 0
+        or ops.edge_f_cols is None
+        or ops.edge_c_ud is None
+        or ops.edge_inv_s_ud is None
         or ops.edge_fwd_indptr is None
+        or ops.edge_t_order is None
+        or ops.edge_t_indptr is None
+        or ops.edge_t_indices is None
     ):
         return ops
 
@@ -229,6 +229,8 @@ def apply_hilbert_steer_ops(
     c_ud = ops.edge_c_ud.astype(np.float64, copy=False)
     inv_s_ud = ops.edge_inv_s_ud.astype(np.float64, copy=False)
 
+    # P3a probed-support document alignment: normalize only over non-zero scored eligible
+    # chunks so unprobed 0.0 IVF chunks never dilute c_qd on multi-chunk documents.
     scored_mask = (all_q_cos != 0.0).astype(np.float32)
     c_qd_raw = (ops.d_id_t @ all_q_cos) / np.maximum(ops.d_id_t @ scored_mask, np.float32(1.0))
     c_qd = np.clip(c_qd_raw.astype(np.float64), -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
@@ -238,12 +240,17 @@ def apply_hilbert_steer_ops(
 
     cq_u = c_qu[f_rows]
     cq_d = c_qd[f_cols]
-    half_deff = 0.5 * max(2.0, float(d_eff) - 1.0)
-    e_fwd = _signed_tangent_weights((cq_d - cq_u * c_ud) * (inv_sq_u[f_rows] * inv_s_ud), half_deff)
-    e_rev = _signed_tangent_weights((cq_u - cq_d * c_ud) * (inv_sq_d[f_cols] * inv_s_ud), half_deff)
+    rho_fwd = np.clip((cq_d - cq_u * c_ud) * (inv_sq_u[f_rows] * inv_s_ud), -TANGENT_RHO_CLIP, TANGENT_RHO_CLIP)
+    rho_rev = np.clip((cq_u - cq_d * c_ud) * (inv_sq_d[f_cols] * inv_s_ud), -TANGENT_RHO_CLIP, TANGENT_RHO_CLIP)
 
-    w_fwd = grouped_l1_normalize(e_fwd, f_rows, n_size).astype(np.float32, copy=False)
-    w_rev = grouped_l1_normalize(e_rev, f_cols, ops.edge_nd).astype(np.float32, copy=False)
+    beta_lut, beta_lut_diff, beta_scale = (
+        build_beta_nats_lut(max(2.0, float(d_eff) - 1.0)) if edge_lut is None else edge_lut
+    )
+    inv_t_path = 1.0 / max(float(t_path), 1e-12)
+    logits_fwd = eval_signed_beta_nats_lut(rho_fwd, beta_lut, beta_lut_diff, beta_scale, inv_t_path)
+    logits_rev = eval_signed_beta_nats_lut(rho_rev, beta_lut, beta_lut_diff, beta_scale, inv_t_path)
+    w_fwd = grouped_softmax(f_rows, logits_fwd, n_size)
+    w_rev = grouped_softmax(f_cols, logits_rev, ops.edge_nd)
 
     m_fwd_t_q = sp.csr_array(
         (w_fwd[ops.edge_t_order], ops.edge_t_indices, ops.edge_t_indptr),
@@ -258,74 +265,64 @@ def apply_hilbert_steer_ops(
     return replace(ops, m_fwd_t=m_fwd_t_q, r_rev=r_rev_q)
 
 
-def apply_superspace_step(
+def apply_citation_step(
     ops: DiffusionOperators,
-    x_mat: NDArray[np.float32],
+    x: NDArray[np.float32],
     el_f: NDArray[np.float32] | None,
     size: int,
 ) -> NDArray[np.float32]:
-    """Execute one parallel multi-column SpMM step on `(N, M)` over citations + PMI."""
-    xm = (x_mat if el_f is None else x_mat * el_f[:, None]) * ops.inv_m[:, None]
+    """Execute one steered forward/reverse citation and centered PMI bipartite step."""
+    xm = (x if el_f is None else x * el_f) * ops.inv_m
     y: NDArray[np.float32] | None = None
     if ops.d_own is not None and ops.m_fwd_t is not None and ops.r_rev is not None and ops.d_id_t is not None:
         y = (ops.d_own @ (ops.m_fwd_t @ xm)) + (ops.r_rev @ (ops.d_id_t @ xm))
     if ops.p2c is not None and ops.c2p_t is not None and ops.self_pmi is not None and ops.pmi_scale is not None:
-        xp = xm * ops.pmi_scale[:, None]
-        pmi_y = (ops.p2c @ (ops.c2p_t @ xp)) - ops.self_pmi[:, None] * xp
+        xp = xm * ops.pmi_scale
+        pmi_y = (ops.p2c @ (ops.c2p_t @ xp)) - ops.self_pmi * xp
         np.maximum(pmi_y, np.float32(0.0), out=pmi_y)
         y = pmi_y if y is None else (y + pmi_y)
     if y is None:
-        return np.zeros((size, x_mat.shape[1]), dtype=np.float32)
-    return y.astype(np.float32, copy=False) if el_f is None else (y * el_f[:, None]).astype(np.float32, copy=False)
+        return np.zeros(size, dtype=np.float32)
+    return y.astype(np.float32, copy=False) if el_f is None else (y * el_f).astype(np.float32, copy=False)
 
 
-def _hop_gate(g_uniq: NDArray[np.float32], hop: int) -> NDArray[np.float32]:
-    if hop == 1:
-        return g_uniq
-    if hop == 2:
-        return np.cbrt(g_uniq * g_uniq)
-    if hop == 3:
-        return np.sqrt(g_uniq)
-    return np.power(g_uniq, np.float32(2.0 / float(hop + 1)))
-
-
-def transport_superspace_matrix(
+def diffuse_citation(
     ops: DiffusionOperators,
-    psi_0: NDArray[np.float32],
-    gate_mat: NDArray[np.float32],
+    a_init: NDArray[np.float32],
+    l_vec: NDArray[np.float32],
     el_f: NDArray[np.float32] | None,
     n_eff: int,
-    *,
-    n_rays: int | None = None,
 ) -> NDArray[np.float32]:
-    """Transport `(N, 1 + R_q)` orthogonal Hilbert rays with L2 column norm and squared power gating."""
-    size, n_cols = psi_0.shape
-    psi_acc = np.zeros((size, n_cols), dtype=np.float32)
-    psi_acc[:, 0] = np.float32(0.5) * psi_0[:, 0]
-    if ops.d_own is None and ops.p2c is None:
-        return psi_acc
-
-    ln_n = math.log(max(2, n_eff) + 1.0)
-    h_hops = max(2, int(math.ceil(math.log(max(math.e, ln_n)))))
-    n_uniq = n_cols if n_rays is None else min(n_cols, 1 + n_rays)
-    g_uniq = np.maximum(gate_mat[:, :n_uniq], np.float32(1e-12))
-    psi_cur = psi_0.copy()
+    """Run geometric-series tangent-steered cyclic diffusion gated by semantic likelihood."""
+    if ops.d_own is not None and (ops.m_fwd_t is None or ops.r_rev is None or ops.d_id_t is None):
+        raise YawRuntimeError("CONSISTENCY_ERROR", "DiffusionOperators missing steered citation matrices.")
     w = 0.5
-    for hop in range(1, h_hops + 1):
+    acc = w * a_init.astype(np.float64)
+    if ops.d_own is None and ops.p2c is None:
+        st = float(acc.sum())
+        return (acc / st).astype(np.float32, copy=False) if st > 1e-15 else acc.astype(np.float32)
+    w_stop = 1.0 / float(max(2, n_eff))
+    l_pos = np.maximum(l_vec.astype(np.float32, copy=False), np.float32(0.0))
+    l_buf = np.empty_like(l_pos)
+    a_cur = a_init
+    size = int(a_init.size)
+    hop = 0
+    while True:
         w *= 0.5
-        raw = apply_superspace_step(ops, psi_cur, el_f, size)
-        if float(raw.max()) <= 1e-12:
+        hop += 1
+        if w < w_stop:
             break
-        g_u = _hop_gate(g_uniq, hop)
-        raw[:, :n_uniq] *= g_u
-        if n_cols > n_uniq:
-            raw[:, n_uniq:] *= g_u[:, 0:1]
-        col_norms = np.sqrt(np.einsum("ij,ij->j", raw, raw, dtype=np.float64))
-        alive = col_norms > 1e-12
-        if not bool(np.any(alive)):
+        step_vec = apply_citation_step(ops, a_cur, el_f, size)
+        np.power(l_pos, np.float32(1.0 / float(hop + 1)), out=l_buf)
+        raw = step_vec * l_buf
+        s = float(raw.sum())
+        if s <= 1e-12:
             break
-        safe_norms = np.where(alive, col_norms, 1.0).astype(np.float32)
-        psi_next = (raw / safe_norms[None, :]) * alive.astype(np.float32)[None, :]
-        psi_acc += np.float32(w) * psi_next
-        psi_cur = psi_next
-    return psi_acc
+        a_next = (raw / s).astype(np.float32, copy=False)
+        acc += w * a_next
+        if float(np.abs(a_next - a_cur).max()) <= 1e-9:
+            acc += w * a_next
+            break
+        a_cur = a_next
+    st = float(acc.sum())
+    return (acc / st).astype(np.float32, copy=False) if st > 1e-15 else acc.astype(np.float32)

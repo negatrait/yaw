@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy import special
 from scipy.linalg import get_blas_funcs
 
 from yaw.core import YawRuntimeError, is_strict_int
@@ -22,10 +23,19 @@ from yaw.retrieval.db import (
     snapshot_tx,
     validate_chunk_embedding_bytes,
 )
-from yaw.retrieval.types import TANGENT_COS_CLIP, ChunkColumns, Rotator, empty_chunk_columns
+from yaw.retrieval.types import (
+    TANGENT_COS_CLIP,
+    TANGENT_RHO_CLIP,
+    ChunkColumns,
+    RetrievalIndex,
+    Rotator,
+    empty_chunk_columns,
+)
 
 _ROTATOR_SEED = 0x594157  # Fixed deterministic orthogonal rotator seed ("YAW").
 _STREAM_BATCH_SIZE = 16_384
+_TANGENT_Z_MAX = math.sqrt(-math.log1p(-TANGENT_RHO_CLIP * TANGENT_RHO_CLIP))
+_TANGENT_LUT_BINS = 16_384
 _DSYRK: Any = get_blas_funcs("syrk", dtype=np.float64)
 
 
@@ -38,8 +48,8 @@ def make_hadamard(n: int) -> NDArray[np.float32]:
 
 
 # 3-round random sign/permutation + H_64 block-Hadamard (+ QR tail) is an exact orthogonal isometry
-# spreading embedding energy isotropically so Stage III AG(3,2) 4-of-8 splits see D/2 balanced dims
-# (384 for D=768; var ~ 1/D unscaled, ~ 1/384 after scale_ib=2) in both IB and OOB halves.
+# spreading embedding energy isotropically before Stage-III E1e in-RAM 1-bit sign projection
+# (rotate_vectors(idx.rotator, v_pool) >= 0.0).
 def build_rotator(dim: int) -> Rotator:
     """Build the deterministic 3-round orthogonal rotator for dimension `dim`."""
     rng = np.random.default_rng(_ROTATOR_SEED + dim)
@@ -113,6 +123,117 @@ def hilbert_proj_nats(
     return -0.5 * float(d_eff) * np.log1p(-(c * c))
 
 
+def sigmoid(x: float) -> float:
+    """Compute numerically stable scalar logistic sigmoid."""
+    if x >= 30.0:
+        return 1.0
+    if x <= -30.0:
+        return 0.0
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+def grouped_softmax(
+    group_ids: NDArray[np.int32],
+    logits: NDArray[np.float64],
+    n_groups: int,
+) -> NDArray[np.float32]:
+    """Compute per-group softmax weights in float64 and return float32."""
+    if group_ids.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    g_max = np.full(n_groups, -np.inf, dtype=np.float64)
+    np.maximum.at(g_max, group_ids, logits)
+    ex = np.exp(logits - g_max[group_ids])
+    g_sum = np.bincount(group_ids, weights=ex, minlength=n_groups)
+    return (ex / np.maximum(g_sum[group_ids], 1e-30)).astype(np.float32)
+
+
+def parametric_null_nats_vec(cos_vals: NDArray[np.float64], d_eff: float) -> NDArray[np.float64]:
+    """Compute exact Beta-tail null surprisal `-ln I_{1-c^2}((d_eff - 1)/2, 1/2)` in nats."""
+    out = np.zeros_like(cos_vals, dtype=np.float64)
+    pos = cos_vals > 0.0
+    if not np.any(pos):
+        return out
+    c = np.minimum(cos_vals[pos], 1.0 - 1e-15)
+    a = max(0.5, 0.5 * (d_eff - 1.0))
+    one_m_c2 = np.maximum(1e-30, 1.0 - c * c)
+    p_two = special.betainc(a, 0.5, one_m_c2)
+    low = p_two <= 1e-300
+    vals = -np.log(np.maximum(p_two, 1e-300))
+    if np.any(low):
+        asymp = a * np.log(one_m_c2[low]) - math.log(a) - float(special.betaln(a, 0.5))
+        vals[low] = -asymp
+    out[pos] = np.maximum(0.0, vals)
+    return out
+
+
+def build_beta_nats_lut(
+    d_eff: float, n_bins: int = _TANGENT_LUT_BINS
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float]:
+    """Build a 16,384-bin linear-interpolation LUT for Beta-tail null surprisal over Hilbert `z`."""
+    z_grid = np.linspace(0.0, _TANGENT_Z_MAX, n_bins + 1, dtype=np.float64)
+    c_grid = np.sqrt(-np.expm1(-z_grid * z_grid))
+    lut = parametric_null_nats_vec(c_grid, d_eff)
+    return lut, np.diff(lut), float(n_bins) / _TANGENT_Z_MAX
+
+
+def _interp_beta_lut(
+    vals: NDArray[np.float64],
+    lut: NDArray[np.float64],
+    lut_diff: NDArray[np.float64],
+    scale: float,
+) -> NDArray[np.float64]:
+    z = np.sqrt(-np.log1p(-vals * vals))
+    n_bins = lut_diff.size
+    pos = np.minimum(z * scale, float(n_bins))
+    i_arr = np.minimum(pos.astype(np.int32), n_bins - 1)
+    return lut[i_arr] + (pos - i_arr) * lut_diff[i_arr]
+
+
+def eval_signed_beta_nats_lut(
+    rho: NDArray[np.float64],
+    lut: NDArray[np.float64],
+    lut_diff: NDArray[np.float64],
+    scale: float,
+    inv_t_path: float,
+) -> NDArray[np.float64]:
+    """Evaluate temperature-scaled signed Beta-tail surprisal via LUT for tangent steering."""
+    val = _interp_beta_lut(rho, lut, lut_diff, scale) * inv_t_path
+    return np.copysign(val, rho)
+
+
+def eval_pos_beta_nats_lut(
+    cos_vals: NDArray[np.float64],
+    d_eff: float,
+    lut: NDArray[np.float64] | None,
+    lut_diff: NDArray[np.float64] | None,
+    scale: float,
+) -> NDArray[np.float64]:
+    """Evaluate positive-cosine Beta-tail null surprisal via LUT with exact asymptotic tail fallback."""
+    if lut is None or lut_diff is None or scale <= 0.0:
+        return parametric_null_nats_vec(cos_vals, d_eff)
+    out = np.zeros_like(cos_vals, dtype=np.float64)
+    tail = cos_vals > TANGENT_RHO_CLIP
+    mid = (cos_vals > 0.0) & (~tail)
+    if np.any(mid):
+        out[mid] = _interp_beta_lut(cos_vals[mid], lut, lut_diff, scale)
+    if np.any(tail):
+        out[tail] = parametric_null_nats_vec(cos_vals[tail], d_eff)
+    return out
+
+
+def resolve_beta_luts(
+    idx: RetrievalIndex,
+) -> tuple[
+    tuple[NDArray[np.float64], NDArray[np.float64], float],
+    tuple[NDArray[np.float64], NDArray[np.float64], float],
+]:
+    """Return precomputed `(sem_beta_lut, edge_beta_lut)` or build them on-the-fly for unit fixtures."""
+    d_eff = max(2.0, float(idx.d_eff))
+    sem_lut = idx.sem_beta_lut if idx.sem_beta_lut is not None else build_beta_nats_lut(d_eff)
+    edge_lut = idx.edge_beta_lut if idx.edge_beta_lut is not None else build_beta_nats_lut(max(2.0, d_eff - 1.0))
+    return sem_lut, edge_lut
+
+
 def transform_vectors(raw_vecs: NDArray[np.float32], mean_vec: NDArray[np.float32]) -> NDArray[np.float32]:
     """Mean-center and L2-normalize vectors with zero-norm protection."""
     out = raw_vecs.astype(np.float32, copy=False) - mean_vec.astype(np.float32, copy=False)
@@ -153,24 +274,6 @@ def compute_shannon_d_eff(centered_unit: NDArray[np.float32]) -> float:
         for s in range(0, n, 1024):
             _DSYRK(1.0, centered_unit[s : s + 1024].astype(np.float64).T, trans=0, beta=1.0, c=gram, overwrite_c=True)
     return compute_shannon_d_eff_from_gram(gram, n, d)
-
-
-def grouped_l1_normalize(
-    values: NDArray[np.float32] | NDArray[np.float64],
-    group_ids: NDArray[np.int32],
-    n_groups: int,
-) -> NDArray[np.float32]:
-    """L1-normalize non-negative edge weights within each group id, returning float32."""
-    if values.size == 0 or n_groups <= 0:
-        return np.zeros(values.size, dtype=np.float32)
-    vals = np.maximum(np.asarray(values, dtype=np.float64), 0.0)
-    sums = np.bincount(group_ids, weights=vals, minlength=n_groups)
-    denom = sums[group_ids]
-    out = np.zeros(vals.shape, dtype=np.float32)
-    pos = denom > 0.0
-    if np.any(pos):
-        out[pos] = (vals[pos] / denom[pos]).astype(np.float32, copy=False)
-    return out
 
 
 def fetch_unit_vectors_batch(

@@ -170,7 +170,7 @@ def test_optimize_dspy_uses_default_gepa_proposer_and_scout_candidates_gate_on_s
         (rt_cfg.corpus_root / "w0.md").write_text(
             "# Warehouse 0\nWarehouse inventory ledger zqzqfacet0.\n", encoding="utf-8"
         )
-        for i in range(1, 10):
+        for i in range(1, 5):
             (rt_cfg.corpus_root / f"w{i}.md").write_text(
                 f"# Warehouse {i}\nWarehouse inventory ledger {i}.\n", encoding="utf-8"
             )
