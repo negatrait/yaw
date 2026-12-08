@@ -601,6 +601,10 @@ def _extract_hyper_pool_edges(
     return hyper_pool_edges, a_hyper_pool
 
 
+# Dense z/s (40.2% mean weight across 228 dev Q) carry the 8-block AG(3,2) OOB CV substrate (d_b=96
+# dims/block for D=768). Global Parseval SNR (sum(0)) beats per-block 96-dim SNR (lower variance;
+# P5a/P5c falsified), and binary ddk sheaf erasure keeps moderate-conductance multi-hop bridges
+# that continuous ddk weights eroded (Stage 4 falsification).
 def _build_f5_z_channels(
     idx: RetrievalIndex,
     ctx: _ForestContext,
@@ -659,6 +663,9 @@ def _build_f5_z_channels(
     return gz_s, qz_p, gs_b, qs_b, qq_z, w_z, qq_s, w_s, gz_p
 
 
+# Low-rank discrete channels (few active lexical anchors) are pre-divided by b_cnt (Parseval
+# scaling so g_b.sum(0) matches g_c_ref) and [None, :, :]-shared across all 8 Walsh blocks: disjoint
+# block splitting drops OOB support on unique exact anchors, breaking T12 and wiki30 R@5 (Sprint P5a).
 def _build_f5_lex_channel(
     ctx: _ForestContext,
     tree_map: Mapping[int, int],
@@ -693,6 +700,10 @@ def _build_f5_lex_channel(
     return g_ls, q_ls, w_l, qq_l
 
 
+# wb = I + ak_wb_sub with q_gr = g_gr @ sfn_t anchors Graph to Stage-II sfn_t as a smooth diagonal
+# prior when citations are sparse. w_g's 2 * d_eff_val denominator is load-bearing (pg ~ 0.26):
+# mt/Frobenius rescaling crushed pg (0.2598 -> 0.1873/0.1729), regressing R@5 and T4 (40-arm P4b);
+# rotating wb across 8 blocks left ~11 cols/half-space (35x variance vs z/s), collapsing mean_k (P5a).
 def _build_f5_graph_channel(
     ctx: _ForestContext,
     tree_arr: NDArray[np.intp],
@@ -722,6 +733,9 @@ def _build_f5_graph_channel(
     return g_gr, q_gr, w_g, (1.0 if w_g > 0.0 else 0.0)
 
 
+# Discrete pool hyperedges share the same / b_cnt Parseval scaling and [None, :, :] broadcast as
+# Lex to prevent IB/OOB support dropout (P5a). Unweighted hm @ hm.T beats 1/|e| and symmetric
+# Zhou hypergraph scaling on real-corpus R@5 (Sprint P4 falsification).
 def _build_f5_hyper_channel(
     ctx: _ForestContext,
     hp_e: Sequence[tuple[str, list[int], float, float]],
@@ -931,6 +945,9 @@ def _build_f5_superspace(
     ak_sub = _pool_doc_matrix_max_sub(ak, inv_d, nd_p, tree_d, tree_arr)
     ak_wb_sub = _pool_doc_matrix_max_sub(ak_cite, inv_d, nd_p, tree_d, tree_arr)
     hp_e_eff = _project_hyper_edges(ctx_eff, hp_e, nd_p, doc_to_rep)
+    # Adding hp_sub to both ak_sub (ddk/ul_t/k_sym) and ak_wb_sub (Graph) alongside g_hyp is
+    # load-bearing: decoupling across h1..h4 dropped wiki30 top_none AllGold up to -0.2000 and
+    # triggered super-additive -0.0201 dev R@2 collapse with w_g rescaling (40-arm P4b factorial).
     if hp_e_eff:
         hp_sub = _pool_doc_matrix_max_sub(a_hp, inv_d, nd_p, tree_d, tree_arr)
         ak_sub = np.clip(ak_sub + hp_sub, 0.0, 1.0)
@@ -944,6 +961,9 @@ def _build_f5_superspace(
     g_gr, q_gr, w_g, qq_g = _build_f5_graph_channel(ctx_eff, tree_arr, ak_wb_sub, sup_field_norm, rt, mt, b_cnt)
     g_hyp, q_hyp, w_h, qq_h = _build_f5_hyper_channel(ctx_eff, hp_e_eff, tree_map, mt, b_cnt)
 
+    # Hybrid 8-block tensor: dense z/s (~40% weight) drive AG(3,2) OOB CV (G_ib != G_oob), while
+    # [None, :, :]-shared discrete Lex/Graph/Hyper (~60% weight, pre-divided by b_cnt) act as shared
+    # structural bolt-on Grams stabilizing NNLS so g_b.sum(0) preserves the exact Parseval sum.
     wt = max(1e-12, w_z + w_s + w_l + w_g + w_h)
     pz, ps, pl, pg, ph = w_z / wt, w_s / wt, w_l / wt, w_g / wt, w_h / wt
     herf = pz * pz + ps * ps + pl * pl + pg * pg + ph * ph
@@ -1027,6 +1047,9 @@ def _grow_rooted_ag32_tree(
         q_sub_f[k_c], q_sub_o[k_c] = q_ib[bv], q_oob[bv]
         k_n = k_c + 1
         w_new = solve_gram_nnls_fast(gf_buf[:k_n, :k_n], q_sub_f[:k_n])
+        # Zero NNLS weight skips only the candidate (continue), whereas failing thr_oob stops tree
+        # growth (break): changing break to continue gave 0.0000 recall delta while inflating dev
+        # mean_k (10.42 -> 10.63) and OOB rejections/tree (0.1078 -> 0.2033) in the 40-arm P4b factorial.
         if float(w_new[-1]) <= 1e-8:
             alive[bv] = False
             continue

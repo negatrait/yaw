@@ -37,6 +37,9 @@ def make_hadamard(n: int) -> NDArray[np.float32]:
     return (h / math.sqrt(n)).astype(np.float32)
 
 
+# 3-round random sign/permutation + H_64 block-Hadamard (+ QR tail) is an exact orthogonal isometry
+# spreading embedding energy isotropically so Stage III AG(3,2) 4-of-8 splits see D/2 balanced dims
+# (384 for D=768; var ~ 1/D unscaled, ~ 1/384 after scale_ib=2) in both IB and OOB halves.
 def build_rotator(dim: int) -> Rotator:
     """Build the deterministic 3-round orthogonal rotator for dimension `dim`."""
     rng = np.random.default_rng(_ROTATOR_SEED + dim)

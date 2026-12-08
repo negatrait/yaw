@@ -208,6 +208,9 @@ def _extract_hyper_candidates(
     ]
 
 
+# _extract_hyper_candidates caps the pool at max(32, 4*k_edge) by (-prio, -seed_doc_count, seen_order),
+# then this step intentionally picks the rarest k_edge terms (df_v ASC, 2 <= df <= d_b): sorting by
+# prio/seed_count/idf or using 2-word FTS5 bigrams displaced rare bridges and hurt recall (Sprint P4a).
 def _resolve_hyper_vocab_df(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
@@ -1524,6 +1527,9 @@ def _score_and_transport_search(
             raise
         if prefetch_fut is not None:
             local_file_cache.update(prefetch_fut.result())
+        # Hop-0 seeds (e_sup_0) and post-diffusion placement remain load-bearing: P4a Stage-II seeds
+        # (comb_rank_field/c_unc) and P4c Stage-II hyperedge CSR transport traded localized R@2 gains
+        # for dev_joined/wiki30 R@5 and top_none AllGold regressions.
         a_hyper, hyper_edges = _extract_dynamic_hyperedges(
             conn,
             idx,
