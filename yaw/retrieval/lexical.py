@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from numpy.typing import NDArray
 
-from yaw.core import YawRuntimeError, is_strict_int
-from yaw.retrieval.db import snapshot_tx
+from yaw.core import YawRuntimeError, is_strict_int, require_strict_int
+from yaw.retrieval.db import norm_entity_text, snapshot_tx
 from yaw.retrieval.fts_query import (
     EMPTY_I32,
     eligible_mask,
@@ -400,7 +400,7 @@ def extract_multilingual_anchors(
 def _filter_matched_title_keys(
     matched_keys: list[tuple[str, ...]],
     title_tbl: dict[str, tuple[int, dict[tuple[str, ...], tuple[int, ...]]]],
-    eligible: NDArray[np.bool_],
+    eligible: NDArray[np.bool_] | None,
     d_bridge: int,
     *,
     all_eligible: bool,
@@ -410,12 +410,30 @@ def _filter_matched_title_keys(
     probe_terms: list[str] = []
     for tk in matched_keys:
         pos_tup = title_tbl[tk[0]][1][tk]
-        cand_pos = pos_tup if all_eligible else tuple(v for v in pos_tup if bool(eligible[v]))
+        cand_pos = pos_tup if (all_eligible or eligible is None) else tuple(v for v in pos_tup if bool(eligible[v]))
         if not cand_pos or len(cand_pos) > d_bridge:
             continue
         filtered.append((tk, cand_pos))
         probe_terms.extend(u61_vocab_key(w) for w in tk if CJK_RUN_RE.fullmatch(w) is None)
     return filtered, probe_terms
+
+
+def _match_and_filter_titles(
+    text: str,
+    idx: RetrievalIndex,
+    eligible: NDArray[np.bool_] | None,
+    n_eff: int,
+    d_bridge: int,
+    *,
+    all_eligible: bool,
+) -> tuple[list[tuple[tuple[str, ...], tuple[int, ...]]], list[str]]:
+    title_tbl = idx.title_by_first_word
+    if not title_tbl or n_eff <= 0 or not text.strip():
+        return [], []
+    matched_keys = match_title_keys(text.casefold(), title_tbl)
+    if not matched_keys:
+        return [], []
+    return _filter_matched_title_keys(matched_keys, title_tbl, eligible, d_bridge, all_eligible=all_eligible)
 
 
 def _score_title_candidates(
@@ -452,20 +470,34 @@ def extract_title_references(
     all_eligible: bool,
 ) -> list[tuple[str, tuple[int, ...], float, int]]:
     """Extract and IDF-score document title references matched in query text."""
-    title_tbl = idx.title_by_first_word
-    if not title_tbl or n_eff <= 0 or not text.strip():
-        return []
-    matched_keys = match_title_keys(text.casefold(), title_tbl)
-    if not matched_keys:
-        return []
-    filtered, probe_terms = _filter_matched_title_keys(
-        matched_keys, title_tbl, eligible, d_bridge, all_eligible=all_eligible
-    )
+    filtered, probe_terms = _match_and_filter_titles(text, idx, eligible, n_eff, d_bridge, all_eligible=all_eligible)
     if not filtered:
         return []
     if not idx.vocab_terms:
         fetch_vocab_docs(conn, probe_terms, idx.vocab_doc_cache)
     return _score_title_candidates(filtered, idx.vocab_doc_cache, n_eff, d_query, d_bridge)
+
+
+def extract_verified_tref_titles(
+    idx: RetrievalIndex,
+    query_text: str,
+    *,
+    max_titles: int = 3,
+) -> tuple[str, ...]:
+    """Return deduplicated verified title-reference facets purely in RAM when `len(q_trefs) >= 2`."""
+    max_t = require_strict_int(max_titles, "max_titles", min_value=1)
+    n_eff = idx.size
+    if n_eff <= 0 or not idx.title_by_first_word or not idx.vocab_terms or not query_text.strip():
+        return ()
+    d_b = max(4, math.ceil(math.sqrt(n_eff)))
+    d_q = max(8, n_eff // 2)
+    filtered, _ = _match_and_filter_titles(norm_entity_text(query_text), idx, None, n_eff, d_b, all_eligible=True)
+    if not filtered:
+        return ()
+    q_trefs = _score_title_candidates(filtered, idx.vocab_doc_cache, n_eff, d_q, d_b)
+    if len(q_trefs) < 2:
+        return ()
+    return tuple(dict.fromkeys(t[0] for t in q_trefs))[:max_t]
 
 
 def extract_lexical_features(

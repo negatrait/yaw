@@ -19,6 +19,7 @@ from yaw.retrieval.types import (
     RECALL_POOL_MIN,
     TANGENT_COS_CLIP,
     TANGENT_RHO_CLIP,
+    CoarseIvfIndex,
     DiffusionOperators,
     RetrievalIndex,
 )
@@ -98,6 +99,35 @@ def compute_exact_cosines(
     return out[0] if is_1d else out
 
 
+def _ivf_stage1_cosines(
+    ivf_index: CoarseIvfIndex,
+    q_hat: NDArray[np.float32],
+    elig_mask: NDArray[np.bool_],
+    n_eff_val: int,
+    n: int,
+) -> tuple[NDArray[np.float32], NDArray[np.intp]] | None:
+    if q_hat.ndim == 2 and q_hat.shape[0] > 1:
+        cos_mat, valid_list = ivf_query_cosines_batch(ivf_index, q_hat)
+        merged = np.full(n, -np.inf, dtype=np.float32)
+        nonempty: list[NDArray[np.intp]] = []
+        for r, valid_r in enumerate(valid_list):
+            if valid_r.size > 0:
+                nonempty.append(valid_r)
+                merged[valid_r] = np.maximum(merged[valid_r], cos_mat[r, valid_r])
+        probed = np.unique(np.concatenate(nonempty)) if nonempty else np.zeros(0, dtype=np.intp)
+        all_cos = np.where(np.isneginf(merged), np.float32(0.0), merged)
+    else:
+        q_1d = q_hat[0] if q_hat.ndim == 2 else q_hat
+        all_cos, probed = ivf_query_cosines(ivf_index, q_1d)
+    if n_eff_val >= n:
+        return all_cos, probed
+    elig_hits = int(np.count_nonzero(elig_mask[probed])) if probed.size > 0 else 0
+    if elig_hits >= min(RECALL_POOL_MIN, n_eff_val):
+        masked_cos = np.where(elig_mask, all_cos, np.float32(0.0))
+        return masked_cos, probed[elig_mask[probed]]
+    return None
+
+
 def compute_stage1_cosines(
     conn: sqlite3.Connection | None,
     idx: RetrievalIndex,
@@ -109,6 +139,8 @@ def compute_stage1_cosines(
     strict: bool = True,
 ) -> tuple[NDArray[np.float32], NDArray[np.intp] | None]:
     """Compute Stage I cosines via 4-bit IVF sidecar, falling back to `<f2>` on tiny/sparse filters."""
+    if q_hat.ndim not in (1, 2) or (q_hat.ndim == 2 and q_hat.shape[0] == 0):
+        raise YawRuntimeError("INVALID_INPUT", "Expected 1D or non-empty 2D query ray array.")
     n = idx.size
     if n == 0:
         return np.zeros(0, dtype=np.float32), None
@@ -117,19 +149,20 @@ def compute_stage1_cosines(
     if n_eff_val == 0:
         return np.zeros(n, dtype=np.float32), np.zeros(0, dtype=np.intp)
 
-    if idx.ivf_index is not None and n_eff_val >= IVF_MIN_CHUNKS:
-        all_cos, probed = ivf_query_cosines(idx.ivf_index, q_hat)
-        if n_eff_val >= n:
-            return all_cos, probed
-        elig_hits = int(np.count_nonzero(elig_mask[probed])) if probed.size > 0 else 0
-        if elig_hits >= min(RECALL_POOL_MIN, n_eff_val):
-            masked_cos = np.where(elig_mask, all_cos, np.float32(0.0))
-            return masked_cos, probed[elig_mask[probed]]
+    if (
+        idx.ivf_index is not None
+        and n_eff_val >= IVF_MIN_CHUNKS
+        and (ivf_res := _ivf_stage1_cosines(idx.ivf_index, q_hat, elig_mask, n_eff_val, n)) is not None
+    ):
+        return ivf_res
 
     if conn is None:
         raise YawRuntimeError("CONSISTENCY_ERROR", "SQLite connection required for `<f2>` Stage I fallback.")
     elig_pos = np.arange(n, dtype=np.intp) if n_eff_val >= n else np.flatnonzero(elig_mask)
-    return compute_exact_cosines(conn, idx, q_hat, cache, elig_pos, strict=strict), elig_pos
+    cos_res = compute_exact_cosines(conn, idx, q_hat, cache, elig_pos, strict=strict)
+    if cos_res.ndim == 2:
+        cos_res = cos_res.max(axis=0).astype(np.float32, copy=False)
+    return cos_res, elig_pos
 
 
 def compute_ray_cosines(

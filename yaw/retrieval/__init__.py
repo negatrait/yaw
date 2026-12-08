@@ -47,7 +47,7 @@ if TYPE_CHECKING:
         load_or_build_coarse_ivf,
         sync_ivf_cache_from_conn,
     )
-    from yaw.retrieval.lexical import lexical_search
+    from yaw.retrieval.lexical import extract_verified_tref_titles, lexical_search
     from yaw.retrieval.neighbors import (
         CounterfactualPass1,
         PmiCitationBlindspot,
@@ -128,6 +128,7 @@ _PUBLIC_API: dict[str, str] = {
     "eval_counterfactual_rerank": ".neighbors",
     "expand_citation_neighbors": ".neighbors",
     "extract_title_keys": ".titles",
+    "extract_verified_tref_titles": ".lexical",
     "fetch_chunk_pointers": ".pointers",
     "fetch_chunk_titles": ".pointers",
     "fetch_point_vectors": ".diffusion",
@@ -204,6 +205,7 @@ __all__ = [
     "eval_counterfactual_rerank",
     "expand_citation_neighbors",
     "extract_title_keys",
+    "extract_verified_tref_titles",
     "fetch_chunk_pointers",
     "fetch_chunk_titles",
     "fetch_point_vectors",

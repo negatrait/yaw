@@ -789,10 +789,46 @@ def _validate_search_inputs(
     return None if n_eff == 0 else (eff_pool_k, elig, excl_pos, n_eff)
 
 
+def _extract_raw_facets(idx: RetrievalIndex, facet_q_vecs: Sequence[_F32] | _F32) -> list[_F32]:
+    if isinstance(facet_q_vecs, np.ndarray):
+        if facet_q_vecs.ndim == 1:
+            return [facet_q_vecs] if facet_q_vecs.size > 0 else []
+        if facet_q_vecs.ndim == 2:
+            if int(facet_q_vecs.shape[1]) != idx.dim:
+                raise YawRuntimeError(
+                    "INVALID_INPUT", f"Facet embedding dim {facet_q_vecs.shape[1]} != index dim {idx.dim}"
+                )
+            return [facet_q_vecs[r] for r in range(facet_q_vecs.shape[0])]
+        raise YawRuntimeError("INVALID_INPUT", f"Expected 1D or 2D facet_q_vecs, got ndim={facet_q_vecs.ndim}")
+    if isinstance(facet_q_vecs, Sequence) and not isinstance(facet_q_vecs, (str, bytes)):
+        return [np.asarray(fv, dtype=np.float32).ravel() for fv in facet_q_vecs]
+    raise YawRuntimeError("INVALID_INPUT", "facet_q_vecs must be a sequence or array of embedding vectors.")
+
+
+def _prepare_score_rays(
+    idx: RetrievalIndex,
+    q_hat: _F32,
+    facet_q_vecs: Sequence[_F32] | _F32 | None,
+    excl_mat: _F32 | None,
+) -> _F32:
+    if facet_q_vecs is None or not (raw_facets := _extract_raw_facets(idx, facet_q_vecs)):
+        return q_hat
+    facet_hats = [
+        prepare_query_vector(idx, np.asarray(fv, dtype=np.float32).ravel(), exclude_vecs=excl_mat) for fv in raw_facets
+    ]
+    return np.ascontiguousarray(np.vstack([q_hat, *facet_hats]), dtype=np.float32)
+
+
+def _score_exact_rays(u: _F32, score_rays: _F32) -> _F32:
+    if score_rays.ndim == 1:
+        return (u @ score_rays).astype(np.float32, copy=False)
+    return (u @ score_rays.T).max(axis=1).astype(np.float32, copy=False)
+
+
 def _upgrade_f0_sem_cosines(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
-    q_hat: _F32,
+    score_rays: _F32,
     all_q_cos: _F32,
     e_sem_0: _F64,
     e_sup_0: _F64,
@@ -821,7 +857,7 @@ def _upgrade_f0_sem_cosines(
     if f0_pos:
         f0_arr = np.asarray(f0_pos, dtype=np.intp)
         u_f0 = np.vstack([vec_cache[p] for p in f0_pos]).astype(np.float32, copy=False)
-        c_f0 = np.clip(u_f0 @ q_hat, -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
+        c_f0 = np.clip(_score_exact_rays(u_f0, score_rays), -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
         q_cos_up[f0_arr] = c_f0
         e_sem_up[f0_arr] = hilbert_proj_nats(c_f0, idx.d_eff)
     else:
@@ -867,7 +903,7 @@ def _collect_1b_neighbor_positions(
 def _backfill_steer_cosines(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
-    q_hat: _F32,
+    score_rays: _F32,
     q_cos_up: _F32,
     probed_ids: NDArray[np.intp] | None,
     f0_pos: Sequence[int],
@@ -900,7 +936,7 @@ def _backfill_steer_cosines(
     q_cos_steer = q_cos_up.copy()
     u_bf = np.vstack([vec_cache[p] for p in avail]).astype(np.float32, copy=False)
     q_cos_steer[np.asarray(avail, dtype=np.intp)] = np.clip(
-        (u_bf @ q_hat).astype(np.float32), -TANGENT_COS_CLIP, TANGENT_COS_CLIP
+        _score_exact_rays(u_bf, score_rays), -TANGENT_COS_CLIP, TANGENT_COS_CLIP
     )
     return q_cos_steer
 
@@ -942,7 +978,7 @@ def _compute_post_upgrade_top1_cos(
 def _backfill_lex_cosines(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
-    q_hat: _F32,
+    score_rays: _F32,
     all_q_cos: _F32,
     probed_ids: NDArray[np.intp] | None,
     lex_n: _F64,
@@ -983,7 +1019,7 @@ def _backfill_lex_cosines(
         return
     u_lex = np.vstack([vec_cache[p] for p in avail]).astype(np.float32, copy=False)
     all_q_cos[np.asarray(avail, dtype=np.intp)] = np.clip(
-        (u_lex @ q_hat).astype(np.float32), -TANGENT_COS_CLIP, TANGENT_COS_CLIP
+        _score_exact_rays(u_lex, score_rays), -TANGENT_COS_CLIP, TANGENT_COS_CLIP
     )
 
 
@@ -1141,6 +1177,7 @@ def _run_stage1_evidence(
     strict: bool,
     *,
     lex_prep: Stage1LexPrep | None = None,
+    facet_q_vecs: Sequence[_F32] | _F32 | None = None,
 ) -> tuple[Any, ...]:
     if (
         lex_prep is not None
@@ -1168,8 +1205,11 @@ def _run_stage1_evidence(
         if kept_excl := [p for p in excl_pos if p in vec_cache]:
             excl_mat = np.vstack([vec_cache[p] for p in kept_excl])
     q_hat = prepare_query_vector(idx, q_raw, exclude_vecs=excl_mat)
-    all_q_cos, probed_ids = compute_stage1_cosines(conn, idx, q_hat, vec_cache, elig=elig, n_eff=n_eff, strict=strict)
-    _backfill_lex_cosines(conn, idx, q_hat, all_q_cos, probed_ids, lex_n, elig, n_eff, all_elig, vec_cache, strict)
+    score_rays = _prepare_score_rays(idx, q_hat, facet_q_vecs, excl_mat)
+    all_q_cos, probed_ids = compute_stage1_cosines(
+        conn, idx, score_rays, vec_cache, elig=elig, n_eff=n_eff, strict=strict
+    )
+    _backfill_lex_cosines(conn, idx, score_rays, all_q_cos, probed_ids, lex_n, elig, n_eff, all_elig, vec_cache, strict)
     e_sem_0 = hilbert_proj_nats(all_q_cos, idx.d_eff)
     if not all_elig:
         e_sem_0[~elig] = 0.0
@@ -1179,7 +1219,7 @@ def _run_stage1_evidence(
     f0_pos, f0_arr, u_f0, q_cos_up, e_sup_up = _upgrade_f0_sem_cosines(
         conn,
         idx,
-        q_hat,
+        score_rays,
         all_q_cos,
         e_sem_0,
         e_sup_0,
@@ -1194,7 +1234,7 @@ def _run_stage1_evidence(
         strict,
     )
     q_cos_steer = _backfill_steer_cosines(
-        conn, idx, q_hat, q_cos_up, probed_ids, f0_pos, q_trefs, elig, n_eff, all_elig, vec_cache, strict
+        conn, idx, score_rays, q_cos_up, probed_ids, f0_pos, q_trefs, elig, n_eff, all_elig, vec_cache, strict
     )
     top1_cos = _compute_post_upgrade_top1_cos(q_cos_up, probed_ids, f0_arr, elig_nw)
     return (
@@ -1381,6 +1421,7 @@ def _score_and_transport_search(
     local_file_cache: FileCache,
     local_ptr_cache: dict[int, ChunkPointer],
     lex_prep: Stage1LexPrep | None = None,
+    facet_q_vecs: Sequence[_F32] | _F32 | None = None,
 ) -> tuple[Any, ...]:
     all_elig = n_eff == idx.size
     nonwiki_mask = resolve_nonwiki_mask(idx)
@@ -1421,6 +1462,7 @@ def _score_and_transport_search(
             vec_cache,
             strict,
             lex_prep=lex_prep,
+            facet_q_vecs=facet_q_vecs,
         )
         seed_pos, prefetch_fut = _dispatch_seed_prefetch(
             conn,
@@ -1564,13 +1606,15 @@ def search_index(
     file_cache: FileCache | None = None,
     ptr_cache: dict[int, ChunkPointer] | None = None,
     lex_prep: Stage1LexPrep | None = None,
+    facet_q_vecs: Sequence[_F32] | _F32 | None = None,
 ) -> SearchResult:
     """Execute full single-snapshot HRSS-BF + H_hyper retrieval over `idx`."""
     validated = _validate_search_inputs(idx, conn, top_k, pool_k, path_glob, masked_rel_paths, exclude_chunk_ids)
     q_raw = np.asarray(query_embedding, dtype=np.float32).ravel()
     if validated is None:
         if idx.size > 0:
-            prepare_query_vector(idx, q_raw)
+            q_hat = prepare_query_vector(idx, q_raw)
+            _prepare_score_rays(idx, q_hat, facet_q_vecs, None)
         return SearchResult((), -math.inf, 0.0, 0.0, idx.d_eff, 0)
     eff_pool_k, elig, excl_pos, n_eff = validated
     assert conn is not None
@@ -1610,6 +1654,7 @@ def search_index(
         local_file_cache={} if file_cache is None else file_cache,
         local_ptr_cache={} if ptr_cache is None else ptr_cache,
         lex_prep=lex_prep,
+        facet_q_vecs=facet_q_vecs,
     )
     forest = fit_explanatory_forest(
         idx,

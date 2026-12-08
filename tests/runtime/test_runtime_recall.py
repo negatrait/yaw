@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
+import yaw.retrieval as yr
 import yaw.runtime as yaw_runtime
 import yaw.runtime.scout as rt_scout
 import yaw.runtime.state as rt_state
@@ -25,7 +26,7 @@ from tests.runtime.runtime_helpers import (
     seed_corpus_dir,
 )
 from tests.wire_replay import start_wire_replay_server, tool_reply, topic_embed
-from yaw.core import YawRuntimeError
+from yaw.core import YawRuntimeError, format_query_for_embedding
 from yaw.pipeline import OpenAIBatchEmbedder
 from yaw.qa import aask_runtime, make_qa_tools
 from yaw.retrieval import (
@@ -45,6 +46,7 @@ from yaw.runtime import (
     get_retrieval_index,
     list_wiki_entries,
     read_wiki_entry,
+    recall_core_sync,
     reload_scout_predictor,
     resolve_scout_path,
     runtime_lifespan,
@@ -1342,6 +1344,172 @@ def test_stage5b_arecall_midflight_overlap_parity_staleness_and_error_wait(
                 assert rt.active_queries == 0
                 after_cancel = await arecall_payload(rt, query_a, top_k=2, allow_scout=False)
                 assert after_cancel["results"] == sync_ref["results"]
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_recall_batched_tref_facets_single_http_call_and_reload_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    srv, state = start_wire_replay_server()
+    try:
+        cfg = replace(_cfg(tmp_path / "batched_trefs"), base_url=state["base_url"])
+        assert cfg.corpus_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        (cfg.corpus_root / "alpha_lattice.md").write_text(
+            "# Alpha Lattice\nAlpha Lattice cryogenic actuator telemetry.\n", encoding="utf-8"
+        )
+        (cfg.corpus_root / "beta_coupler.md").write_text(
+            "# Beta Coupler\nBeta Coupler superconducting valve calibration.\n", encoding="utf-8"
+        )
+        for k in range(4):
+            (cfg.corpus_root / f"filler_{k}.md").write_text(
+                f"# Filler {k}\nStandard basalt archive record {k}.\n", encoding="utf-8"
+            )
+
+        async def _run() -> None:
+            async with runtime_lifespan(cfg, live=False, wait_for_ready=True, lm=None, enable_scout=False) as rt:
+                assert isinstance(rt.embed_fn, OpenAIBatchEmbedder)
+                idx = get_retrieval_index(rt)
+                q_single = "Alpha Lattice telemetry summary"
+                q_multi = "Compare Alpha Lattice with Beta Coupler"
+                assert yr.extract_verified_tref_titles(idx, q_single) == ()
+                assert yr.extract_verified_tref_titles(idx, q_multi) == ("alpha lattice", "beta coupler")
+
+                orig_acall = rt.embed_fn.acall
+                orig_search = yr.search_index
+                task_mode = rt.config.embedding_task_mode
+
+                # 1. Async <2 verified q_trefs -> 1 HTTP call, 1 embed input, facet_q_vecs=None
+                acall_batches: list[list[str]] = []
+                search_facets: list[Any] = []
+
+                async def _spy_acall(texts: list[str]) -> NDArray[np.float32]:
+                    acall_batches.append(list(texts))
+                    return await orig_acall(texts)
+
+                def _spy_search(*args: Any, **kwargs: Any) -> Any:
+                    search_facets.append(kwargs.get("facet_q_vecs"))
+                    return orig_search(*args, **kwargs)
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(rt.embed_fn, "acall", _spy_acall)
+                    mp.setattr(yr, "search_index", _spy_search)
+                    await arecall_payload(rt, q_single, top_k=2, allow_scout=False)
+                assert len(acall_batches) == 1
+                assert len(acall_batches[0]) == 1
+                assert search_facets == [None]
+
+                # 2. Async >=2 verified q_trefs -> strictly 1 batched HTTP call with [q, *facet_titles]
+                acall_batches.clear()
+                search_facets.clear()
+                with monkeypatch.context() as mp:
+                    mp.setattr(rt.embed_fn, "acall", _spy_acall)
+                    mp.setattr(yr, "search_index", _spy_search)
+                    await arecall_payload(rt, q_multi, top_k=2, allow_scout=False)
+                assert len(acall_batches) == 1
+                assert acall_batches[0] == [
+                    format_query_for_embedding(q_multi, task_mode),
+                    format_query_for_embedding("alpha lattice", task_mode),
+                    format_query_for_embedding("beta coupler", task_mode),
+                ]
+                assert len(search_facets) == 1 and search_facets[0] is not None
+                assert search_facets[0].shape == (2, idx.dim)
+
+                # 3. Sync recall_core_sync mirrors the exact same 1-call batching for <2 and >=2
+                sync_batches: list[list[str]] = []
+                orig_cls_call = OpenAIBatchEmbedder.__call__
+
+                def _spy_call(self_emb: OpenAIBatchEmbedder, texts: list[str]) -> NDArray[np.float32]:
+                    sync_batches.append(list(texts))
+                    return orig_cls_call(self_emb, texts)
+
+                search_facets.clear()
+                emb_http_before = state["embeddings"]
+                with monkeypatch.context() as mp:
+                    mp.setattr(OpenAIBatchEmbedder, "__call__", _spy_call)
+                    mp.setattr(yr, "search_index", _spy_search)
+                    await asyncio.to_thread(recall_core_sync, rt, q_single, top_k=2)
+                    await asyncio.to_thread(recall_core_sync, rt, q_multi, top_k=2)
+                assert state["embeddings"] - emb_http_before == 2
+                assert len(sync_batches) == 2
+                assert len(sync_batches[0]) == 1
+                assert sync_batches[1] == acall_batches[0]
+                assert search_facets[0] is None
+                assert search_facets[1] is not None and search_facets[1].shape == (2, idx.dim)
+
+                # 4. Midflight index_generation bump discards stale facet_q_vecs alongside Stage1LexPrep
+                search_kwargs_reload: list[dict[str, Any]] = []
+
+                async def _reloading_acall(texts: list[str]) -> NDArray[np.float32]:
+                    res = await orig_acall(texts)
+                    with rt.index_lock:
+                        rt.index_generation += 1
+                    return res
+
+                def _spy_search_reload(*args: Any, **kwargs: Any) -> Any:
+                    search_kwargs_reload.append(
+                        {"lex_prep": kwargs.get("lex_prep"), "facet_q_vecs": kwargs.get("facet_q_vecs")}
+                    )
+                    return orig_search(*args, **kwargs)
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(rt.embed_fn, "acall", _reloading_acall)
+                    mp.setattr(yr, "search_index", _spy_search_reload)
+                    await arecall_payload(rt, q_multi, top_k=2, allow_scout=False)
+                assert search_kwargs_reload == [{"lex_prep": None, "facet_q_vecs": None}]
+
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_recall_batch_embed_shape_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    srv, state = start_wire_replay_server()
+    try:
+        cfg = replace(_cfg(tmp_path / "batched_tref_errs"), base_url=state["base_url"])
+        assert cfg.corpus_root is not None
+        cfg.corpus_root.mkdir(parents=True)
+        (cfg.corpus_root / "alpha_lattice.md").write_text(
+            "# Alpha Lattice\nAlpha Lattice cryogenic actuator telemetry.\n", encoding="utf-8"
+        )
+        (cfg.corpus_root / "beta_coupler.md").write_text(
+            "# Beta Coupler\nBeta Coupler superconducting valve calibration.\n", encoding="utf-8"
+        )
+
+        async def _run() -> None:
+            async with runtime_lifespan(cfg, live=False, wait_for_ready=True, lm=None, enable_scout=False) as rt:
+                assert isinstance(rt.embed_fn, OpenAIBatchEmbedder)
+                idx = get_retrieval_index(rt)
+                q_multi = "Compare Alpha Lattice with Beta Coupler"
+
+                async def _empty_acall(_texts: list[str]) -> NDArray[np.float32]:
+                    return np.zeros((0, idx.dim), dtype=np.float32)
+
+                async def _short_acall(_texts: list[str]) -> NDArray[np.float32]:
+                    return np.ones((1, idx.dim), dtype=np.float32)
+
+                async def _1d_acall(_texts: list[str]) -> NDArray[np.float32]:
+                    return np.ones(idx.dim, dtype=np.float32)
+
+                for bad_acall in (_empty_acall, _short_acall, _1d_acall):
+                    with monkeypatch.context() as mp:
+                        mp.setattr(rt.embed_fn, "acall", bad_acall)
+                        with pytest.raises(YawRuntimeError) as exc_emb:
+                            await arecall_payload(rt, q_multi, top_k=2, allow_scout=False)
+                        assert exc_emb.value.code == "MODEL_ERROR"
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(
+                        OpenAIBatchEmbedder, "__call__", lambda _self, _texts: np.ones((1, idx.dim), dtype=np.float32)
+                    )
+                    with pytest.raises(YawRuntimeError) as exc_sync_emb:
+                        await asyncio.to_thread(recall_core_sync, rt, q_multi, top_k=2)
+                    assert exc_sync_emb.value.code == "MODEL_ERROR"
 
         asyncio.run(_run())
     finally:

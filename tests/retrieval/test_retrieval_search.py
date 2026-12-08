@@ -16,8 +16,10 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
+import yaw.retrieval.db as retrieval_db
 import yaw.retrieval.diffusion as retrieval_diffusion
 import yaw.retrieval.fts_query as retrieval_fts_query
+import yaw.retrieval.lexical as retrieval_lexical
 import yaw.retrieval.neighbors as retrieval_neighbors
 import yaw.retrieval.operators as retrieval_operators
 import yaw.retrieval.ranking as retrieval_ranking
@@ -38,11 +40,15 @@ from yaw.retrieval import (
     CitationGraph,
     RetrievalIndex,
     SearchResult,
+    build_coarse_ivf_index_from_vectors,
     build_recall_payload,
     build_retrieval_index,
+    compute_exact_cosines,
+    compute_stage1_cosines,
     dedup_ranked_positions,
     empty_retrieval_index,
     expand_citation_neighbors,
+    extract_verified_tref_titles,
     fetch_point_vectors,
     format_recall_text,
     hydrate_ranked_passages,
@@ -1848,3 +1854,281 @@ def test_stage5b_speculative_lex_seeds_capped_at_k_seed(tmp_path: Path) -> None:
         real_k_seed = max(4, math.ceil(math.log(idx_real.size + 1.0)))
         assert len(pc) <= real_k_seed
         assert len(fc) <= real_k_seed
+
+
+def _build_ortho_stage1_corpus(root: Path) -> tuple[YawConfig, Any]:
+    def _ortho_embed(texts: list[str]) -> NDArray[np.float32]:
+        out = np.zeros((len(texts), 64), dtype=np.float32)
+        for i, t in enumerate(texts):
+            tl = t.casefold()
+            if "entity alpha" in tl:
+                out[i, 0] = 1.0
+            elif "entity beta" in tl:
+                out[i, 1] = 1.0
+            elif "filler 0" in tl:
+                out[i, 2] = 1.0
+            else:
+                slot = 3 + (sum(ord(ch) for ch in tl) % 5)
+                out[i, slot] = 1.0
+        return out
+
+    cfg = make_test_config(root, chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "entity_alpha.md").write_text(
+        "# Entity Alpha\nPrimary turbine calibration record.\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "entity_beta.md").write_text(
+        "# Entity Beta\nSubsurface thermal coupler datasheet.\n", encoding="utf-8"
+    )
+    (cfg.corpus_root / "entity_beta_dup.md").write_text(
+        "# Entity Beta Twin\nAux thermal coupler backup datasheet.\n", encoding="utf-8"
+    )
+    for k in range(5):
+        (cfg.corpus_root / f"filler_{k}.md").write_text(
+            f"# Filler {k}\nStandard basalt baseline entry {k}.\n", encoding="utf-8"
+        )
+    _index_corpus(cfg, embed_fn=_ortho_embed)
+    return cfg, _ortho_embed
+
+
+def test_stage1_maxpool_compute_cosines_and_search_index_facet_rescue(tmp_path: Path) -> None:
+    cfg, _ = _build_ortho_stage1_corpus(tmp_path / "p2c_stage1")
+    assert cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
+        assert idx.ivf_index is not None
+        pos_by_path = {idx.rel_path_at(p): p for p in range(idx.size)}
+        pos_alpha = pos_by_path["entity_alpha.md"]
+        pos_beta = pos_by_path["entity_beta.md"]
+        pos_beta_dup = pos_by_path["entity_beta_dup.md"]
+        cid_beta = int(idx.chunk_ids[pos_beta])
+        cid_beta_dup = int(idx.chunk_ids[pos_beta_dup])
+
+        e0, e1, e2 = (np.zeros(64, dtype=np.float32) for _ in range(3))
+        e0[0], e1[1], e2[2] = 1.0, 1.0, 1.0
+        q0_hat = prepare_query_vector(idx, e0)
+        q1_hat = prepare_query_vector(idx, e1)
+        rays = np.ascontiguousarray(np.vstack([q0_hat, q1_hat]), dtype=np.float32)
+
+        # 1. compute_stage1_cosines 2D max-pool on IVF path + union probed IDs
+        cos_0, pr_0 = compute_stage1_cosines(ro, idx, q0_hat, {})
+        cos_1, pr_1 = compute_stage1_cosines(ro, idx, q1_hat, {})
+        cos_2d, pr_2d = compute_stage1_cosines(ro, idx, rays, {})
+        assert cos_2d.shape == (idx.size,)
+        assert np.allclose(cos_2d, np.maximum(cos_0, cos_1), atol=1e-6)
+        assert pr_0 is not None and pr_1 is not None and pr_2d is not None
+        assert np.array_equal(pr_2d, np.unique(np.concatenate([pr_0, pr_1])))
+
+        # 2. compute_stage1_cosines 2D max-pool on <f2> fallback + elig filtering
+        elig_sub = np.zeros(idx.size, dtype=bool)
+        elig_sub[pos_alpha] = True
+        elig_sub[pos_beta] = True
+        cos_f2, pr_f2 = compute_stage1_cosines(ro, idx, rays, {}, elig=elig_sub, n_eff=2)
+        assert pr_f2 is not None and np.array_equal(pr_f2, np.flatnonzero(elig_sub))
+        exact_rays = compute_exact_cosines(ro, idx, rays, {}, np.flatnonzero(elig_sub))
+        assert np.allclose(cos_f2, exact_rays.max(axis=0), atol=1e-6)
+        assert float(cos_f2[pos_beta_dup]) == 0.0
+
+        # 3. search_index with facet_q_vecs rescues orthogonal Entity Beta missed by single q_hat
+        res_single = search_index(idx, e0, query_text="calibration record", conn=ro, top_k=3)
+        res_facet = search_index(idx, e0, query_text="calibration record", conn=ro, top_k=3, facet_q_vecs=[e1])
+        cids_single = [cid for cid, _ in res_single.ranked]
+        cids_facet = [cid for cid, _ in res_facet.ranked]
+        assert int(idx.chunk_ids[pos_alpha]) in cids_single
+        assert cid_beta not in cids_single[:2]
+        assert cid_beta in cids_facet[:2]
+
+        # 4. exclude_chunk_ids orthogonalization is applied to facet_q_vecs
+        composite_facet = (e1 + 0.5 * e2).astype(np.float32)
+        res_unexcluded = search_index(
+            idx, e0, query_text="calibration record", conn=ro, top_k=4, facet_q_vecs=[composite_facet]
+        )
+        res_excluded = search_index(
+            idx,
+            e0,
+            query_text="calibration record",
+            conn=ro,
+            top_k=4,
+            exclude_chunk_ids=[cid_beta],
+            facet_q_vecs=[composite_facet],
+        )
+        rank_unexcluded = [cid for cid, _ in res_unexcluded.ranked]
+        rank_excluded = [cid for cid, _ in res_excluded.ranked]
+        assert cid_beta_dup in rank_unexcluded[:3]
+        assert cid_beta not in rank_excluded
+        cid_filler0 = int(idx.chunk_ids[pos_by_path["filler_0.md"]])
+        assert cid_filler0 in rank_excluded
+        if cid_beta_dup in rank_excluded:
+            assert rank_excluded.index(cid_filler0) < rank_excluded.index(cid_beta_dup)
+
+
+def test_stage1_2d_ray_guards_and_invalid_facet_q_vecs(tmp_path: Path) -> None:
+    cfg, _ = _build_ortho_stage1_corpus(tmp_path / "p2c_guards")
+    assert cfg.db_path is not None
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
+        assert idx.ivf_index is not None
+        pos_beta_dup = {idx.rel_path_at(p): p for p in range(idx.size)}["entity_beta_dup.md"]
+        e0, e1 = np.zeros(64, dtype=np.float32), np.zeros(64, dtype=np.float32)
+        e0[0], e1[1] = 1.0, 1.0
+        q0_hat, q1_hat = prepare_query_vector(idx, e0), prepare_query_vector(idx, e1)
+        rays = np.ascontiguousarray(np.vstack([q0_hat, q1_hat]), dtype=np.float32)
+
+        cos_0, pr_0 = compute_stage1_cosines(ro, idx, q0_hat, {})
+        cos_1, _ = compute_stage1_cosines(ro, idx, q1_hat, {})
+        cos_1_2d, pr_1_2d = compute_stage1_cosines(ro, idx, q0_hat[None, :], {})
+        assert np.allclose(cos_1_2d, cos_0, atol=1e-6)
+        assert pr_0 is not None and pr_1_2d is not None and np.array_equal(pr_1_2d, pr_0)
+
+        for bad_rays in (
+            np.zeros((), dtype=np.float32),
+            np.zeros((1, 1, 64), dtype=np.float32),
+            np.zeros((0, 3), dtype=np.float32),
+        ):
+            with pytest.raises(YawRuntimeError) as exc_rays:
+                compute_stage1_cosines(ro, idx, bad_rays, {})
+            assert exc_rays.value.code == "INVALID_INPUT"
+
+        elig_ivf = np.ones(idx.size, dtype=bool)
+        elig_ivf[pos_beta_dup] = False
+        n_eff_ivf = int(np.count_nonzero(elig_ivf))
+        assert n_eff_ivf >= 4
+        cos_ivf_filt, pr_ivf_filt = compute_stage1_cosines(ro, idx, rays, {}, elig=elig_ivf, n_eff=n_eff_ivf)
+        assert float(cos_ivf_filt[pos_beta_dup]) == 0.0
+        assert pr_ivf_filt is not None and pos_beta_dup not in set(pr_ivf_filt.tolist())
+        assert np.allclose(cos_ivf_filt[elig_ivf], np.maximum(cos_0, cos_1)[elig_ivf], atol=1e-6)
+
+        all_paths = [idx.rel_path_at(p) for p in range(idx.size)]
+        empty_res = search_index(
+            idx, e0, query_text="calibration", conn=ro, masked_rel_paths=all_paths, facet_q_vecs=[e1]
+        )
+        assert empty_res.ranked == () and empty_res.n_candidates == 0
+        nan_vec = e0.copy()
+        nan_vec[0] = np.nan
+        for bad_facets in (
+            "bad",
+            b"bad",
+            {0: e0},
+            np.zeros((1, 1, 64), dtype=np.float32),
+            np.zeros((0, 3), dtype=np.float32),
+            [nan_vec],
+            [np.zeros(64, dtype=np.float32)],
+        ):
+            with pytest.raises(YawRuntimeError) as exc_f:
+                search_index(idx, e0, query_text="calibration", conn=ro, facet_q_vecs=cast(Any, bad_facets))
+            assert exc_f.value.code == "INVALID_INPUT"
+            with pytest.raises(YawRuntimeError) as exc_f_empty:
+                search_index(
+                    idx,
+                    e0,
+                    query_text="calibration",
+                    conn=ro,
+                    masked_rel_paths=all_paths,
+                    facet_q_vecs=cast(Any, bad_facets),
+                )
+            assert exc_f_empty.value.code == "INVALID_INPUT"
+
+
+def test_stage1_2d_ivf_negative_cosine_not_clamped_by_unprobed_ray() -> None:
+    # Build a 16-chunk (K=4 clusters) real 4-bit IVF index with nprobe=1 so ray r0 probes
+    # a cluster containing a negative-cosine chunk while ray r1 probes a disjoint cluster,
+    # and a third cluster remains unprobed by both rays.
+    dim = 64
+    c0, c1, c2, c3, u_orth = (np.zeros(dim, dtype=np.float32) for _ in range(5))
+    c0[0], c1[1], c2[2], c3[3], u_orth[4] = 1.0, 1.0, 1.0, 1.0, 1.0
+    v_pos = (0.6 * c0 + 0.8 * u_orth).astype(np.float32)
+    v_neg = (0.6 * c0 - 0.8 * u_orth).astype(np.float32)
+    vecs = np.vstack([v_pos, v_neg, c0, c0, c1, c1, c1, c1, c2, c2, c2, c2, c3, c3, c3, c3]).astype(np.float32)
+    vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+    ivf = build_coarse_ivf_index_from_vectors(vecs)
+    assert ivf is not None
+    ivf_1p = replace(ivf, default_nprobe=1)
+    idx_syn = replace(
+        empty_retrieval_index(),
+        chunk_ids=np.arange(1, 17, dtype=np.int64),
+        path_idx=np.zeros(16, dtype=np.uint32),
+        distinct_paths=("doc.md",),
+        dim=dim,
+        mean_vec=np.zeros(dim, dtype=np.float32),
+        d_eff=4.0,
+        ivf_index=ivf_1p,
+    )
+    r0 = (0.7 * c0 + 0.7 * u_orth).astype(np.float32)
+    r0 /= np.linalg.norm(r0)
+    r1 = c1.copy()
+    cos_r0, pr_r0 = compute_stage1_cosines(None, idx_syn, r0, {})
+    cos_r1, pr_r1 = compute_stage1_cosines(None, idx_syn, r1, {})
+    assert pr_r0 is not None and pr_r1 is not None
+    assert 1 in set(pr_r0.tolist())
+    assert 1 not in set(pr_r1.tolist())
+    assert float(cos_r0[1]) < 0.0
+    assert 8 not in set(pr_r0.tolist()) and 8 not in set(pr_r1.tolist())
+
+    cos_merged, pr_merged = compute_stage1_cosines(None, idx_syn, np.vstack([r0, r1]), {})
+    assert np.isclose(float(cos_merged[1]), float(cos_r0[1]), atol=1e-6)
+    assert float(cos_merged[1]) < 0.0
+    assert float(cos_merged[8]) == 0.0
+    assert pr_merged is not None and 8 not in set(pr_merged.tolist())
+
+
+def test_extract_verified_tref_titles_ram_gate_and_ordering(tmp_path: Path) -> None:
+    assert extract_verified_tref_titles(empty_retrieval_index(), "Rare Alpha Rare Beta") == ()
+
+    cfg = make_test_config(tmp_path / "verified_trefs", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "alpha.md").write_text("# Rare Alpha\nRare Alpha unique calibration note.\n", encoding="utf-8")
+    (cfg.corpus_root / "beta.md").write_text("# Rare Beta\nRare Beta unique telemetry note.\n", encoding="utf-8")
+    (cfg.corpus_root / "delta.md").write_text("# Rare Delta\nRare Delta unique actuator note.\n", encoding="utf-8")
+    (cfg.corpus_root / "gamma.md").write_text(
+        "# Common Gamma\nCommon Gamma shared filler baseline.\n", encoding="utf-8"
+    )
+    for i in range(6):
+        (cfg.corpus_root / f"filler_{i}.md").write_text(
+            f"# Filler {i}\nCommon Gamma shared filler engineering log {i}.\n",
+            encoding="utf-8",
+        )
+    _index_corpus(cfg)
+
+    with contextlib.closing(open_readonly_db(cfg.db_path)) as ro:
+        idx = build_retrieval_index(ro)
+        sql_trace: list[str] = []
+        ro.set_trace_callback(sql_trace.append)
+        try:
+            # Empty vocab_terms -> fails closed to () with 0 SQLite calls
+            assert extract_verified_tref_titles(replace(idx, vocab_terms=()), "Rare Alpha and Rare Beta") == ()
+            # Empty query -> ()
+            assert extract_verified_tref_titles(idx, "   ") == ()
+            # Gate strictly on len(q_trefs) >= 2: single matched title returns ()
+            assert extract_verified_tref_titles(idx, "Tell me about Rare Alpha") == ()
+            # Multiple matched titles -> <= max_titles deduplicated titles ordered by IDF desc
+            q_multi = "Compare Common Gamma, Rare Beta, Rare Alpha, Rare Alpha, and Rare Delta"
+            titles_top3 = extract_verified_tref_titles(idx, q_multi)
+            assert len(titles_top3) == 3
+            assert len(set(titles_top3)) == 3
+            assert "common gamma" not in titles_top3
+            assert titles_top3 == ("rare alpha", "rare beta", "rare delta")
+            assert extract_verified_tref_titles(idx, q_multi, max_titles=2) == ("rare alpha", "rare beta")
+            for bad_max in (0, -1, True, "2"):
+                with pytest.raises(YawRuntimeError) as exc_mt:
+                    extract_verified_tref_titles(idx, q_multi, max_titles=cast(Any, bad_max))
+                assert exc_mt.value.code == "INVALID_INPUT"
+
+            # Verify exact parity with Stage-1 extract_title_references
+            d_b = max(4, int(np.ceil(np.sqrt(idx.size))))
+            d_q = max(8, idx.size // 2)
+            full_refs = retrieval_lexical.extract_title_references(
+                retrieval_db.norm_entity_text(q_multi),
+                idx,
+                ro,
+                retrieval_fts_query.eligible_mask(idx),
+                idx.size,
+                d_q,
+                d_b,
+                all_eligible=True,
+            )
+            assert titles_top3 == tuple(dict.fromkeys(r[0] for r in full_refs))[:3]
+        finally:
+            ro.set_trace_callback(None)
+        assert sql_trace == []

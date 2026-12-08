@@ -183,6 +183,37 @@ def _prepare_stage1_lex_thread(
     return lex_prep, file_cache, ptr_cache
 
 
+def _prepare_recall_embed_inputs(index: RetrievalIndex, q: str, task_mode: str) -> list[str]:
+    facet_titles = yr.extract_verified_tref_titles(index, q)
+    return [
+        format_query_for_embedding(q, task_mode),
+        *(format_query_for_embedding(t, task_mode) for t in facet_titles),
+    ]
+
+
+def _unpack_recall_embeddings(
+    raw_emb: NDArray[np.float32],
+    expected_count: int,
+) -> tuple[NDArray[np.float32], NDArray[np.float32] | None]:
+    if raw_emb.size == 0:
+        raise YawRuntimeError("MODEL_ERROR", "Embedding model returned empty embedding array.")
+    if raw_emb.ndim == 1:
+        if expected_count != 1:
+            raise YawRuntimeError(
+                "MODEL_ERROR",
+                f"Expected {expected_count} embeddings (2D batch), got 1D vector of length {raw_emb.shape[0]}.",
+            )
+        return raw_emb, None
+    if raw_emb.ndim != 2 or int(raw_emb.shape[0]) != expected_count:
+        raise YawRuntimeError(
+            "MODEL_ERROR",
+            f"Expected {expected_count} embeddings from batch call, got shape {raw_emb.shape}.",
+        )
+    q_vec = raw_emb[0]
+    facet_q_vecs = raw_emb[1:] if expected_count > 1 else None
+    return q_vec, facet_q_vecs
+
+
 def _run_recall_sync(
     rt: YawRuntime,
     index: RetrievalIndex,
@@ -199,6 +230,7 @@ def _run_recall_sync(
     lex_prep: Stage1LexPrep | None = None,
     file_cache: FileCache | None = None,
     ptr_cache: dict[int, ChunkPointer] | None = None,
+    facet_q_vecs: NDArray[np.float32] | None = None,
 ) -> tuple[SearchResult, tuple[HydratedPassage, ...], dict[int, str]]:
     conn = get_ro_conn(rt, db_path)
     local_file_cache: FileCache = {} if file_cache is None else file_cache
@@ -219,6 +251,7 @@ def _run_recall_sync(
             file_cache=local_file_cache,
             ptr_cache=local_ptr_cache,
             lex_prep=lex_prep,
+            facet_q_vecs=facet_q_vecs,
         )
         passages, next_titles = hydrate_result_passages(
             conn,
@@ -261,7 +294,8 @@ async def _arecall_core(
             index, gen = rt.retrieval_index, rt.index_generation
         if index.size == 0:
             return index, None, (), {}, gen
-        emb_task = asyncio.create_task(aembed_texts(rt, [format_query_for_embedding(q, task_mode)]))
+        embed_inputs = _prepare_recall_embed_inputs(index, q, task_mode)
+        emb_task = asyncio.create_task(aembed_texts(rt, embed_inputs))
         prep_task = asyncio.create_task(
             asyncio.to_thread(
                 _prepare_stage1_lex_thread,
@@ -291,7 +325,7 @@ async def _arecall_core(
         if isinstance(prep_res, BaseException):
             raise prep_res
         lex_prep, file_cache, ptr_cache = prep_res
-        q_vec = emb_res[0] if emb_res.ndim == 2 else emb_res.reshape(-1)
+        q_vec, facet_q_vecs = _unpack_recall_embeddings(emb_res, len(embed_inputs))
         with rt.index_lock:
             fresh_index, fresh_gen = rt.retrieval_index, rt.index_generation
         if fresh_index.size == 0:
@@ -301,9 +335,10 @@ async def _arecall_core(
             use_prep: Stage1LexPrep | None = lex_prep
             use_file_cache: FileCache | None = file_cache
             use_ptr_cache: dict[int, ChunkPointer] | None = ptr_cache
+            use_facet_vecs: NDArray[np.float32] | None = facet_q_vecs
         else:
             use_index, use_gen = fresh_index, fresh_gen
-            use_prep, use_file_cache, use_ptr_cache = None, None, None
+            use_prep, use_file_cache, use_ptr_cache, use_facet_vecs = None, None, None, None
         run_task = asyncio.create_task(
             asyncio.to_thread(
                 _run_recall_sync,
@@ -321,6 +356,7 @@ async def _arecall_core(
                 lex_prep=use_prep,
                 file_cache=use_file_cache,
                 ptr_cache=use_ptr_cache,
+                facet_q_vecs=use_facet_vecs,
             )
         )
         try:
@@ -349,8 +385,9 @@ def recall_core_sync(
             index, gen = rt.retrieval_index, rt.index_generation
         if index.size == 0:
             return index, None, (), {}, gen
-        raw_emb = embed_texts_sync(rt, [format_query_for_embedding(q, task_mode)])
-        q_vec = raw_emb[0] if raw_emb.ndim == 2 else raw_emb.reshape(-1)
+        embed_inputs = _prepare_recall_embed_inputs(index, q, task_mode)
+        raw_emb = embed_texts_sync(rt, embed_inputs)
+        q_vec, facet_q_vecs = _unpack_recall_embeddings(raw_emb, len(embed_inputs))
         res, passages, next_titles = _run_recall_sync(
             rt,
             index,
@@ -363,6 +400,7 @@ def recall_core_sync(
             top_k=top_k,
             max_chars=max_chars,
             include_wiki=include_wiki,
+            facet_q_vecs=facet_q_vecs,
         )
         return index, res, passages, next_titles, gen
 
