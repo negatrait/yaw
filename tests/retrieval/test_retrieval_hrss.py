@@ -148,3 +148,126 @@ def test_h_hyper_bridge_extraction_lru_caches_and_edge_c_ud_parity(tmp_path: Pat
             assert np.allclose(idx.diffusion_ops.edge_c_ud, ops_u.edge_c_ud, atol=1e-6)
         assert hasattr(retrieval_search, "search_index")
         assert math.isfinite(res.log_bf) and 0.0 <= res.coverage <= 1.0
+
+
+def _make_steer_fixture(
+    doc1_chunk_count: int,
+    *,
+    eligible: np.ndarray | None = None,
+) -> tuple[retrieval_operators.DiffusionOperators, int]:
+    """Build a 4-doc citation graph (sources 0, 3 -> targets 1, 2) with non-zero edge_c_ud."""
+    # Chunks: [doc0:0, doc3:1, doc1:2..(2+k-1), doc2:(2+k)]
+    k = doc1_chunk_count
+    n_chunks = 3 + k
+    path_idx = np.array([0, 3, *([1] * k), 2], dtype=np.uint32)
+    # Unit vectors in R^64 with non-zero inner products between sources (0, 3) and targets (1, 2)
+    u_src0 = np.zeros(64, dtype=np.float32)
+    u_src0[0], u_src0[1], u_src0[2] = 0.8, 0.5, math.sqrt(max(0.0, 1.0 - 0.89))
+    u_src3 = np.zeros(64, dtype=np.float32)
+    u_src3[0], u_src3[1], u_src3[2] = 0.6, -0.3, math.sqrt(max(0.0, 1.0 - 0.45))
+    u_tgt1 = np.zeros(64, dtype=np.float32)
+    u_tgt1[1] = 1.0
+    u_tgt2 = np.zeros(64, dtype=np.float32)
+    u_tgt2[0], u_tgt2[1], u_tgt2[3] = 0.4, 0.2, math.sqrt(max(0.0, 1.0 - 0.20))
+
+    unit_vecs = np.vstack([u_src0, u_src3, *([u_tgt1] * k), u_tgt2]).astype(np.float32)
+    # Sort doc chunks in citation graph: doc0=[0], doc1=[2..2+k-1], doc2=[2+k], doc3=[1]
+    dc_indices = np.array([0, *range(2, 2 + k), 2 + k, 1], dtype=np.int32)
+    dc_indptr = np.array([0, 1, 1 + k, 2 + k, 3 + k], dtype=np.int32)
+    # Forward citations: chunk 0 -> {doc 1, doc 2}; chunk 1 -> {doc 1, doc 2}
+    fi = np.zeros(n_chunks + 1, dtype=np.int32)
+    fi[1] = 2
+    fi[2:] = 4
+    fx = np.array([1, 2, 1, 2], dtype=np.int32)
+    ri = np.array([0, 0, 2, 4, 4], dtype=np.int32)
+    rx = np.array([0, 3, 0, 3], dtype=np.int32)
+    cg = CitationGraph(
+        fi=fi,
+        fx=fx,
+        ri=ri,
+        rx=rx,
+        dc_indptr=dc_indptr,
+        dc_indices=dc_indices,
+        pmi_indptr=np.zeros(1, dtype=np.int32),
+        pmi_indices=np.zeros(0, dtype=np.int32),
+        cpmi_indptr=np.zeros(n_chunks + 1, dtype=np.int32),
+        cpmi_indices=np.zeros(0, dtype=np.int32),
+        pmi_terms=(),
+        prop_nouns=frozenset(),
+        doc_titles=("S0", "T1", "T2", "S3"),
+    )
+    ops = retrieval_operators.build_diffusion_operators(cg, path_idx, unit_vecs=unit_vecs, eligible=eligible)
+    return ops, n_chunks
+
+
+def test_apply_hilbert_steer_ops_probed_support_no_zero_fill_dilution() -> None:
+    ops_1, n_1 = _make_steer_fixture(1)
+    ops_4, n_4 = _make_steer_fixture(4)
+
+    # (a) 1 probed chunk (c=0.6) + 3 unprobed 0.0 chunks matches 1-chunk doc (no c/4 dilution)
+    cos_1 = np.array([0.3, -0.2, 0.6, 0.2], dtype=np.float32)
+    cos_4_sparse = np.array([0.3, -0.2, 0.6, 0.0, 0.0, 0.0, 0.2], dtype=np.float32)
+    st_1 = retrieval_diffusion.apply_hilbert_steer_ops(ops_1, cos_1, 8.0, n_1)
+    st_4_sparse = retrieval_diffusion.apply_hilbert_steer_ops(ops_4, cos_4_sparse, 8.0, n_4)
+    assert st_1.m_fwd_t is not None and st_4_sparse.m_fwd_t is not None
+    assert st_1.r_rev is not None and st_4_sparse.r_rev is not None
+    # Source chunks 0, 1 and target doc 2 at index -1 match identically
+    assert np.allclose(st_4_sparse.m_fwd_t.toarray()[:, :2], st_1.m_fwd_t.toarray()[:, :2], atol=1e-6)
+    assert np.allclose(st_4_sparse.r_rev.toarray()[:2, :], st_1.r_rev.toarray()[:2, :], atol=1e-6)
+
+    # (b) All chunks non-zero (mixed signs) equals exact arithmetic mean (d_own.T @ all_q_cos)
+    doc1_cos = np.array([0.7, -0.3, 0.5, -0.1], dtype=np.float32)
+    mean_c = float(doc1_cos.mean())
+    cos_4_dense = np.array([0.3, -0.2, *doc1_cos, 0.2], dtype=np.float32)
+    cos_1_mean = np.array([0.3, -0.2, mean_c, 0.2], dtype=np.float32)
+    assert ops_4.d_own is not None
+    assert math.isclose(float((ops_4.d_own.T @ cos_4_dense)[1]), mean_c, rel_tol=1e-6, abs_tol=1e-6)
+    st_1_mean = retrieval_diffusion.apply_hilbert_steer_ops(ops_1, cos_1_mean, 8.0, n_1)
+    st_4_dense = retrieval_diffusion.apply_hilbert_steer_ops(ops_4, cos_4_dense, 8.0, n_4)
+    assert st_1_mean.m_fwd_t is not None and st_4_dense.m_fwd_t is not None
+    assert st_1_mean.r_rev is not None and st_4_dense.r_rev is not None
+    assert np.allclose(st_4_dense.m_fwd_t.toarray()[:, :2], st_1_mean.m_fwd_t.toarray()[:, :2], atol=1e-6)
+    assert np.allclose(st_4_dense.r_rev.toarray()[:2, :], st_1_mean.r_rev.toarray()[:2, :], atol=1e-6)
+
+    # (c) All-zero target doc yields finite unit-L1 CSR weights matching c_qd == 0.0
+    cos_4_zero = np.array([0.3, -0.2, 0.0, 0.0, 0.0, 0.0, 0.2], dtype=np.float32)
+    cos_1_zero = np.array([0.3, -0.2, 0.0, 0.2], dtype=np.float32)
+    st_1_zero = retrieval_diffusion.apply_hilbert_steer_ops(ops_1, cos_1_zero, 8.0, n_1)
+    st_4_zero = retrieval_diffusion.apply_hilbert_steer_ops(ops_4, cos_4_zero, 8.0, n_4)
+    assert st_1_zero.m_fwd_t is not None and st_4_zero.m_fwd_t is not None
+    assert st_1_zero.r_rev is not None and st_4_zero.r_rev is not None
+    m_z = st_4_zero.m_fwd_t.toarray()
+    r_z = st_4_zero.r_rev.toarray()
+    assert np.all(np.isfinite(m_z)) and np.all(np.isfinite(r_z))
+    assert np.allclose(m_z[:, :2].sum(axis=0), 1.0, atol=1e-6)
+    assert np.allclose(r_z[:2, 1:3].sum(axis=0), 1.0, atol=1e-6)
+    assert np.allclose(m_z[:, :2], st_1_zero.m_fwd_t.toarray()[:, :2], atol=1e-6)
+    assert np.allclose(r_z[:2, :], st_1_zero.r_rev.toarray()[:2, :], atol=1e-6)
+
+
+def test_apply_hilbert_steer_ops_eligible_mask_excludes_ineligible_chunks() -> None:
+    elig = np.array([True, True, True, False, True, False, True], dtype=bool)
+    ops_filt, n_4 = _make_steer_fixture(4, eligible=elig)
+    ops_1, n_1 = _make_steer_fixture(1)
+
+    # Ineligible chunks 3 (0.9) and 5 (-0.8) must be excluded from both numerator and denominator
+    # Eligible chunks of doc 1 are chunk 2 (0.4) and chunk 4 (0.2) -> mean 0.3; chunk 3/5 ignored
+    cos_4_masked = np.array([0.3, -0.2, 0.4, 0.9, 0.2, -0.8, 0.2], dtype=np.float32)
+    cos_1_ref = np.array([0.3, -0.2, 0.3, 0.2], dtype=np.float32)
+    st_filt = retrieval_diffusion.apply_hilbert_steer_ops(ops_filt, cos_4_masked, 8.0, n_4)
+    st_ref = retrieval_diffusion.apply_hilbert_steer_ops(ops_1, cos_1_ref, 8.0, n_1)
+    assert st_filt.m_fwd_t is not None and st_ref.m_fwd_t is not None
+    assert st_filt.r_rev is not None and st_ref.r_rev is not None
+    assert np.allclose(st_filt.m_fwd_t.toarray()[:, :2], st_ref.m_fwd_t.toarray()[:, :2], atol=1e-6)
+    assert np.allclose(st_filt.r_rev.toarray()[:2, :], st_ref.r_rev.toarray()[:2, :], atol=1e-6)
+
+    # Also check when an eligible chunk is 0.0 and an ineligible chunk is non-zero (0.9):
+    # doc1 has 1 eligible non-zero (0.4), 1 eligible 0.0, 1 ineligible non-zero (0.9) -> c_qd must be 0.4!
+    cos_4_zero_elig = np.array([0.3, -0.2, 0.4, 0.9, 0.0, 0.0, 0.2], dtype=np.float32)
+    cos_1_04 = np.array([0.3, -0.2, 0.4, 0.2], dtype=np.float32)
+    st_filt_04 = retrieval_diffusion.apply_hilbert_steer_ops(ops_filt, cos_4_zero_elig, 8.0, n_4)
+    st_ref_04 = retrieval_diffusion.apply_hilbert_steer_ops(ops_1, cos_1_04, 8.0, n_1)
+    assert st_filt_04.m_fwd_t is not None and st_ref_04.m_fwd_t is not None
+    assert st_filt_04.r_rev is not None and st_ref_04.r_rev is not None
+    assert np.allclose(st_filt_04.m_fwd_t.toarray()[:, :2], st_ref_04.m_fwd_t.toarray()[:, :2], atol=1e-6)
+    assert np.allclose(st_filt_04.r_rev.toarray()[:2, :], st_ref_04.r_rev.toarray()[:2, :], atol=1e-6)

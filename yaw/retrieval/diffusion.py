@@ -212,7 +212,7 @@ def apply_hilbert_steer_ops(
     n_size: int,
 ) -> DiffusionOperators:
     """Build tangent-steered forward and reverse citation operators using signed rational Hilbert energies."""
-    if ops.d_own is None or ops.edge_f_rows is None or ops.edge_f_rows.size == 0:
+    if ops.d_own is None or ops.d_id_t is None or ops.edge_f_rows is None or ops.edge_f_rows.size == 0:
         return ops
     if ops.edge_f_cols is None or ops.edge_c_ud is None or ops.edge_inv_s_ud is None:
         return ops
@@ -229,7 +229,9 @@ def apply_hilbert_steer_ops(
     c_ud = ops.edge_c_ud.astype(np.float64, copy=False)
     inv_s_ud = ops.edge_inv_s_ud.astype(np.float64, copy=False)
 
-    c_qd = np.clip((ops.d_own.T @ all_q_cos).astype(np.float64), -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
+    scored_mask = (all_q_cos != 0.0).astype(np.float32)
+    c_qd_raw = (ops.d_id_t @ all_q_cos) / np.maximum(ops.d_id_t @ scored_mask, np.float32(1.0))
+    c_qd = np.clip(c_qd_raw.astype(np.float64), -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
     c_qu = np.clip(all_q_cos.astype(np.float64), -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
     inv_sq_u = 1.0 / np.sqrt(np.maximum(1e-6, 1.0 - c_qu * c_qu))
     inv_sq_d = 1.0 / np.sqrt(np.maximum(1e-6, 1.0 - c_qd * c_qd))

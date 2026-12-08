@@ -47,15 +47,15 @@ Read-only audit of `yaw/retrieval/{geometry,ivf,operators,graph,lexical,diffusio
 
 #### B. Graph Operators & Steered Diffusion (`yaw/retrieval/diffusion.py`, `operators.py`, `graph.py`)
 
-4. **`apply_hilbert_steer_ops` & `_signed_tangent_weights` (`yaw/retrieval/diffusion.py:164-223`)** — *Avoidable intermediate collapse (`HIGH`)*
-   - **Mechanism:** `c_qd = np.clip((ops.d_own.T @ all_q_cos), ...)` (`L199`), steering only along `q_hat` (`L207-208`), collapsing negative partial correlations `r < 0` into `1 / mag` (`L171`), and row-normalizing via `grouped_l1_normalize`.
-   - **Destroyed Structure:** Approximates exact $\langle \hat{q}, \mu_d \rangle$ by unweighted 1D scalar average (vulnerable to IVF zero-fill dilution), forces all orthogonal pursuit rays and `tref` packets through `q_hat`'s citation graph, and erases signed phase.
-   - **Preserved Form:** Per-ray steered operators `(R_q, nnz)` (or exact $\langle \hat{q}_r, \mu_d \rangle$ over `doc_mu`) and signed/complex edge transport.
+4. **[DONE — Sprint `P3a` (`P3a_cqd_probed`)] `apply_hilbert_steer_ops` & `_signed_tangent_weights` (`yaw/retrieval/diffusion.py:197-256`)** — *IVF zero-fill dilution fixed (`HIGH`); multi-ray steering deferred*
+   - **Mechanism (`P3a_cqd_probed`):** Replaced `ops.d_own.T @ all_q_cos` with zero-RAM probed-support averaging `(ops.d_id_t @ all_q_cos) / np.maximum(ops.d_id_t @ (all_q_cos != 0.0), 1.0)` (`dev_joined R@5 = 0.8982 -> 0.9039` (`+0.0057`), `top_none AllGold = 0.9148 -> 0.9205` (`+0.0057`), `MRR = 0.9531 -> 0.9534`, `0` regressions on `wiki_full_dev_30` or `T1–T12`).
+   - **Sprint `P3` Falsifications (`0` prod LOC):** Materializing `doc_mu` (`P3a_cqd_exact_mu`, `5.20–35.81 MB` RAM across corpora) and separate per-ray steering (`P3a_per_ray_steer`) regressed `wiki_full_dev_30` (`top_none AllGold = 0.8333 -> 0.7667`, `dev_joined R@2 = 0.8189 -> 0.8106 / 0.8151`); signed phase and per-ray steering stay deferred until `P5a` unblocks 8-block `AG(3,2)` OOB cross-validation (`G_ib != G_oob`).
 
-5. **`transport_superspace_matrix` & `apply_superspace_step` (`yaw/retrieval/diffusion.py:226-296`)** — *Avoidable intermediate collapse (`MEDIUM`)*
-   - **Mechanism:** `raw[:, n_uniq:] *= g_u[:, 0:1]` (`L287`), per-column unit L2 normalization at every hop (`L288-293`), fixed scalar `w *= 0.5` (`L280, L294`), and `np.maximum(pmi_y, 0.0)` (`L240`).
+5. **`transport_superspace_matrix` & `apply_superspace_step` (`yaw/retrieval/diffusion.py:259-329`)** — *Avoidable intermediate collapse (`MEDIUM`)*
+   - **Mechanism:** `raw[:, n_uniq:] *= g_u[:, 0:1]`, per-column unit L2 normalization at every hop, fixed scalar `w *= 0.5`, and `np.maximum(pmi_y, 0.0)`.
    - **Destroyed Structure:** Forces `tref` entity columns onto column `0` scalar gates, erases cross-ray relative norm decay, and propagates scalars rather than block/vector states.
    - **Preserved Form:** Per-column `tref` gates and cross-ray norm-preserving matrix transport.
+   - **Sprint `P3` Note (`0` prod LOC):** `P3a_tref_gates_{orth,outward}` yielded `0.0000` delta across all benchmarks, while all 3 norm-preserving variants (`P3a_norm_preserve_{damp,frob,rms}`) regressed `wiki_full_dev_30` (`R@5 = 0.8274 -> 0.8107..0.8163`, `top_none AllGold = 0.7667..0.8333`) and broke trap `T4` (`R@2 = 1.0 -> 0.5`) because cross-ray norm scaling perturbs `sup_field_norm` while `AG(3,2)` still broadcasts `G_ib == G_oob` (revisit only after `P5a`).
 
 6. **`_compute_edge_cosines` (`yaw/retrieval/operators.py:34-67`)** — *Avoidable intermediate collapse (`MEDIUM`)*
    - **Mechanism:** Averages target doc vectors into a single L2-normalized centroid `doc_mu` (`L62-66`) and keeps only scalar dot product `edge_c_ud` (`L67, L136`).
@@ -108,6 +108,7 @@ Read-only audit of `yaw/retrieval/{geometry,ivf,operators,graph,lexical,diffusio
     - **Mechanism:** `sup_field_norm = sqrt(sum(square(scaled_cols), axis=1))` (`L514`) gated by binary `(q_cos_up > 0) | (lex_n > 0) | wiki_bridged -> 1.0 else INV_E` (`L515-516`).
     - **Destroyed Structure:** Collapses the `(N, 1 + R_q + T_q)` wavepacket matrix into a 1D Euclidean norm and imposes a binary `INV_E` cliff on zero-overlap / unprobed 2-hop targets.
     - **Preserved Form:** Passing multidimensional `psi_acc` directly into pool selection and `forest.py`'s Graph channel.
+    - **Sprint `P3` Note (`0` prod LOC):** Removing the cliff (`P3b_no_inve_cliff`) or backfilling diffused targets (`P3b_diffused_backfill_{gated,no_inve}`) yielded exact `0.0000` delta across all benchmarks and traps because downstream 1D pool/forest bottlenecks absorb it until `P5a` unblocks 8-block `AG(3,2)` OOB cross-validation (`G_ib != G_oob`).
 
 16. **`_compute_comb_rank_field` & `_wiki_bridge_targets` (`yaw/retrieval/search.py:431-476`)** — *Avoidable intermediate collapse (`MEDIUM`)*
     - **Mechanism:** Fixed 2:1 blend `(2 * base_e + sfn_rel) / 3` (`L443, L451`), `wiki_floor` clamp (`L446-447`), and per-doc scalar max `e_wiki_rel` (`L473`).
@@ -123,6 +124,7 @@ Read-only audit of `yaw/retrieval/{geometry,ivf,operators,graph,lexical,diffusio
     - **Mechanism:** Truncates the corpus to `cap_pool` chunks primarily via 1D `comb_rank_field` (`L620`) and scalar `e_unc` thresholds (`L536, L546`).
     - **Destroyed Structure:** Discards candidates outside the 1D bottleneck before the 5-channel `AG(3,2)` forest runs.
     - **Preserved Form:** Determinantal / orthogonal matching pool selection over multi-ray `psi_acc`, `lex_feats`, and `hyper_edges`.
+    - **Sprint `P3` Note (`0` prod LOC):** All 4 multi-ray pool/interleave arms (`P3b_pool_multiray_{pool,tree}`, `P3b_pool_keep_comb_{interleave,uncapped_rays}`) regressed `wiki_full_dev_30` `top_none AllGold` (`0.8333 -> 0.7667..0.8000`) and `dev_joined` `R@2`/`AllGold` because multi-ray pool admission requires 8-block `AG(3,2)` OOB cross-validation (`G_ib != G_oob` in `P5a`) to filter noisy rays.
 
 #### D. Stage III Forest & Terminal Ranking (`yaw/retrieval/forest.py`, `ranking.py`, `yaw/runtime/recall_ops.py`)
 
@@ -160,6 +162,7 @@ Read-only audit of `yaw/retrieval/{geometry,ivf,operators,graph,lexical,diffusio
     - **Mechanism:** `q_gr = g_gr @ sfn_t` (`L708-711`) re-ingests collapsed 1D `sup_field_norm`; `Lex` and `Hyper` collapse incidence columns into `(mt, mt)` Grams before block splitting.
     - **Destroyed Structure:** Multi-ray wavepacket targets (targeted in Stage 4 `R3b`) and per-feature column subspaces.
     - **Preserved Form:** Multi-ray `psi_acc[tree_arr, :]` targets for Graph and feature-partitioned blocks for `Lex`/`Hyper`.
+    - **Sprint `P3` Note (`0` prod LOC):** All 6 pre-OOB `g_psi` Graph-channel arms (`P3b_forest_psi_{direct_sum,wb_smooth,wb_smooth_ds,pure,mag_ds,mag_smooth_ds}`) regressed `wiki_full_dev_30` (`R@5 = 0.8274 -> 0.6599..0.8024`, `top_none AllGold = 0.5333..0.8000`) and broke trap `T4` (`R@2 = 1.0 -> 0.5`) because `AG(3,2)` broadcasts `Graph` identically across all 8 blocks (`G_ib == G_oob == G_tot`); defer until `P5a` unblocks 8-block `AG(3,2)` OOB cross-validation (`G_ib != G_oob`).
 
 26. **Within-Tree 4-Block Sum, Binary Candidate/Majority Gates & Summed Consensus Refit (`yaw/retrieval/forest.py:970-1054, 1227, 1239-1248`)** — *Avoidable intermediate collapse (`MEDIUM`)*
     - **Mechanism:** Sums 4 in-bag blocks (`gs_ib = g_b[ibl].sum(0)`), binary `(pf > 1e-6) & (po > 1e-6)`, hard `vf_t >= 0.5` cutoff (`L1241`), and summed-space refit (`L1244`).
