@@ -72,7 +72,7 @@ def _compute_exact_post(
         local_file_cache={},
         local_ptr_cache={},
     )
-    return out[3], eligible
+    return out[5], eligible
 
 
 def _populate_synthetic_f16_db(db_path: Path, n_rows: int, dim: int, *, seed: int = 7) -> NDArray[np.float32]:

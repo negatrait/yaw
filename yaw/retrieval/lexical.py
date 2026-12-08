@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from numpy.typing import NDArray
 
-from yaw.core import YawRuntimeError, is_strict_int, require_strict_int
-from yaw.retrieval.db import norm_entity_text, snapshot_tx
+from yaw.core import YawRuntimeError, is_strict_int
+from yaw.retrieval.db import snapshot_tx
 from yaw.retrieval.fts_query import (
     EMPTY_I32,
     eligible_mask,
@@ -481,28 +481,6 @@ def extract_title_references(
     if not idx.vocab_terms:
         fetch_vocab_docs(conn, probe_terms, idx.vocab_doc_cache)
     return _score_title_candidates(filtered, idx.vocab_doc_cache, n_eff, d_query, d_bridge)
-
-
-def extract_verified_tref_titles(
-    idx: RetrievalIndex,
-    query_text: str,
-    *,
-    max_titles: int = 3,
-) -> tuple[str, ...]:
-    """Return deduplicated verified title-reference facets purely in RAM when `len(q_trefs) >= 2`."""
-    max_t = require_strict_int(max_titles, "max_titles", min_value=1)
-    n_eff = idx.size
-    if n_eff <= 0 or not idx.title_by_first_word or not idx.vocab_terms or not query_text.strip():
-        return ()
-    d_b = max(4, math.ceil(math.sqrt(n_eff)))
-    d_q = max(8, n_eff // 2)
-    filtered, _ = _match_and_filter_titles(norm_entity_text(query_text), idx, None, n_eff, d_b, all_eligible=True)
-    if not filtered:
-        return ()
-    q_trefs = _score_title_candidates(filtered, idx.vocab_doc_cache, n_eff, d_q, d_b)
-    if len(q_trefs) < 2:
-        return ()
-    return tuple(dict.fromkeys(t[0] for t in q_trefs))[:max_t]
 
 
 def extract_lexical_features(

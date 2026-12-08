@@ -290,6 +290,35 @@ def _prepare_lattice_pool(
     return next_pool, next_lex
 
 
+def _seed_lattice_prefix(
+    pool_list: list[int],
+    k_sel: int,
+    prefix_pos: Sequence[int],
+    m_bool: _Bool,
+    cov_sem: _Bool,
+    log_p_avail: _F64,
+    lex_state: _LexPursuitState | None,
+) -> list[int]:
+    if not prefix_pos:
+        return []
+    pos_to_i = {int(p): i for i, p in enumerate(pool_list)}
+    selected: list[int] = []
+    seen_i: set[int] = set()
+    for p in prefix_pos:
+        if (i := pos_to_i.get(int(p))) is None or i in seen_i:
+            continue
+        seen_i.add(i)
+        log_p_avail[i] = -math.inf
+        selected.append(int(pool_list[i]))
+        cov_sem |= m_bool[i]
+        more_steps = len(selected) < k_sel
+        if lex_state is not None:
+            _advance_lex_pursuit(lex_state, i, update_uncov=more_steps)
+        if not more_steps:
+            break
+    return selected
+
+
 def _run_lattice_pursuit_loop(
     pool_list: list[int],
     k_sel: int,
@@ -305,17 +334,20 @@ def _run_lattice_pursuit_loop(
     lex_state: _LexPursuitState | None,
     active_sem_mask: _Bool | None,
     *,
+    prefix_pos: Sequence[int] = (),
     adaptive_cutoff: bool,
 ) -> list[int]:
     m = len(pool_list)
-    selected: list[int] = []
+    selected = _seed_lattice_prefix(pool_list, k_sel, prefix_pos, m_bool, cov_sem, log_p_avail, lex_state)
     i_part = np.empty(m, dtype=np.float64)
     gains = np.empty(m, dtype=np.float64)
-    for step in range(k_sel):
+    for step in range(len(selected), k_sel):
         if step == 0:
             best = 0
         else:
             if adaptive_cutoff and _should_stop_adaptive(log_p_avail, lex_state, active_sem_mask, cov_sem):
+                break
+            if not bool(np.isfinite(log_p_avail).any()):
                 break
             if lex_state is not None and not lex_state.saturated:
                 i_part[:] = lex_state.uncov_nats
@@ -339,9 +371,10 @@ def _run_lattice_pursuit_loop(
 
 # Stage-III E1e Boolean-lattice pursuit derives 1-bit signs purely in RAM from `<f2>` `v_pool`
 # (rotated isotropically by `idx.rotator`), combining `uint64` lexical cover + Bernoulli-KL
-# semantic novelty + `a_hyper * inv_t`. Under `adaptive_cutoff=True` (`top_k=None`, `lat_full`),
-# selection stops once every active lexical feature and reachable 1-bit sign in the pool is covered
-# (capped at `_ADAPTIVE_CUTOFF_CAP = 20`).
+# semantic novelty + `a_hyper * inv_t`. When `prefix_pos` is provided (from `run_sheaf_forest`),
+# those explanatory consensus positions seed `selected` and covered bits before conditioned pursuit.
+# Under `adaptive_cutoff=True` (`top_k=None`, `lat_full`), selection stops once every active lexical
+# feature and reachable 1-bit sign in the pool is covered (capped at `_ADAPTIVE_CUTOFF_CAP = 20`).
 def rerank_boolean_lattice_with_telemetry(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
@@ -355,6 +388,7 @@ def rerank_boolean_lattice_with_telemetry(
     lex_mask: _Bool | None = None,
     lex_weights: _F64 | None = None,
     a_hyper: _F32 | None = None,
+    prefix_pos: Sequence[int] = (),
     adaptive_cutoff: bool = False,
     strict: bool = True,
 ) -> tuple[list[int], float, float | None]:
@@ -413,6 +447,7 @@ def rerank_boolean_lattice_with_telemetry(
         inv_t,
         lex_state,
         active_sem_mask,
+        prefix_pos=prefix_pos,
         adaptive_cutoff=adaptive_cutoff,
     )
     w_rem = s_vec[~cov_sem]

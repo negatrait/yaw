@@ -53,6 +53,7 @@ from yaw.retrieval.ranking import (
     select_distinct_or_top_frontier,
     select_frontier_positions,
 )
+from yaw.retrieval.sheaf_forest import run_sheaf_forest
 from yaw.retrieval.types import (
     CACHE_LOCK,
     IVF_MIN_CHUNKS,
@@ -378,42 +379,6 @@ def _validate_search_inputs(
     return None if n_eff == 0 else (eff_pool_k, elig, excl_pos, n_eff)
 
 
-def _extract_raw_facets(idx: RetrievalIndex, facet_q_vecs: Sequence[_F32] | _F32) -> list[_F32]:
-    if isinstance(facet_q_vecs, np.ndarray):
-        if facet_q_vecs.ndim == 1:
-            return [facet_q_vecs] if facet_q_vecs.size > 0 else []
-        if facet_q_vecs.ndim == 2:
-            if int(facet_q_vecs.shape[1]) != idx.dim:
-                raise YawRuntimeError(
-                    "INVALID_INPUT", f"Facet embedding dim {facet_q_vecs.shape[1]} != index dim {idx.dim}"
-                )
-            return [facet_q_vecs[r] for r in range(facet_q_vecs.shape[0])]
-        raise YawRuntimeError("INVALID_INPUT", f"Expected 1D or 2D facet_q_vecs, got ndim={facet_q_vecs.ndim}")
-    if isinstance(facet_q_vecs, Sequence) and not isinstance(facet_q_vecs, (str, bytes)):
-        return [np.asarray(fv, dtype=np.float32).ravel() for fv in facet_q_vecs]
-    raise YawRuntimeError("INVALID_INPUT", "facet_q_vecs must be a sequence or array of embedding vectors.")
-
-
-def _prepare_score_rays(
-    idx: RetrievalIndex,
-    q_hat: _F32,
-    facet_q_vecs: Sequence[_F32] | _F32 | None,
-    excl_mat: _F32 | None,
-) -> _F32:
-    if facet_q_vecs is None or not (raw_facets := _extract_raw_facets(idx, facet_q_vecs)):
-        return q_hat
-    facet_hats = [
-        prepare_query_vector(idx, np.asarray(fv, dtype=np.float32).ravel(), exclude_vecs=excl_mat) for fv in raw_facets
-    ]
-    return np.ascontiguousarray(np.vstack([q_hat, *facet_hats]), dtype=np.float32)
-
-
-def _score_exact_rays(u: _F32, score_rays: _F32) -> _F32:
-    if score_rays.ndim == 1:
-        return (u @ score_rays).astype(np.float32, copy=False)
-    return (u @ score_rays.T).max(axis=1).astype(np.float32, copy=False)
-
-
 def _resolve_tx_ops(
     conn: sqlite3.Connection, idx: RetrievalIndex, elig_eff: _Bool, all_elig_eff: bool
 ) -> DiffusionOperators:
@@ -452,7 +417,7 @@ def _resolve_scored_top1_cos(
 def _backfill_lex_cosines(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
-    score_rays: _F32,
+    q_hat: _F32,
     all_q_cos: _F32,
     probed_ids: NDArray[np.intp] | None,
     lex_n: _F64,
@@ -493,7 +458,7 @@ def _backfill_lex_cosines(
         return
     u_lex = np.vstack([vec_cache[p] for p in avail]).astype(np.float32, copy=False)
     all_q_cos[np.asarray(avail, dtype=np.intp)] = np.clip(
-        _score_exact_rays(u_lex, score_rays), -TANGENT_COS_CLIP, TANGENT_COS_CLIP
+        (u_lex @ q_hat).astype(np.float32, copy=False), -TANGENT_COS_CLIP, TANGENT_COS_CLIP
     )
 
 
@@ -647,7 +612,7 @@ def _sharpen_hop0_frontier(
     conn: sqlite3.Connection,
     idx: RetrievalIndex,
     a0: _F32,
-    score_rays: _F32,
+    q_hat: _F32,
     lex_n: _F64,
     elig: _Bool,
     n_eff: int,
@@ -669,7 +634,7 @@ def _sharpen_hop0_frontier(
         if len(f_pos) <= 1:
             return a0, f_pos
     v_mat = np.vstack([cache[p] for p in f_pos]).astype(np.float32, copy=False)
-    q_c = np.clip(_score_exact_rays(v_mat, score_rays).astype(np.float64), -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
+    q_c = np.clip((v_mat @ q_hat).astype(np.float64), -TANGENT_COS_CLIP, TANGENT_COS_CLIP)
     sem_f16 = parametric_null_nats_vec(np.maximum(0.0, q_c), idx.d_eff)
     v_til = transform_vectors(v_mat, np.mean(v_mat, axis=0))
     cor_c = np.maximum(
@@ -943,7 +908,6 @@ def _run_stage1_evidence(
     strict: bool,
     *,
     lex_prep: Stage1LexPrep | None = None,
-    facet_q_vecs: Sequence[_F32] | _F32 | None = None,
 ) -> tuple[Any, ...]:
     if (
         lex_prep is not None
@@ -972,11 +936,8 @@ def _run_stage1_evidence(
         if kept_excl := [p for p in excl_pos if p in vec_cache]:
             excl_mat = np.vstack([vec_cache[p] for p in kept_excl])
     q_hat = prepare_query_vector(idx, q_raw, exclude_vecs=excl_mat)
-    score_rays = _prepare_score_rays(idx, q_hat, facet_q_vecs, excl_mat)
-    all_q_cos, probed_ids = compute_stage1_cosines(
-        conn, idx, score_rays, vec_cache, elig=elig, n_eff=n_eff, strict=strict
-    )
-    _backfill_lex_cosines(conn, idx, score_rays, all_q_cos, probed_ids, lex_n, elig, n_eff, all_elig, vec_cache, strict)
+    all_q_cos, probed_ids = compute_stage1_cosines(conn, idx, q_hat, vec_cache, elig=elig, n_eff=n_eff, strict=strict)
+    _backfill_lex_cosines(conn, idx, q_hat, all_q_cos, probed_ids, lex_n, elig, n_eff, all_elig, vec_cache, strict)
 
     sem_lut, edge_lut = resolve_beta_luts(idx)
     pos_cos = np.clip(all_q_cos.astype(np.float64), 0.0, TANGENT_COS_CLIP)
@@ -999,7 +960,7 @@ def _run_stage1_evidence(
         conn,
         idx,
         (ex / ex_sum).astype(np.float32),
-        score_rays,
+        q_hat,
         lex_n,
         elig,
         n_eff,
@@ -1050,7 +1011,6 @@ def _score_and_transport_search(
     local_file_cache: FileCache,
     local_ptr_cache: dict[int, ChunkPointer],
     lex_prep: Stage1LexPrep | None = None,
-    facet_q_vecs: Sequence[_F32] | _F32 | None = None,
 ) -> tuple[Any, ...]:
     all_elig = n_eff == idx.size
     nonwiki_mask = resolve_nonwiki_mask(idx)
@@ -1091,7 +1051,6 @@ def _score_and_transport_search(
             vec_cache,
             strict,
             lex_prep=lex_prep,
-            facet_q_vecs=facet_q_vecs,
         )
         seed_pos, prefetch_fut = _dispatch_seed_prefetch(
             conn,
@@ -1173,6 +1132,8 @@ def _score_and_transport_search(
         q_hat,
         all_q_cos,
         base_lex_feats,
+        steered,
+        el_f,
         post,
         order,
         m_pool,
@@ -1183,6 +1144,71 @@ def _score_and_transport_search(
         anchor_postings,
         absent_terms,
     )
+
+
+def _run_stage3_pursuit(
+    conn: sqlite3.Connection,
+    idx: RetrievalIndex,
+    steered: DiffusionOperators,
+    el_f: _F32 | None,
+    q_hat: _F32,
+    post: _F32,
+    order: list[int],
+    m_pool: int,
+    base_lex_feats: tuple[tuple[_I32, float], ...],
+    a_hyper: _F32 | None,
+    t_path: float,
+    n_eff: int,
+    rerank_k: int,
+    is_adapt: bool,
+    vec_cache: dict[int, _F32],
+    *,
+    strict: bool,
+) -> tuple[list[int], int]:
+    pool_n = max(1, m_pool) if len(order) > 1 else 1
+    pool = list(order[:pool_n])
+    lex_mask, lex_weights = build_lex_incidence(pool, base_lex_feats)
+    with snapshot_tx(conn, require_fts=False):
+        fetch_point_vectors(conn, idx, pool, vec_cache, strict=strict)
+        if not strict and not all(p in vec_cache for p in pool):
+            keep_i = [i for i, p in enumerate(pool) if p in vec_cache]
+            pool = [pool[i] for i in keep_i]
+            lex_mask = lex_mask[keep_i]
+        m_core = min(len(pool), max(1, math.ceil(2.0 * math.log(float(n_eff) + 1.0))))
+        prefix_pos: tuple[int, ...] = ()
+        if m_core > 0:
+            core_pool = pool[:m_core]
+            core_v = np.vstack([vec_cache[p] for p in core_pool]).astype(np.float32, copy=False)
+            prefix_pos = run_sheaf_forest(
+                idx,
+                steered,
+                q_hat,
+                post,
+                core_pool,
+                core_v,
+                a_hyper=a_hyper,
+                lex_mask=lex_mask[:m_core],
+                lex_weights=lex_weights,
+                t_path=t_path,
+                el_f=el_f,
+            ).selected_pos
+        reranked, _, _ = rerank_boolean_lattice_with_telemetry(
+            conn,
+            idx,
+            post,
+            pool,
+            vec_cache,
+            q_hat=q_hat,
+            top_k=rerank_k,
+            t_path=t_path,
+            lex_mask=lex_mask,
+            lex_weights=lex_weights,
+            a_hyper=a_hyper,
+            prefix_pos=prefix_pos,
+            adaptive_cutoff=is_adapt,
+            strict=strict,
+        )
+    return reranked, pool_n
 
 
 def search_index(
@@ -1204,20 +1230,17 @@ def search_index(
     file_cache: FileCache | None = None,
     ptr_cache: dict[int, ChunkPointer] | None = None,
     lex_prep: Stage1LexPrep | None = None,
-    facet_q_vecs: Sequence[_F32] | _F32 | None = None,
 ) -> SearchResult:
-    """Execute single-snapshot 4-bit IVF, Beta-tangent diffusion, and E1e Boolean-lattice retrieval."""
+    """Execute single-snapshot 4-bit IVF, Beta-tangent diffusion, Cellular Sheaf forest, and E1e tail pursuit."""
     validated = _validate_search_inputs(idx, conn, top_k, pool_k, path_glob, masked_rel_paths, exclude_chunk_ids)
     q_raw = np.asarray(query_embedding, dtype=np.float32).ravel()
     if validated is None:
         if idx.size > 0:
-            q_hat = prepare_query_vector(idx, q_raw)
-            _prepare_score_rays(idx, q_hat, facet_q_vecs, None)
+            prepare_query_vector(idx, q_raw)
         return SearchResult((), -math.inf, 0.0, 0.0, idx.d_eff, 0)
     eff_pool_k, elig, excl_pos, n_eff = validated
     if not include_wiki and not bool(np.any(elig & resolve_nonwiki_mask(idx))):
-        q_hat = prepare_query_vector(idx, q_raw)
-        _prepare_score_rays(idx, q_hat, facet_q_vecs, None)
+        prepare_query_vector(idx, q_raw)
         return SearchResult((), -math.inf, 0.0, 0.0, idx.d_eff, 0)
     assert conn is not None
 
@@ -1231,6 +1254,8 @@ def search_index(
         q_hat,
         all_q_cos,
         base_lex_feats,
+        steered,
+        el_f,
         post,
         order,
         m_pool,
@@ -1258,29 +1283,27 @@ def search_index(
         local_file_cache={} if file_cache is None else file_cache,
         local_ptr_cache={} if ptr_cache is None else ptr_cache,
         lex_prep=lex_prep,
-        facet_q_vecs=facet_q_vecs,
     )
 
-    pool_n = max(1, m_pool) if len(order) > 1 else 1
-    pool = list(order[:pool_n])
-    lex_mask, lex_weights = build_lex_incidence(pool, base_lex_feats)
     is_adapt = top_k is None
-    with snapshot_tx(conn, require_fts=False):
-        reranked, _, _ = rerank_boolean_lattice_with_telemetry(
-            conn,
-            idx,
-            post,
-            pool,
-            vec_cache,
-            q_hat=q_hat,
-            top_k=rerank_k,
-            t_path=t_path,
-            lex_mask=lex_mask,
-            lex_weights=lex_weights,
-            a_hyper=a_hyper,
-            adaptive_cutoff=is_adapt,
-            strict=strict,
-        )
+    reranked, pool_n = _run_stage3_pursuit(
+        conn,
+        idx,
+        steered,
+        el_f,
+        q_hat,
+        post,
+        order,
+        m_pool,
+        base_lex_feats,
+        a_hyper,
+        t_path,
+        n_eff,
+        rerank_k,
+        is_adapt,
+        vec_cache,
+        strict=strict,
+    )
 
     if is_adapt:
         selected_pos = reranked
