@@ -33,7 +33,7 @@ from yaw.core import (
     strip_wiki_sources_for_indexing,
 )
 from yaw.pipeline.embedder import EMBEDDER, PipelineEmbedder
-from yaw.pipeline.targets import FTS_MODE, FTS_TABLES, ChunkRow, FtsTableKey, SourceChunk
+from yaw.pipeline.targets import CHUNK_INDEX_MODE, CHUNK_INDEX_TABLES, ChunkIndexEntry, ChunkRow, SourceChunk
 from yaw.retrieval import normalize_fts_unicode61
 
 CORPUS_ROOT = coco.ContextKey[Path]("yaw/pipeline/corpus_root")
@@ -385,18 +385,17 @@ def chunk_file_content(
     return tuple(out)
 
 
-@coco.fn(memo=True, version=11)
+@coco.fn(memo=True, version=12)
 async def _process_file(
     file: FileLike[Any],
-    chunks_target: sqlite.TableTarget[ChunkRow],
-    fts_target: coco.TargetStateProvider[tuple[str, str] | coco.NonExistenceType, None],
+    chunk_index_target: coco.TargetStateProvider[ChunkIndexEntry | coco.NonExistenceType, None],
     embedder: PipelineEmbedder,
     chunk_size: int,
     chunk_overlap: int,
     min_chunk_size: int,
     task_mode: str,
     rel_prefix: str = "",
-) -> int:
+) -> None:
     rel_path = rel_prefix + file.file_path.as_posix()
     raw_text = await file.read_text()
     pieces = await chunk_file_content.as_async(
@@ -407,7 +406,7 @@ async def _process_file(
         min_chunk_size=min_chunk_size,
     )
     if not pieces:
-        return 0
+        return
     is_wiki = is_wiki_rel_path(rel_path)
     index_bodies = [strip_wiki_sources_for_indexing(p.body) if is_wiki else p.body for p in pieces]
     vecs = await asyncio.gather(
@@ -417,28 +416,28 @@ async def _process_file(
         )
     )
     for piece, idx_body, vec in zip(pieces, index_bodies, vecs, strict=True):
-        chunks_target.declare_row(
-            row=ChunkRow(
-                chunk_id=piece.chunk_id,
-                embedding_f16=np.asarray(vec, dtype="<f2").tobytes(),
-                rel_path=piece.rel_path,
-                source_hash=piece.source_hash,
-                start_line=piece.start_line,
-                end_line=piece.end_line,
-                char_start=piece.char_start,
-                char_end=piece.char_end,
-                ast_island_start=piece.ast_island_start,
-                ast_island_end=piece.ast_island_end,
-                title=piece.title,
-            )
-        )
         coco.declare_target_state(
-            fts_target.target_state(
-                (piece.chunk_id,),
-                (normalize_fts_unicode61(piece.title), normalize_fts_unicode61(idx_body)),
+            chunk_index_target.target_state(
+                piece.chunk_id,
+                ChunkIndexEntry(
+                    row=ChunkRow(
+                        chunk_id=piece.chunk_id,
+                        embedding_f16=np.asarray(vec, dtype="<f2").tobytes(),
+                        rel_path=piece.rel_path,
+                        source_hash=piece.source_hash,
+                        start_line=piece.start_line,
+                        end_line=piece.end_line,
+                        char_start=piece.char_start,
+                        char_end=piece.char_end,
+                        ast_island_start=piece.ast_island_start,
+                        ast_island_end=piece.ast_island_end,
+                        title=piece.title,
+                    ),
+                    fts_title=normalize_fts_unicode61(piece.title),
+                    fts_body=normalize_fts_unicode61(idx_body),
+                ),
             )
         )
-    return len(pieces)
 
 
 def build_wiki_path_matcher(excluded_patterns: Sequence[str] = ()) -> PatternFilePathMatcher:
@@ -513,12 +512,10 @@ async def indexing_main(
     has_raw: bool = False,
     corpus_subpaths: tuple[str, ...] = (),
 ) -> None:
-    """Declarative CocoIndex main flow mounting SQLite chunks and FTS5 targets."""
+    """Declarative CocoIndex main flow mounting unified SQLite chunks and FTS5 target."""
     embedder = coco.use_context(EMBEDDER)
     corpus_base = coco.use_context(CORPUS_ROOT)
-    schema = await sqlite.TableSchema[ChunkRow].from_class(ChunkRow, primary_key=["chunk_id"])
-    chunks_target = await sqlite.mount_table_target(SQLITE_DB, "chunks", schema)
-    fts_target = await coco.mount_target(FTS_TABLES.target_state(FtsTableKey(SQLITE_DB.key, "chunk_fts"), FTS_MODE))
+    chunk_index_target = await coco.mount_target(CHUNK_INDEX_TABLES.target_state(SQLITE_DB.key, CHUNK_INDEX_MODE))
     matcher = PatternFilePathMatcher(
         included_patterns=list(included_patterns),
         excluded_patterns=list(excluded_patterns),
@@ -536,8 +533,7 @@ async def indexing_main(
             subpath,
             _process_file,
             localfs.walk_dir(root_arg, recursive=recursive, path_matcher=path_matcher, live=live).items(),
-            chunks_target,
-            fts_target,
+            chunk_index_target,
             embedder,
             chunk_size,
             chunk_overlap,

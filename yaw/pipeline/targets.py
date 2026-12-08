@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import contextlib
-import re
 import sqlite3
 import threading
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, override
+from typing import Any, Literal, override
 
 import cocoindex as coco
 import numpy as np
@@ -17,7 +16,7 @@ from cocoindex.connectorkits import statediff
 from cocoindex.connectorkits.fingerprint import fingerprint_object
 from cocoindex.connectors import sqlite
 
-from yaw.core import require_corpus_dir
+from yaw.core import YawRuntimeError, require_corpus_dir
 from yaw.pipeline.code_graph import build_code_edge_extractor
 from yaw.retrieval import (
     IVF_MIN_CHUNKS,
@@ -29,8 +28,34 @@ from yaw.retrieval import (
     sync_ivf_cache_from_conn,
 )
 
-_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-FTS_MODE = "chunk_fts_u61_vocab"
+CHUNK_INDEX_MODE = "chunks_f16_fts_u61_vocab_v1"
+_BIND_LIMIT = 999
+_CHUNK_COLUMNS = (
+    "chunk_id",
+    "embedding_f16",
+    "rel_path",
+    "source_hash",
+    "start_line",
+    "end_line",
+    "char_start",
+    "char_end",
+    "ast_island_start",
+    "ast_island_end",
+    "title",
+)
+_CHUNK_VALUES_PLACEHOLDERS = "(" + ", ".join("?" for _ in _CHUNK_COLUMNS) + ")"
+_CHUNK_INDEX_DROP_TABLES = (
+    "chunk_vocab",
+    "chunk_fts",
+    "chunks",
+    "rabitq_index",
+    "citation_graph",
+    "embedding_meta",
+)
+_CHUNK_UPSERT_SQL_PREFIX = f'INSERT INTO "chunks" ({", ".join(_CHUNK_COLUMNS)}) VALUES '
+_CHUNK_UPSERT_SQL_CONFLICT = "ON CONFLICT(chunk_id) DO UPDATE SET " + ", ".join(
+    f"{col}=excluded.{col}" for col in _CHUNK_COLUMNS[1:]
+)
 _EMBEDDING_META_COLS = frozenset(
     {
         "id",
@@ -45,13 +70,6 @@ _EMBEDDING_META_COLS = frozenset(
     }
 )
 _CITATION_GRAPH_COLS = frozenset({"id", "n_chunks", "vec_sha256", "source_sha256", "doc_titles_blob", "graph_blob"})
-
-
-def validate_identifier(name: str) -> str:
-    """Validate that `name` is a safe unquoted SQLite identifier."""
-    if not isinstance(name, str) or not _IDENTIFIER_RE.match(name):
-        raise ValueError(f"Invalid SQLite identifier: {name!r}")
-    return name
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +87,15 @@ class ChunkRow:
     ast_island_start: int
     ast_island_end: int
     title: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkIndexEntry:
+    """Combined SQLite `chunks` row and normalized FTS5 `(title, body)` payload."""
+
+    row: ChunkRow
+    fts_title: str
+    fts_body: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,131 +140,193 @@ def _bump_sink_tracker(context_provider: coco.ContextProvider) -> None:
     tracker.bump()
 
 
-class FtsTableKey(NamedTuple):
-    """CocoIndex stable key identifying `(db_key, table_name)` for contentless FTS5 targets."""
-
+@dataclass(frozen=True, slots=True)
+class _ChunkIndexTableAction:
     db_key: str
-    table_name: str
-
-
-@dataclass(frozen=True)
-class _FtsTableAction:
-    key: FtsTableKey
-    table_name: str
     action: statediff.DiffAction | None
     desired_mode: str | coco.NonExistenceType
 
 
-@dataclass(frozen=True)
-class _FtsRowAction:
+@dataclass(frozen=True, slots=True)
+class _ChunkIndexRowAction:
     chunk_id: int
-    title: str | None
-    body: str | None
+    entry: ChunkIndexEntry | None
 
 
-_FtsRowOutput = coco.TargetReconcileOutput[_FtsRowAction, bytes, None]
+_ChunkIndexRowOutput = coco.TargetReconcileOutput[_ChunkIndexRowAction, bytes, None]
 
 
-class _FtsRowHandler(coco.TargetHandler[tuple[str, str], bytes]):
-    """Declarative target handler reconciling contentless FTS5 rows in `chunk_fts`."""
+def _apply_chunk_deletes(conn: sqlite3.Connection, deletes: Sequence[int]) -> None:
+    for start in range(0, len(deletes), _BIND_LIMIT):
+        batch = deletes[start : start + _BIND_LIMIT]
+        placeholders = ", ".join("?" for _ in batch)
+        conn.execute(f'DELETE FROM "chunks" WHERE chunk_id IN ({placeholders})', batch)
+        conn.execute(f'DELETE FROM "chunk_fts" WHERE rowid IN ({placeholders})', batch)
+
+
+def _chunk_row_tuple(r: ChunkRow) -> tuple[Any, ...]:
+    return (
+        r.chunk_id,
+        r.embedding_f16,
+        r.rel_path,
+        r.source_hash,
+        r.start_line,
+        r.end_line,
+        r.char_start,
+        r.char_end,
+        r.ast_island_start,
+        r.ast_island_end,
+        r.title,
+    )
+
+
+def _upsert_chunk_rows(conn: sqlite3.Connection, upserts: Sequence[ChunkIndexEntry]) -> None:
+    chunk_batch_size = _BIND_LIMIT // len(_CHUNK_COLUMNS)
+    for start in range(0, len(upserts), chunk_batch_size):
+        batch = upserts[start : start + chunk_batch_size]
+        values_sql = ", ".join(_CHUNK_VALUES_PLACEHOLDERS for _ in batch)
+        params: list[Any] = []
+        for entry in batch:
+            params.extend(_chunk_row_tuple(entry.row))
+        conn.execute(f"{_CHUNK_UPSERT_SQL_PREFIX}{values_sql} {_CHUNK_UPSERT_SQL_CONFLICT}", params)
+
+
+def _insert_fts_rows(conn: sqlite3.Connection, upserts: Sequence[ChunkIndexEntry]) -> None:
+    fts_batch_size = _BIND_LIMIT // 3
+    for start in range(0, len(upserts), fts_batch_size):
+        batch = upserts[start : start + fts_batch_size]
+        values_sql = ", ".join("(?, ?, ?)" for _ in batch)
+        params: list[Any] = []
+        for entry in batch:
+            params.extend((entry.row.chunk_id, entry.fts_title, entry.fts_body))
+        conn.execute(f'INSERT OR REPLACE INTO "chunk_fts"(rowid, title, body) VALUES {values_sql}', params)
+
+
+def _apply_chunk_upserts(conn: sqlite3.Connection, upserts: Sequence[ChunkIndexEntry]) -> None:
+    _upsert_chunk_rows(conn, upserts)
+    _insert_fts_rows(conn, upserts)
+
+
+class _ChunkIndexRowHandler(coco.TargetHandler[ChunkIndexEntry, bytes]):
+    """Declarative target handler reconciling `chunks` and contentless `chunk_fts` rows atomically."""
 
     tracks_value_fingerprint = True
 
-    def __init__(self, conn_mgr: sqlite.ManagedConnection, table_name: str) -> None:
+    def __init__(self, conn_mgr: sqlite.ManagedConnection) -> None:
         self._conn_mgr = conn_mgr
-        self._table_name = validate_identifier(table_name)
-        self._delete_sql = f'DELETE FROM "{self._table_name}" WHERE rowid = ?'
-        self._insert_sql = f'INSERT OR REPLACE INTO "{self._table_name}"(rowid, title, body) VALUES (?, ?, ?)'
         self._sink = coco.TargetActionSink.from_fn(self._apply)
 
-    def _apply(self, context_provider: coco.ContextProvider, actions: Sequence[_FtsRowAction], /) -> None:
+    def _apply(self, context_provider: coco.ContextProvider, actions: Sequence[_ChunkIndexRowAction], /) -> None:
         if not actions:
             return
-        deletes: list[tuple[int]] = []
-        inserts: list[tuple[int, str, str]] = []
-        for act in actions:
-            if act.title is not None and act.body is not None:
-                inserts.append((act.chunk_id, act.title, act.body))
-            else:
-                deletes.append((act.chunk_id,))
-        if not deletes and not inserts:
-            return
+        deletes = [act.chunk_id for act in actions if act.entry is None]
+        upserts = [act.entry for act in actions if act.entry is not None]
         with self._conn_mgr.transaction() as conn:
             if deletes:
-                conn.executemany(self._delete_sql, deletes)
-            if inserts:
-                conn.executemany(self._insert_sql, inserts)
+                _apply_chunk_deletes(conn, deletes)
+            if upserts:
+                _apply_chunk_upserts(conn, upserts)
         _bump_sink_tracker(context_provider)
 
     @override
     def reconcile(
         self,
         key: coco.StableKey,
-        desired: tuple[str, str] | coco.NonExistenceType,
+        desired: ChunkIndexEntry | coco.NonExistenceType,
         prev_possible_records: Collection[bytes],
         prev_may_be_missing: bool,
         /,
-    ) -> coco.TargetReconcileOutput[_FtsRowAction, bytes] | None:
-        if not isinstance(key, tuple) or not key or not isinstance(key[0], int):
-            raise TypeError(f"Expected (chunk_id,) int key, got {key!r}")
-        row_id = key[0]
+    ) -> coco.TargetReconcileOutput[_ChunkIndexRowAction, bytes] | None:
+        if not isinstance(key, int) or isinstance(key, bool):
+            raise TypeError(f"Expected int chunk_id key, got {key!r}")
         if coco.is_non_existence(desired):
             if not prev_possible_records and not prev_may_be_missing:
                 return None
-            return _FtsRowOutput(
-                action=_FtsRowAction(row_id, None, None),
+            return _ChunkIndexRowOutput(
+                action=_ChunkIndexRowAction(key, None),
                 sink=self._sink,
                 tracking_record=coco.NON_EXISTENCE,
             )
         fp = fingerprint_object(desired)
         if not prev_may_be_missing and prev_possible_records and all(p == fp for p in prev_possible_records):
             return None
-        return _FtsRowOutput(
-            action=_FtsRowAction(row_id, desired[0], desired[1]),
+        return _ChunkIndexRowOutput(
+            action=_ChunkIndexRowAction(key, desired),
             sink=self._sink,
             tracking_record=fp,
         )
 
 
-def _fts_row_handler_factory(context_provider: coco.ContextProvider, action: _FtsTableAction) -> _FtsRowHandler:
-    return _FtsRowHandler(context_provider.get(action.key.db_key, sqlite.ManagedConnection), action.table_name)
+def _chunk_index_row_handler_factory(
+    context_provider: coco.ContextProvider, action: _ChunkIndexTableAction
+) -> _ChunkIndexRowHandler:
+    return _ChunkIndexRowHandler(context_provider.get(action.db_key, sqlite.ManagedConnection))
 
 
-def _apply_fts_tables(context_provider: coco.ContextProvider, actions: Sequence[_FtsTableAction], /) -> None:
-    by_db: dict[str, list[_FtsTableAction]] = {}
+def _apply_chunk_index_table_ddl(conn: sqlite3.Connection, act: _ChunkIndexTableAction) -> None:
+    if act.action in ("delete", "replace"):
+        for tbl in _CHUNK_INDEX_DROP_TABLES:
+            conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+    if not coco.is_non_existence(act.desired_mode) and act.action in ("insert", "upsert", "replace"):
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS "chunks" ('
+            "chunk_id INTEGER PRIMARY KEY, "
+            "embedding_f16 BLOB NOT NULL, "
+            "rel_path TEXT NOT NULL, "
+            "source_hash TEXT NOT NULL, "
+            "start_line INTEGER NOT NULL, "
+            "end_line INTEGER NOT NULL, "
+            "char_start INTEGER NOT NULL, "
+            "char_end INTEGER NOT NULL, "
+            "ast_island_start INTEGER NOT NULL, "
+            "ast_island_end INTEGER NOT NULL, "
+            "title TEXT NOT NULL)"
+        )
+        conn.execute(
+            'CREATE VIRTUAL TABLE IF NOT EXISTS "chunk_fts" '
+            "USING fts5(title, body, content='', contentless_delete=1, "
+            "tokenize='unicode61 remove_diacritics 1')"
+        )
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS \"chunk_vocab\" USING fts5vocab(chunk_fts, 'row')")
+
+
+def _apply_chunk_index_tables(
+    context_provider: coco.ContextProvider, actions: Sequence[_ChunkIndexTableAction], /
+) -> None:
+    by_db: dict[str, list[_ChunkIndexTableAction]] = {}
     for act in actions:
         if act.action in ("delete", "replace") or (
             not coco.is_non_existence(act.desired_mode) and act.action in ("insert", "upsert", "replace")
         ):
-            by_db.setdefault(act.key.db_key, []).append(act)
+            by_db.setdefault(act.db_key, []).append(act)
     for db_key, db_actions in by_db.items():
         conn_mgr = context_provider.get(db_key, sqlite.ManagedConnection)
+        had_destructive = any(act.action in ("delete", "replace") for act in db_actions)
+        had_create = any(
+            not coco.is_non_existence(act.desired_mode) and act.action in ("insert", "upsert", "replace")
+            for act in db_actions
+        )
         with conn_mgr.transaction() as conn:
             for act in db_actions:
-                table = act.table_name
-                if act.action in ("delete", "replace"):
-                    conn.execute('DROP TABLE IF EXISTS "chunk_vocab"')
-                    conn.execute(f'DROP TABLE IF EXISTS "{table}"')
-                if not coco.is_non_existence(act.desired_mode) and act.action in ("insert", "upsert", "replace"):
-                    conn.execute(
-                        f'CREATE VIRTUAL TABLE IF NOT EXISTS "{table}" '
-                        "USING fts5(title, body, content='', contentless_delete=1, "
-                        "tokenize='unicode61 remove_diacritics 1')"
-                    )
-                    conn.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS \"chunk_vocab\" USING fts5vocab({table}, 'row')")
+                _apply_chunk_index_table_ddl(conn, act)
+        if had_destructive:
+            with conn_mgr.readonly() as conn:
+                clear_ivf_cache_for_conn(conn)
+            if not had_create:
+                _reclaim_wal_pages(conn_mgr)
         _bump_sink_tracker(context_provider)
 
 
-_FTS_TABLE_SINK = coco.TargetActionSink.from_fn(
-    _apply_fts_tables,
-    child_handler=_fts_row_handler_factory,
+_CHUNK_INDEX_TABLE_SINK = coco.TargetActionSink.from_fn(
+    _apply_chunk_index_tables,
+    child_handler=_chunk_index_row_handler_factory,
 )
 
 
-_FtsTableOutput = coco.TargetReconcileOutput[_FtsTableAction, str, _FtsRowHandler]
+_ChunkIndexTableOutput = coco.TargetReconcileOutput[_ChunkIndexTableAction, str, _ChunkIndexRowHandler]
 
 
-class _FtsTableHandler(coco.TargetHandler[str, str, _FtsRowHandler]):
+class _ChunkIndexTableHandler(coco.TargetHandler[str, str, _ChunkIndexRowHandler]):
     @override
     def reconcile(
         self,
@@ -246,30 +335,31 @@ class _FtsTableHandler(coco.TargetHandler[str, str, _FtsRowHandler]):
         prev_possible_records: Collection[str],
         prev_may_be_missing: bool,
         /,
-    ) -> coco.TargetReconcileOutput[_FtsTableAction, str, _FtsRowHandler] | None:
-        if not isinstance(key, tuple) or len(key) != 2:
-            raise TypeError(f"Expected (db_key, table_name) key, got {key!r}")
-        t_key = FtsTableKey(str(key[0]), validate_identifier(str(key[1])))
+    ) -> coco.TargetReconcileOutput[_ChunkIndexTableAction, str, _ChunkIndexRowHandler] | None:
+        if not isinstance(key, str) or not key:
+            raise TypeError(f"Expected non-empty str db_key, got {key!r}")
         action = statediff.diff(statediff.TrackingRecordTransition(desired, prev_possible_records, prev_may_be_missing))
         invalid: Literal["destructive"] | None = "destructive" if action in ("delete", "replace") else None
-        return _FtsTableOutput(
-            action=_FtsTableAction(t_key, t_key.table_name, action, desired),
-            sink=_FTS_TABLE_SINK,
+        return _ChunkIndexTableOutput(
+            action=_ChunkIndexTableAction(key, action, desired),
+            sink=_CHUNK_INDEX_TABLE_SINK,
             tracking_record=desired,
             child_invalidation=invalid,
         )
 
 
-FTS_TABLES = coco.register_root_target_states_provider("yaw/pipeline/fts5", _FtsTableHandler())
+CHUNK_INDEX_TABLES = coco.register_root_target_states_provider("yaw/pipeline/chunk_index", _ChunkIndexTableHandler())
 
 
 def open_managed_db(db_path: Path | str) -> sqlite.ManagedConnection:
-    """Open CocoIndex ManagedConnection with WAL configured and no vector extensions."""
+    """Open CocoIndex ManagedConnection with incremental auto-vacuum (new DBs), WAL, and zero vector extensions."""
     target = Path(db_path).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     conn_mgr = sqlite.connect(target, timeout=30.0, load_vec=False)
     with conn_mgr.readonly() as conn:
         conn.execute("PRAGMA busy_timeout=30000")
+        if int(conn.execute("PRAGMA page_count").fetchone()[0]) == 0:
+            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
     return conn_mgr
@@ -388,6 +478,15 @@ def _plan_index_reconcile_on_conn(
 ) -> tuple[str, int, int | None, Any]:
     with snapshot_tx(conn, require_fts=False):
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks'").fetchone() is None:
+            orphan = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('chunk_fts', 'chunk_vocab', 'embedding_meta', 'citation_graph') LIMIT 1"
+            ).fetchone()
+            if orphan is not None:
+                raise YawRuntimeError(
+                    "CONSISTENCY_ERROR",
+                    f"SQLite table 'chunks' is missing while '{orphan[0]}' still exists.",
+                )
             return "noop", 0, None, None
         n = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
         empty_clean, persisted, prev_n = _persisted_artifact_state(conn, n, embedding_model, task_mode)
@@ -524,6 +623,41 @@ def _apply_reconcile_action(
     return True
 
 
+def _reclaim_wal_pages(conn_mgr: sqlite.ManagedConnection) -> None:
+    if _managed_wal_db_path(conn_mgr) is None:
+        return
+    with conn_mgr.transaction() as conn:
+        conn.execute("PRAGMA incremental_vacuum").fetchall()
+    with conn_mgr.transaction() as conn:
+        prev_timeout = max(0, int(conn.execute("PRAGMA busy_timeout").fetchone()[0]))
+        conn.execute("PRAGMA busy_timeout=0")
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={prev_timeout}")
+
+
+def has_any_chunk_index_tables(conn_mgr: sqlite.ManagedConnection) -> bool:
+    """Return True if any YAW SQLite index table exists in `conn_mgr`."""
+    placeholders = ", ".join("?" for _ in _CHUNK_INDEX_DROP_TABLES)
+    with conn_mgr.readonly() as conn:
+        row = conn.execute(
+            f"SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ({placeholders}) LIMIT 1",
+            _CHUNK_INDEX_DROP_TABLES,
+        ).fetchone()
+    return row is not None
+
+
+def drop_chunk_index_tables(conn_mgr: sqlite.ManagedConnection) -> None:
+    """Drop all YAW SQLite index tables, clear `.ivf` sidecars, and reclaim WAL/freelist pages."""
+    with conn_mgr.transaction() as conn:
+        for tbl in _CHUNK_INDEX_DROP_TABLES:
+            conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+    with conn_mgr.readonly() as conn:
+        clear_ivf_cache_for_conn(conn)
+    _reclaim_wal_pages(conn_mgr)
+
+
 def reconcile_index_tables(
     conn_mgr: sqlite.ManagedConnection,
     *,
@@ -535,17 +669,17 @@ def reconcile_index_tables(
     optimize_fts: bool | None = None,
 ) -> bool:
     """Materialize `embedding_meta` + `citation_graph` and optimize FTS5 on initial, large-delta, or explicit runs."""
-    resolved_root = require_corpus_dir(corpus_root)
-    resolved_wiki = require_corpus_dir(wiki_root) if wiki_root is not None else None
-    resolved_raw = require_corpus_dir(raw_root) if raw_root is not None else None
+    r_root = require_corpus_dir(corpus_root)
+    r_wiki = require_corpus_dir(wiki_root) if wiki_root is not None else None
+    r_raw = require_corpus_dir(raw_root) if raw_root is not None else None
     db_path = _managed_wal_db_path(conn_mgr)
     if db_path is not None:
         # Hold one independent WAL read snapshot across planning, write commit, and sidecar IVF sync.
         with contextlib.closing(open_readonly_db(db_path)) as snap_conn, snapshot_tx(snap_conn, require_fts=False):
             action, n, prev_n, artifacts = _plan_index_reconcile_on_conn(
-                snap_conn, embedding_model, task_mode, resolved_root, resolved_wiki, resolved_raw, optimize_fts
+                snap_conn, embedding_model, task_mode, r_root, r_wiki, r_raw, optimize_fts
             )
-            return _apply_reconcile_action(
+            changed = _apply_reconcile_action(
                 conn_mgr,
                 snap_conn,
                 action,
@@ -556,9 +690,12 @@ def reconcile_index_tables(
                 task_mode=task_mode,
                 optimize_fts=optimize_fts,
             )
+        if changed:
+            _reclaim_wal_pages(conn_mgr)
+        return changed
     with conn_mgr.readonly() as conn:
         action, n, prev_n, artifacts = _plan_index_reconcile_on_conn(
-            conn, embedding_model, task_mode, resolved_root, resolved_wiki, resolved_raw, optimize_fts
+            conn, embedding_model, task_mode, r_root, r_wiki, r_raw, optimize_fts
         )
     return _apply_reconcile_action(
         conn_mgr,

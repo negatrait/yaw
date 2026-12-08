@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import shutil
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -17,10 +18,18 @@ from cocoindex.connectorkits.fingerprint import fingerprint_str
 from cocoindex.connectors import sqlite
 from dspy.utils.exceptions import DSPyError
 
-from yaw.core import YawConfig, YawRuntimeError, resolve_coco_state_root
+from yaw.core import YawConfig, YawRuntimeError, resolve_coco_state_root, write_text_atomic
 from yaw.pipeline.embedder import EMBEDDER, OpenAIBatchEmbedder, PipelineEmbedder
 from yaw.pipeline.flow import CORPUS_ROOT, RAW_ROOT, SQLITE_DB, WIKI_ROOT, indexing_main
-from yaw.pipeline.targets import SINK_TRACKER, SinkMutationTracker, open_managed_db, reconcile_index_tables
+from yaw.pipeline.targets import (
+    CHUNK_INDEX_MODE,
+    SINK_TRACKER,
+    SinkMutationTracker,
+    drop_chunk_index_tables,
+    has_any_chunk_index_tables,
+    open_managed_db,
+    reconcile_index_tables,
+)
 
 if TYPE_CHECKING:
     import numpy as np
@@ -231,6 +240,19 @@ def reconcile_session(session: PipelineSession) -> bool:
     )
 
 
+def _ensure_chunk_index_schema(state_dir: Path, conn_mgr: sqlite.ManagedConnection) -> None:
+    stamp_path = state_dir / ".chunk_index_schema"
+    stamped = stamp_path.read_text(encoding="utf-8").strip() if stamp_path.is_file() else None
+    if stamped == CHUNK_INDEX_MODE:
+        return
+    mdb_dir = state_dir / "mdb"
+    if mdb_dir.exists() or has_any_chunk_index_tables(conn_mgr):
+        drop_chunk_index_tables(conn_mgr)
+        if mdb_dir.exists():
+            shutil.rmtree(mdb_dir)
+    write_text_atomic(stamp_path, CHUNK_INDEX_MODE)
+
+
 def init_session(
     cfg: YawConfig,
     *,
@@ -270,6 +292,12 @@ def init_session(
         batch_size=cfg.embed_batch_size,
         max_in_flight=cfg.embed_max_in_flight,
     )
+    conn_mgr = open_managed_db(db_path)
+    try:
+        _ensure_chunk_index_schema(state_dir, conn_mgr)
+    except BaseException:
+        conn_mgr.close()
+        raise
     return PipelineSession(
         db_path=db_path,
         state_dir=state_dir,
@@ -279,7 +307,7 @@ def init_session(
         cfg=cfg,
         resolved_app=app_name or f"yaw_{fingerprint_str(db_path.as_posix()).hex()[:12]}",
         embedder=embedder,
-        conn_mgr=open_managed_db(db_path),
+        conn_mgr=conn_mgr,
         live=live,
         wiki_root=wiki_root,
         raw_root=raw_root,

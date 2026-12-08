@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import sqlite3
 import time
 from pathlib import Path
 
 import cocoindex as coco
 import numpy as np
 import pytest
-from cocoindex.connectorkits.fingerprint import fingerprint_object
+from cocoindex.connectorkits.fingerprint import fingerprint_object, fingerprint_str
+from cocoindex.connectors import sqlite
 from cocoindex.ops.code import CodeSource
 from cocoindex.ops.text import detect_code_language
 from numpy.typing import NDArray
@@ -29,13 +32,20 @@ from tests.wire_replay import (
     make_test_config,
 )
 from yaw.core import (
+    YawRuntimeError,
+    resolve_coco_state_root,
     split_lf_lines,
 )
 from yaw.pipeline import (
+    CHUNK_INDEX_MODE,
+    CHUNK_INDEX_TABLES,
+    ChunkIndexEntry,
+    ChunkRow,
     OpenAIBatchEmbedder,
     SinkMutationTracker,
     chunk_file_content,
     close_pipeline,
+    drop_pipeline,
     list_user_tables,
     open_managed_db,
     reconcile_index_tables,
@@ -508,9 +518,6 @@ def test_flow_bounded_island_and_edge_inputs() -> None:
 
 
 def test_targets_edge_and_schema_reconcile(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="Invalid SQLite identifier"):
-        pipeline_targets.validate_identifier("bad-table!")
-
     pipeline_targets._bump_sink_tracker(coco.ContextProvider())
 
     empty_mgr = open_managed_db(tmp_path / "empty.db")
@@ -526,15 +533,16 @@ def test_targets_edge_and_schema_reconcile(tmp_path: Path) -> None:
             )
             is False
         )
-        row_handler = pipeline_targets._FtsRowHandler(empty_mgr, "chunk_fts")
+        entry = _make_entry(1, "b")
+        row_handler = pipeline_targets._ChunkIndexRowHandler(empty_mgr)
         row_handler._apply(coco.ContextProvider(), [])
         with pytest.raises(TypeError):
-            row_handler.reconcile("bad_key", ("t", "b"), (), False)
-        assert row_handler.reconcile((1,), coco.NON_EXISTENCE, (), False) is None
-        fp = fingerprint_object(("t", "b"))
-        assert row_handler.reconcile((1,), ("t", "b"), [fp], False) is None
+            row_handler.reconcile("bad_key", entry, (), False)
+        assert row_handler.reconcile(1, coco.NON_EXISTENCE, (), False) is None
+        fp = fingerprint_object(entry)
+        assert row_handler.reconcile(1, entry, [fp], False) is None
         with pytest.raises(TypeError):
-            pipeline_targets._FtsTableHandler().reconcile("bad_key", "mode", (), False)
+            pipeline_targets._ChunkIndexTableHandler().reconcile(("bad", "tuple"), "mode", (), False)
     finally:
         empty_mgr.close()
 
@@ -708,8 +716,40 @@ def test_raw_root_empty_corpus_indexing_and_memo_isolation(tmp_path: Path) -> No
         close_pipeline(sess)
 
 
-def test_targets_skip_fts_delete_on_pure_insert_and_skip_noop_transactions(tmp_path: Path) -> None:
-    mgr = open_managed_db(tmp_path / "fts_opt.db")
+def _make_entry(chunk_id: int, body: str, *, fill_byte: int = 0x3C) -> ChunkIndexEntry:
+    return ChunkIndexEntry(
+        row=ChunkRow(
+            chunk_id=chunk_id,
+            embedding_f16=bytes([0, fill_byte]) * 4,
+            rel_path="doc.md",
+            source_hash=f"sha256:{chunk_id:04x}",
+            start_line=1,
+            end_line=2,
+            char_start=0,
+            char_end=len(body),
+            ast_island_start=1,
+            ast_island_end=2,
+            title="Title",
+        ),
+        fts_title="title",
+        fts_body=body,
+    )
+
+
+def test_chunk_index_handler_rejects_bool_and_empty_table_keys(tmp_path: Path) -> None:
+    mgr = open_managed_db(tmp_path / "bad_keys.db")
+    try:
+        row_handler = pipeline_targets._ChunkIndexRowHandler(mgr)
+        with pytest.raises(TypeError):
+            row_handler.reconcile(True, _make_entry(1, "b"), (), False)
+        with pytest.raises(TypeError):
+            pipeline_targets._ChunkIndexTableHandler().reconcile("", "mode", (), False)
+    finally:
+        mgr.close()
+
+
+def test_chunk_index_handler_table_and_upsert_skips_noops(tmp_path: Path) -> None:
+    mgr = open_managed_db(tmp_path / "chunk_idx.db")
     sql_log: list[str] = []
     tracker = SinkMutationTracker()
     ctx = coco.ContextProvider()
@@ -719,60 +759,405 @@ def test_targets_skip_fts_delete_on_pure_insert_and_skip_noop_transactions(tmp_p
         with mgr.readonly() as conn:
             conn.set_trace_callback(sql_log.append)
 
-        tbl_handler = pipeline_targets._FtsTableHandler()
-        t_key = (pipeline_flow.SQLITE_DB.key, "chunk_fts")
-        init_out = tbl_handler.reconcile(t_key, pipeline_targets.FTS_MODE, (), True)
+        tbl_handler = pipeline_targets._ChunkIndexTableHandler()
+        t_key = pipeline_flow.SQLITE_DB.key
+        init_out = tbl_handler.reconcile(t_key, CHUNK_INDEX_MODE, (), True)
         assert init_out is not None and init_out.action.action == "insert"
-        pipeline_targets._apply_fts_tables(ctx, [init_out.action])
+        pipeline_targets._apply_chunk_index_tables(ctx, [init_out.action])
         assert tracker.seq == 1
 
-        # No-op table action opens zero write transactions
         sql_log.clear()
-        noop_out = tbl_handler.reconcile(t_key, pipeline_targets.FTS_MODE, [pipeline_targets.FTS_MODE], False)
+        noop_out = tbl_handler.reconcile(t_key, CHUNK_INDEX_MODE, [CHUNK_INDEX_MODE], False)
         assert noop_out is not None and noop_out.action.action is None
-        pipeline_targets._apply_fts_tables(ctx, [noop_out.action])
+        pipeline_targets._apply_chunk_index_tables(ctx, [noop_out.action])
         assert sql_log == []
         assert tracker.seq == 1
 
-        # Pure insert (even with CocoIndex prev_may_be_missing=True) executes INSERT OR REPLACE with zero DELETE
-        row_handler = pipeline_targets._FtsRowHandler(mgr, "chunk_fts")
+        row_handler = pipeline_targets._ChunkIndexRowHandler(mgr)
         sql_log.clear()
-        ins_out = row_handler.reconcile((1,), ("Title", "pure insert body"), (), True)
+        ins_out = row_handler.reconcile(1, _make_entry(1, "pure insert body"), (), True)
         assert ins_out is not None
         row_handler._apply(ctx, [ins_out.action])
-        assert any('INSERT OR REPLACE INTO "chunk_fts"' in s for s in sql_log)
-        assert not any('DELETE FROM "chunk_fts"' in s for s in sql_log)
+        assert 'INSERT INTO "chunks"' in "\n".join(sql_log)
+        assert 'INSERT OR REPLACE INTO "chunk_fts"' in "\n".join(sql_log)
         assert tracker.seq == 2
 
-        # Replacing an existing rowid via INSERT OR REPLACE removes stale tokens cleanly in FTS5 + fts5vocab
-        sql_log.clear()
-        upd_out = row_handler.reconcile((1,), ("Title", "updated replacement"), [ins_out.tracking_record], False)
-        assert upd_out is not None
-        row_handler._apply(ctx, [upd_out.action])
-        assert not any('DELETE FROM "chunk_fts"' in s for s in sql_log)
-        assert tracker.seq == 3
-        with mgr.readonly() as conn:
-            assert conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'pure'").fetchall() == []
-            assert conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'updated'").fetchall() == [(1,)]
-
-        # Explicit delete runs DELETE FROM "chunk_fts"
-        sql_log.clear()
-        del_out = row_handler.reconcile((1,), coco.NON_EXISTENCE, [upd_out.tracking_record], False)
-        assert del_out is not None
-        row_handler._apply(ctx, [del_out.action])
-        assert any('DELETE FROM "chunk_fts"' in s for s in sql_log)
-        assert not any("INSERT" in s for s in sql_log)
-        assert tracker.seq == 4
-
-        # Empty action list skips transaction completely
         sql_log.clear()
         row_handler._apply(ctx, [])
         assert sql_log == []
-        assert tracker.seq == 4
+        assert tracker.seq == 2
     finally:
         with mgr.readonly() as conn:
             conn.set_trace_callback(None)
         mgr.close()
+
+
+def test_chunk_index_handler_replaces_existing_and_deletes(tmp_path: Path) -> None:
+    mgr = open_managed_db(tmp_path / "chunk_upd_del.db")
+    sql_log: list[str] = []
+    tracker = SinkMutationTracker()
+    ctx = coco.ContextProvider()
+    ctx.provide(pipeline_flow.SQLITE_DB, mgr)
+    ctx.provide(pipeline_targets.SINK_TRACKER, tracker)
+    try:
+        init_out = pipeline_targets._ChunkIndexTableHandler().reconcile(
+            pipeline_flow.SQLITE_DB.key, CHUNK_INDEX_MODE, (), True
+        )
+        assert init_out is not None
+        pipeline_targets._apply_chunk_index_tables(ctx, [init_out.action])
+
+        row_handler = pipeline_targets._ChunkIndexRowHandler(mgr)
+        ins_out = row_handler.reconcile(1, _make_entry(1, "pure insert body"), (), True)
+        assert ins_out is not None and isinstance(ins_out.tracking_record, bytes)
+        row_handler._apply(ctx, [ins_out.action])
+
+        with mgr.readonly() as conn:
+            conn.set_trace_callback(sql_log.append)
+
+        upd_out = row_handler.reconcile(
+            1, _make_entry(1, "updated replacement", fill_byte=0x3D), [ins_out.tracking_record], False
+        )
+        assert upd_out is not None and isinstance(upd_out.tracking_record, bytes)
+        row_handler._apply(ctx, [upd_out.action])
+        joined_upd = "\n".join(sql_log)
+        assert 'INSERT OR REPLACE INTO "chunk_fts"' in joined_upd
+        assert 'DELETE FROM "chunk_fts"' not in joined_upd
+        with mgr.readonly() as conn:
+            assert conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'pure'").fetchall() == []
+            assert conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'updated'").fetchall() == [(1,)]
+
+        sql_log.clear()
+        del_out = row_handler.reconcile(1, coco.NON_EXISTENCE, [upd_out.tracking_record], False)
+        assert del_out is not None
+        row_handler._apply(ctx, [del_out.action])
+        joined_del = "\n".join(sql_log)
+        assert 'DELETE FROM "chunks"' in joined_del and 'DELETE FROM "chunk_fts"' in joined_del
+        assert "INSERT" not in joined_del
+    finally:
+        with mgr.readonly() as conn:
+            conn.set_trace_callback(None)
+        mgr.close()
+
+
+def test_chunk_index_handler_respects_bind_limit_batches(tmp_path: Path) -> None:
+    mgr = open_managed_db(tmp_path / "bind_batch.db")
+    ctx = coco.ContextProvider()
+    ctx.provide(pipeline_flow.SQLITE_DB, mgr)
+    try:
+        init_out = pipeline_targets._ChunkIndexTableHandler().reconcile(
+            pipeline_flow.SQLITE_DB.key, CHUNK_INDEX_MODE, (), True
+        )
+        assert init_out is not None
+        pipeline_targets._apply_chunk_index_tables(ctx, [init_out.action])
+
+        row_handler = pipeline_targets._ChunkIndexRowHandler(mgr)
+        many_outs = []
+        for cid in range(105):
+            out = row_handler.reconcile(cid, _make_entry(cid, f"batchtoken{cid}"), (), True)
+            assert out is not None
+            many_outs.append(out)
+        row_handler._apply(ctx, [out.action for out in many_outs])
+        with mgr.readonly() as conn:
+            assert conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == 105
+            assert conn.execute("SELECT count(*) FROM chunk_fts").fetchone()[0] == 105
+
+        del_acts = []
+        for cid, out in enumerate(many_outs):
+            assert isinstance(out.tracking_record, bytes)
+            d_out = row_handler.reconcile(cid, coco.NON_EXISTENCE, [out.tracking_record], False)
+            assert d_out is not None
+            del_acts.append(d_out.action)
+        row_handler._apply(ctx, del_acts)
+        with mgr.readonly() as conn:
+            assert conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == 0
+            assert conn.execute("SELECT count(*) FROM chunk_fts").fetchone()[0] == 0
+    finally:
+        mgr.close()
+
+
+def test_incremental_move_delete_and_drop_pipeline(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path / "p1d_lifecycle", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    doc_a = cfg.corpus_root / "alpha.md"
+    doc_b = cfg.corpus_root / "beta.md"
+    doc_a.write_text("# Alpha\nArgon propellant feed line alphaone.\n", encoding="utf-8")
+    doc_b.write_text("# Beta\nXenon thruster gimbal betaone.\n", encoding="utf-8")
+
+    sess = start_pipeline(cfg, embed_fn=lambda ts: _hash_embed(ts, dim=16), live=False)
+    try:
+        update_pipeline_once(sess)
+        doc_a.write_text("# Alpha\nKrypton propellant feed line alphatwo.\n", encoding="utf-8")
+        doc_b.rename(cfg.corpus_root / "gamma.md")
+        update_pipeline_once(sess)
+
+        with _open_ro(cfg.db_path) as conn:
+            rels = [str(r[0]) for r in conn.execute("SELECT rel_path FROM chunks ORDER BY rel_path").fetchall()]
+            assert rels == ["alpha.md", "gamma.md"]
+            assert conn.execute("SELECT count(*) FROM chunk_fts").fetchone()[0] == 2
+            assert conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'alphaone'").fetchall() == []
+            assert len(conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'alphatwo'").fetchall()) == 1
+            assert len(conn.execute("SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH 'xenon'").fetchall()) == 1
+            assert conn.execute("SELECT doc FROM chunk_vocab WHERE term = 'alphaone'").fetchone() is None
+            assert int(conn.execute("SELECT doc FROM chunk_vocab WHERE term = 'alphatwo'").fetchone()[0]) == 1
+
+        drop_pipeline(sess)
+        with _open_ro(cfg.db_path) as conn:
+            assert list_user_tables(conn) == ()
+        assert (
+            reconcile_index_tables(
+                sess.conn_mgr,
+                embedding_model=cfg.embedding_model,
+                task_mode=cfg.embedding_task_mode,
+                corpus_root=cfg.corpus_root,
+            )
+            is False
+        )
+    finally:
+        close_pipeline(sess)
+    assert CHUNK_INDEX_TABLES is not None
+
+
+def test_drop_pipeline_removes_all_tables_and_ivf_sidecars(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path / "drop_ivf", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    for i in range(6):
+        (cfg.corpus_root / f"doc_{i:02d}.md").write_text(
+            f"# Doc {i}\nOrbital navigation telemetry segment {i}.\n", encoding="utf-8"
+        )
+
+    sess = start_pipeline(cfg, embed_fn=lambda ts: _hash_embed(ts, dim=64), live=False)
+    try:
+        update_pipeline_once(sess)
+        assert list(cfg.db_path.parent.glob("yaw.ivf.*")) != []
+
+        drop_pipeline(sess)
+        wal_path = Path(f"{cfg.db_path}-wal")
+        assert not wal_path.exists() or wal_path.stat().st_size == 0
+        with _open_ro(cfg.db_path) as conn:
+            assert list_user_tables(conn) == ()
+            assert int(conn.execute("PRAGMA freelist_count").fetchone()[0]) == 0
+        assert list(cfg.db_path.parent.glob("yaw.ivf.*")) == []
+        assert (
+            reconcile_index_tables(
+                sess.conn_mgr,
+                embedding_model=cfg.embedding_model,
+                task_mode=cfg.embedding_task_mode,
+                corpus_root=cfg.corpus_root,
+            )
+            is False
+        )
+    finally:
+        close_pipeline(sess)
+
+
+def test_wal_truncate_on_reconcile(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path / "p1c_wal", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "alpha.md").write_text("# Alpha\nArgon propellant feed line alphaone.\n", encoding="utf-8")
+    doc_b = cfg.corpus_root / "beta.md"
+    doc_b.write_text("# Beta\nXenon thruster gimbal betaone.\n", encoding="utf-8")
+    wal_path = Path(f"{cfg.db_path}-wal")
+
+    sess = start_pipeline(cfg, embed_fn=lambda ts: _hash_embed(ts, dim=16), live=False)
+    try:
+        update_pipeline_once(sess)
+        assert not wal_path.exists() or wal_path.stat().st_size == 0
+
+        # External reader pinning WAL snapshot must not stall reconcile_index_tables for busy_timeout (30s)
+        doc_b.unlink()
+        with _open_ro(cfg.db_path) as pinned_ro:
+            pinned_ro.execute("BEGIN DEFERRED")
+            pinned_ro.execute("SELECT count(*) FROM chunks").fetchone()
+            t0 = time.monotonic()
+            update_pipeline_once(sess)
+            elapsed = time.monotonic() - t0
+            pinned_ro.execute("COMMIT")
+        assert elapsed < 5.0
+        with sess.conn_mgr.readonly() as conn:
+            assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) == 30000
+
+        assert (
+            reconcile_index_tables(
+                sess.conn_mgr,
+                embedding_model=cfg.embedding_model,
+                task_mode=cfg.embedding_task_mode,
+                corpus_root=cfg.corpus_root,
+                optimize_fts=True,
+            )
+            is True
+        )
+        assert not wal_path.exists() or wal_path.stat().st_size == 0
+    finally:
+        close_pipeline(sess)
+
+
+def test_auto_vacuum_new_and_existing_db(tmp_path: Path) -> None:
+    db_path = tmp_path / "auto_vac" / "yaw.db"
+    fresh_mgr = open_managed_db(db_path)
+    try:
+        with fresh_mgr.readonly() as conn:
+            assert int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]) == 2
+    finally:
+        fresh_mgr.close()
+
+    existing_path = tmp_path / "existing_no_av.db"
+    raw_conn = sqlite3.connect(existing_path)
+    raw_conn.execute("CREATE TABLE dummy (id INTEGER PRIMARY KEY)")
+    raw_conn.commit()
+    raw_conn.close()
+
+    reopened = open_managed_db(existing_path)
+    try:
+        with reopened.readonly() as conn:
+            assert int(conn.execute("PRAGMA page_count").fetchone()[0]) > 0
+            assert int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]) == 0
+    finally:
+        reopened.close()
+
+
+def test_incremental_vacuum_reclaims_deleted_pages(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path / "p1c_vac", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None
+    cfg.corpus_root.mkdir(parents=True)
+    docs = []
+    for i in range(24):
+        p = cfg.corpus_root / f"vac_{i:02d}.md"
+        p.write_text(f"# Doc {i}\nTelemetry payload alpha{i} beta{i} gamma{i}.\n", encoding="utf-8")
+        docs.append(p)
+
+    sess = start_pipeline(cfg, embed_fn=lambda ts: _hash_embed(ts, dim=768), live=False)
+    try:
+        update_pipeline_once(sess)
+        with _open_ro(cfg.db_path) as conn:
+            pages_before = int(conn.execute("PRAGMA page_count").fetchone()[0])
+            assert pages_before > 10
+
+        for p in docs:
+            p.unlink()
+        update_pipeline_once(sess)
+        wal_path = Path(f"{cfg.db_path}-wal")
+        assert not wal_path.exists() or wal_path.stat().st_size == 0
+        with _open_ro(cfg.db_path) as conn:
+            assert int(conn.execute("PRAGMA freelist_count").fetchone()[0]) == 0
+            assert int(conn.execute("PRAGMA page_count").fetchone()[0]) < pages_before
+    finally:
+        close_pipeline(sess)
+
+
+def test_reconcile_raises_when_chunks_missing_with_orphan_tables(tmp_path: Path) -> None:
+    mgr = open_managed_db(tmp_path / "orphan.db")
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir(parents=True)
+    try:
+        with mgr.transaction() as conn:
+            conn.execute(
+                'CREATE VIRTUAL TABLE "chunk_fts" '
+                "USING fts5(title, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 1')"
+            )
+        with pytest.raises(YawRuntimeError) as exc_info:
+            reconcile_index_tables(mgr, embedding_model="m", task_mode="distinct-titled", corpus_root=corpus_dir)
+        assert exc_info.value.code == "CONSISTENCY_ERROR"
+    finally:
+        mgr.close()
+
+
+def test_pre_p1d_coco_lmdb_upgrade_rebuilds_cleanly(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path / "upgrade_pre_p1d", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None and cfg.state_dir is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "alpha.md").write_text("# Alpha\nCobalt telemetry upgrade line.\n", encoding="utf-8")
+    (cfg.corpus_root / "beta.md").write_text("# Beta\nXenon relay upgrade line.\n", encoding="utf-8")
+
+    db_path = cfg.db_path.resolve()
+    state_dir = resolve_coco_state_root(cfg.state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    app_name = f"yaw_{fingerprint_str(db_path.as_posix()).hex()[:12]}"
+
+    async def _run_legacy_mount_table_target() -> None:
+        mgr = open_managed_db(db_path)
+        ctx = coco.ContextProvider()
+        ctx.provide(pipeline_flow.SQLITE_DB, mgr)
+        env = coco.Environment(
+            settings=coco.Settings(db_path=state_dir),
+            context_provider=ctx,
+            event_loop=asyncio.get_running_loop(),
+        )
+        try:
+
+            @coco.fn
+            async def legacy_main() -> None:
+                schema = await sqlite.TableSchema[ChunkRow].from_class(ChunkRow, primary_key=["chunk_id"])
+                tbl = await sqlite.mount_table_target(pipeline_flow.SQLITE_DB, "chunks", schema)
+                tbl.declare_row(
+                    row=ChunkRow(1, b"\x00\x3c" * 4, "alpha.md", "h1", 1, 2, 0, 10, 1, 2, "Alpha"),
+                )
+
+            await coco.App(coco.AppConfig(name=app_name, environment=env), legacy_main).update(live=False).result()
+        finally:
+            env.close()
+            mgr.close()
+
+    asyncio.run(_run_legacy_mount_table_target())
+    assert (state_dir / "mdb" / "data.mdb").is_file()
+    assert not (state_dir / ".chunk_index_schema").exists()
+
+    sess = start_pipeline(cfg, embed_fn=lambda ts: _hash_embed(ts, dim=16), live=False)
+    try:
+        update_pipeline_once(sess)
+        assert (state_dir / ".chunk_index_schema").read_text(encoding="utf-8").strip() == CHUNK_INDEX_MODE
+        with _open_ro(db_path) as conn:
+            assert list_user_tables(conn) == (
+                "chunk_fts",
+                "chunk_vocab",
+                "chunks",
+                "citation_graph",
+                "embedding_meta",
+            )
+            assert int(conn.execute("SELECT count(*) FROM chunks").fetchone()[0]) == 2
+            assert int(conn.execute("SELECT count(*) FROM chunk_fts").fetchone()[0]) == 2
+            assert int(conn.execute("SELECT n_chunks FROM embedding_meta WHERE id = 1").fetchone()[0]) == 2
+            assert int(conn.execute("SELECT n_chunks FROM citation_graph WHERE id = 1").fetchone()[0]) == 2
+    finally:
+        close_pipeline(sess)
+
+
+def test_pre_p1d_sqlite_tables_without_lmdb_dropped_on_init_session(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path / "upgrade_db_only", chunk_size=300, chunk_overlap=0, min_chunk_size=10)
+    assert cfg.corpus_root is not None and cfg.db_path is not None and cfg.state_dir is not None
+    cfg.corpus_root.mkdir(parents=True)
+    (cfg.corpus_root / "alpha.md").write_text("# Alpha\nCobalt telemetry db-only upgrade.\n", encoding="utf-8")
+
+    pre_mgr = open_managed_db(cfg.db_path)
+    try:
+        with pre_mgr.transaction() as conn:
+            conn.execute("CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY)")
+            conn.execute("CREATE TABLE rabitq_index (id INTEGER PRIMARY KEY)")
+    finally:
+        pre_mgr.close()
+
+    state_dir = resolve_coco_state_root(cfg.state_dir)
+    assert not (state_dir / "mdb" / "data.mdb").exists()
+
+    sess = start_pipeline(cfg, embed_fn=lambda ts: _hash_embed(ts, dim=16), live=False)
+    try:
+        assert (state_dir / ".chunk_index_schema").read_text(encoding="utf-8").strip() == CHUNK_INDEX_MODE
+        with _open_ro(cfg.db_path) as conn:
+            assert list_user_tables(conn) == ()
+        update_pipeline_once(sess)
+        with _open_ro(cfg.db_path) as conn:
+            assert list_user_tables(conn) == (
+                "chunk_fts",
+                "chunk_vocab",
+                "chunks",
+                "citation_graph",
+                "embedding_meta",
+            )
+            assert int(conn.execute("SELECT count(*) FROM chunks").fetchone()[0]) == 1
+    finally:
+        close_pipeline(sess)
 
 
 def test_coco_lmdb_does_not_duplicate_embeddings_or_raw_prose(tmp_path: Path) -> None:

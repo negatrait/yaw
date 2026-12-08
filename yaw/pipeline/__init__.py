@@ -19,7 +19,10 @@ if TYPE_CHECKING:
         update_pipeline_once,
     )
     from yaw.pipeline.targets import (
+        CHUNK_INDEX_MODE,
+        CHUNK_INDEX_TABLES,
         SINK_TRACKER,
+        ChunkIndexEntry,
         ChunkRow,
         SinkMutationTracker,
         SourceChunk,
@@ -30,7 +33,10 @@ if TYPE_CHECKING:
     from yaw.pipeline.watch import open_pipeline_lifespan
 
 _PUBLIC_API: dict[str, str] = {
+    "CHUNK_INDEX_MODE": ".targets",
+    "CHUNK_INDEX_TABLES": ".targets",
     "CORPUS_ROOT": ".flow",
+    "ChunkIndexEntry": ".targets",
     "ChunkRow": ".targets",
     "EMBEDDER": ".embedder",
     "OpenAIBatchEmbedder": ".embedder",
@@ -56,7 +62,10 @@ _PUBLIC_API: dict[str, str] = {
 }
 
 __all__ = [
+    "CHUNK_INDEX_MODE",
+    "CHUNK_INDEX_TABLES",
     "CORPUS_ROOT",
+    "ChunkIndexEntry",
     "ChunkRow",
     "EMBEDDER",
     "OpenAIBatchEmbedder",

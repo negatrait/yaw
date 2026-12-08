@@ -1143,3 +1143,197 @@ def test_reconcile_index_tables_wal_snapshot_isolation_during_concurrent_chunk_i
         assert n_stored == 4
     finally:
         mgr.close()
+
+
+def test_ivf_chunk_emb_crc_sha256_and_digest_mismatch(tmp_path: Path) -> None:
+    assert retrieval_ivf.IVF_NBITS == 4
+    assert retrieval_ivf._META_MAGIC == b"YIV1"
+
+    rng = np.random.default_rng(131)
+    for row in rng.standard_normal((8, 64)).astype("<f2"):
+        ebytes = row.tobytes()
+        expected = int.from_bytes(hashlib.sha256(ebytes).digest()[:8], "little")
+        assert retrieval_ivf._chunk_emb_crc(ebytes) == expected
+        flipped = bytearray(ebytes)
+        flipped[-1] ^= 0x01
+        assert retrieval_ivf._chunk_emb_crc(bytes(flipped)) != expected
+
+    db_path = tmp_path / "crc_check.db"
+    _populate_synthetic_f16_db(db_path, 64, 64, seed=137)
+    n0, d0, sha0, _, mean0 = _db_ivf_state(db_path)
+    with contextlib.closing(open_readonly_db(db_path)) as ro:
+        assert sync_ivf_cache_from_conn(ro, n0, d0, mean0, sha0, 32.0, min_chunks=4) is True
+        published = retrieval_ivf._read_published_cache(db_path)
+        assert published is not None
+        gen0, meta0, _ = published
+        rows = ro.execute("SELECT embedding_f16 FROM chunks ORDER BY chunk_id ASC").fetchall()
+        expected_crcs = np.array([retrieval_ivf._chunk_emb_crc(bytes(r[0])) for r in rows], dtype=np.uint64)
+        assert np.array_equal(meta0.point_emb_crc, expected_crcs)
+
+        # Single-chunk digest mismatch in .meta forces point replacement (1 tombstone)
+        tampered_crcs = meta0.point_emb_crc.copy()
+        tampered_crcs[3] ^= np.uint64(1)
+        tampered_meta = replace(meta0, point_emb_crc=tampered_crcs)
+        (tmp_path / f"crc_check.ivf.{gen0}.meta").write_bytes(retrieval_ivf._encode_meta_bytes(tampered_meta))
+        assert sync_ivf_cache_from_conn(ro, n0, d0, mean0, sha0 + "-crc1", 32.0, min_chunks=4) is True
+        gen1, (_, _, _, s1, t1), _, _ = _read_current_ivf_meta(tmp_path, "crc_check")
+        assert gen1 != gen0
+        assert s1 == n0 + 1
+        assert t1 == 1
+
+
+def test_ivf_rejects_corrupted_vectors_in_sqlite(tmp_path: Path) -> None:
+    bad_len_db = tmp_path / "bad_len.db"
+    _populate_synthetic_f16_db(bad_len_db, 8, 64, seed=139)
+    with contextlib.closing(sqlite3.connect(bad_len_db)) as rw:
+        rw.execute(
+            "UPDATE chunks SET embedding_f16 = ? WHERE chunk_id = (SELECT MIN(chunk_id) FROM chunks)", (b"\x00\x01",)
+        )
+        rw.commit()
+    with contextlib.closing(open_readonly_db(bad_len_db)) as ro_bad, pytest.raises(YawRuntimeError) as exc_len:
+        sync_ivf_cache_from_conn(ro_bad, 8, 64, np.zeros(64, dtype=np.float32), "bad-len", 16.0, min_chunks=4)
+    assert exc_len.value.code == "CONSISTENCY_ERROR"
+
+    nan_db = tmp_path / "nan_vec.db"
+    _populate_synthetic_f16_db(nan_db, 8, 64, seed=141)
+    nan_vec = np.ones(64, dtype="<f2")
+    nan_vec[0] = np.float16("nan")
+    with contextlib.closing(sqlite3.connect(nan_db)) as rw:
+        rw.execute(
+            "UPDATE chunks SET embedding_f16 = ? WHERE chunk_id = (SELECT MIN(chunk_id) FROM chunks)",
+            (nan_vec.tobytes(),),
+        )
+        rw.commit()
+    with contextlib.closing(open_readonly_db(nan_db)) as ro_nan, pytest.raises(YawRuntimeError) as exc_nan:
+        sync_ivf_cache_from_conn(ro_nan, 8, 64, np.zeros(64, dtype=np.float32), "nan-vec", 16.0, min_chunks=4)
+    assert exc_nan.value.code == "CONSISTENCY_ERROR"
+
+
+def _write_zero_mean_tiny_db(db_path: Path, chunk_ids: list[int], dim: int, *, seed: int) -> NDArray[np.float32]:
+    assert len(chunk_ids) % 2 == 0
+    half = len(chunk_ids) // 2
+    rng = np.random.default_rng(seed)
+    pos = rng.standard_normal((half, dim)).astype(np.float32)
+    pos /= np.maximum(np.linalg.norm(pos, axis=1, keepdims=True), np.float32(1e-12))
+    vecs = np.vstack([pos, -pos]).astype("<f2")
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS chunks ("
+            "chunk_id INTEGER PRIMARY KEY, embedding_f16 BLOB NOT NULL, rel_path TEXT NOT NULL, "
+            "source_hash TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, "
+            "char_start INTEGER NOT NULL, char_end INTEGER NOT NULL, ast_island_start INTEGER NOT NULL, "
+            "ast_island_end INTEGER NOT NULL, title TEXT NOT NULL)"
+        )
+        conn.execute("DELETE FROM chunks")
+        conn.executemany(
+            "INSERT INTO chunks VALUES (?, ?, 'tiny.md', 'h', 1, 2, 0, 10, 1, 2, 'Tiny')",
+            [(cid, vecs[i].tobytes()) for i, cid in enumerate(chunk_ids)],
+        )
+        conn.commit()
+    return vecs.astype(np.float32)
+
+
+def _sync_and_assert_tiny_rebuild(
+    db_path: Path, prev_gen: str, expected_n: int, *, sha_suffix: str = ""
+) -> tuple[str, CoarseIvfIndex]:
+    with contextlib.closing(open_readonly_db(db_path)) as ro:
+        n, d, sha, cids, mean_vec = _db_ivf_state(db_path)
+        assert n == expected_n
+        assert sync_ivf_cache_from_conn(ro, n, d, mean_vec, sha + sha_suffix, 16.0, min_chunks=4) is True
+        gen, (_, _, _, n_stored, n_tomb), _, _ = _read_current_ivf_meta(db_path.parent, db_path.stem)
+        assert gen != prev_gen
+        assert n_stored == expected_n
+        assert n_tomb == 0
+        ivf = load_or_build_coarse_ivf(ro, n, d, mean_vec, cids, sha + sha_suffix, min_chunks=4)
+        assert ivf is not None
+        assert ivf.point_to_pos is None
+        assert ivf.n_chunks == expected_n
+        return gen, ivf
+
+
+def test_ivf_tiny_corpus_full_replacement_rebuilds_zero_tombstones(tmp_path: Path) -> None:
+    dim = 64
+    db_path = tmp_path / "tiny_replace.db"
+    cids_a = [10, 20, 30, 40, 50, 60, 70, 80]
+    _write_zero_mean_tiny_db(db_path, cids_a, dim, seed=151)
+    gen0, _ = _sync_and_assert_tiny_rebuild(db_path, "", 8)
+    _, _, _, _, mean0 = _db_ivf_state(db_path)
+
+    # 1. Replace all 8 vectors in-place (same chunk_ids, near-zero mean shift) -> full rebuild, 0 tombstones
+    vecs_b = _write_zero_mean_tiny_db(db_path, cids_a, dim, seed=157)
+    _, _, _, _, mean1 = _db_ivf_state(db_path)
+    assert float(np.linalg.norm(mean1 - mean0)) < 1e-4
+    gen1, ivf1 = _sync_and_assert_tiny_rebuild(db_path, gen0, 8)
+    cos1, valid1 = ivf_query_cosines(ivf1, transform_vectors(vecs_b[0:1], mean1)[0], k=8, nprobe=2)
+    assert 0 in valid1
+    assert cos1[0] > 0.7
+
+    # 2. Replace all 8 chunk_ids (near-zero mean shift) -> full rebuild, 0 tombstones
+    _write_zero_mean_tiny_db(db_path, [101, 102, 103, 104, 105, 106, 107, 108], dim, seed=163)
+    gen2, _ = _sync_and_assert_tiny_rebuild(db_path, gen1, 8)
+
+    # 3. Legacy blake2b digests in .meta on tiny corpus -> full rebuild, 0 tombstones with SHA-256 CRCs
+    published2 = retrieval_ivf._read_published_cache(db_path)
+    assert published2 is not None
+    _, meta2, _ = published2
+    with contextlib.closing(open_readonly_db(db_path)) as ro:
+        rows2 = ro.execute("SELECT embedding_f16 FROM chunks ORDER BY chunk_id ASC").fetchall()
+    legacy_crcs = np.array(
+        [int.from_bytes(hashlib.blake2b(bytes(r[0]), digest_size=8).digest(), "little") for r in rows2],
+        dtype=np.uint64,
+    )
+    (tmp_path / f"tiny_replace.ivf.{gen2}.meta").write_bytes(
+        retrieval_ivf._encode_meta_bytes(replace(meta2, point_emb_crc=legacy_crcs))
+    )
+    _sync_and_assert_tiny_rebuild(db_path, gen2, 8, sha_suffix="-upgrade")
+    published3 = retrieval_ivf._read_published_cache(db_path)
+    assert published3 is not None
+    expected_crcs = np.array([retrieval_ivf._chunk_emb_crc(bytes(r[0])) for r in rows2], dtype=np.uint64)
+    assert np.array_equal(published3[1].point_emb_crc, expected_crcs)
+
+
+def test_ivf_tiny_corpus_partial_edit_and_empty_delta_guards(tmp_path: Path) -> None:
+    dim = 64
+    db_path = tmp_path / "tiny_partial.db"
+    cids = [10, 20, 30, 40, 50, 60, 70, 80]
+    vecs0 = _write_zero_mean_tiny_db(db_path, cids, dim, seed=173)
+    gen0, _ = _sync_and_assert_tiny_rebuild(db_path, "", 8)
+
+    # 1. Replacing 1 of 8 vectors (small mean shift) syncs incrementally with 1 tombstone
+    v0_edit = vecs0[0] + np.float32(0.08) * vecs0[1]
+    v0_edit = (v0_edit / np.linalg.norm(v0_edit)).astype("<f2")
+    with contextlib.closing(sqlite3.connect(db_path)) as rw:
+        rw.execute("UPDATE chunks SET embedding_f16 = ? WHERE chunk_id = ?", (v0_edit.tobytes(), cids[0]))
+        rw.commit()
+    with contextlib.closing(open_readonly_db(db_path)) as ro:
+        n1, d1, sha1, cids1, mean1 = _db_ivf_state(db_path)
+        assert sync_ivf_cache_from_conn(ro, n1, d1, mean1, sha1, 16.0, min_chunks=4) is True
+        gen1, (_, _, _, s1, t1), _, _ = _read_current_ivf_meta(tmp_path, "tiny_partial")
+        assert gen1 != gen0
+        assert s1 == 9
+        assert t1 == 1
+
+    # 2. Replacing 5 of 8 vectors exceeds tiny-corpus tombstone/churn cap -> full rebuild, 0 tombstones
+    vecs_new = _write_zero_mean_tiny_db(db_path, cids, dim, seed=179)
+    vecs_partial = vecs0.copy()
+    vecs_partial[0] = v0_edit.astype(np.float32)
+    vecs_partial[:5] = vecs_new[:5]
+    with contextlib.closing(sqlite3.connect(db_path)) as rw:
+        rw.executemany(
+            "UPDATE chunks SET embedding_f16 = ? WHERE chunk_id = ?",
+            [(vecs_partial[i].astype("<f2").tobytes(), cids[i]) for i in range(8)],
+        )
+        rw.commit()
+    _sync_and_assert_tiny_rebuild(db_path, gen1, 8)
+
+    # 3. Direct _compute_delta_plan / _diff_live_ivf_points guard: n_prev_live == 0 or n_chunks == 0 returns None
+    published = retrieval_ivf._read_published_cache(db_path)
+    assert published is not None
+    _, meta_cur, _ = published
+    no_live_meta = replace(meta_cur, point_chunk_ids=np.full(8, -1, dtype=np.int64), n_tombstones=8)
+    assert (
+        retrieval_ivf._compute_delta_plan(no_live_meta, cids1, meta_cur.point_emb_crc, meta_cur.mean_vec, 16.0) is None
+    )
+    empty_cids = np.zeros(0, dtype=np.int64)
+    empty_crc = np.zeros(0, dtype=np.uint64)
+    assert retrieval_ivf._compute_delta_plan(meta_cur, empty_cids, empty_crc, meta_cur.mean_vec, 16.0) is None

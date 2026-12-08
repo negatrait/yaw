@@ -72,7 +72,7 @@ def _resolve_db_path(conn: sqlite3.Connection) -> Path | None:
 
 
 def _chunk_emb_crc(ebytes: bytes) -> int:
-    return int.from_bytes(hashlib.blake2b(ebytes, digest_size=8).digest(), "little")
+    return int.from_bytes(hashlib.sha256(ebytes).digest()[:8], "little")
 
 
 def _encode_meta_bytes(meta: _IvfCacheMeta) -> bytes:
@@ -395,6 +395,35 @@ def _scan_chunk_digests(
     return cids, crcs
 
 
+def _diff_live_ivf_points(
+    meta: _IvfCacheMeta,
+    cur_cids: NDArray[np.int64],
+    cur_crc: NDArray[np.uint64],
+) -> tuple[NDArray[np.int64], NDArray[np.intp]] | None:
+    n_chunks = int(cur_cids.size)
+    live_pids = np.flatnonzero(meta.point_chunk_ids >= 0)
+    n_prev_live = int(live_pids.size)
+    if n_chunks == 0 or n_prev_live == 0:
+        return None
+    live_cids = meta.point_chunk_ids[live_pids]
+    live_crcs = meta.point_emb_crc[live_pids]
+    pos = np.searchsorted(cur_cids, live_cids)
+    clamped = np.minimum(pos, n_chunks - 1)
+    in_cur = (pos < n_chunks) & (cur_cids[clamped] == live_cids)
+    kept_mask = np.zeros_like(in_cur)
+    if bool(in_cur.any()):
+        kept_mask[in_cur] = cur_crc[pos[in_cur]] == live_crcs[in_cur]
+    removed_pids = live_pids[~kept_mask].astype(np.int64, copy=False)
+    if int(removed_pids.size) == n_prev_live:
+        return None
+    already_live = np.zeros(n_chunks, dtype=bool)
+    if bool(kept_mask.any()):
+        already_live[pos[kept_mask]] = True
+    if int(np.count_nonzero(already_live)) != int(np.count_nonzero(kept_mask)):
+        return None
+    return removed_pids, np.flatnonzero(~already_live)
+
+
 def _compute_delta_plan(
     meta: _IvfCacheMeta,
     cur_cids: NDArray[np.int64],
@@ -402,37 +431,25 @@ def _compute_delta_plan(
     mean_vec: NDArray[np.float32],
     d_eff: float,
 ) -> tuple[NDArray[np.int64], NDArray[np.intp]] | None:
+    diff = _diff_live_ivf_points(meta, cur_cids, cur_crc)
+    if diff is None:
+        return None
+    removed_pids, added_indices = diff
     n_chunks = int(cur_cids.size)
-    live_pids = np.flatnonzero(meta.point_chunk_ids >= 0)
-    if live_pids.size == 0:
-        removed_pids = np.zeros(0, dtype=np.int64)
-        added_indices = np.arange(n_chunks, dtype=np.intp)
-    else:
-        live_cids = meta.point_chunk_ids[live_pids]
-        live_crcs = meta.point_emb_crc[live_pids]
-        pos = np.searchsorted(cur_cids, live_cids)
-        clamped = np.minimum(pos, n_chunks - 1)
-        in_cur = (pos < n_chunks) & (cur_cids[clamped] == live_cids)
-        kept_mask = np.zeros_like(in_cur)
-        if bool(in_cur.any()):
-            kept_mask[in_cur] = cur_crc[pos[in_cur]] == live_crcs[in_cur]
-        removed_pids = live_pids[~kept_mask].astype(np.int64, copy=False)
-        already_live = np.zeros(n_chunks, dtype=bool)
-        if bool(kept_mask.any()):
-            already_live[pos[kept_mask]] = True
-        if int(np.count_nonzero(already_live)) != int(np.count_nonzero(kept_mask)):
-            return None
-        added_indices = np.flatnonzero(~already_live)
-
     mean_shift = float(np.linalg.norm(mean_vec.astype(np.float64) - meta.mean_vec.astype(np.float64)))
     if mean_shift > math.exp(-2.0) / math.sqrt(max(2.0, d_eff)):
         return None
-    if (meta.n_tombstones + int(removed_pids.size)) > max(64, n_chunks // 10):
+    if n_chunks <= 64:
+        tombstone_cap = churn_cap = max(4, n_chunks // 2)
+    else:
+        tombstone_cap = max(64, n_chunks // 10)
+        churn_cap = max(64, n_chunks // 4)
+    if (meta.n_tombstones + int(removed_pids.size)) > tombstone_cap:
         return None
     target_clusters = _ivf_num_clusters(n_chunks)
     if abs(target_clusters - meta.num_clusters) > max(4, meta.num_clusters // 4):
         return None
-    if (int(removed_pids.size) + int(added_indices.size)) > max(64, n_chunks // 4):
+    if (int(removed_pids.size) + int(added_indices.size)) > churn_cap:
         return None
     return removed_pids, added_indices
 
