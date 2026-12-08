@@ -67,8 +67,8 @@ Read-only audit of the prior `HRSS-BF` kernel (`yaw/retrieval/*.py`, including t
 
 ### Resolved & Falsified Pre-`P7` Milestones
 - **`[RETIRED / RESOLVED — Champion B Sprint P7]` Stage 4 (`ddk`), `P1b`, `P2a`/`P2b`, `P3`, `P4`/`P4b`/`P4c`, `P5a–P5c`, `P4d`, `P4e`, `H1/H2`:** All `AG(3,2)` forest / `ddk` / Walsh-block work is archived in [roadmap.md](roadmap.md) alongside the `P4d`/`P4e` (`F1a` promoted; `S1c` superseded) and `H1/H2` falsifications (`0` `forest.py` LOC in production).
-- **`[DONE — Sprint P2c]` Single-HTTP Batched Title-Facet Max-Pool (`P2c_stage1_maxpool`):** Shipped inside Champion B (`extract_verified_tref_titles`, `score_rays`, `recall_ops.py`).
-- **`[DONE — Step 5b]` Interactive Planetarium & Public Naming (`docs/assets/planetarium_tangent_viz.html`, `README.md`):** Reauthored 1:1 to Champion B with real `2wikimultihopqa` + `yaw/` code index traces, 6-channel nat breakdowns, `D1`/`H_hyper`/`E1e` lenses, and Adaptive Graph Retrieval public framing.
+- **`[RETIRED / RESOLVED — G3]` Single-HTTP Batched Title-Facet Max-Pool (`P2c_stage1_maxpool`):** Retired in `G3` (`score_rays = [q_hat]` only).
+- **`[DONE — G3]` Cellular Sheaf Explanatory Forest + Conditioned `E1e` & Reauthored Planetarium (`yaw/retrieval/sheaf_forest.py`, `docs/assets/planetarium_tangent_viz.html`):** Promoted `G3` (`AG(3,2)` 14-plane biplane over `Z_chunk` SVD, Kron-closed Pythagorean `Walk`, and `Lex` seeding `prefix_pos` into `E1e`) and reauthored the Planetarium 1:1 to `G3` (`#1 Changed It -> #2 Nicki Minaj`).
 - **`[DONE — Sprints P1a/P1c/P1d & Step 5b]` Storage, WAL & Doc Hygiene:** SHA-NI `_chunk_emb_crc`, `CHUNK_INDEX_TABLES` two-level `coco.TargetHandler`, `yaw.db-wal = 0 B` idle checkpointing, and corrected `128-bit BLAKE2b` `fingerprint_str` wording in [roadmap.md](roadmap.md).
 
 ### Open Post-Sprint-`P7` Geometric Opportunities (`0` Speculative Prod LOC Until Gated)

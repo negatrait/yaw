@@ -39,15 +39,15 @@
 <text x="68" y="174.0" text-anchor="end" class="t-num-sm">1.0</text>
 <line x1="76.0" y1="512" x2="688.0" y2="512" stroke="#94a3b8" stroke-width="1"/>
 <rect x="83.5" y="294.3" width="11.5" height="217.7" rx="2" fill="#94a3b8"/>
-<rect x="97.0" y="250.0" width="11.5" height="262.0" rx="2" fill="#38bdf8"/>
+<rect x="97.0" y="244.8" width="11.5" height="267.2" rx="2" fill="#38bdf8"/>
 <rect x="114.5" y="269.3" width="11.5" height="242.7" rx="2" fill="#64748b"/>
-<rect x="128.0" y="186.9" width="11.5" height="325.1" rx="2" fill="#0ea5e9"/>
+<rect x="128.0" y="186.3" width="11.5" height="325.7" rx="2" fill="#0ea5e9"/>
 <rect x="145.5" y="243.3" width="11.5" height="268.7" rx="2" fill="#475569"/>
-<rect x="159.0" y="171.8" width="11.5" height="340.2" rx="2" fill="#059669"/>
-<text x="164.8" y="166.8" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.995</text>
+<rect x="159.0" y="171.5" width="11.5" height="340.5" rx="2" fill="#059669"/>
+<text x="164.8" y="166.5" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.995</text>
 <text x="127.0" y="530" text-anchor="middle" class="t-lbl">2Wiki</text>
 <rect x="185.5" y="274.3" width="11.5" height="237.7" rx="2" fill="#94a3b8"/>
-<rect x="199.0" y="216.8" width="11.5" height="295.2" rx="2" fill="#38bdf8"/>
+<rect x="199.0" y="225.2" width="11.5" height="286.8" rx="2" fill="#38bdf8"/>
 <rect x="216.5" y="211.3" width="11.5" height="300.7" rx="2" fill="#64748b"/>
 <rect x="230.0" y="185.3" width="11.5" height="326.7" rx="2" fill="#0ea5e9"/>
 <rect x="247.5" y="181.9" width="11.5" height="330.1" rx="2" fill="#475569"/>
@@ -55,36 +55,36 @@
 <text x="266.8" y="169.5" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.987</text>
 <text x="229.0" y="530" text-anchor="middle" class="t-lbl">HotpotQA</text>
 <rect x="287.5" y="368.8" width="11.5" height="143.2" rx="2" fill="#94a3b8"/>
-<rect x="301.0" y="329.2" width="11.5" height="182.8" rx="2" fill="#38bdf8"/>
+<rect x="301.0" y="337.4" width="11.5" height="174.6" rx="2" fill="#38bdf8"/>
 <rect x="318.5" y="322.8" width="11.5" height="189.2" rx="2" fill="#64748b"/>
-<rect x="332.0" y="272.9" width="11.5" height="239.1" rx="2" fill="#0ea5e9"/>
+<rect x="332.0" y="274.9" width="11.5" height="237.1" rx="2" fill="#0ea5e9"/>
 <rect x="349.5" y="266.1" width="11.5" height="245.9" rx="2" fill="#475569"/>
-<rect x="363.0" y="226.5" width="11.5" height="285.5" rx="2" fill="#059669"/>
-<text x="368.8" y="221.5" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.835</text>
+<rect x="363.0" y="225.8" width="11.5" height="286.2" rx="2" fill="#059669"/>
+<text x="368.8" y="220.8" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.837</text>
 <text x="331.0" y="530" text-anchor="middle" class="t-lbl">MuSiQue</text>
 <rect x="389.5" y="389.1" width="11.5" height="122.9" rx="2" fill="#94a3b8"/>
-<rect x="403.0" y="376.4" width="11.5" height="135.6" rx="2" fill="#38bdf8"/>
+<rect x="403.0" y="369.2" width="11.5" height="142.8" rx="2" fill="#38bdf8"/>
 <rect x="420.5" y="290.1" width="11.5" height="221.9" rx="2" fill="#64748b"/>
-<rect x="434.0" y="273.2" width="11.5" height="238.8" rx="2" fill="#0ea5e9"/>
+<rect x="434.0" y="273.9" width="11.5" height="238.1" rx="2" fill="#0ea5e9"/>
 <rect x="451.5" y="178.2" width="11.5" height="333.8" rx="2" fill="#475569"/>
-<rect x="465.0" y="177.1" width="11.5" height="334.9" rx="2" fill="#059669"/>
-<text x="470.8" y="172.1" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.979</text>
+<rect x="465.0" y="176.8" width="11.5" height="335.2" rx="2" fill="#059669"/>
+<text x="470.8" y="171.8" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.980</text>
 <text x="433.0" y="530" text-anchor="middle" class="t-lbl">NQ</text>
 <rect x="491.5" y="385.9" width="11.5" height="126.1" rx="2" fill="#94a3b8"/>
-<rect x="505.0" y="353.6" width="11.5" height="158.4" rx="2" fill="#38bdf8"/>
+<rect x="505.0" y="355.8" width="11.5" height="156.2" rx="2" fill="#38bdf8"/>
 <rect x="522.5" y="342.9" width="11.5" height="169.1" rx="2" fill="#64748b"/>
-<rect x="536.0" y="282.7" width="11.5" height="229.3" rx="2" fill="#0ea5e9"/>
+<rect x="536.0" y="283.4" width="11.5" height="228.6" rx="2" fill="#0ea5e9"/>
 <rect x="553.5" y="316.6" width="11.5" height="195.4" rx="2" fill="#475569"/>
-<rect x="567.0" y="213.2" width="11.5" height="298.8" rx="2" fill="#059669"/>
-<text x="572.8" y="208.2" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.874</text>
+<rect x="567.0" y="213.0" width="11.5" height="299.0" rx="2" fill="#059669"/>
+<text x="572.8" y="208.0" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.874</text>
 <text x="535.0" y="530" text-anchor="middle" class="t-lbl">PopQA</text>
 <rect x="593.5" y="342.5" width="11.5" height="169.5" rx="2" fill="#94a3b8"/>
-<rect x="607.0" y="305.2" width="11.5" height="206.8" rx="2" fill="#38bdf8"/>
+<rect x="607.0" y="306.5" width="11.5" height="205.5" rx="2" fill="#38bdf8"/>
 <rect x="624.5" y="287.3" width="11.5" height="224.7" rx="2" fill="#64748b"/>
-<rect x="638.0" y="240.2" width="11.5" height="271.8" rx="2" fill="#0ea5e9"/>
+<rect x="638.0" y="240.7" width="11.5" height="271.3" rx="2" fill="#0ea5e9"/>
 <rect x="655.5" y="237.2" width="11.5" height="274.8" rx="2" fill="#475569"/>
-<rect x="669.0" y="192.6" width="11.5" height="319.4" rx="2" fill="#059669"/>
-<text x="674.8" y="187.6" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.934</text>
+<rect x="669.0" y="192.3" width="11.5" height="319.7" rx="2" fill="#059669"/>
+<text x="674.8" y="187.3" text-anchor="middle" class="t-num-sm" style="fill:#047857;font-weight:700">0.935</text>
 <text x="637.0" y="530" text-anchor="middle" class="t-lbl" style="font-weight:700;fill:#0f172a">Macro</text>
 <line x1="76.0" y1="244.5" x2="688.0" y2="244.5" stroke="#dc2626" stroke-width="1.5" stroke-dasharray="5,4"/>
 <rect x="80" y="228.5" width="242" height="14" rx="3" fill="#fef2f2" stroke="#fecaca"/>
@@ -94,41 +94,41 @@
 <text x="742" y="118" class="t-sm">4,970 Qs | RRF k=20 vs YAW k_mean=20.00</text>
 <text x="780" y="147" text-anchor="end" class="t-lbl">R@1</text>
 <rect x="788" y="134" width="51.1" height="8" rx="2" fill="#94a3b8"/>
-<rect x="788" y="143" width="57.6" height="8" rx="2" fill="#059669"/>
-<text x="851.6" y="146" class="t-num-sm">0.319 -&gt; 0.360 <tspan style="fill:#047857;font-weight:700">(+0.0406)</tspan></text>
+<rect x="788" y="143" width="58.2" height="8" rx="2" fill="#059669"/>
+<text x="852.2" y="146" class="t-num-sm">0.319 -&gt; 0.364 <tspan style="fill:#047857;font-weight:700">(+0.0447)</tspan></text>
 <text x="780" y="177" text-anchor="end" class="t-lbl">R@2</text>
 <rect x="788" y="164" width="79.3" height="8" rx="2" fill="#94a3b8"/>
-<rect x="788" y="173" width="96.8" height="8" rx="2" fill="#059669"/>
-<text x="890.8" y="176" class="t-num-sm">0.496 -&gt; 0.605 <tspan style="fill:#047857;font-weight:700">(+0.1090)</tspan></text>
+<rect x="788" y="173" width="96.1" height="8" rx="2" fill="#059669"/>
+<text x="890.1" y="176" class="t-num-sm">0.496 -&gt; 0.601 <tspan style="fill:#047857;font-weight:700">(+0.1052)</tspan></text>
 <text x="780" y="207" text-anchor="end" class="t-lbl">R@5</text>
 <rect x="788" y="194" width="105.1" height="8" rx="2" fill="#94a3b8"/>
-<rect x="788" y="203" width="127.2" height="8" rx="2" fill="#059669"/>
-<text x="921.2" y="206" class="t-num-sm">0.657 -&gt; 0.795 <tspan style="fill:#047857;font-weight:700">(+0.1377)</tspan></text>
+<rect x="788" y="203" width="126.9" height="8" rx="2" fill="#059669"/>
+<text x="920.9" y="206" class="t-num-sm">0.657 -&gt; 0.793 <tspan style="fill:#047857;font-weight:700">(+0.1361)</tspan></text>
 <text x="780" y="237" text-anchor="end" class="t-lbl">R@10</text>
 <rect x="788" y="224" width="121.2" height="8" rx="2" fill="#94a3b8"/>
-<rect x="788" y="233" width="144.1" height="8" rx="2" fill="#059669"/>
-<text x="938.1" y="236" class="t-num-sm">0.757 -&gt; 0.901 <tspan style="fill:#047857;font-weight:700">(+0.1436)</tspan></text>
+<rect x="788" y="233" width="144.6" height="8" rx="2" fill="#059669"/>
+<text x="938.6" y="236" class="t-num-sm">0.757 -&gt; 0.904 <tspan style="fill:#047857;font-weight:700">(+0.1463)</tspan></text>
 <text x="780" y="267" text-anchor="end" class="t-lbl">R@20</text>
 <rect x="788" y="254" width="128.6" height="8" rx="2" fill="#94a3b8"/>
-<rect x="788" y="263" width="149.4" height="8" rx="2" fill="#059669"/>
-<text x="943.4" y="266" class="t-num-sm">0.804 -&gt; 0.934 <tspan style="fill:#047857;font-weight:700">(+0.1304)</tspan></text>
+<rect x="788" y="263" width="149.6" height="8" rx="2" fill="#059669"/>
+<text x="943.6" y="266" class="t-num-sm">0.804 -&gt; 0.935 <tspan style="fill:#047857;font-weight:700">(+0.1312)</tspan></text>
 <rect x="726" y="314" width="386" height="238" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
 <text x="742" y="338" class="t-h2">E2E Eval Latency (p50 ms) &amp; Storage</text>
 <text x="800" y="371" text-anchor="end" class="t-lbl">2Wiki</text>
-<rect x="808" y="358" width="109.2" height="15" rx="3" fill="#0ea5e9"/>
-<text x="923.2" y="370" class="t-num-sm">55.2 ms (p95 72.0)</text>
+<rect x="808" y="358" width="114.9" height="15" rx="3" fill="#0ea5e9"/>
+<text x="928.9" y="370" class="t-num-sm">64.0 ms (p95 79.7)</text>
 <text x="800" y="397" text-anchor="end" class="t-lbl">HotpotQA</text>
-<rect x="808" y="384" width="121.7" height="15" rx="3" fill="#0ea5e9"/>
-<text x="935.7" y="396" class="t-num-sm">61.5 ms (p95 86.3)</text>
+<rect x="808" y="384" width="127.1" height="15" rx="3" fill="#0ea5e9"/>
+<text x="941.1" y="396" class="t-num-sm">70.8 ms (p95 87.7)</text>
 <text x="800" y="423" text-anchor="end" class="t-lbl">MuSiQue</text>
 <rect x="808" y="410" width="165.0" height="15" rx="3" fill="#0ea5e9"/>
-<text x="979.0" y="422" class="t-num-sm">83.4 ms (p95 126.4)</text>
+<text x="979.0" y="422" class="t-num-sm">91.9 ms (p95 181.7)</text>
 <text x="800" y="449" text-anchor="end" class="t-lbl">NQ</text>
-<rect x="808" y="436" width="144.8" height="15" rx="3" fill="#0ea5e9"/>
-<text x="958.8" y="448" class="t-num-sm">73.2 ms (p95 106.7)</text>
+<rect x="808" y="436" width="132.0" height="15" rx="3" fill="#0ea5e9"/>
+<text x="946.0" y="448" class="t-num-sm">73.5 ms (p95 85.9)</text>
 <text x="800" y="475" text-anchor="end" class="t-lbl">PopQA</text>
-<rect x="808" y="462" width="132.2" height="15" rx="3" fill="#0ea5e9"/>
-<text x="946.2" y="474" class="t-num-sm">66.8 ms (p95 80.0)</text>
-<text x="742" y="508" class="t-sm">Macro R@20 = 0.9339 | AllGold = 0.8577 | k_mean = 20.0</text>
+<rect x="808" y="462" width="145.1" height="15" rx="3" fill="#0ea5e9"/>
+<text x="959.1" y="474" class="t-num-sm">80.8 ms (p95 119.5)</text>
+<text x="742" y="508" class="t-sm">Macro R@20 = 0.9347 | AllGold = 0.8596 | k_mean = 20.0</text>
 <text x="742" y="528" class="t-num-sm">49,787 chunks: 3628.8 B SQLite + 471.6 B .ivf = 4100.4 B/chk</text>
 </svg>

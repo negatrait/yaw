@@ -31,35 +31,39 @@ uv run --locked python -m scripts.watchdog --once [--artifact-dir PATH]
 
 ## 3. Verified Measurements
 
-### Adaptive Graph Retrieval — Champion B (`4,970` Qs, Confirmatory Disjoint)
-Evaluated on shipped **Champion B** (Stage I 4-bit `.ivf` + Beta-tail LUTs + `P2c` batched title max-pool + `F1a` phrase/`NEAR/8` excess-IDF spans + `H0a64` centered frontier, Stage II `P3a` probed-support $T_u \mathbb{S}^{D-1}$ tangent steering + `L4c` Noisy-OR cyclic diffusion, Stage III `D1` `tv_scale` orthogonal residual ray + `H_hyper` dynamic hyperedges + `E1e` Boolean-lattice greedy set cover with `lat_full` adaptive cutoff cap `20`; `embed_calls/Q == 1`, `0` `Keff`, `0` 1-bit `rabitq_index`, `0` `explanatory forest`) under `--mode retrieval --full-corpus --disjoint --no-enable-scout` (`embeddinggemma-2` 768-dim, `994` gold-doc-disjoint queries/dataset = `4,970` total across `45,895` docs / `49,787` chunks, `k_mean = 20.0 (20, 20)` under explicit `top_k=20`, `integrity.passed = true`, `dpr_fallback_count = 0`, idle `yaw.db-wal = 0 B`):
+### Adaptive Graph Retrieval — `G3` Cellular Sheaf Forest + Conditioned `E1e` (`4,970` Qs, Confirmatory Disjoint)
+Evaluated on shipped **`G3`** (Stage I 4-bit `.ivf` + Beta-tail LUTs + `F1a` phrase/`NEAR/8` excess-IDF spans + `H0a64` centered frontier, `P2c` retired; Stage II `P3a` probed-support $T_u \mathbb{S}^{D-1}$ tangent steering + `L4c` Noisy-OR cyclic diffusion; Stage III `D1` `tv_scale` orthogonal residual ray + `H_hyper` dynamic hyperedges + `G3` 14-plane `AG(3,2)` Cellular Sheaf explanatory forest over `Z_chunk` SVD / Kron-closed FWHT `Walk` / FWHT `Lex` seeding `prefix_pos` into conditioned `E1e` Boolean-lattice greedy set cover; `embed_calls/Q == 1`, `0` `Keff`, `0` 1-bit `rabitq_index`) under `--mode retrieval --full-corpus --disjoint --no-enable-scout` (`embeddinggemma-2` 768-dim, `994` gold-doc-disjoint queries/dataset = `4,970` total across `45,895` docs / `49,787` chunks, `k_mean = 20.0 (20, 20)` under explicit `top_k=20`, `integrity.passed = true`, `dpr_fallback_count = 0`, idle `yaw.db-wal = 0 B`):
 
-![YAW Champion B 4,970-Query Disjoint Benchmark](assets/retrieval_benchmarks.svg)
+![YAW G3 4,970-Query Disjoint Benchmark](assets/retrieval_benchmarks.svg)
 
 | Dataset (`docs`) | Chunks | `R@1` | `R@2` | `R@5` | `R@10` | `R@20` | `RRF R@5 / R@20` | `DPR R@5 / R@20` | `k_mean` (`p50`, `max`) | `MRR*` | `AllGold` | E2E `p50 / p95` (ms) | `idx / eval` (s) | Disk `B/chunk` (`SQLite + .ivf`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `2wikimultihopqa` (`6,119`) | `6,980` | `0.4271` | `0.7661` | `0.9505` | `0.9847` | `0.9947` | `0.7095 / 0.7857` | `0.7118 / 0.7872` | `20.0` (`20`, `20`) | `0.9854` | `0.9839` | `55.2 / 72.0` | `82.02 / 73.66` | `4,136.17` (`3,654.71 + 481.46`) |
-| `hotpotqa` (`9,811`) | `10,785` | `0.4547` | `0.8632` | `0.9552` | `0.9769` | `0.9869` | `0.8793 / 0.9653` | `0.9034 / 0.9628` | `20.0` (`20`, `20`) | `0.9489` | `0.9748` | `61.5 / 86.3` | `225.57 / 88.82` | `4,107.35` (`3,637.22 + 470.13`) |
-| `musique` (`11,656`) | `12,511` | `0.3202` | `0.5346` | `0.6992` | `0.7736` | `0.8349` | `0.5532 / 0.7191` | `0.5388 / 0.7098` | `20.0` (`20`, `20`) | `0.8678` | `0.6348` | `83.4 / 126.4` | `137.50 / 123.01` | `3,969.83` (`3,504.08 + 465.75`) |
-| `nq` (`9,633`) | `9,633` | `0.2368` | `0.3965` | `0.6983` | `0.9332` | `0.9792` | `0.6488 / 0.9761` | `0.6934 / 0.9769` | `20.0` (`20`, `20`) | `0.7852` | `0.9457` | `73.2 / 106.7` | `125.73 / 94.18` | `4,329.79` (`3,857.89 + 471.90`) |
-| `popqa` (`8,676`) | `9,878` | `0.3607` | `0.4633` | `0.6705` | `0.8360` | `0.8737` | `0.4945 / 0.5714` | `0.5025 / 0.5936` | `20.0` (`20`, `20`) | `0.8414` | `0.7495` | `66.8 / 80.0` | `109.93 / 81.34` | `4,009.04` (`3,535.80 + 473.24`) |
-| **Macro / Weighted** | **`49,787`** | **`0.3599`** | **`0.6047`** | **`0.7947`** | **`0.9009`** | **`0.9339`** | `0.6571 / 0.8035` | `0.6700 / 0.8061` | **`20.0`** (`20`, `20`) | **`0.8857`** | **`0.8577`** | **`67.6 / 102.7`** (`55.2–83.4 / 72.0–126.4`; macro `68.02 / 94.28`) | **`680.75 / 461.01`** | **`4,100.37`** (`3,628.79 + 471.58`) |
+| `2wikimultihopqa` (`6,119`) | `6,980` | `0.4313` | `0.7812` | `0.9525` | `0.9874` | `0.9955` | `0.7095 / 0.7857` | `0.7118 / 0.7872` | `20.0` (`20`, `20`) | `0.9899` | `0.9859` | `64.0 / 79.7` | `5.50 / 144.39` | `4,136.17` (`3,654.71 + 481.46`) |
+| `hotpotqa` (`9,811`) | `10,785` | `0.4623` | `0.8385` | `0.9552` | `0.9769` | `0.9869` | `0.8793 / 0.9653` | `0.9034 / 0.9628` | `20.0` (`20`, `20`) | `0.9569` | `0.9748` | `70.8 / 87.7` | `7.95 / 189.90` | `4,107.35` (`3,637.22 + 470.13`) |
+| `musique` (`11,656`) | `12,511` | `0.3241` | `0.5104` | `0.6934` | `0.7794` | `0.8369` | `0.5532 / 0.7191` | `0.5388 / 0.7098` | `20.0` (`20`, `20`) | `0.8701` | `0.6378` | `91.9 / 181.7` | `9.35 / 219.91` | `3,969.83` (`3,504.08 + 465.75`) |
+| `nq` (`9,633`) | `9,633` | `0.2411` | `0.4175` | `0.6961` | `0.9372` | `0.9802` | `0.6488 / 0.9761` | `0.6934 / 0.9769` | `20.0` (`20`, `20`) | `0.7921` | `0.9487` | `73.5 / 85.9` | `8.73 / 174.31` | `4,329.79` (`3,857.89 + 471.90`) |
+| `popqa` (`8,676`) | `9,878` | `0.3612` | `0.4567` | `0.6685` | `0.8370` | `0.8742` | `0.4945 / 0.5714` | `0.5025 / 0.5936` | `20.0` (`20`, `20`) | `0.8381` | `0.7505` | `80.8 / 119.5` | `7.20 / 170.90` | `4,009.04` (`3,535.80 + 473.24`) |
+| **Macro / Weighted** | **`49,787`** | **`0.3640`** | **`0.6009`** | **`0.7931`** | **`0.9036`** | **`0.9347`** | `0.6571 / 0.8035` | `0.6700 / 0.8061` | **`20.0`** (`20`, `20`) | **`0.8894`** | **`0.8595`** | **`74.1 / 121.7`** (`64.0–91.9 / 79.7–181.7`; macro `76.20 / 110.90`) | **`38.73 / 899.41`** | **`4,100.37`** (`3,628.79 + 471.58`) |
 
-- **Storage & Speed:** Checkpointed weighted disk footprint is **`4,100.37 B/chunk`** (`3,628.79 B` SQLite + `471.58 B` `.ivf`; macro `4,110.44 = 3,637.94 + 472.50 B/chunk`) with **`0 B` idle WAL**, while pooled E2E latency drops to **`67.6 / 102.7 ms`** (`p50 / p95`, vs. `82.8 / 96.8 ms` for Stage-6 `HRSS-BF`).
-- **`paired_bootstrap_test` vs. Stage-6 `HRSS-BF` (`n_resamples = 2000, seed = 0`, one-sided `H1: cand > base`, pooled `4,970` Qs):**
-  - `Recall@1`: **`+0.0051`** (`0.3548 -> 0.3599`, `95% CI [+0.0007, +0.0095]`, `p = 0.0115`, `+269/-227/=4474` Qs).
-  - `Recall@2`: **`+0.0103`** (`0.5945 -> 0.6047`, `95% CI [+0.0047, +0.0159]`, **`p = 0.0005`**, `+556/-409/=4005` Qs).
-  - `Recall@5`: **`+0.0219`** (`0.7728 -> 0.7947`, `95% CI [+0.0163, +0.0272]`, **`p = 0.0005`**, `+705/-377/=3888` Qs; per-DS `nq +0.0468`, `musique +0.0347`, `2wiki +0.0342` all `p = 0.0005`, `hotpotqa -0.0015 (p = 0.7046)`, `popqa -0.0045 (p = 0.7371)` with `popqa R@1 +0.0563`, `R@10 +0.0966`, `R@20 +0.0966` all `p = 0.0005`).
-  - `Recall@10`: **`+0.0442`** (`0.8567 -> 0.9009`, `95% CI [+0.0389, +0.0489]`, **`p = 0.0005`**, `+774/-215/=3981` Qs).
-  - `Recall@20`: **`+0.0253`** (`0.9086 -> 0.9339`, `95% CI [+0.0209, +0.0296]`, **`p = 0.0005`**, `+455/-180/=4335` Qs).
+- **Storage & Speed:** Checkpointed weighted disk footprint is **`4,100.37 B/chunk`** (`3,628.79 B` SQLite + `471.58 B` `.ivf`; macro `4,110.44 = 3,637.94 + 472.50 B/chunk`) with **`0 B` idle WAL**, while pooled E2E latency is **`74.1 / 121.7 ms`** (`p50 / p95`).
+- **`paired_bootstrap_test` vs. Prior Champion B (`n_resamples = 2000, seed = 0`, one-sided `H1: cand > base`, pooled `4,970` Qs):**
+  - `Recall@1`: **`+0.0041`** (`0.3599 -> 0.3640`, `95% CI [+0.0027, +0.0056]`, **`p = 0.0005`**, `+53/-9/=4908` Qs).
+  - `Recall@2`: `-0.0039` (`0.6047 -> 0.6009`, `95% CI [-0.0084, +0.0004]`, `p = 0.9565`, `+293/-351/=4326` Qs; `2wiki +0.0151`, `nq +0.0210`).
+  - `Recall@5`: `-0.0016` (`0.7947 -> 0.7931`, `95% CI [-0.0041, +0.0008]`, `p = 0.9090`, `+122/-151/=4697` Qs).
+  - `Recall@10`: **`+0.0027`** (`0.9009 -> 0.9036`, `95% CI [+0.0017, +0.0039]`, **`p = 0.0005`**, `+56/-12/=4902` Qs).
+  - `Recall@20`: **`+0.0008`** (`0.9339 -> 0.9347`, `95% CI [+0.0002, +0.0016]`, **`p = 0.0110`**, `+22/-8/=4940` Qs).
+  - `MRR*` improved `0.8857 -> 0.8894` and `AllGold` improved `0.8577 -> 0.8595`; vs. Stage-6 `HRSS-BF` (`0.7728` `R@5`), `G3` achieves **`+0.0203`** `R@5` (**`p = 0.0005`**, `+705/-401/=3864` Qs).
 - **`paired_bootstrap_test` vs. `DPR + FTS5/BM25 RRF (k=60)` & `DPR f16` (pooled `4,970` Qs, all `p = 0.0005`):**
-  - **vs. `RRF (k=60)`:** `R@1 +0.0406` (`+720/-299/=3951`), `R@2 +0.1090` (`+1406/-266/=3298`), `R@5 +0.1377` (`+1732/-245/=2993`), `R@10 +0.1436` (`+1732/-225/=3013`), `R@20 +0.1304` (`+1518/-160/=3292`).
-  - **vs. `DPR f16`:** `R@1 +0.0391`, `R@2 +0.0874`, `R@5 +0.1248`, `R@10 +0.1369`, `R@20 +0.1278`.
-- **Champion B `dev_joined` (`198` Qs) & `wiki_full_dev_30` (`30` Qs) (`R5_adaptive_top_none`, `pareto_3fb92cb`):**
-  - `dev_joined` (`top_k=20` & `top_k=None` match): `R@1/2/5/10/20 = 0.6902 / 0.8347 / 0.9126 / 0.9606 / 0.9849`, `MRR = 0.9546`, `AllGold = 0.9602`, `mean_k = 18.39` (`18.38` in `pareto_3fb92cb` `R5_adaptive_top_none`; `p50 / p95 = 24.20 / 31.09 ms` `top_none`, `27.16 / 34.86 ms` `top20`).
-  - `wiki_full_dev_30`: `R@1/2/5/10/20 = 0.3964 / 0.6318 / 0.7524 / 0.9333 / 0.9500`, `MRR = 0.9111`, `AllGold = 0.9333`, `mean_k = 16.70`.
+  - **vs. `RRF (k=60)`:** `R@1 +0.0447` (`+717/-252/=4001`), `R@2 +0.1052` (`+1385/-311/=3274`), `R@5 +0.1361` (`+1713/-258/=2999`), `R@10 +0.1463` (`+1748/-206/=3016`), `R@20 +0.1312` (`+1522/-149/=3299`).
+  - **vs. `DPR f16`:** `R@1 +0.0432`, `R@2 +0.0835`, `R@5 +0.1232`, `R@10 +0.1396`, `R@20 +0.1287`.
+- **`G3` Live `wiki_full_dev_30` (`30` Qs) & `Changed It` Multi-Hop Verification:**
+  - `wiki_full_dev_30`: `R@1/2/5/10/20 = 0.3964 / 0.6373 / 0.7746 / 0.9333 / 0.9500`, `MRR = 0.9167`, `AllGold = 0.9333`.
+  - Live `search_index` on full `2wikimultihopqa` `"What is the place of birth of the performer of song Changed It?"` returns `#1 Changed It -> #2 Nicki Minaj` (bypassing `#3 Place of birth` distractor).
 
-### Prior Stage-6 `HRSS-BF + H_hyper` (`4,970` Qs, Superseded by Champion B)
+### Prior Champion B (`4,970` Qs, Superseded by `G3`)
+Prior Champion B (`P2c` + `E1e` without the `G3` sheaf forest) measured macro `R@1/2/5/10/20 = 0.3599 / 0.6047 / 0.7947 / 0.9009 / 0.9339`, `MRR* = 0.8857`, `AllGold = 0.8577`, pooled E2E `67.6 / 102.7 ms`, and `4,100.37 B/chunk` (`3,628.79 + 471.58`).
+
+### Prior Stage-6 `HRSS-BF + H_hyper` (`4,970` Qs, Superseded by Champion B & `G3`)
 Prior to Champion B, the retired Stage-6 `HRSS-BF` + 14-tree `AG(3,2)` Conical NNLS forest measured macro `R@1/2/5/10/20 = 0.3548 / 0.5945 / 0.7728 / 0.8567 / 0.9086`, `MRR* = 0.8784`, `AllGold = 0.8038`, `E2E p50 / p95 = 82.8 / 96.8 ms` (`465.45 s` idx / `528.05 s` eval, `3,756.0 B/chunk` checkpointed = `3,283.8 + 472.1`, uncheckpointed `4,736.2 B/chunk`). Per-dataset (`R@1 / R@5 / R@20`): `2wiki = 0.4336 / 0.9162 / 0.9703`, `hotpotqa = 0.4663 / 0.9567 / 0.9889`, `musique = 0.3242 / 0.6645 / 0.8191`, `nq = 0.2454 / 0.6515 / 0.9876`, `popqa = 0.3043 / 0.6751 / 0.7772`. (Paired bootstrap vs. `RRF k=60`: `+0.0351 / +0.0984 / +0.1158 / +0.1001 / +0.1054`, all `p = 0.0005`; vs. `DPR f16`: `+0.0340 / +0.0765 / +0.1024 / +0.0932 / +0.1022`; `R@20` vs. `64f658e` `+0.0462`.)
 - **Stage 5 / 5B `198`-Q Disjoint `dev` Probe (`stage5b_after.json` / `stage5b_latency.json`, `176` gold Qs, `N = 7,322, dim = 768, include_wiki = False`, `2026-12-07`):**
   - `top_k=20`: `R@1/2/5/10/20 = 0.6892 / 0.8189 / 0.8982 / 0.9570 / 0.9849`, `MRR = 0.9531`, `AllGold = 0.9659`, `p50 / p95 = 44.41 / 51.00 ms` (vs. `DPR + BM25 RRF k=60`: `0.6698 / 0.7513 / 0.8671 / 0.9259 / 0.9564`, `AllGold = 0.8920`).
